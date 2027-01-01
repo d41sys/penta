@@ -50,12 +50,25 @@ pub(crate) struct Guessed {
     untested: BTreeMap<usize, Untested>,
     /// What was left out of the requests before the first run.
     held_back: Untested,
+    /// The rows of History the requests of the last part come from, in their order.
+    rows: Vec<i64>,
     left: Option<Left>,
 }
 
 impl Guessed {
     pub(super) fn can_go_on(&self) -> bool {
         self.left.is_some()
+    }
+
+    /// The next part has the requests of `rows`. Those of `unread` are still in History and
+    /// could not be read.
+    pub(super) fn read_rows(&mut self, rows: Vec<i64>, unread: &[i64]) {
+        if let Some(Left::Requests(at)) = &mut self.left {
+            let places = self.rows.iter().enumerate();
+            let places = places.filter(|(_, row)| unread.contains(row));
+            at.could_not_read(&places.map(|(place, _)| place).collect::<Vec<_>>());
+        }
+        self.rows = rows;
     }
 
     pub(super) fn nothing(&self) -> Vec<Arc<DiscoveredPath>> {
@@ -225,11 +238,9 @@ pub(super) async fn search(
         update_and_emit(registry, ui, id, |e| {
             e.summary.requests_sent = sent;
             e.summary.items_done += usize::from(!failed && report.checkpoint.is_none());
-            if !failed {
-                e.guessed.seeds.insert(seed, (report.tally, report.learned));
-                e.guessed.untested.insert(seed, report.untested);
-                e.recount();
-            }
+            e.guessed.seeds.insert(seed, (report.tally, report.learned));
+            e.guessed.untested.insert(seed, report.untested);
+            e.recount();
             if let Some(warning) = &report.warning {
                 e.log("warn", format!("{base}: {warning}"));
             }
@@ -238,8 +249,9 @@ pub(super) async fn search(
                 e.summary.error = Some(err.clone());
             }
         });
-        if let Some(at) = report.checkpoint {
-            unfinished.push((seed, Some(at)));
+        // One that could not begin is tried again too: without it the scan is not finished.
+        if failed || report.checkpoint.is_some() {
+            unfinished.push((seed, report.checkpoint));
         }
         if report.history_failed {
             unfinished.extend(todo);
@@ -437,11 +449,15 @@ pub(crate) fn spec_of_api(
     store: &WorkspaceStore,
     blobs: &BlobStore,
 ) -> Result<ScanTaskSpec, String> {
-    // A wordlist can be given as the plain list of its names.
+    // A wordlist can be given as the plain list of its names; an empty one is the built-in list.
     if let Some(words) = spec.pointer_mut("/discovery/wordlist")
-        && words.is_array()
+        && let Some(list) = words.as_array()
     {
-        *words = serde_json::json!({ "words": words.take() });
+        *words = if list.is_empty() {
+            serde_json::json!(WordSource::default())
+        } else {
+            serde_json::json!({ "words": words.take() })
+        };
     }
     let spec: ScanTaskSpec =
         serde_json::from_value(spec).map_err(|e| format!("Invalid scan spec: {e}"))?;

@@ -320,6 +320,9 @@ settle
 key Escape
 tick 200
 settle
+press scans-wizard-cancel
+tick 100
+settle
 key k cmd
 tick 100
 settle

@@ -117,8 +117,8 @@ pub(crate) trait RestBackend: Send + Sync + 'static {
     fn scan(&self, id: u64) -> Option<Value>;
 }
 
-struct HostBackend {
-    host: Arc<Host>,
+pub(crate) struct HostBackend {
+    pub(crate) host: Arc<Host>,
 }
 
 impl RestBackend for HostBackend {

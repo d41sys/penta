@@ -19,7 +19,7 @@ use crate::discovery::{MAX_REMEMBERED, Tally, only_reads};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::intruder_rank::hash64;
 use crate::scan_report::{Halt, ScanEnding, Untested, UntestedReason};
-use crate::wordlists::{FileState, WordSource, unreadable};
+use crate::wordlists::{FileState, Word, WordSource, unreadable};
 
 const MAX_MINER_REQUESTS: usize = 20_000;
 /// The times a request is sent that the server turns away for being one too many.
@@ -147,6 +147,16 @@ pub struct ParamMinerCheckpoint {
     file: Option<FileState>,
 }
 
+impl ParamMinerCheckpoint {
+    /// The requests at these places of the list the last part was given could not be read for
+    /// the next one: they are not told to be gone.
+    pub fn could_not_read(&mut self, requests: &[usize]) {
+        for left in &mut self.left {
+            left.unread = requests.contains(&left.request);
+        }
+    }
+}
+
 /// A request that is not worked through, and where it was.
 #[derive(Debug, Clone)]
 struct Left {
@@ -162,6 +172,12 @@ struct Left {
     names: usize,
     /// The names to try, all at `place`, when only those that got no answer are left.
     only: Option<Vec<String>>,
+    /// Why another of its places was not tested, which is said once it is worked through.
+    missed: Option<UntestedReason>,
+    /// The login's session was dead for what came after this.
+    signed_out: bool,
+    /// It could not be read for this part of the run.
+    unread: bool,
 }
 
 impl Left {
@@ -675,6 +691,9 @@ pub async fn resume_param_miner(
                 place: 0,
                 names: 0,
                 only: None,
+                missed: None,
+                signed_out: false,
+                unread: false,
             })
             .collect(),
         items_done: 0,
@@ -690,10 +709,10 @@ pub async fn resume_param_miner(
             Err("the wordlist changed since the run stopped, so it cannot go on".into()),
         );
     }
-    let gone = if resumed && scan.over().is_none() {
+    let (gone, unread) = if resumed && scan.over().is_none() {
         find_again(&mut state, requests)
     } else {
-        0
+        (0, 0)
     };
     let mut discovered = Vec::new();
     let mut unheard = false;
@@ -727,7 +746,10 @@ pub async fn resume_param_miner(
         let places = locations(req, cfg);
         // They are counted again by what they get now.
         state.tally.unanswered -= left.unheard().min(state.tally.unanswered);
-        let (mut dead, mut unstable) = (false, false);
+        left.signed_out = false;
+        let mut dead = false;
+        // Where it was when the login's session died: what came after was not tested.
+        let mut alive: Option<Left> = None;
         while let Some((location, existing)) = places.get(left.place) {
             let names = match names(cfg, *location, existing, left.only.clone()) {
                 Ok(names) => names,
@@ -776,37 +798,49 @@ pub async fn resume_param_miner(
                 tally: state.tally,
                 learned: state.learned.clone(),
             });
-            unstable |= mined.unstable;
+            if scan.dead && alive.is_none() {
+                alive = Some(Left {
+                    signed_out: true,
+                    ..left.clone()
+                });
+            }
             dead = mined.dead;
-            if dead || scan.over().is_some() || left.only.is_some() {
+            let missed = scan.missed.take();
+            if dead || scan.over().is_some() {
+                break;
+            }
+            let unstable = mined.unstable.then_some(UntestedReason::Unstable);
+            left.missed = left.missed.or(missed).or(unstable);
+            if left.only.is_some() {
                 break;
             }
             left.place += 1;
             left.names = 0;
         }
-        if dead || scan.over().is_some() {
+        // A dead baseline and dead guesses look alike: nothing found says nothing.
+        let signed_out = std::mem::take(&mut scan.dead);
+        unheard |= signed_out;
+        let over = scan.over().is_some();
+        if dead || signed_out || over {
+            let left = alive.unwrap_or(left);
             state.tally.unanswered += left.unheard();
+            if over {
+                state.left.push_front(left);
+                break;
+            }
             if dead {
                 silent.push(server);
-                waiting.push_back(left);
-                continue;
             }
-            state.left.push_front(left);
-            break;
+            waiting.push_back(left);
+            continue;
         }
-        let waits = |other: &Left| other.request == left.request;
-        let unstable = unstable.then_some(UntestedReason::Unstable);
-        match scan.missed.take().or(unstable) {
-            Some(reason) => state.untested.add_request(req, reason),
-            None if state.left.iter().chain(&waiting).any(waits) => {}
-            None => state.items_done += 1,
-        }
-        // A dead baseline and dead guesses look alike: nothing found says nothing.
-        if std::mem::take(&mut scan.dead) {
-            unheard = true;
-            state
-                .untested
-                .add_request(req, UntestedReason::SignInFailed);
+        // What is left of it says in the end what became of it.
+        let mut rest = state.left.iter_mut().chain(&mut waiting);
+        let rest = rest.find(|rest| rest.request == left.request);
+        match (rest, left.missed) {
+            (Some(rest), missed) => rest.missed = rest.missed.or(missed),
+            (None, Some(reason)) => state.untested.add_request(req, reason),
+            (None, None) => state.items_done += 1,
         }
     }
     let mut untested = state.untested.clone();
@@ -815,10 +849,12 @@ pub async fn resume_param_miner(
     let due = state.left.iter().map(|left| (left, reason));
     let waits = waiting.iter().map(|left| (left, UntestedReason::NoAnswer));
     for (left, reason) in due.chain(waits) {
-        // Only some of its names are left, and those got no answer.
-        let reason = match left.only {
-            Some(_) => UntestedReason::NoAnswer,
-            None => reason,
+        let reason = match (left.missed, left.signed_out, &left.only) {
+            (Some(missed), ..) => missed,
+            (_, true, _) => UntestedReason::SignInFailed,
+            // Only some of its names are left, and those got no answer.
+            (.., Some(_)) => UntestedReason::NoAnswer,
+            _ => reason,
         };
         if listed.insert(left.request) {
             untested.add_request(&left.request(), reason);
@@ -840,6 +876,8 @@ pub async fn resume_param_miner(
         (gone > 0).then(|| {
             format!("{gone} request(s) left to try are no longer in History, so they were not sent")
         }),
+        (unread > 0)
+            .then(|| format!("{unread} request(s) left to try could not be read from History")),
     ]
     .into_iter()
     .flatten()
@@ -858,18 +896,21 @@ pub async fn resume_param_miner(
 }
 
 /// Points what is left at the same requests among `requests`, and lists as not tested those
-/// that are not there any more, which it counts.
-fn find_again(state: &mut ParamMinerCheckpoint, requests: &[AuditRequest]) -> usize {
+/// that are not there any more. Gives how many are gone, and how many could not be read.
+fn find_again(state: &mut ParamMinerCheckpoint, requests: &[AuditRequest]) -> (usize, usize) {
     let marks: Vec<u64> = requests.iter().map(mark).collect();
-    let mut gone = BTreeSet::new();
+    let (mut gone, mut unread) = (BTreeSet::new(), BTreeSet::new());
     for mut left in std::mem::take(&mut state.left) {
         if marks.get(left.request) != Some(&left.mark) {
             let Some(at) = marks.iter().position(|mark| *mark == left.mark) else {
                 state.tally.unanswered -= left.unheard().min(state.tally.unanswered);
-                if gone.insert(left.mark) {
-                    state
-                        .untested
-                        .add_request(&left.request(), UntestedReason::Gone);
+                let (lost, reason) = if left.unread {
+                    (&mut unread, UntestedReason::NotRead)
+                } else {
+                    (&mut gone, UntestedReason::Gone)
+                };
+                if lost.insert(left.request) {
+                    state.untested.add_request(&left.request(), reason);
                 }
                 continue;
             };
@@ -877,7 +918,7 @@ fn find_again(state: &mut ParamMinerCheckpoint, requests: &[AuditRequest]) -> us
         }
         state.left.push_back(left);
     }
-    gone.len()
+    (gone.len(), unread.len())
 }
 
 /// What `tried` gave; why not ends the run.
@@ -889,8 +930,7 @@ fn refuse<T>(scan: &mut Scan<'_, '_>, tried: Result<T, String>) -> Option<T> {
         .ok()
 }
 
-/// Names, and `None` for each line of a list that cannot be one.
-type Names = Box<dyn Iterator<Item = std::io::Result<Option<String>>> + Send>;
+type Names = Box<dyn Iterator<Item = std::io::Result<Word<String>>> + Send>;
 
 /// The names to try at `location`, which has `existing` ones, each once; `only` are those left
 /// of an earlier part of the run.
@@ -901,38 +941,40 @@ fn names(
     only: Option<Vec<String>>,
 ) -> Result<Names, String> {
     if let Some(only) = only {
-        return Ok(Box::new(only.into_iter().map(|name| Ok(Some(name)))));
+        return Ok(Box::new(only.into_iter().map(|name| Ok(Word::Name(name)))));
     }
     let list: Names = match &cfg.wordlist {
         // A name that is not text is none a request of ours can carry.
-        Some(source) => Box::new(
-            source
-                .open()?
-                .map(|word| word.map(|word| String::from_utf8(word).ok())),
-        ),
+        Some(source) => Box::new(source.open()?.map(|word| {
+            word.map(|word| match word {
+                Word::Name(name) => String::from_utf8(name).map_or(Word::Unusable, Word::Name),
+                Word::Unusable => Word::Unusable,
+                Word::Reading => Word::Reading,
+            })
+        })),
         None => {
             let words = if location == ParamLocation::Header {
                 HEADER_WORDS
             } else {
                 QUERY_WORDS
             };
-            Box::new(words.iter().map(|word| Ok(Some((*word).to_string()))))
+            Box::new(words.iter().map(|word| Ok(Word::Name((*word).to_string()))))
         }
     };
     let extra = cfg
         .extra_words
         .clone()
         .into_iter()
-        .map(|name| Ok(Some(name)));
+        .map(|name| Ok(Word::Name(name)));
     let existing = existing.clone();
     let mut seen = HashSet::new();
-    Ok(Box::new(list.chain(extra).filter_map(move |name| {
+    Ok(Box::new(list.chain(extra).map(move |name| {
         let name = match name {
-            Ok(Some(name)) => name.trim().to_string(),
-            other => return Some(other),
+            Ok(Word::Name(name)) => name.trim().to_string(),
+            other => return other,
         };
         if name.is_empty() {
-            return None;
+            return Ok(Word::Reading);
         }
         // Only the names of headers are the same in another case.
         let known = if location == ParamLocation::Header {
@@ -945,14 +987,18 @@ fn names(
             || seen.contains(&hash)
             || (seen.len() < MAX_REMEMBERED && !seen.insert(hash))
         {
-            return None;
+            return Ok(Word::Reading);
         }
         let fits = name.len() <= MAX_NAME
             && (location != ParamLocation::Header
                 || name
                     .parse::<hyper::header::HeaderName>()
                     .is_ok_and(|name| !is_framing(&name)));
-        Some(Ok(fits.then_some(name)))
+        Ok(if fits {
+            Word::Name(name)
+        } else {
+            Word::Unusable
+        })
     })))
 }
 
@@ -1157,23 +1203,36 @@ impl Mining<'_, '_, '_> {
     }
 
     /// The names that do something, from the `done`th on.
-    async fn mine(mut self, names: Names, batch: usize) -> Mined {
+    async fn mine(mut self, mut names: Names, batch: usize) -> Mined {
         let mut mined = Mined::default();
-        let mut due = names.skip(*self.done);
-        // The next names, and how many lines beside them are none.
-        let mut next = |count: usize| -> Result<(Vec<String>, usize), String> {
+        let mut done = *self.done;
+        // The next names, and how many lines beside them are none; `None` when the run is over.
+        let mut next = |scan: &Scan<'_, '_>, count: usize| {
             let (mut group, mut unusable) = (Vec::new(), 0);
             while group.len() < count {
-                match due.next() {
-                    Some(Ok(Some(name))) => group.push(name),
-                    Some(Ok(None)) => unusable += 1,
+                if scan.over().is_some() {
+                    return Ok(None);
+                }
+                let name = match names.next() {
+                    Some(Ok(Word::Name(name))) => Some(name),
+                    Some(Ok(Word::Unusable)) => None,
+                    Some(Ok(Word::Reading)) => continue,
                     Some(Err(e)) => return Err(unreadable(&e)),
                     None => break,
+                };
+                if done > 0 {
+                    done -= 1;
+                    continue;
+                }
+                match name {
+                    Some(name) => group.push(name),
+                    None => unusable += 1,
                 }
             }
-            Ok((group, unusable))
+            Ok(Some((group, unusable)))
         };
-        let Some((mut group, mut unusable)) = refuse(self.scan, next(batch)) else {
+        let first = next(self.scan, batch);
+        let Some((mut group, mut unusable)) = refuse(self.scan, first).flatten() else {
             return mined;
         };
         if group.is_empty() {
@@ -1229,8 +1288,11 @@ impl Mining<'_, '_, '_> {
             }
             let found = mined.found.len() - found_before;
             self.pass(group.len(), unusable, found, silent.len());
-            mined.silent.append(&mut silent);
-            match refuse(self.scan, next(batch)) {
+            if !self.scan.dead {
+                mined.silent.append(&mut silent);
+            }
+            let more = next(self.scan, batch);
+            match refuse(self.scan, more).flatten() {
                 Some((more, rest)) if !more.is_empty() => (group, unusable) = (more, rest),
                 Some((_, rest)) => {
                     self.pass(0, rest, 0, 0);
@@ -1250,8 +1312,12 @@ impl Mining<'_, '_, '_> {
         dead
     }
 
-    /// Counts a group of `tried` names that is done, and the lines passed over with it.
+    /// Counts a group of `tried` names that is done, and the lines passed over with it. None is
+    /// from the moment the login's session is dead: they are tried again when the run goes on.
     fn pass(&mut self, tried: usize, unusable: usize, found: usize, silent: usize) {
+        if self.scan.dead {
+            return;
+        }
         let nothing = tried.saturating_sub(found + silent);
         *self.done += tried + unusable;
         self.tally.tried += tried - silent + unusable;

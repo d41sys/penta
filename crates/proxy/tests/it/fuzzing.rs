@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{HeaderList, WorkspaceStore};
-use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use policy::{
+    EgressPacer, NoiseProfile, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec,
+};
 use proxy::active::AuditRequest;
 use proxy::calibrate::{AnswerFilter, Conditions};
 use proxy::discovery::{
@@ -23,7 +25,7 @@ use proxy::scan_report::{Halt, ScanEnding, UntestedReason};
 use proxy::wordlists::WordSource;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -528,6 +530,117 @@ async fn a_challenge_page_with_status_200_ends_the_run() -> TestResult {
     .await
 }
 
+/// Runs `words` against a server that answers 404 at first, and a challenge page with status 200
+/// for everything later. `lost` are requests of that time that get no answer.
+async fn challenged(
+    words: WordSource,
+    lost: fn(&Asked, usize) -> bool,
+) -> Result<(Lab, DiscoveryReport), Box<dyn Error>> {
+    let losable = AtomicUsize::new(0);
+    let lab = Lab::start(move |asked| {
+        if asked.before < 10 {
+            page(404, "not found")
+        } else if lost(asked, losable.load(Ordering::SeqCst)) {
+            losable.fetch_add(1, Ordering::SeqCst);
+            silence()
+        } else {
+            page(200, "<h1>Prove that you are human</h1>")
+        }
+    })
+    .await?;
+    let cfg = DiscoveryConfig {
+        wordlist: words,
+        ..lab.paths(&[])
+    };
+    let report = lab.discover(&cfg).await;
+    assert!(report.found.is_empty(), "{:?}", found(&report));
+    assert_eq!(report.tally.nothing, 0, "a challenge is not an absent page");
+    assert_eq!(report.tally.tried, 7);
+    assert!(report.checkpoint.is_some());
+    Ok((lab, report))
+}
+
+#[tokio::test]
+async fn a_challenge_page_is_never_nothing_when_the_deciding_answer_is_lost() -> TestResult {
+    // Lost once: it is asked for again.
+    let (_, report) =
+        challenged(among(&[]), |asked, lost| asked.target == "/" && lost == 0).await?;
+    assert_eq!(report.halt, Some(Halt::Blocked { status: 200 }));
+    // Lost every time: nothing can be said.
+    let (lab, report) = challenged(among(&[]), |asked, _| asked.target == "/").await?;
+    assert_eq!(report.halt, Some(Halt::NoAnswer));
+    assert_eq!(lab.times("/"), 3);
+    // For names with an extension a plain one decides.
+    let scripts = WordSource::Words((0..40).map(|i| format!("guess-{i}.php")).collect());
+    let (_, report) = challenged(scripts, |asked, _| !asked.target.contains('.')).await?;
+    assert_eq!(report.halt, Some(Halt::NoAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_name_without_an_answer_is_counted_when_the_server_falls_silent() -> TestResult {
+    let lab = Lab::start(|asked| {
+        if asked.before < 5 {
+            page(404, "")
+        } else {
+            silence()
+        }
+    })
+    .await?;
+    let cfg = DiscoveryConfig {
+        wordlist: among(&[]),
+        ..lab.paths(&[])
+    };
+    let report = lab.discover(&cfg).await;
+    assert_eq!(report.halt, Some(Halt::NoAnswer));
+    assert_eq!((report.tally.tried, report.tally.unanswered), (2, 10));
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 10);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_out_of_scope_is_listed_and_the_others_are_searched() -> TestResult {
+    let mut lab = Lab::start(|asked| match asked.target.as_str() {
+        "/admin" => page(403, "not for you"),
+        "/docs" => to("/docs/"),
+        "/docs/inner" => page(200, "the inner page"),
+        _ => page(404, "not found"),
+    })
+    .await?;
+    let exclude = ScopeRule::try_from(ScopeRuleSpec {
+        kind: ScopeRuleKind::Exclude,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "127.0.0.1".into(),
+        host_regex: false,
+        port: None,
+        path: "^/admin/.*".into(),
+    })?;
+    lab.policy = lab.policy.clone().with_rules(vec![exclude]);
+    let report = lab
+        .discover(&DiscoveryConfig {
+            max_depth: 1,
+            ..lab.paths(&["admin", "docs", "inner"])
+        })
+        .await;
+    assert_eq!(report.error, None);
+    assert_eq!(found(&report), ["/admin", "/docs", "/docs/inner"]);
+    assert_eq!(report.untested.count(UntestedReason::NotSent), 1);
+    assert_eq!(report.untested.listed()[0].url, lab.url("/admin/"));
+    assert!(report.checkpoint.is_none());
+    assert!(lab.seen().iter().all(|a| !a.target.starts_with("/admin/")));
+
+    // The folder asked for has to be in scope with its names.
+    let base = lab
+        .discover(&DiscoveryConfig {
+            base_url: lab.url("/admin/"),
+            ..lab.paths(&["one"])
+        })
+        .await;
+    assert!(base.error.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_new_page_for_nothing_is_learned_half_way() -> TestResult {
     let lab = Lab::start(|asked| match asked.target.as_str() {
@@ -645,8 +758,12 @@ async fn a_result_whose_comparison_gets_no_answer_says_so() -> TestResult {
 
 #[tokio::test]
 async fn a_server_that_is_not_there_ends_the_run() -> TestResult {
-    let closed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
-    let lab = Lab::start(|_| page(404, "")).await?;
+    // Held and never listened on, so that no other server gets the port.
+    let held = TcpSocket::new_v4()?;
+    held.bind("127.0.0.1:0".parse()?)?;
+    let closed = held.local_addr()?;
+    let mut lab = Lab::start(|_| page(404, "")).await?;
+    lab.policy = ScopePolicy::new(vec![closed.to_string()], vec![], true);
     let cfg = DiscoveryConfig {
         base_url: format!("http://{closed}/"),
         ..lab.paths(&["a", "b", "c", "d", "e"])
@@ -891,6 +1008,45 @@ async fn a_wordlist_that_is_a_link_is_refused() -> TestResult {
         .await;
     assert!(report.error.is_some());
     assert_eq!(lab.arrived(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_stops_inside_a_huge_line() -> TestResult {
+    let lab = Lab::start(|_| page(404, "")).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("zeros.bin");
+    // It takes no room on the disk, and minutes to read.
+    std::fs::File::create(&path)?.set_len(1 << 40)?;
+    let words = WordSource::File(path);
+    let control = Arc::new(AttackControl::default());
+    let later = |control: &Arc<AttackControl>| {
+        let control = Arc::clone(control);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            control.stop();
+        });
+    };
+    let started = std::time::Instant::now();
+    later(&control);
+    let cfg = DiscoveryConfig {
+        wordlist: words.clone(),
+        ..lab.paths(&[])
+    };
+    let report = run_content_discovery(&cfg, lab.ctx(), &control, |_| {}).await;
+    assert!(report.stopped && report.checkpoint.is_some());
+
+    let control = Arc::new(AttackControl::default());
+    later(&control);
+    let cfg = ParamMinerConfig {
+        wordlist: Some(words),
+        ..query_of(&[])
+    };
+    let requests = [get(lab.url("/?a=1"))];
+    let report = run_param_miner(&requests, &cfg, lab.ctx(), &control, |_| {}).await;
+    assert_eq!(report.ending, ScanEnding::Stopped);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     Ok(())
 }
 
@@ -1333,6 +1489,7 @@ async fn a_server_that_dies_while_mining_keeps_its_place_and_the_others_go_on() 
     mood.from(0);
     let arrived = lab.arrived();
     let checkpoint = report.checkpoint.ok_or("the run cannot go on")?;
+    let mut unread = (*checkpoint).clone();
     let control = AttackControl::default();
     // A request that was deleted since is listed, and no other is sent in its place.
     let rest = resume_param_miner(
@@ -1358,6 +1515,62 @@ async fn a_server_that_dies_while_mining_keeps_its_place_and_the_others_go_on() 
             .all(|asked| !query(asked).contains_key("w3") && asked.target.starts_with("/items")),
         "it goes on where it was"
     );
+
+    // One that is there and could not be read is not said to be gone.
+    unread.could_not_read(&[1]);
+    let given = [requests[0].clone(), requests[2].clone()];
+    let rest = resume_param_miner(&given, &cfg, Some(unread), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(rest.untested.count(UntestedReason::NotRead), 1);
+    assert_eq!(rest.untested.total(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_with_several_losses_is_listed_once_and_not_called_done() -> TestResult {
+    let mood = Mood::default();
+    mood.from(1);
+    let held = mood.clone();
+    let lab = Lab::start(move |asked| {
+        // The query loses a name for a time, and the answers to a form follow no pattern.
+        if held.is_bad(asked) && query(asked).contains_key("token") {
+            silence()
+        } else if asked.body.contains('&') {
+            page(200 + (asked.before % 80) as u16, "")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let mut form = get(lab.url("/items?a=1"));
+    form.method = "POST".into();
+    form.headers
+        .set("Content-Type", "application/x-www-form-urlencoded");
+    form.body = b"b=1".to_vec();
+    let cfg = ParamMinerConfig {
+        body: true,
+        confirmed: true,
+        batch_size: 8,
+        ..query_of(&WORDS)
+    };
+    let requests = [form];
+    let report = lab.mine(&requests, &cfg).await;
+    assert_eq!(report.untested.total(), 1, "{:?}", report.untested);
+    assert_eq!(report.items_done, 0);
+
+    mood.from(0);
+    let checkpoint = report.checkpoint.ok_or("the run cannot go on")?;
+    let control = AttackControl::default();
+    let rest = resume_param_miner(
+        &requests,
+        &cfg,
+        Some(*checkpoint),
+        lab.ctx(),
+        &control,
+        |_| {},
+    )
+    .await;
+    assert_eq!(rest.untested.count(UntestedReason::Unstable), 1);
+    assert_eq!((rest.untested.total(), rest.items_done), (1, 0));
     Ok(())
 }
 

@@ -983,13 +983,22 @@ pub(crate) async fn run_task_in_registry(
     // is gone since.
     let goes_on = registry.goes_on(id);
     if spec.kind != ScanKind::Passive {
+        let (mut rows, mut unread) = (Vec::new(), Vec::new());
         for tid in &spec.traffic_ids {
             match request_from_traffic(&deps.store, &deps.blobs, *tid) {
-                Ok(request) => requests.push(request),
-                Err(_) if goes_on => {}
+                Ok(request) => {
+                    requests.push(request);
+                    rows.push(*tid);
+                }
+                Err(left) if goes_on => {
+                    if left.reason != UntestedReason::Gone {
+                        unread.push(*tid);
+                    }
+                }
                 Err(left) => hold_back(&registry, &ui, id, &mut held_back, &left),
             }
         }
+        registry.update(id, |e| e.guessed.read_rows(rows, &unread));
     }
     let outside = out_of_scope(
         &policy,

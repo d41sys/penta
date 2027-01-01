@@ -18,8 +18,11 @@ pub const MAX_LAYER0_WORDLIST_BYTES: usize = 150 * 1024;
 /// The list content discovery starts with.
 pub const STARTER_WORDLIST: &str = "starter";
 
-/// The longest line of a wordlist file that is a name, in bytes; a longer one is passed over.
+/// The longest line of a wordlist file that is a name, in bytes; a longer one is no name.
 const MAX_LINE: usize = 4 * 1024;
+
+/// Bytes of a longer line that are read at a time.
+const MAX_PIECE: usize = 256 * 1024;
 
 /// Where a run's names come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +55,7 @@ impl WordSource {
         let text = |text: Box<dyn BufRead + Send>| WordReader {
             text,
             at_start: true,
+            in_long_line: false,
         };
         Ok(match self {
             Self::Builtin(id) => {
@@ -88,11 +92,23 @@ pub(crate) fn unreadable(why: &dyn std::fmt::Display) -> String {
     format!("cannot read the wordlist: {why}")
 }
 
+/// What a [`WordReader`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Word<T = Vec<u8>> {
+    Name(T),
+    /// A line that cannot be a name.
+    Unusable,
+    /// No name yet. Whoever reads on can stop here: a file may hold gigabytes without one.
+    Reading,
+}
+
 /// The names of a [`WordSource`], one at a time, as the bytes of the list: a file may hold
 /// names that are not UTF-8.
 pub(crate) struct WordReader {
     text: Box<dyn BufRead + Send>,
     at_start: bool,
+    /// It is in a line that is too long, which was given as [`Word::Unusable`].
+    in_long_line: bool,
 }
 
 impl WordReader {
@@ -102,45 +118,49 @@ impl WordReader {
         if (&mut self.text).take(limit).read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
-        if line.len() > MAX_LINE && !line.ends_with(b"\n") {
-            line.clear();
-            self.pass_line()?;
-        }
+        self.in_long_line = line.len() > MAX_LINE && !line.ends_with(b"\n");
         Ok(Some(line))
     }
 
-    /// Reads to the end of the line without keeping it.
-    fn pass_line(&mut self) -> std::io::Result<()> {
-        loop {
+    /// Reads a piece of a line that is too long, without keeping it.
+    fn pass_piece(&mut self) -> std::io::Result<()> {
+        let mut left = MAX_PIECE;
+        while self.in_long_line && left > 0 {
             let held = self.text.fill_buf()?;
+            let held = &held[..held.len().min(left)];
             let end = held.iter().position(|&b| b == b'\n');
             let used = end.map_or(held.len(), |at| at + 1);
+            self.in_long_line = end.is_none() && used > 0;
+            left -= used;
             self.text.consume(used);
-            if end.is_some() || used == 0 {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 }
 
 impl Iterator for WordReader {
-    type Item = std::io::Result<Vec<u8>>;
+    type Item = std::io::Result<Word>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let line = match self.line() {
-                Ok(line) => line?,
-                Err(e) => return Some(Err(e)),
-            };
-            let mut word = line.as_slice();
-            if std::mem::take(&mut self.at_start) {
-                word = word.strip_prefix(b"\xef\xbb\xbf").unwrap_or(word);
-            }
-            let word = word.trim_ascii();
-            if !word.is_empty() && !word.starts_with(b"#") {
-                return Some(Ok(word.to_vec()));
-            }
+        if self.in_long_line {
+            return Some(self.pass_piece().map(|()| Word::Reading));
         }
+        let line = match self.line() {
+            Ok(line) => line?,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut word = line.as_slice();
+        if std::mem::take(&mut self.at_start) {
+            word = word.strip_prefix(b"\xef\xbb\xbf").unwrap_or(word);
+        }
+        let word = word.trim_ascii();
+        Some(Ok(if word.is_empty() || word.starts_with(b"#") {
+            Word::Reading
+        } else if self.in_long_line {
+            Word::Unusable
+        } else {
+            Word::Name(word.to_vec())
+        }))
     }
 }
 
@@ -1338,16 +1358,18 @@ mod tests {
         text.extend(vec![b'x'; 3 * 1024 * 1024]);
         text.extend_from_slice(b"\ncaf\xe9\nlast");
         std::fs::write(&path, text)?;
-        let words = WordSource::File(path.clone())
+        let mut words = WordSource::File(path.clone())
             .open()?
             .collect::<Result<Vec<_>, _>>()?;
+        words.retain(|word| *word != Word::Reading);
         assert_eq!(
             words,
             [
-                b"admin".to_vec(),
-                b"spaced name".to_vec(),
-                b"caf\xe9".to_vec(),
-                b"last".to_vec()
+                Word::Name(b"admin".to_vec()),
+                Word::Name(b"spaced name".to_vec()),
+                Word::Unusable,
+                Word::Name(b"caf\xe9".to_vec()),
+                Word::Name(b"last".to_vec())
             ]
         );
         assert!(WordSource::File(dir.path().into()).open().is_err());
@@ -1373,6 +1395,7 @@ mod tests {
         let words = WordReader {
             text: Box::new(BufReader::new(Endless(std::sync::Arc::clone(&read)))),
             at_start: true,
+            in_long_line: false,
         };
         assert_eq!(words.take(1_000).count(), 1_000);
         assert!(read.load(std::sync::atomic::Ordering::Relaxed) < 64 * 1024);

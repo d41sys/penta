@@ -23,6 +23,7 @@ use super::host::{ScanDeps, ScanRegistry, request_from_traffic, run_task_in_regi
 use super::model::{ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec, ending_toast};
 use super::tests::test_deps;
 use super::wizard::WizardState;
+use crate::backend::rest_api::{HostBackend, RestBackend as _};
 use crate::{App, Pane};
 
 /// A request as it arrived: its method, its target and its `Host`.
@@ -300,24 +301,40 @@ async fn names_without_an_answer_leave_the_scan_incomplete_until_they_get_one() 
 
 #[tokio::test]
 async fn a_request_deleted_from_history_is_named_when_mining_goes_on() {
-    let server = Server::new(|_, asked| (200, format!("<p>page of {}</p>", asked.2)));
+    // `one` does something for the first request, and finding out takes more requests.
+    let server = Server::new(|_, asked| {
+        let differs = asked.1.starts_with("/first") && asked.1.contains("one=");
+        let status = if differs { 500 } else { 200 };
+        (status, format!("<p>page of {}</p>", asked.2))
+    });
     let tasks = Tasks::new();
-    let mut ids = Vec::new();
-    for path in ["/first?a=1", "/second?a=1"] {
-        let mut visit = ScanTaskSpec::default_for(ScanKind::Crawl);
-        visit.seeds = vec![server.url(path)];
-        visit.crawl.max_pages = 1;
-        visit.crawl.respect_robots_txt = false;
-        tasks.run(visit).await;
-        let rows = tasks.deps.store.list_traffic(20).unwrap();
-        let row = rows.iter().find(|row| row.path == path).unwrap();
-        ids.push(row.id);
-    }
+    let ids = ["/first?a=1", "/second?a=1"].map(|path| {
+        let row = domain::TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".into(),
+            host: server.addr.clone(),
+            path: path.into(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: "[]".into(),
+            response_headers_json: "[]".into(),
+            scheme: domain::TrafficScheme::Http,
+            tool: domain::TrafficTool::Proxy,
+            http_version: String::new(),
+            state: domain::TrafficState::Complete,
+            state_reason: String::new(),
+            request_body_missing: false,
+        };
+        tasks.deps.store.record_traffic(&row).unwrap()
+    });
     let mut spec = ScanTaskSpec::default_for(ScanKind::ParamDiscovery);
-    spec.traffic_ids = ids.clone();
+    spec.traffic_ids = ids.to_vec();
     spec.params.headers = false;
     spec.params.wordlist = Some(names(&["one", "two", "three"]));
-    spec.params.max_requests = 2;
+    // What a request without such a name takes: four to learn from, and one for the names.
+    spec.params.max_requests = 5;
     let first = tasks.run(spec).await;
     assert!(first.summary.can_go_on);
     assert_eq!(first.summary.state, ScanState::Incomplete);
@@ -325,28 +342,78 @@ async fn a_request_deleted_from_history_is_named_when_mining_goes_on() {
     let (store, blobs) = (&tasks.deps.store, &tasks.deps.blobs);
     store.delete_traffic(&ids[..1], blobs).unwrap();
     let sent = server.count();
-    let mut last = tasks.go_on(first.summary.id).await;
-    let warned = |d: &ScanTaskDetail| {
-        let mut log = d.log.iter();
-        log.any(|line| line.level == "warn" && line.message.contains("no longer in History"))
-    };
-    assert!(warned(&last), "{:?}", last.log);
-    for _ in 0..6 {
-        if !last.summary.can_go_on {
-            break;
-        }
-        last = tasks.go_on(first.summary.id).await;
-    }
+    let last = tasks.go_on(first.summary.id).await;
+    let warned = last
+        .log
+        .iter()
+        .any(|line| line.level == "warn" && line.message.contains("no longer in History"));
+    assert!(warned, "{:?}", last.log);
+    assert!(!last.summary.can_go_on);
     assert_eq!(last.summary.untested, 1);
     let asked = server.asked.lock().unwrap();
     assert!(asked.len() > sent);
     assert!(asked[sent..].iter().all(|a| a.1.starts_with("/second")));
 }
 
+#[tokio::test]
+async fn a_target_that_could_not_begin_keeps_the_scan_from_finishing() {
+    let page = |_, asked: &Asked| (404, format!("no {}", asked.1));
+    let (closed, open) = (Server::new(page), Server::new(page));
+    let tasks = Tasks::new();
+    let scope = |deny: Vec<String>| ScopePolicy::new(vec!["127.0.0.1".into()], deny, true);
+    *tasks.deps.scope.lock().await = scope(vec![closed.addr.clone()]);
+    let mut spec = paths(&open, &["one", "two", "three", "four"]);
+    spec.seeds.insert(0, closed.url("/"));
+    spec.discovery.max_requests = 5;
+    let first = tasks.run(spec).await;
+    assert_eq!(first.summary.state, ScanState::Failed);
+    assert_eq!(first.summary.items_done, 0);
+
+    // The other target gets to its end, and the scan does not.
+    let second = tasks.go_on(first.summary.id).await;
+    assert_eq!(open.times("/four"), 1);
+    assert_eq!(second.summary.items_done, 1);
+    assert_eq!(second.summary.state, ScanState::Failed);
+    assert!(second.summary.can_go_on);
+    assert_eq!(closed.count(), 0);
+
+    *tasks.deps.scope.lock().await = scope(vec![]);
+    let mut last = tasks.go_on(first.summary.id).await;
+    if last.summary.can_go_on {
+        last = tasks.go_on(first.summary.id).await;
+    }
+    assert_eq!(last.summary.state, ScanState::Finished);
+    assert_eq!(last.summary.items_done, 2);
+    assert_eq!(closed.times("/four"), 1);
+}
+
+/// The application on an empty workspace in `folder`.
+fn window(folder: &std::path::Path) -> Runtime<App> {
+    let folder =
+        crate::backend::workspace_catalog::create_workspace_dir(&folder.join("w"), "W").unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1280.0, 1600.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    rt
+}
+
 #[test]
 fn the_rest_api_starts_only_what_needs_no_person() {
-    let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
-    let check = |spec: serde_json::Value| super::spec_of_api(spec, &deps.store, &deps.blobs);
+    let temp = tempfile::tempdir().unwrap();
+    let rt = window(temp.path());
+    let host = rt.state().host.clone().unwrap();
+    let api = HostBackend {
+        host: Arc::clone(&host),
+    };
+    let wordlist = |spec: serde_json::Value| {
+        let id = api.start_scan(spec).unwrap();
+        host.scan_tasks.spec_of(id).unwrap().discovery.wordlist
+    };
     let with = |kind, change: &dyn Fn(&mut ScanTaskSpec)| {
         let mut spec = ScanTaskSpec::default_for(kind);
         spec.seeds = vec!["http://127.0.0.1:9/".into()];
@@ -356,11 +423,14 @@ fn the_rest_api_starts_only_what_needs_no_person() {
     let plain = with(ScanKind::Discovery, &|s| {
         s.discovery.wordlist = names(&["admin"]);
     });
-    assert!(check(plain.clone()).is_ok());
+    assert_eq!(wordlist(plain.clone()), names(&["admin"]));
     // The list as it was given before there were other kinds.
     let mut old = plain;
     old["discovery"]["wordlist"] = serde_json::json!(["admin"]);
-    assert_eq!(check(old).unwrap().discovery.wordlist, names(&["admin"]));
+    assert_eq!(wordlist(old.clone()), names(&["admin"]));
+    old["discovery"]["wordlist"] = serde_json::json!([]);
+    assert_eq!(wordlist(old), WordSource::default());
+    let started = host.list_scan_tasks().len();
 
     let file = || WordSource::File("/etc/passwd".into());
     let post = proxy::active::AuditRequest {
@@ -404,10 +474,10 @@ fn the_rest_api_starts_only_what_needs_no_person() {
             "a person has to start it",
         ),
     ] {
-        let why = check(spec).unwrap_err();
+        let why = api.start_scan(spec).unwrap_err();
         assert!(why.contains(says), "{why}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(host.list_scan_tasks().len(), started);
 }
 
 #[tokio::test]
@@ -616,17 +686,7 @@ fn ended(app: &App) -> bool {
 #[test]
 fn a_method_that_changes_data_is_asked_about_and_results_are_shown_and_filtered() {
     let temp = tempfile::tempdir().unwrap();
-    let folder =
-        crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-            .unwrap();
-    let mut rt = Runtime::new(
-        App::new(&folder, true),
-        crate::view,
-        (1280.0, 1600.0),
-        1.0,
-        false,
-    );
-    crate::setup(&mut rt, true);
+    let mut rt = window(temp.path());
     let server = Server::new(|_, asked| catch_all(asked));
     let host = rt.state().host.clone().unwrap();
     host.runtime()

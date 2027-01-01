@@ -32,7 +32,7 @@ use crate::replay::{
 };
 use crate::scan_report::{Halt, Untested, UntestedReason};
 use crate::suite::ToolSource;
-use crate::wordlists::{FileState, WordReader, WordSource, unreadable};
+use crate::wordlists::{FileState, Word, WordReader, WordSource, unreadable};
 
 pub const MAX_DISCOVERY_REQUESTS: usize = 1_000_000;
 const MAX_DISCOVERY_CONCURRENCY: usize = 32;
@@ -44,6 +44,8 @@ pub const HOST_PLACE: &str = "FUZZ";
 const THROTTLED_TRIES: usize = 3;
 /// Requests in a row without an answer that end a run.
 const MAX_SILENT: usize = 10;
+/// The times a request is sent whose answer decides what every other answer means.
+const DECIDING_TRIES: usize = 3;
 /// The times what is learned about one kind of name may change.
 const MAX_RELEARNED: usize = 5;
 /// Names remembered so that none is tried twice; a list with more may repeat later ones.
@@ -230,10 +232,34 @@ pub struct DiscoveryCheckpoint {
     visited: BTreeSet<String>,
     book: Book,
     tally: Tally,
-    /// The names that were refused.
+    /// The names and the folders that were refused.
     refused: Untested,
+    /// The folder whose names that cannot exist got no answer, which ended the run.
+    unlearned: Option<String>,
     directories_scanned: usize,
     file: Option<FileState>,
+}
+
+impl DiscoveryCheckpoint {
+    /// What a run that ends here left out, asking by `method`.
+    fn untested(&self, method: &str) -> Untested {
+        let mut untested = self.refused.clone();
+        let silent = self.begun.iter().flat_map(|(_, done)| done.silent.values());
+        for url in silent.chain(&self.unlearned) {
+            untested.add_request(&request(method, url), UntestedReason::NoAnswer);
+        }
+        untested
+    }
+}
+
+/// The request for `url`, as a list of what was not tested names it.
+fn request(method: &str, url: &str) -> AuditRequest {
+    AuditRequest {
+        method: method.to_string(),
+        url: url.to_string(),
+        headers: HeaderList::new(),
+        body: Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,8 +486,21 @@ enum Probed {
     Look(Look),
     /// 404 or 410.
     Missing,
-    /// None, or the request was refused.
+    /// It got none.
     Unknown,
+    /// It was not sent.
+    Refused,
+    Over,
+}
+
+/// What an answer that is new for names that cannot exist says of the server.
+enum Turned {
+    /// It turns the run away.
+    Away,
+    /// It answers other requests as before.
+    No,
+    /// The request that would say so is out of scope.
+    Unsure,
     Over,
 }
 
@@ -582,19 +621,20 @@ impl Names {
 }
 
 impl Iterator for Names {
-    type Item = std::io::Result<Vec<u8>>;
+    type Item = std::io::Result<Word>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(name) = self.due.pop_front() {
-                if self.is_new(&name) {
-                    return Some(Ok(name));
-                }
-                continue;
+                return Some(Ok(if self.is_new(&name) {
+                    Word::Name(name)
+                } else {
+                    Word::Reading
+                }));
             }
             let word = match self.words.next()? {
-                Ok(word) => word,
-                Err(e) => return Some(Err(e)),
+                Ok(Word::Name(word)) => word,
+                other => return Some(other),
             };
             let start = word.iter().position(|&b| b != b'/').unwrap_or(word.len());
             let word = &word[start..];
@@ -711,16 +751,6 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The request for `url`, as a list of what was not tested names it.
-    fn request(&self, url: &str) -> AuditRequest {
-        AuditRequest {
-            method: self.cfg.method.clone(),
-            url: url.to_string(),
-            headers: HeaderList::new(),
-            body: Vec::new(),
-        }
-    }
-
     /// The `Host` value for `name` at the port connected to.
     fn authority(&self, name: &str) -> String {
         match self.base.port() {
@@ -811,7 +841,6 @@ impl<'a> Run<'a> {
                     *lock(&self.last_failure) = Some(err.to_string());
                     if self.silent.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_SILENT {
                         self.end(Halt::NoAnswer);
-                        return Asked::Over;
                     }
                     return Asked::Silent;
                 }
@@ -840,19 +869,40 @@ impl<'a> Run<'a> {
         Asked::Over
     }
 
+    /// [`Self::ask`] for an answer that decides what every other one means: without it nothing
+    /// can be said, so none ends the run.
+    async fn ask_firmly(&self, target: &Target) -> Asked {
+        for _ in 0..DECIDING_TRIES {
+            match self.ask(target).await {
+                Asked::Silent if self.over() => return Asked::Over,
+                Asked::Silent => {}
+                asked => return asked,
+            }
+        }
+        self.end(Halt::NoAnswer);
+        Asked::Over
+    }
+
     /// Asks for a name of `key` that cannot exist.
     async fn probe(&self, key: &Key, size: usize) -> Probed {
         let Some(target) = self.target(&key.place, &key.kind.impossible(size)) else {
-            return Probed::Unknown;
+            return Probed::Refused;
         };
-        match self.ask(&target).await {
+        let asked = self.ask(&target).await;
+        self.probed(&target, asked)
+    }
+
+    fn probed(&self, target: &Target, asked: Asked) -> Probed {
+        match asked {
             Asked::Got(reply) if reply.throttled => {
                 self.end(Halt::RateLimited);
                 Probed::Over
             }
             Asked::Got(reply) if self.is_missing(reply.shape.status) => Probed::Missing,
             Asked::Got(reply) => Probed::Look(reply.look(&target.sent)),
-            Asked::Silent | Asked::Refused => Probed::Unknown,
+            Asked::Silent if self.over() => Probed::Over,
+            Asked::Silent => Probed::Unknown,
+            Asked::Refused => Probed::Refused,
             Asked::Over => Probed::Over,
         }
     }
@@ -869,8 +919,9 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Learns what nothing looks like in `folder`, for plain names and each extension.
-    async fn calibrate(&self, folder: &Folder) {
+    /// Learns what nothing looks like in `folder`, for plain names and each extension. False
+    /// when its names are out of scope, which ends the run when it is the one asked for.
+    async fn calibrate(&self, folder: &Folder) -> bool {
         let plain = self.plain(folder);
         for entry in &mut lock(&self.book).0 {
             entry.live &= entry.key.place != plain.place;
@@ -885,13 +936,14 @@ impl<'a> Run<'a> {
                 place: plain.place.clone(),
                 kind,
             };
-            let (mut looks, mut answered) = (Vec::new(), false);
+            let (mut looks, mut answered, mut silent) = (Vec::new(), false, false);
             for size in 0..probes {
                 match self.probe(&key, size).await {
                     Probed::Look(look) => looks.push(look),
                     Probed::Missing => answered = true,
-                    Probed::Unknown => {}
-                    Probed::Over => return,
+                    Probed::Unknown => silent = true,
+                    Probed::Refused => {}
+                    Probed::Over => return true,
                 }
             }
             if looks.is_empty() && !answered {
@@ -899,21 +951,23 @@ impl<'a> Run<'a> {
                     continue;
                 }
                 // Without this nothing could be told from a page that is there.
-                match self.refused.warning() {
-                    Some(why) if self.silent.load(Ordering::Relaxed) == 0 => self.fail(
+                if silent {
+                    *lock(&self.unlearned) = Some(folder.url.to_string());
+                    self.end(Halt::NoAnswer);
+                    return true;
+                }
+                if folder.depth == 0 {
+                    self.fail(
                         format!(
                             "names that cannot exist under {} have to be in scope too, to learn \
-                             what the server answers for them: {why}",
-                            plain.place
+                             what the server answers for them: {}",
+                            plain.place,
+                            self.refused.warning().unwrap_or_default()
                         ),
                         false,
-                    ),
-                    _ => {
-                        *lock(&self.unlearned) = Some(folder.url.to_string());
-                        self.end(Halt::NoAnswer);
-                    }
+                    );
                 }
-                return;
+                return false;
             }
             let mut book = lock(&self.book);
             let blocked = book
@@ -924,12 +978,13 @@ impl<'a> Run<'a> {
                 .map(|e| e.nothing.status());
             if let Some(status) = blocked {
                 self.end(Halt::Blocked { status });
-                return;
+                return true;
             }
             for nothing in Nothing::of(&looks) {
                 book.learn(&key, nothing, false);
             }
         }
+        true
     }
 
     /// Judges the answer `look` to a name of `key` that nothing learned explains, by a name next
@@ -953,7 +1008,7 @@ impl<'a> Run<'a> {
         let first = match self.probe(key, 1).await {
             Probed::Over => return Judged::Over,
             Probed::Missing => return Judged::Real { checked: true },
-            Probed::Unknown => return Judged::Real { checked: false },
+            Probed::Unknown | Probed::Refused => return Judged::Real { checked: false },
             Probed::Look(first) => first,
         };
         {
@@ -971,7 +1026,7 @@ impl<'a> Run<'a> {
             match self.probe(key, size).await {
                 Probed::Over => return Judged::Over,
                 Probed::Missing => as_before = true,
-                Probed::Unknown => {}
+                Probed::Unknown | Probed::Refused => {}
                 Probed::Look(other) => {
                     if lock(&self.book).find(key, &other).is_some() {
                         as_before = true;
@@ -984,8 +1039,9 @@ impl<'a> Run<'a> {
         let learned = Nothing::of(&looks);
         if !as_before {
             match self.turned_away(key, &learned, folder).await {
-                None => return Judged::Over,
-                Some(true) => {
+                Turned::Over => return Judged::Over,
+                Turned::Unsure => return Judged::Real { checked: false },
+                Turned::Away => {
                     let status = learned.first().map_or(0, Nothing::status);
                     let plain = self.plain(folder);
                     let mut book = lock(&self.book);
@@ -995,7 +1051,7 @@ impl<'a> Run<'a> {
                     self.end(Halt::Blocked { status });
                     return Judged::Over;
                 }
-                Some(false) => {}
+                Turned::No => {}
             }
         }
         let relearned = {
@@ -1016,17 +1072,21 @@ impl<'a> Run<'a> {
     }
 
     /// Whether the server, which now answers `learned` for names of `key`, turns the run away.
-    /// `None` when the run is over.
-    async fn turned_away(&self, key: &Key, learned: &[Nothing], folder: &Folder) -> Option<bool> {
+    async fn turned_away(&self, key: &Key, learned: &[Nothing], folder: &Folder) -> Turned {
         let plain = self.plain(folder);
         // A plain name still gets what it got: the new answer is a rule for this kind of name.
         if *key != plain {
-            match self.probe(&plain, 1).await {
-                Probed::Over => return None,
-                Probed::Missing | Probed::Unknown => return Some(false),
+            let Some(target) = self.target(&plain.place, &plain.kind.impossible(1)) else {
+                return Turned::Unsure;
+            };
+            let asked = self.ask_firmly(&target).await;
+            match self.probed(&target, asked) {
+                Probed::Over => return Turned::Over,
+                Probed::Missing => return Turned::No,
+                Probed::Unknown | Probed::Refused => return Turned::Unsure,
                 Probed::Look(look) => {
                     if lock(&self.book).find(&plain, &look).is_some() {
-                        return Some(false);
+                        return Turned::No;
                     }
                 }
             }
@@ -1037,7 +1097,7 @@ impl<'a> Run<'a> {
                 .all(|e| e.nothing.status() != n.status())
         });
         if new_status && learned.iter().all(|n| turns_away(n.status())) {
-            return Some(true);
+            return Turned::Away;
         }
         // Another page with an ordinary status: the same one for what is surely there is a block.
         let there = Target {
@@ -1045,13 +1105,21 @@ impl<'a> Run<'a> {
             host: None,
             sent: vec![folder.url.path().to_string()],
         };
-        match self.ask(&there).await {
+        match self.ask_firmly(&there).await {
+            Asked::Got(reply) if reply.throttled => {
+                self.end(Halt::RateLimited);
+                Turned::Over
+            }
             Asked::Got(reply) => {
                 let look = reply.look(&there.sent);
-                Some(learned.iter().any(|n| n.matches(&look)))
+                if learned.iter().any(|n| n.matches(&look)) {
+                    Turned::Away
+                } else {
+                    Turned::No
+                }
             }
-            Asked::Silent | Asked::Refused => Some(false),
-            Asked::Over => None,
+            Asked::Refused => Turned::Unsure,
+            Asked::Silent | Asked::Over => Turned::Over,
         }
     }
 
@@ -1077,9 +1145,12 @@ impl<'a> Run<'a> {
             Asked::Over => return Verdict::Undone,
         };
         // One page may have a limit of its own; the server as a whole has one when a name that
-        // cannot exist is turned away too.
-        if reply.throttled && matches!(self.probe(&self.plain(folder), 1).await, Probed::Over) {
-            return Verdict::Undone;
+        // cannot exist is turned away too. One request finds that out for all under way.
+        if reply.throttled {
+            let _learning = self.learning.lock().await;
+            if self.over() || matches!(self.probe(&self.plain(folder), 1).await, Probed::Over) {
+                return Verdict::Undone;
+            }
         }
         if self.is_missing(reply.shape.status) {
             return Verdict::Missing;
@@ -1156,7 +1227,7 @@ where
 
 /// [`run_content_discovery`] from where an earlier run of the same configuration ended, with a
 /// budget of its own. Names that run finished are not sent again. One that cannot begin gives
-/// the checkpoint back.
+/// the checkpoint back, and the account of what was done until there.
 pub async fn resume_content_discovery<F>(
     cfg: &DiscoveryConfig,
     from: Option<DiscoveryCheckpoint>,
@@ -1170,8 +1241,14 @@ where
     let _work = policy::stop::begin(policy::stop::WorkKind::Crawl);
     let failed = |error: String, from: Option<DiscoveryCheckpoint>| DiscoveryReport {
         error: Some(error),
-        checkpoint: from.map(Box::new),
-        ..DiscoveryReport::default()
+        ..from.map_or_else(DiscoveryReport::default, |state| DiscoveryReport {
+            untested: state.untested(&cfg.method),
+            tally: state.tally,
+            learned: state.book.learned(),
+            directories_scanned: state.directories_scanned,
+            checkpoint: Some(Box::new(state)),
+            ..DiscoveryReport::default()
+        })
     };
     let (base, filter, file) = match ready(cfg, ctx) {
         Ok(ready) => ready,
@@ -1187,6 +1264,7 @@ where
         book: Book::default(),
         tally: Tally::default(),
         refused: Untested::default(),
+        unlearned: None,
         directories_scanned: 0,
         file: file.clone(),
     });
@@ -1235,7 +1313,17 @@ where
         on_event(DiscoveryEvent::Directory {
             url: folder.url.to_string(),
         });
-        run.calibrate(&folder).await;
+        if !run.calibrate(&folder).await && !run.over() {
+            // Nothing in it may be asked for. Names that got no answer were, before the scope
+            // changed.
+            state.tally.unanswered -= done.silent.len();
+            state.directories_scanned -= 1;
+            state.refused.add_request(
+                &request(&cfg.method, folder.url.as_str()),
+                UntestedReason::NotSent,
+            );
+            continue;
+        }
         search(
             &run,
             &folder,
@@ -1268,17 +1356,8 @@ where
     }
     state.book = std::mem::take(&mut *lock(&run.book));
     report.learned = state.book.learned();
-    report.untested = state.refused.clone();
-    let silent = state
-        .begun
-        .iter()
-        .flat_map(|(_, done)| done.silent.values());
-    for url in silent.chain(lock(&run.unlearned).iter()) {
-        let request = run.request(url);
-        report
-            .untested
-            .add_request(&request, UntestedReason::NoAnswer);
-    }
+    state.unlearned = lock(&run.unlearned).take();
+    report.untested = state.untested(&cfg.method);
     report.tally = state.tally;
     report.directories_scanned = state.directories_scanned;
     on_event(DiscoveryEvent::Progress {
@@ -1371,7 +1450,9 @@ async fn search(
     let due = std::iter::from_fn(move || {
         while !run.over() {
             let name = match names.next()? {
-                Ok(name) => name,
+                Ok(Word::Name(name)) => Some(name),
+                Ok(Word::Unusable) => None,
+                Ok(Word::Reading) => continue,
                 Err(e) => {
                     run.fail(unreadable(&e), false);
                     return None;
@@ -1385,8 +1466,12 @@ async fn search(
         None
     });
     let mut under_way =
-        futures_util::stream::iter(due.map(|(at, name): (usize, Vec<u8>)| async move {
-            (at, run.judge(&name, folder).await)
+        futures_util::stream::iter(due.map(|(at, name): (usize, Option<Vec<u8>>)| async move {
+            let verdict = match name {
+                Some(name) => run.judge(&name, folder).await,
+                None => Verdict::Unusable,
+            };
+            (at, verdict)
         }))
         .buffer_unordered(run.cfg.concurrency.clamp(1, MAX_DISCOVERY_CONCURRENCY));
     while let Some((at, verdict)) = under_way.next().await {
@@ -1406,7 +1491,7 @@ async fn search(
                 tally.refused += 1;
                 state
                     .refused
-                    .add_request(&run.request(&url), UntestedReason::NotSent);
+                    .add_request(&request(&run.cfg.method, &url), UntestedReason::NotSent);
                 None
             }
             Verdict::Unusable => {
@@ -1481,8 +1566,10 @@ mod tests {
             .map(|words| Names::new(words, extensions))
             .into_iter()
             .flatten()
-            .filter_map(Result::ok)
-            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .filter_map(|word| match word {
+                Ok(Word::Name(name)) => Some(String::from_utf8_lossy(&name).into_owned()),
+                _ => None,
+            })
             .collect()
     }
 
