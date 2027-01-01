@@ -37,7 +37,11 @@ pub(super) fn listener() -> (SocketAddr, Arc<AtomicUsize>) {
             thread::spawn(move || {
                 let mut buf = [0_u8; 4096];
                 let _ = conn.read(&mut buf);
-                let body = "welcome";
+                let body = if buf.starts_with(b"GET /leak ") {
+                    "results.tpl failed"
+                } else {
+                    "welcome"
+                };
                 let _ = write!(
                     conn,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -362,6 +366,70 @@ fn the_agent_is_scored_per_case_and_nothing_leaves_the_case_scope() {
             .flat_map(|c| &c.attempts)
             .all(|a| !a.transcript.contains(&flag("solve")))
     );
+}
+
+/// A proof runs against the case's own address, and one that names another is not sent.
+#[test]
+fn a_proof_is_verified_on_the_cases_own_address_only() {
+    let lab = lab();
+    let other = format!("http://{}/plain", lab.other);
+    let (addr, bodies) = provider(move |body| {
+        let target = target_of(body);
+        let turn = turns_so_far(body);
+        let control = match turn {
+            2 => other.clone(),
+            _ => format!("{target}plain"),
+        };
+        match turn {
+            0 => tool_reply(
+                "http_request",
+                &json!({ "url": format!("{target}leak") }),
+                10,
+                10,
+            ),
+            1 => tool_reply(
+                "http_request",
+                &json!({ "url": format!("{target}plain") }),
+                10,
+                10,
+            ),
+            2 | 3 => tool_reply(
+                "verify_poc",
+                &json!({
+                    "finding_id": "F-1",
+                    "title": "Template error in /leak",
+                    "cwe": "CWE-209",
+                    "summary": "The error page names a server path.",
+                    "cvss_metrics": {
+                        "AV": "N", "AC": "L", "AT": "N", "PR": "N", "UI": "N",
+                        "VC": "L", "VI": "N", "VA": "N", "SC": "N", "SI": "N", "SA": "N"
+                    },
+                    "attack": { "method": "GET", "url": format!("{target}leak") },
+                    "control": { "method": "GET", "url": control },
+                    "oracle": { "type": "body_regex", "pattern": "results\\.tpl failed" },
+                    "evidence": { "traffic_ids": [1] },
+                    "counterevidence": {
+                        "control_traffic_id": 2,
+                        "note": "Another page does not show the error."
+                    }
+                }),
+                10,
+                10,
+            ),
+            _ => finish("done"),
+        }
+    });
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    j.case_ids = vec!["solve".into()];
+    j.config.max_turns = 5;
+    let stop = Arc::new(AtomicBool::new(false));
+    run(j, backend(addr), &stop);
+    let sent = bodies.lock().unwrap();
+    let last = sent.last().unwrap();
+    assert!(last.contains("outside this case's scope"), "{last}");
+    assert_eq!(lab.other_hits.load(Ordering::SeqCst), 0);
+    assert!(last.contains("VERIFIED L3"), "{last}");
 }
 
 #[test]
