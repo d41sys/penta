@@ -17,7 +17,7 @@ pub(crate) use points::{after_scheme, multipart_fields};
 use tries::{RequestTries, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::{Arc, LazyLock};
 
 use domain::{
@@ -273,6 +273,8 @@ pub enum ExchangeRole {
     Control,
     /// An attack or a control sent again, with the same outcome.
     Repeat,
+    /// The request as it was, before any payload.
+    Base,
 }
 
 impl ExchangeRole {
@@ -282,6 +284,7 @@ impl ExchangeRole {
             Self::Attack => "attack",
             Self::Control => "control",
             Self::Repeat => "repeat",
+            Self::Base => "baseline",
         }
     }
 }
@@ -333,7 +336,7 @@ pub struct AuditIssue {
     /// Response substrings that prove the issue (for highlighting).
     pub evidence: Vec<String>,
     pub detail: String,
-    /// The exchanges that prove it, an attack first.
+    /// The exchanges that prove it: an attack first, the request as it was last.
     pub exchanges: Vec<ProofExchange>,
     /// Finding id the issue was stored under, when persisted.
     pub finding_id: Option<String>,
@@ -378,6 +381,15 @@ impl AuditIssue {
             custom_id: Some(tpl.id.clone()),
             ..Self::new(CheckId::Custom, req, point, found)
         }
+    }
+
+    /// The issue with `base`, the exchange of the request as it was, to compare with.
+    fn beside(mut self, base: i64) -> Self {
+        self.exchanges.push(ProofExchange {
+            role: ExchangeRole::Base,
+            traffic_id: base,
+        });
+        self
     }
 
     /// A database error alone, which the other SQL checks may still prove.
@@ -691,6 +703,8 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) missed: Option<UntestedReason>,
     /// Why the last request that did not go out was refused.
     refused: Option<String>,
+    /// The History row of the last request, when it went out and got no answer.
+    unanswered: Option<i64>,
     /// What the check that is running sees, when its answer is to be recorded.
     watch: Option<tries::Watch>,
     /// Why a login could not sign in; nothing more is sent after it.
@@ -720,6 +734,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             halted: None,
             missed: None,
             refused: None,
+            unanswered: None,
             watch: None,
             signed_out: None,
             tested: Vec::new(),
@@ -782,14 +797,28 @@ impl<'a> Scan<'a, '_> {
     /// came in between. Such a time proves nothing, so the check is not a clean one.
     fn untimed(&mut self, probes: &[&Probe]) -> bool {
         let untimed = probes.iter().any(|probe| !probe.timed);
-        if untimed && let Some(watch) = &mut self.watch {
-            watch.unstable = true;
+        if untimed {
+            self.nothing_to_compare(UntestedReason::Untimed);
         }
         untimed
     }
 
+    /// The running check cannot tell, for `reason`. A probe that got no answer says more.
+    fn nothing_to_compare(&mut self, reason: UntestedReason) {
+        self.missed.get_or_insert(reason);
+        if let Some(watch) = &mut self.watch {
+            watch.unstable = true;
+        }
+    }
+
+    /// The exchange of the request just sent, whether or not it was answered.
+    fn exchange(&self, probe: Option<&Probe>) -> Option<i64> {
+        probe.map_or(self.unanswered, |probe| Some(probe.traffic_id))
+    }
+
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
+        self.unanswered = None;
         // Boxed: every probe of every check is a copy of this future in its caller's frame.
         match Box::pin(self.answer(req)).await {
             Ok(probe) => {
@@ -871,6 +900,7 @@ impl<'a> Scan<'a, '_> {
         }
         self.sent += 1;
         let dead = AtomicBool::new(false);
+        let unanswered = AtomicI64::new(0);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
@@ -882,6 +912,7 @@ impl<'a> Scan<'a, '_> {
             } else {
                 LoginUse::Rules
             },
+            unanswered: Some(&unanswered),
             tested: &self.tested,
             dead_answer: Some(&dead),
             ..ReplayOptions::default()
@@ -932,6 +963,7 @@ impl<'a> Scan<'a, '_> {
                 }
             }
         };
+        self.unanswered = Some(unanswered.into_inner()).filter(|row| *row > 0);
         let resp = match sent {
             Ok(resp) => resp,
             Err(err @ ReplayError::Unrecorded { .. }) => {
@@ -1113,6 +1145,8 @@ struct OastToken {
     request: usize,
     /// The exchange that carried the token.
     traffic_id: i64,
+    /// The exchange of the request as it was.
+    base: i64,
     point: InsertionPoint,
     payload: String,
     moved: Option<MovedFrom>,
@@ -1151,6 +1185,7 @@ impl OastWatch {
         token: String,
         check: CheckId,
         traffic_id: i64,
+        base: &Baseline,
         point: &InsertionPoint,
         payload: String,
     ) {
@@ -1159,6 +1194,7 @@ impl OastWatch {
             check,
             request: self.request,
             traffic_id,
+            base: base.probe.traffic_id,
             point: point.clone(),
             payload,
             moved: self.moved.clone(),
@@ -1182,9 +1218,7 @@ async fn run_check(
         CheckId::SqlError => sql_error_check(scan, req, point, base).await,
         CheckId::SqlBoolean => {
             if !base.stable {
-                if let Some(watch) = &mut scan.watch {
-                    watch.unstable = true;
-                }
+                scan.nothing_to_compare(UntestedReason::Unstable);
                 return None;
             }
             let pairs: [(&str, &str); 4] = [
@@ -1565,22 +1599,20 @@ async fn run_check(
                 {
                     let lookup = canary(&format!("{token}cmd{at}"));
                     let payload = format!("{v}{before}nslookup {lookup}.{zone}{after}");
-                    let probe = scan.probe(req, point, &payload).await?;
-                    oast.expect(
-                        lookup,
-                        CheckId::CommandInjection,
-                        probe.traffic_id,
-                        point,
-                        payload,
-                    );
+                    let probe = scan.probe(req, point, &payload).await;
+                    // A server busy calling back may leave the request itself unanswered.
+                    if let Some(sent) = scan.exchange(probe.as_ref()) {
+                        let check = CheckId::CommandInjection;
+                        oast.expect(lookup, check, sent, base, point, payload);
+                    }
                 }
             }
-            if let Some(attack) = with_external_entity(req, point, &url) {
-                let probe = scan.send(&attack).await?;
-                oast.expect(token, CheckId::XxeFile, probe.traffic_id, point, url);
-            } else {
-                let probe = scan.probe(req, point, &url).await?;
-                oast.expect(token, CheckId::OutOfBand, probe.traffic_id, point, url);
+            let (check, probe) = match with_external_entity(req, point, &url) {
+                Some(attack) => (CheckId::XxeFile, scan.send(&attack).await),
+                None => (CheckId::OutOfBand, scan.probe(req, point, &url).await),
+            };
+            if let Some(sent) = scan.exchange(probe.as_ref()) {
+                oast.expect(token, check, sent, base, point, url);
             }
             None
         }
@@ -2207,16 +2239,35 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
     // only adds its evidence. An agent may have written over a scan's own finding, which keeps
     // its id. One that nobody but the proof gate dismissed is reopened below.
+    let (dismissed, evidence) = match &known {
+        Some(known) => (
+            ctx.store.dismissed_by_gate(&known.id).ok()?,
+            ctx.store.list_finding_evidence(Some(&known.id)).ok()?,
+        ),
+        None => (false, Vec::new()),
+    };
+    let by_check = format!("{}: ", issue.title);
+    let kept = evidence.iter().any(|row| row.note.starts_with(&by_check));
     if let Some(known) = &known
         && (!known.id.starts_with("scan-")
             || !known.summary.contains(SCAN_SUMMARY)
             || known.status == "verified")
-        && !ctx.store.dismissed_by_gate(&known.id).ok()?
+        && !dismissed
     {
-        let stored = seen_again(ctx.store, &known.id, issue, now_ms)
-            .and(attach_evidence(ctx.store, &known.id, issue, now_ms));
+        let mut stored = seen_again(ctx.store, &known.id, issue, now_ms);
+        if !kept {
+            stored = stored.and(attach_evidence(ctx.store, &known.id, issue, now_ms));
+        }
         return Some((known.id.clone(), stored));
     }
+    // The text names exchanges kept as evidence, of this check or of another that proved the
+    // same. Seen again, text and evidence stay as they are; where they came apart, or the finding
+    // opens again, both are the new ones.
+    let told = known.as_ref().filter(|known| {
+        let shown = |row: &FindingEvidenceRecord| Some(row.traffic_id) == known.traffic_id;
+        kept && !dismissed && evidence.iter().any(shown)
+    });
+    let told = told.map(|known| (known.summary.clone(), known.traffic_id));
     let known_is_lead = known
         .as_ref()
         .is_some_and(|known| known.title == lead_title);
@@ -2248,6 +2299,8 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
             .collect::<Vec<_>>()
             .join(", "),
     );
+    let seen_before = told.is_some();
+    let (summary, traffic_id) = told.unwrap_or_else(|| (summary, issue.proof()));
     let record = FindingRecord {
         id,
         title,
@@ -2255,7 +2308,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         vuln_class: class,
         status: "candidate".into(),
         asset_id: Some(asset),
-        traffic_id: issue.proof(),
+        traffic_id,
         summary,
         poc_script: None,
         created_at_ms: now_ms,
@@ -2279,8 +2332,17 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     } else {
         Ok(())
     };
-    let stored = attach_evidence(ctx.store, &id, issue, now_ms).and(retitled);
-    Some((id, stored))
+    // A finding a person judged keeps its text, so a check's evidence is added to it once.
+    let written = || {
+        let now = ctx.store.get_finding(&id);
+        now.is_ok_and(|now| now.is_some_and(|now| now.traffic_id == issue.proof()))
+    };
+    let attached = if seen_before || (kept && !written()) {
+        Ok(())
+    } else {
+        attach_evidence(ctx.store, &id, issue, now_ms)
+    };
+    Some((id, attached.and(retitled)))
 }
 
 /// Note that the scan came to the known finding `finding_id` again: a person who called it fixed
@@ -2302,28 +2364,20 @@ fn seen_again(
         .map(drop)
 }
 
-/// Attach the issue's exchanges to the finding as claims (L1), unless the same check did before.
+/// Attach the issue's exchanges to the finding as claims (L1).
 fn attach_evidence(
     store: &WorkspaceStore,
     finding_id: &str,
     issue: &AuditIssue,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    let check = format!("{}: ", issue.title);
-    if store
-        .list_finding_evidence(Some(finding_id))?
-        .iter()
-        .any(|row| row.note.starts_with(&check))
-    {
-        return Ok(());
-    }
     for exchange in &issue.exchanges {
         store.bind_finding_evidence(&FindingEvidenceRecord {
             id: 0,
             finding_id: finding_id.to_string(),
             traffic_id: exchange.traffic_id,
             poe_level: "L1".into(),
-            note: format!("{check}{}", exchange.role.label()),
+            note: format!("{}: {}", issue.title, exchange.role.label()),
             created_at_ms: now_ms,
         })?;
     }
@@ -2625,7 +2679,8 @@ where
                         &mut on_event,
                         &mut report,
                         &mut noise,
-                        AuditIssue::new(CheckId::CachePoisoning, req, point, found),
+                        AuditIssue::new(CheckId::CachePoisoning, req, point, found)
+                            .beside(base.probe.traffic_id),
                         cfg.account.as_ref(),
                     ));
                 }
@@ -2639,12 +2694,19 @@ where
             match found {
                 Some((found, point)) => {
                     ledger.issue(None, &tpl.id, false, &found.exchanges);
+                    // A check of another path has nothing to compare with the request as it was.
+                    let same = Url::parse(&req.url)
+                        .is_ok_and(|url| point.name.split('?').next() == Some(url.path()));
+                    let mut issue = AuditIssue::custom(tpl, req, point, found);
+                    if same {
+                        issue = issue.beside(base.probe.traffic_id);
+                    }
                     ledger.found(emit_issue(
                         ctx,
                         &mut on_event,
                         &mut report,
                         &mut noise,
-                        AuditIssue::custom(tpl, req, point, found),
+                        issue,
                         cfg.account.as_ref(),
                     ));
                 }
@@ -2705,11 +2767,12 @@ where
                     continue;
                 }
                 scan.watch = Some(Watch::default());
+                let expected = oast.tokens.len();
                 let found = run_check(&mut scan, check, cfg, req, point, base, &mut oast).await;
                 let watch = scan.watch.take().unwrap_or_default();
                 // Coverage is kept for the inputs the request has, not the places tried.
                 if found.is_none() && relocated.is_none() {
-                    if check == CheckId::OutOfBand && !watch.attacks.is_empty() {
+                    if oast.tokens.len() > expected {
                         waiting.push(Waiting {
                             request: index,
                             point: point.clone(),
@@ -2728,7 +2791,8 @@ where
                     found.detail.push_str(note);
                     let is_lead = is_sql_lead(check, found.confidence);
                     ledger.issue(Some(point), check.slug(), is_lead, &found.exchanges);
-                    let issue = AuditIssue::new(check, req, point.clone(), found);
+                    let issue = AuditIssue::new(check, req, point.clone(), found)
+                        .beside(base.probe.traffic_id);
                     if is_lead {
                         lead = Some(issue);
                         continue;
@@ -2776,7 +2840,7 @@ where
                             &mut on_event,
                             &mut report,
                             &mut noise,
-                            AuditIssue::custom(tpl, req, at, found),
+                            AuditIssue::custom(tpl, req, at, found).beside(base.probe.traffic_id),
                             cfg.account.as_ref(),
                         ));
                     }
@@ -2890,7 +2954,8 @@ where
                             detail,
                             exchanges: vec![ProofExchange::attack(expected.traffic_id)],
                         },
-                    ),
+                    )
+                    .beside(expected.base),
                     cfg.account.as_ref(),
                 ));
                 write(&mut late, ctx.store, &mut unwritten);
