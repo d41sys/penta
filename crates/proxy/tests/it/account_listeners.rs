@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
 use domain::WorkspaceStore;
@@ -11,7 +12,11 @@ use http_body_util::Full;
 use hyper::Request;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use proxy::ProxyStartOptions;
+use protect::{AccessBundle, AgentVaultBroker, SecretVault};
+use proxy::{
+    InterceptResolution, ProxyStartOptions, RewriteAction, RewriteMatcher, RewritePhase,
+    RewriteRule,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -161,4 +166,209 @@ async fn refused(at: SocketAddr) {
     };
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), gone).await;
     assert!(closed.is_ok(), "{at} still listens");
+}
+
+/// Everything `at` answers to `request` until it closes.
+async fn whole(at: SocketAddr, request: String) -> std::io::Result<String> {
+    let mut socket = TcpStream::connect(at).await?;
+    socket.write_all(request.as_bytes()).await?;
+    let mut answer = Vec::new();
+    socket.read_to_end(&mut answer).await?;
+    Ok(String::from_utf8_lossy(&answer).into_owned())
+}
+
+/// A server that answers 200, or 101 and one text frame to a WebSocket handshake, and hands
+/// over the head of everything it was asked.
+async fn heard()
+-> Result<(SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>), Box<dyn std::error::Error>> {
+    let listening = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listening.local_addr()?;
+    let (hear, heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listening.accept().await {
+            let hear = hear.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let upgrade = head.contains("upgrade: websocket");
+                let _ = hear.send(head);
+                if upgrade {
+                    let switch = b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+                        connection: Upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    let _ = socket.write_all(switch).await;
+                    let _ = socket.write_all(b"\x81\x02hi").await;
+                    let _ = socket.read_u8().await;
+                } else {
+                    let _ = socket.write_all(OK).await;
+                }
+            });
+        }
+    });
+    Ok((addr, heard))
+}
+
+#[tokio::test]
+async fn an_account_port_is_held_rewritten_and_carries_a_websocket() -> TestResult {
+    let (server, mut asked) = heard().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) =
+        listener("accounts", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let alice = proxy.account_listener("alice", 0).await?;
+    let host = format!("localhost:{}", server.port());
+    proxy.rewrite.upsert_rule(RewriteRule {
+        id: "mark".into(),
+        name: "mark".into(),
+        enabled: true,
+        priority: 1,
+        phase: RewritePhase::Request,
+        matcher: RewriteMatcher::default(),
+        actions: vec![RewriteAction::SetHeader {
+            name: "X-Marked".into(),
+            value: "yes".into(),
+        }],
+    })?;
+
+    proxy.intercept.set_enabled(true);
+    let page = tokio::spawn(whole(alice.addr, get(&host, "/held")));
+    let held = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pending) = proxy.intercept.list_pending().into_iter().next() {
+                return pending;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(asked.try_recv().is_err(), "held before it leaves");
+    proxy.intercept.set_enabled(false);
+    // Turning it off forwards what it held; this is for one that was not.
+    let _ = proxy
+        .intercept
+        .resolve(held.id, InterceptResolution::FORWARD);
+    assert!(page.await??.ends_with("ok"));
+    let head = asked.recv().await.ok_or("no request")?;
+    assert!(head.contains("x-marked: yes"), "{head}");
+
+    let mut socket = TcpStream::connect(alice.addr).await?;
+    let handshake = format!(
+        "GET http://{host}/ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    socket.write_all(handshake.as_bytes()).await?;
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"hi") {
+        answer.push(tokio::time::timeout(Duration::from_secs(5), socket.read_u8()).await??);
+    }
+    assert!(answer.starts_with(b"HTTP/1.1 101"));
+    let connection = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = store.list_ws_connections(10)?.into_iter().next()
+                && found.frames_to_client > 0
+            {
+                return Ok::<_, domain::StoreError>(found);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let handshake = connection.traffic_id.ok_or("no handshake in history")?;
+    let rows = store.query_traffic(
+        &TrafficQueryFilter::default(),
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 100,
+        },
+    )?;
+    let recorded = rows.rows.iter().find(|row| row.record.id == handshake);
+    assert_eq!(recorded.map(|row| row.account.as_str()), Some("alice"));
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_in_an_account_browser_cannot_name_a_secret() -> TestResult {
+    let (server, mut asked) = heard().await?;
+    let mut vault = SecretVault::generate_ephemeral();
+    vault.put_secret(
+        "e",
+        "api",
+        "key",
+        "s3cretvalue",
+        AccessBundle::for_http(
+            vec!["localhost".to_string()],
+            vec!["GET".to_string()],
+            vec!["/".to_string()],
+        ),
+    )?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let options = ProxyStartOptions::default().with_vault(AgentVaultBroker::new(vault));
+    let (proxy, _blobs) = listener("accounts", &store, 1 << 20, options).await?;
+    let alice = proxy.account_listener("alice", 0).await?;
+    let host = format!("localhost:{}", server.port());
+    // What a page can write: no key, which only a client told the proxy's address has.
+    let answer = whole(
+        alice.addr,
+        format!(
+            "GET http://{host}/x HTTP/1.1\r\nHost: {host}\r\n\
+             X-Key: {{{{vault:e/api/key}}}}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await?;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(answer.contains("was not filled"), "{answer}");
+    assert!(!answer.contains("s3cretvalue"), "{answer}");
+    assert!(asked.try_recv().is_err(), "nothing reached the server");
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_listener_relays_to_another_of_pentas_own_ports() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) =
+        listener("accounts", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let alice = proxy.account_listener("alice", 0).await?;
+    let bob = proxy.account_listener("bob", 0).await?;
+    for (through, to) in [
+        (alice.addr, proxy.addr),
+        (proxy.addr, alice.addr),
+        (alice.addr, bob.addr),
+        (alice.addr, alice.addr),
+    ] {
+        let host = format!("localhost:{}", to.port());
+        let answer =
+            tokio::time::timeout(Duration::from_secs(5), whole(through, get(&host, "/"))).await??;
+        assert!(
+            answer.contains("Penta's own proxy"),
+            "{through} {to}: {answer}"
+        );
+    }
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_that_fails_keeps_its_account() -> TestResult {
+    let gone = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) =
+        listener("accounts", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let alice = proxy.account_listener("alice", 0).await?;
+    let host = format!("localhost:{}", gone.port());
+    let answer = whole(alice.addr, get(&host, "/gone")).await?;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert_eq!(
+        recorded(&store)?,
+        BTreeMap::from([("/gone".to_string(), "alice".to_string())])
+    );
+    proxy.shutdown().await;
+    Ok(())
 }

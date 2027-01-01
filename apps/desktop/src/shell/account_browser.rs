@@ -2,24 +2,36 @@
 //! profile folder of its own that keeps its sign-in between runs, and a loopback listener of
 //! the proxy of its own ([`proxy::RunningProxy::account_listener`]), so that what it sends is
 //! recorded as that account's. The port tells the browsers apart; no request carries a mark.
+//!
+//! The profiles are in Penta's own folder on this computer, not in the workspace: a workspace
+//! from someone else brings none. Nothing here deletes one but [`Host::delete_account_profile`].
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use domain::{Actor, EventKind};
+use domain::{Actor, EventKind, WorkspaceStore};
+use policy::stop::Guard;
 use proxy::authz::roles;
 use proxy::{LoopbackListener, RunningProxy};
 
 use crate::host::Host;
 use crate::panes::authz::{AuthzSettings, identity_color_name, load_settings};
-use crate::shell::browser::{self, Start};
+use crate::shell::browser::{self, InstalledBrowser, Start};
 use crate::shell::host::{Launch, handed_off, reap, running_proxy, spawn_browser};
 
-/// Where the profiles are, in the workspace. Like `browser-profile`, it is not in the files a
-/// workspace archive takes.
-pub const PROFILES_DIR: &str = "account-browsers";
+/// Where the profiles are, in Penta's folder: one folder per workspace in it.
+const PROFILES_DIR: &str = "account-browsers";
+/// The file in a profile's folder that says whose it is, so that one whose account is gone can
+/// still be named.
+const NAME_FILE: &str = "penta-account";
+const MAX_NAME_BYTES: u64 = 64 * 1024;
+/// How long the browsers of a workspace that is left are given to be gone; the guard kills
+/// what is still there after five seconds.
+const END_WAIT: Duration = Duration::from_secs(7);
 /// A profile's `Preferences` larger than this is left as it is.
 const MAX_PREFERENCES_BYTES: u64 = 8 * 1024 * 1024;
 /// How much of a name the browser's window shows.
@@ -33,17 +45,35 @@ pub struct BrowserAccount {
     pub color: String,
 }
 
+/// The profile of an account of this workspace, as Settings lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountProfile {
+    pub folder: String,
+    /// The account it was made or last renamed for.
+    pub account: String,
+}
+
+#[derive(Default)]
 struct Slot {
     /// The browser's process; 0 while it is being started.
     pid: u32,
     port: u16,
     /// `None` until it is opened, and when it could not be opened again.
     listener: Option<LoopbackListener>,
+    /// Ends the browser's process group when Penta stops, however it stops.
+    guard: Option<Guard>,
 }
 
-/// The account browsers that are open, by account name.
+#[derive(Default)]
+struct Slots {
+    open: HashMap<String, Slot>,
+    /// The workspace was left: nothing more is started.
+    ended: bool,
+}
+
+/// The account browsers of a workspace that are open, by account name.
 #[derive(Clone, Default)]
-pub(crate) struct OpenBrowsers(Arc<Mutex<HashMap<String, Slot>>>);
+pub(crate) struct OpenBrowsers(Arc<Mutex<Slots>>);
 
 enum Claim {
     /// No browser is open for the name; its place is taken until [`Opening`] is dropped.
@@ -68,20 +98,15 @@ impl Drop for Opening<'_> {
 }
 
 impl OpenBrowsers {
-    fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn claim(&self, name: &str) -> Claim {
         let mut slots = self.slots();
-        match slots.get(name) {
+        match slots.open.get(name) {
             None => {
-                let slot = Slot {
-                    pid: 0,
-                    port: 0,
-                    listener: None,
-                };
-                slots.insert(name.to_string(), slot);
+                slots.open.insert(name.to_string(), Slot::default());
                 Claim::New
             }
             Some(slot) if slot.pid == 0 => Claim::Opening,
@@ -92,16 +117,77 @@ impl OpenBrowsers {
         }
     }
 
-    /// Give up the place of `name` when the process `pid` holds it: its listener closes.
-    fn forget(&self, name: &str, pid: u32) {
+    /// Start the browser of the place taken for `name` and guard it at once, so that it ends
+    /// with Penta from its first moment. `None`, and nothing started, once the workspace was
+    /// left. Call inside a Tokio runtime.
+    fn start(
+        &self,
+        name: &str,
+        listener: LoopbackListener,
+        spawn: impl FnOnce() -> Result<std::process::Child, String>,
+    ) -> Result<Option<std::process::Child>, String> {
         let mut slots = self.slots();
-        if slots.get(name).is_some_and(|slot| slot.pid == pid) {
-            slots.remove(name);
+        if slots.ended {
+            return Ok(None);
+        }
+        let child = spawn()?;
+        let slot = Slot {
+            pid: child.id(),
+            port: listener.addr.port(),
+            listener: Some(listener),
+            guard: Some(policy::stop::guard_group(Some(child.id()), None)),
+        };
+        slots.open.insert(name.to_string(), slot);
+        Ok(Some(child))
+    }
+
+    /// Give up the place of `name` when the process `pid` holds it: its listener closes. What
+    /// guards its process group is the caller's now.
+    fn exited(&self, name: &str, pid: u32) -> Option<Guard> {
+        let mut slots = self.slots();
+        if slots.open.get(name).is_some_and(|slot| slot.pid == pid) {
+            return slots.open.remove(name).and_then(|slot| slot.guard);
+        }
+        None
+    }
+
+    /// [`Self::exited`] for a browser that did not come up: what is left of it is ended.
+    fn forget(&self, name: &str, pid: u32) {
+        if let Some(guard) = self.exited(name, pid) {
+            guard.end_group();
         }
     }
 
     pub(crate) fn is_open(&self, name: &str) -> bool {
-        self.slots().contains_key(name)
+        self.slots().open.contains_key(name)
+    }
+
+    /// End every account browser, for a workspace that is closed or left, or at quitting:
+    /// without their ports they are of no use, and a port must never serve another account.
+    /// Waits, for a while, for the processes to be gone.
+    pub(crate) async fn end(&self) {
+        let guards: Vec<Guard> = {
+            let mut slots = self.slots();
+            slots.ended = true;
+            slots
+                .open
+                .values_mut()
+                .filter_map(|slot| slot.guard.take())
+                .collect()
+        };
+        for guard in guards {
+            guard.end_group();
+        }
+        // Without a guard there is nothing that ends one to wait for.
+        if cfg!(unix) {
+            let gone = async {
+                while self.slots().open.values().any(|slot| slot.pid != 0) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let _ = tokio::time::timeout(END_WAIT, gone).await;
+        }
+        self.slots().open.clear();
     }
 
     /// Listen again, on the port each open browser was started with, on the proxy now running:
@@ -109,6 +195,7 @@ impl OpenBrowsers {
     pub(crate) async fn listen_again(&self, running: &RunningProxy) {
         let open: Vec<(String, u16, Option<LoopbackListener>)> = self
             .slots()
+            .open
             .iter_mut()
             .filter(|(_, slot)| slot.pid != 0)
             .map(|(name, slot)| (name.clone(), slot.port, slot.listener.take()))
@@ -120,17 +207,29 @@ impl OpenBrowsers {
             // A port taken meanwhile leaves that browser without a proxy, which the next Open
             // browser for the account says.
             let listener = running.account_listener(&name, port).await.ok();
-            if let Some(slot) = self.slots().get_mut(&name) {
+            if let Some(slot) = self.slots().open.get_mut(&name) {
                 slot.listener = listener;
             }
         }
     }
 }
 
-/// The profile folder of the account `name`: what of the name is plain, then a digest of all of
-/// it, so that no name leaves the folder, none is too long, and names that differ only in case
-/// or in form get folders of their own on a file system that ignores it.
-pub(crate) fn profile_dir(workspace_dir: &Path, name: &str) -> PathBuf {
+/// Where the profiles of the workspace of `store` are on this computer: filed under where its
+/// database is and the id written in it, so that another workspace put in its place finds none.
+fn profiles_root(store: &WorkspaceStore) -> Result<PathBuf, String> {
+    let key = store
+        .local_key()
+        .ok_or("the workspace has no database file")?;
+    let home = os::penta_home().ok_or("no home folder to keep the profile in")?;
+    let id = store.workspace_id().map_err(|e| e.to_string())?;
+    let key = blake3::hash(format!("{key}\0{id}").as_bytes()).to_hex();
+    Ok(home.join(PROFILES_DIR).join(&key.as_str()[..32]))
+}
+
+/// The profile folder of the account `name` in `root`: what of the name is plain, then a digest
+/// of all of it, so that no name leaves the folder, none is too long, and names that differ only
+/// in case or in form get folders of their own on a file system that ignores it.
+pub(crate) fn profile_dir(root: &Path, name: &str) -> PathBuf {
     let plain: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -139,23 +238,47 @@ pub(crate) fn profile_dir(workspace_dir: &Path, name: &str) -> PathBuf {
         .to_ascii_lowercase();
     let digest = blake3::hash(name.as_bytes()).to_hex();
     let plain = if plain.is_empty() { "account" } else { &plain };
-    workspace_dir
-        .join(PROFILES_DIR)
-        .join(format!("{plain}-{}", &digest.as_str()[..16]))
+    root.join(format!("{plain}-{}", &digest.as_str()[..16]))
+}
+
+fn write_name(dir: &Path, name: &str) -> Result<(), String> {
+    browser::write_owner_only(&dir.join(NAME_FILE), name.as_bytes())
+}
+
+fn read_name(dir: &Path) -> Option<String> {
+    let mut name = String::new();
+    std::fs::File::open(dir.join(NAME_FILE))
+        .ok()?
+        .take(MAX_NAME_BYTES)
+        .read_to_string(&mut name)
+        .ok()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// The profiles there are in `root`, those of accounts that are gone too, by account.
+fn list_profiles(root: &Path) -> Result<Vec<AccountProfile>, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut profiles: Vec<AccountProfile> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let folder = entry.file_name().into_string().ok()?;
+            let account = read_name(&entry.path()).unwrap_or_else(|| folder.clone());
+            Some(AccountProfile { folder, account })
+        })
+        .collect();
+    profiles.sort_by(|a, b| (&a.account, &a.folder).cmp(&(&b.account, &b.folder)));
+    Ok(profiles)
 }
 
 fn shown_name(name: &str) -> String {
     match name.char_indices().nth(MAX_SHOWN_NAME) {
         Some((at, _)) => format!("{}…", &name[..at]),
         None => name.to_string(),
-    }
-}
-
-/// A link where a profile file or folder belongs would send cookies and writes elsewhere.
-fn refuse_link(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => Err(format!("{} is a link", path.display())),
-        _ => Ok(()),
     }
 }
 
@@ -173,10 +296,8 @@ fn create_private(dir: &Path) -> Result<(), String> {
 fn prepare_profile(dir: &Path, name: &str, rgb: [u8; 3]) -> Result<bool, String> {
     let default = dir.join("Default");
     let file = default.join("Preferences");
-    for path in [dir.parent().unwrap_or(dir), dir, &default, &file] {
-        refuse_link(path)?;
-    }
     create_private(&default)?;
+    write_name(dir, name)?;
     let fresh = !file.exists();
     let mut prefs = if fresh {
         serde_json::json!({})
@@ -248,45 +369,64 @@ fn start_page(title: &str) -> String {
     url
 }
 
-/// Give the profiles what became of their accounts: a renamed one's moves to its new name's
-/// folder, a removed one's goes with its cookies. A name that is still an account some other
-/// way, as a Vault role or a login rule's, keeps its profile.
-fn settle_profiles(
-    workspace_dir: &Path,
-    removed: &[String],
-    renames: &[(String, String)],
-    accounts: &BTreeSet<String>,
-) -> Result<(), String> {
-    let mut moving = Vec::new();
-    for (old, new) in renames {
-        // Unless another identity took the name, when what it holds is this one's to take.
-        if accounts.contains(old) && !renames.iter().any(|(_, taken)| taken == old) {
-            continue;
-        }
-        let from = profile_dir(workspace_dir, old);
-        refuse_link(&from)?;
-        if from.exists() {
-            // Aside first, so that two names can change places.
-            let aside = from.with_extension("moving");
-            std::fs::rename(&from, &aside).map_err(|e| e.to_string())?;
-            moving.push((aside, profile_dir(workspace_dir, new)));
+/// What renaming did to profiles that the person has to be told.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Moved {
+    /// New names that already had a profile: their browser opens with what that one holds.
+    kept: Vec<String>,
+    /// The first profile that could not be moved, by its old name, and why.
+    failed: Option<(String, String)>,
+}
+
+/// Take each renamed account's profile to its new name's folder. Nothing is ever deleted: one
+/// stays where it is when the new name already has a profile, or when the old name is still an
+/// account some other way, as a Vault role or a login rule's.
+fn move_renamed(root: &Path, renames: &[(String, String)], accounts: &BTreeSet<String>) -> Moved {
+    // Fixed before anything moves, so that what one rename brings is not taken on by another.
+    let mut waiting: Vec<(&str, &str, PathBuf)> = renames
+        .iter()
+        .filter(|(old, _)| {
+            // A listed name that one of the renames gave is not the old owner's.
+            !accounts.iter().any(|account| {
+                account.eq_ignore_ascii_case(old)
+                    && !renames.iter().any(|(_, taken)| taken == account)
+            })
+        })
+        .map(|(old, new)| (old.as_str(), new.as_str(), profile_dir(root, old)))
+        .filter(|(_, _, from)| from.is_dir())
+        .collect();
+    let mut failed = None;
+    let mut arrived = BTreeSet::new();
+    // In a chain of renames, one can free the folder another waits for.
+    loop {
+        let before = waiting.len();
+        waiting.retain(|(old, new, from)| {
+            let to = profile_dir(root, new);
+            if to.exists() {
+                return true;
+            }
+            let done = std::fs::rename(from, &to)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    arrived.insert(*new);
+                    write_name(&to, new)
+                });
+            if let Err(e) = done {
+                failed.get_or_insert(((*old).to_string(), e));
+            }
+            false
+        });
+        if waiting.len() == before {
+            break;
         }
     }
-    for name in removed.iter().filter(|name| !accounts.contains(*name)) {
-        let dir = profile_dir(workspace_dir, name);
-        refuse_link(&dir)?;
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-    }
-    for (aside, to) in moving {
-        // What a profile of that name held before goes: the name is this account's now.
-        if to.exists() {
-            std::fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&aside, &to).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let kept = renames
+        .iter()
+        .map(|(_, new)| new)
+        .filter(|new| !arrived.contains(new.as_str()) && profile_dir(root, new).is_dir())
+        .cloned()
+        .collect();
+    Moved { kept, failed }
 }
 
 impl Host {
@@ -324,15 +464,30 @@ impl Host {
         rgb: [u8; 3],
     ) -> impl Future<Output = Result<Launch, String>> + Send + 'static {
         let dir = self.workspace_dir.clone();
+        let words = crate::i18n::words();
+        self.account_browser_of(name, rgb, async move {
+            let prefs = browser::load_prefs(&dir);
+            let installed = browser::installed_browsers(browser::home().as_deref());
+            browser::pick(&installed, &prefs.browser, &words).cloned()
+        })
+    }
+
+    /// [`Self::open_account_browser`] with the browser `browser` finds.
+    fn account_browser_of(
+        &self,
+        name: String,
+        rgb: [u8; 3],
+        browser: impl Future<Output = Result<InstalledBrowser, String>> + Send + 'static,
+    ) -> impl Future<Output = Result<Launch, String>> + Send + 'static {
+        let store = self.store.clone();
         let proxy = Arc::clone(&self.proxy);
         let browsers = self.account_browsers.clone();
         let bus = self.bus.clone();
         let start = self.start_proxy();
         let words = crate::i18n::words();
         async move {
-            let prefs = browser::load_prefs(&dir);
-            let installed = browser::installed_browsers(browser::home().as_deref());
-            let chosen = browser::pick(&installed, &prefs.browser, &words)?.clone();
+            let chosen = browser.await?;
+            let root = profiles_root(&store)?;
             let (_, spki) = running_proxy(&proxy, start, &words).await?;
             let said = |key: &str| words.format(key, &[("account", &name)]);
             // `opening` is dropped on every way out; it takes nothing once the process is noted.
@@ -369,7 +524,7 @@ impl Host {
             let port = listener.as_ref().map_or(open_on, |l| l.addr.port());
             let proxy_addr = format!("127.0.0.1:{port}");
 
-            let profile = profile_dir(&dir, &name);
+            let profile = profile_dir(&root, &name);
             let fresh = if listener.is_some() {
                 prepare_profile(&profile, &name, rgb)?
             } else {
@@ -384,24 +539,20 @@ impl Host {
             let page = (fresh || listener.is_none()).then_some(page.as_str());
             let args =
                 browser::launch_args(&proxy_addr, &spki, &profile, None, Start::Account(page));
-            let mut child = spawn_browser(&chosen, args, true, &words)?;
+            let spawn = || spawn_browser(&chosen, args, true, &words);
             let launch = Launch {
                 browser: chosen.name.clone(),
                 proxy_addr: proxy_addr.clone(),
             };
             let Some(listener) = listener else {
                 // It hands the window to the browser that is open and leaves.
-                reap(child, false, || {});
+                reap(spawn()?, || None);
                 return Ok(launch);
             };
+            let Some(mut child) = browsers.start(&name, listener, spawn)? else {
+                return Err(words.get("shell.browser.proxy_stopped").to_string());
+            };
             let pid = child.id();
-            if let Some(slot) = browsers.slots().get_mut(&name) {
-                *slot = Slot {
-                    pid,
-                    port,
-                    listener: Some(listener),
-                };
-            }
             match handed_off(&mut child).await {
                 Ok(false) => {}
                 Ok(true) => {
@@ -414,7 +565,7 @@ impl Host {
                 }
             }
             let gone = (browsers.clone(), name.clone());
-            reap(child, true, move || gone.0.forget(&gone.1, pid));
+            reap(child, move || gone.0.exited(&gone.1, pid));
             bus.publish(
                 Actor::Operator,
                 EventKind::AssetUpdated,
@@ -427,8 +578,71 @@ impl Host {
         }
     }
 
+    /// The account profiles of this workspace there are on this computer, for Settings.
+    pub(crate) fn account_profiles(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AccountProfile>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || list_profiles(&profiles_root(&store)?))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Delete the profile in `folder`, one of [`Self::account_profiles`], with its cookies.
+    ///
+    /// # Errors
+    /// Its browser is open, or it cannot be removed.
+    pub(crate) fn delete_account_profile(
+        &self,
+        folder: String,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let browsers = self.account_browsers.clone();
+        let words = crate::i18n::words();
+        async move {
+            let root = profiles_root(&store)?;
+            let mut parts = Path::new(&folder).components();
+            if !matches!(
+                (parts.next(), parts.next()),
+                (Some(Component::Normal(_)), None)
+            ) {
+                return Err(format!("{folder} is not a profile"));
+            }
+            let dir = root.join(&folder);
+            // Where no guard ends a browser with its workspace, the profile's own lock tells.
+            if cfg!(not(unix)) && browser::profile_in_use(&dir) {
+                let account = read_name(&dir).unwrap_or(folder);
+                return Err(words.format(
+                    "shell.browser.account_close_first",
+                    &[("account", &account)],
+                ));
+            }
+            // Taken while it is deleted, so that no browser is opened in it meanwhile.
+            let account = read_name(&dir).filter(|name| profile_dir(&root, name) == dir);
+            let _held = match &account {
+                Some(name) if matches!(browsers.claim(name), Claim::New) => Some(Opening {
+                    browsers: &browsers,
+                    name,
+                }),
+                Some(name) => {
+                    return Err(
+                        words.format("shell.browser.account_close_first", &[("account", name)])
+                    );
+                }
+                None => None,
+            };
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
     /// Save the identities of Authz, where `renames` are those whose name changed, and take
-    /// their browser profiles along.
+    /// their browser profiles along. The second value is what to warn of once the identities
+    /// are saved.
     ///
     /// # Errors
     /// An account that would be renamed or removed has its browser open, or the save fails.
@@ -436,58 +650,69 @@ impl Host {
         &self,
         settings: AuthzSettings,
         renames: Vec<(String, String)>,
-    ) -> impl Future<Output = Result<AuthzSettings, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<(AuthzSettings, Vec<String>), String>> + Send + 'static {
         let kept: BTreeSet<&str> = settings
             .config
             .identities
             .iter()
             .map(|identity| identity.name.as_str())
             .collect();
-        let removed: Vec<String> = load_settings(&self.store)
-            .config
-            .identities
-            .into_iter()
-            .map(|identity| identity.name)
-            .filter(|name| !kept.contains(name.as_str()))
-            .filter(|name| !renames.iter().any(|(old, _)| old == name))
-            .collect();
+        let before = load_settings(&self.store).config.identities;
+        let removed = before
+            .iter()
+            .map(|identity| identity.name.as_str())
+            .filter(|name| !kept.contains(name))
+            .filter(|name| !renames.iter().any(|(old, _)| old == name));
         let words = crate::i18n::words();
         let open = removed
-            .iter()
-            .chain(renames.iter().flat_map(|(old, new)| [old, new]))
+            .chain(
+                renames
+                    .iter()
+                    .flat_map(|(old, new)| [old, new].map(String::as_str)),
+            )
             .find(|name| self.account_browsers.is_open(name))
-            .map(|name| words.format("shell.browser.account_close_first", &[("account", name)]));
+            .map(|name| words.format("shell.browser.account_close_first", &[("account", &name)]));
         let save = open.is_none().then(|| self.save_authz_settings(settings));
         let accounts = self.browser_accounts();
-        let dir = self.workspace_dir.clone();
-        let bus = self.bus.clone();
+        let store = self.store.clone();
         async move {
             let Some(save) = save else {
                 return Err(open.unwrap_or_default());
             };
             let stored = save.await?;
-            if !removed.is_empty() || !renames.is_empty() {
-                let accounts: BTreeSet<String> = accounts
-                    .await?
-                    .into_iter()
-                    .map(|account| account.name)
-                    .collect();
-                let moved = tokio::task::spawn_blocking(move || {
-                    settle_profiles(&dir, &removed, &renames, &accounts)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|moved| moved);
-                // The identities are saved; only the old sign-in stayed where it was.
-                if let Err(e) = moved {
-                    bus.publish(
-                        Actor::System,
-                        EventKind::AssetUpdated,
-                        format!("A browser profile of a changed account was left as it was: {e}"),
-                    );
-                }
+            if renames.is_empty() {
+                return Ok((stored, Vec::new()));
             }
-            Ok(stored)
+            let first = renames[0].0.clone();
+            let moved = match accounts.await {
+                Ok(accounts) => {
+                    let accounts: BTreeSet<String> =
+                        accounts.into_iter().map(|account| account.name).collect();
+                    tokio::task::spawn_blocking(move || {
+                        Ok::<_, String>(move_renamed(&profiles_root(&store)?, &renames, &accounts))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|moved| moved)
+                }
+                Err(e) => Err(e),
+            };
+            let moved = moved.unwrap_or_else(|e| Moved {
+                kept: Vec::new(),
+                failed: Some((first, e)),
+            });
+            let mut warnings: Vec<String> = moved
+                .kept
+                .iter()
+                .map(|account| words.format("shell.browser.account_kept", &[("account", account)]))
+                .collect();
+            if let Some((account, e)) = moved.failed {
+                warnings.push(words.format(
+                    "shell.browser.account_not_moved",
+                    &[("account", &account), ("e", &e)],
+                ));
+            }
+            Ok((stored, warnings))
         }
     }
 }

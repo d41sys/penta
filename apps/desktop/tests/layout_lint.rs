@@ -271,6 +271,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     if case.ends_with("history") || case.ends_with("shell") {
         seed_accounts(&store);
     }
+    if case.ends_with("settings") {
+        seed_profiles(&folder, &store);
+    }
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();
     }
@@ -373,6 +376,27 @@ fn seed_accounts(store: &WorkspaceStore) {
             .recording_as(name)
             .record_traffic_timed(&record, "", "", Some(5))
             .unwrap();
+    }
+}
+
+/// The profiles of two account browsers in the app's own home, one of an account that is gone.
+fn seed_profiles(folder: &Path, store: &WorkspaceStore) {
+    let place = format!(
+        "{}\0{}",
+        store.local_key().unwrap(),
+        store.workspace_id().unwrap()
+    );
+    let key = blake3::hash(place.as_bytes()).to_hex();
+    let root = folder
+        .parent()
+        .unwrap()
+        .join("home/.penta/account-browsers")
+        .join(&key.as_str()[..32]);
+    let names = ["admin", "a-viewer-with-a-rather-long-name@customer.example"];
+    for (folder, name) in ["one", "two"].into_iter().zip(names) {
+        let profile = root.join(folder);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("penta-account"), name).unwrap();
     }
 }
 

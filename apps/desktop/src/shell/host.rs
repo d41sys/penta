@@ -62,7 +62,7 @@ pub(super) async fn running_proxy(
 }
 
 /// Start `chosen` with `args`. A browser of Penta's `own` profile is of no use without Penta's
-/// proxy, so it gets a process group of its own, to end with Penta ([`reap`]).
+/// proxy, so it gets a process group of its own, to be guarded so that it ends with Penta.
 pub(super) fn spawn_browser(
     chosen: &InstalledBrowser,
     args: Vec<String>,
@@ -103,19 +103,16 @@ pub(super) async fn handed_off(child: &mut std::process::Child) -> Result<bool, 
     Ok(false)
 }
 
-/// Reap `child` whenever it exits, then run `gone`. With `end_with_penta` its process group is
-/// ended when Penta stops; a helper of its can be left running after it, and one that starts
-/// the browser again, as after an update, is given the time to. Call inside a Tokio runtime.
+/// Reap `child` whenever it exits, then run `gone`. The process group of the guard that
+/// returns is ended then; a helper of its can be left running after it, and one that starts
+/// the browser again, as after an update, is given the time to.
 pub(super) fn reap(
     mut child: std::process::Child,
-    end_with_penta: bool,
-    gone: impl FnOnce() + Send + 'static,
+    gone: impl FnOnce() -> Option<policy::stop::Guard> + Send + 'static,
 ) {
-    let guard = end_with_penta.then(|| policy::stop::guard_group(Some(child.id()), None));
     std::thread::spawn(move || {
         let _ = child.wait();
-        gone();
-        if let Some(guard) = guard {
+        if let Some(guard) = gone() {
             std::thread::sleep(Duration::from_secs(3));
             guard.end_group();
         }
@@ -329,7 +326,9 @@ impl Host {
             if !own && handed_off(&mut child).await? {
                 return Err(browser::already_running(&chosen.name, &words));
             }
-            reap(child, own, || {});
+            // One of Penta's own ends when Penta stops.
+            let guard = own.then(|| policy::stop::guard_group(Some(child.id()), None));
+            reap(child, move || guard);
             bus.publish(
                 Actor::Operator,
                 EventKind::AssetUpdated,

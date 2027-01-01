@@ -3114,6 +3114,28 @@ impl WorkspaceStore {
             .map(std::path::Path::to_path_buf)
     }
 
+    /// A random id of this workspace, written into it the first time it is asked for. A copy of
+    /// the workspace has the same one; another workspace in its place does not.
+    ///
+    /// # Errors
+    /// When the settings cannot be read or written.
+    pub fn workspace_id(&self) -> Result<String, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR IGNORE INTO workspace_kv (key, value, updated_at_ms)
+             VALUES ('workspace_id', lower(hex(randomblob(16))), 0)",
+            [],
+        )?;
+        Ok(conn.query_row(
+            "SELECT value FROM workspace_kv WHERE key = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
         let (value, refused) = match self.refuse_over_inactive(key, value)? {
             Some((rest, refusal)) => (Cow::Owned(rest), Err(refusal)),

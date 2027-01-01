@@ -114,6 +114,7 @@ const NOT_GRANTING: &[&str] = &[
     "session_lifecycle_prefs_v1",
     "skill_package_records_v1",
     "weft_appearance",
+    "workspace_id",
     "weft_files_panel",
     "weft_profile",
     "weft_tabs",
@@ -816,8 +817,10 @@ impl WorkspaceStore {
         Ok(replaced.len())
     }
 
-    /// The database's canonical path; `None` for one that is not a file.
-    fn trust_key(&self) -> Option<String> {
+    /// What this computer keeps about the workspace outside its folder is filed under this: the
+    /// database's canonical path. `None` for one that is not a file.
+    #[must_use]
+    pub fn local_key(&self) -> Option<String> {
         let conn = self
             .conn
             .lock()
@@ -868,7 +871,7 @@ impl WorkspaceStore {
     }
 
     fn trusted(&self) -> Trusted {
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return Trusted::All;
         };
         let recorded = trust_dir().and_then(|dir| {
@@ -879,7 +882,7 @@ impl WorkspaceStore {
     }
 
     fn record(&self, grants: Vec<Grant>) -> Result<(), StoreError> {
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return Ok(());
         };
         if grants.is_empty() {
@@ -1201,7 +1204,7 @@ fn adopt_in(dir: &Path, databases: &[PathBuf]) -> Result<(), StoreError> {
         let Ok(store) = WorkspaceStore::open_to_read(db) else {
             continue;
         };
-        if let (Some(key), Ok(grants)) = (store.trust_key(), store.stored_grants(true)) {
+        if let (Some(key), Ok(grants)) = (store.local_key(), store.stored_grants(true)) {
             taken.push((key, grants));
         }
     }
@@ -1242,7 +1245,7 @@ mod tests {
                 unreachable!("a fresh database opens");
             };
             allow_rule(&store, "r");
-            keys.push(store.trust_key().unwrap_or_default());
+            keys.push(store.local_key().unwrap_or_default());
         }
         let home = root.join("home");
         assert!(adopt_in(&home, std::slice::from_ref(&used)).is_ok());

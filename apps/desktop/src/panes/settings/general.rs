@@ -2,7 +2,7 @@
 
 use settings::profile::WorkspaceProfile;
 use weft::kit::Tone;
-use weft::{Align, Cx, col, row};
+use weft::{Align, Cx, El, col, row};
 
 use super::change;
 use crate::App;
@@ -18,6 +18,112 @@ pub(super) fn load(app: &mut App) {
     if app.scope.browsers.is_none() {
         load_browsers(app);
     }
+    // Opening a browser elsewhere makes one, so they are read each time.
+    load_profiles(app);
+}
+
+fn load_profiles(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let epoch = app.workspace_epoch;
+    app.spawn(host.account_profiles(), move |app, _, result| {
+        if app.workspace_epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(profiles) => app.scope.account_profiles = profiles,
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.general.profiles_not_listed", &[("e", &e)]),
+            ),
+        }
+    });
+}
+
+fn delete_profile(app: &mut App) {
+    let Some(profile) = app.scope.delete_profile.take() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else { return };
+    let account = profile.account;
+    app.spawn(
+        host.delete_account_profile(profile.folder),
+        move |app, _, result| {
+            match result {
+                Ok(()) => app.toast(
+                    Tone::Success,
+                    app.format("settings.general.profile_deleted", &[("account", &account)]),
+                ),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.general.profile_not_deleted", &[("e", &e)]),
+                ),
+            }
+            load_profiles(app);
+        },
+    );
+}
+
+/// The question before a profile and its sign-in are deleted.
+pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let Some(profile) = &app.scope.delete_profile else {
+        return Vec::new();
+    };
+    let account = ui::text::sanitize_display(&profile.account);
+    let title = cx.format(
+        "settings.general.delete_profile_of",
+        &[("account", &account)],
+    );
+    ui::dialog("settings-profile-delete", title)
+        .field(
+            text::body(cx.theme(), cx.text("settings.general.delete_profile_words")).max_lines(8),
+        )
+        .primary(
+            cx.text("settings.general.delete_profile"),
+            |app: &mut App, _| {
+                delete_profile(app);
+            },
+        )
+        .danger(true)
+        .on_dismiss(|app: &mut App, _| app.scope.delete_profile = None)
+        .build(cx)
+}
+
+/// The account profiles of this workspace on this computer, each with its Delete.
+fn profile_list(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut list = col().w_full().gap(tk.gap);
+    for (i, profile) in app.scope.account_profiles.iter().enumerate() {
+        let name = ui::text::sanitize_display(&profile.account);
+        let asked = profile.clone();
+        list = list.child(
+            row()
+                .key(format!("settings-account-profile-{i}"))
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    text::body(t, name.clone())
+                        .max_lines(1)
+                        .tooltip(name.clone())
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    ui::icon_button(
+                        cx,
+                        &format!("settings-account-profile-del-{i}"),
+                        &cx.format("settings.general.delete_profile_of", &[("account", &name)]),
+                        weft::Builtin::Trash,
+                    )
+                    .on_press(move |app: &mut App, _| {
+                        app.scope.delete_profile = Some(asked.clone());
+                    })
+                    .build(cx),
+                ),
+        );
+    }
+    list
 }
 
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
@@ -316,25 +422,31 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
         }
         profile = profile.child(line);
     }
-    Group::new(
-        cx.text("settings.general.testing_browser"),
-        vec![
-            Row::auto(
-                cx,
-                size,
-                "settings-row-browser",
-                cx.text("settings.general.browser"),
-                cx.text("settings.general.browser_open_browser_starts"),
-                pick,
-            ),
-            Row::stacked(
-                cx,
-                "settings-row-profile",
-                cx.text("settings.general.browser_profile"),
-                cx.text("settings.general.whether_browser_uses_clean_profile"),
-                profile,
-            ),
-        ],
-    )
-    .notes(notes)
+    let mut group = vec![
+        Row::auto(
+            cx,
+            size,
+            "settings-row-browser",
+            cx.text("settings.general.browser"),
+            cx.text("settings.general.browser_open_browser_starts"),
+            pick,
+        ),
+        Row::stacked(
+            cx,
+            "settings-row-profile",
+            cx.text("settings.general.browser_profile"),
+            cx.text("settings.general.whether_browser_uses_clean_profile"),
+            profile,
+        ),
+    ];
+    if !app.scope.account_profiles.is_empty() {
+        group.push(Row::stacked(
+            cx,
+            "settings-row-account-profiles",
+            cx.text("settings.general.account_profiles"),
+            cx.text("settings.general.account_profiles_help"),
+            profile_list(app, cx),
+        ));
+    }
+    Group::new(cx.text("settings.general.testing_browser"), group).notes(notes)
 }

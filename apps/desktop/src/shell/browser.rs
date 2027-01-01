@@ -369,7 +369,7 @@ fn read_profiles(user_data_dir: &Path) -> Vec<BrowserProfile> {
 }
 
 /// Chromium holds `SingletonLock` (Windows: `lockfile`) in its user data while it runs.
-fn profile_in_use(user_data_dir: &Path) -> bool {
+pub(crate) fn profile_in_use(user_data_dir: &Path) -> bool {
     std::fs::symlink_metadata(user_data_dir.join("SingletonLock")).is_ok()
         || (cfg!(windows) && user_data_dir.join("lockfile").exists())
 }
@@ -582,6 +582,30 @@ mod tests {
         assert!(personal.contains(&"--profile-directory=Profile 1".to_string()));
         assert!(personal.contains(&"--ignore-certificate-errors-spki-list=spki".to_string()));
         assert!(!personal.contains(&"--disable-sync".to_string()));
+    }
+
+    #[test]
+    fn an_account_browser_comes_back_to_its_tabs() {
+        let account = |page| {
+            launch_args(
+                "127.0.0.1:8788",
+                "spki",
+                Path::new("/penta/account-browsers/ws/alice"),
+                None,
+                Start::Account(page),
+            )
+        };
+        // Before the `--`, or it would be a page to open.
+        let returning = account(None);
+        assert_eq!(
+            &returning[returning.len() - 2..],
+            ["--restore-last-session", "--"]
+        );
+        let new = account(Some("data:,a"));
+        assert_eq!(
+            &new[new.len() - 3..],
+            ["--restore-last-session", "--", "data:,a"]
+        );
     }
 
     #[test]

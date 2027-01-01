@@ -1735,7 +1735,7 @@ fn save_settings(app: &mut App) {
     app.spawn(save, move |app, _, res| {
         app.authz.saving = false;
         match res {
-            Ok(stored) => {
+            Ok((stored, warnings)) => {
                 // Edits made while the save ran stay in the form, unsaved.
                 if app.authz.form == sent {
                     app.authz.reset_form(&stored);
@@ -1754,6 +1754,9 @@ fn save_settings(app: &mut App) {
                 app.authz.saved = stored;
                 crate::shell::refresh_accounts(app);
                 app.toast(Tone::Success, app.text("authz.settings.saved"));
+                for warning in warnings {
+                    app.toast(Tone::Warning, warning);
+                }
             }
             Err(e) => {
                 let words = app.format("authz.settings.not_saved", &[("error", &say(&e))]);
