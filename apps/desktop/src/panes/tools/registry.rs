@@ -438,9 +438,9 @@ pub(super) fn load_tools(registry_path: Option<&Path>, words: &Strings) -> Loade
         let manifest_path = root.join(&entry.manifest_path);
         let bundle_dir = manifest_path.parent().map(Path::to_path_buf);
         // The registry vouches for the plugin's files as they were when it was written.
-        if let (Some(listed), Some(dir)) = (&entry.bundle_sha256, &bundle_dir)
+        if let Some(dir) = &bundle_dir
             && dir.is_dir()
-            && plugins::bundle_sha256(dir).as_ref() != Some(listed)
+            && plugins::bundle_sha256(dir) != entry.bundle_sha256
         {
             notes.push(words.format("tools.note.changed", &[("id", &entry.id)]));
             continue;

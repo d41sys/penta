@@ -88,7 +88,8 @@ pub struct RegistryEntry {
     /// Strict 64-char lowercase hex SHA-256 digest of the plugin's `plugin.yaml` manifest bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
-    /// Optional deterministic 64-char lowercase hex SHA-256 digest of the full plugin bundle.
+    /// Deterministic 64-char lowercase hex SHA-256 digest of the full plugin bundle. An entry
+    /// without one is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_sha256: Option<String>,
     /// Optional OCI container image pinned with `@sha256:<64-lowercase-hex>`.
@@ -272,14 +273,18 @@ impl PluginRegistry {
                 ))
             })?;
 
-            if let Some(bundle_digest) = plugin.bundle_sha256.as_deref() {
-                validate_sha256_digest_strict(bundle_digest).map_err(|_| {
-                    RegistryError::InvalidDigest(format!(
-                        "plugin '{}' has invalid or placeholder bundle_sha256 '{bundle_digest}'",
-                        plugin.id
-                    ))
-                })?;
-            }
+            let Some(bundle_digest) = plugin.bundle_sha256.as_deref() else {
+                return Err(RegistryError::InvalidDigest(format!(
+                    "plugin '{}' is missing required bundle_sha256 digest",
+                    plugin.id
+                )));
+            };
+            validate_sha256_digest_strict(bundle_digest).map_err(|_| {
+                RegistryError::InvalidDigest(format!(
+                    "plugin '{}' has invalid or placeholder bundle_sha256 '{bundle_digest}'",
+                    plugin.id
+                ))
+            })?;
 
             if let Some(container_image) = plugin.container_image.as_deref() {
                 validate_oci_image_digest(container_image).map_err(|_| {

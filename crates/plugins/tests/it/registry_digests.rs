@@ -471,13 +471,16 @@ fn a_registry_entry_without_a_real_digest_is_refused() -> Result<(), Box<dyn std
         None,
         Some("0000000000000000000000000000000000000000000000000000000000000001".to_string()),
     ] {
-        let mut bad = registry.clone();
-        bad.plugins[0].manifest_sha256 = digest;
-        fs::write(&file, serde_json::to_vec(&bad)?)?;
-        assert!(matches!(
-            PluginRegistry::load(&file),
-            Err(RegistryError::InvalidDigest(_))
-        ));
+        let (mut manifest, mut bundle) = (registry.clone(), registry.clone());
+        manifest.plugins[0].manifest_sha256.clone_from(&digest);
+        bundle.plugins[0].bundle_sha256 = digest;
+        for bad in [manifest, bundle] {
+            fs::write(&file, serde_json::to_vec(&bad)?)?;
+            assert!(matches!(
+                PluginRegistry::load(&file),
+                Err(RegistryError::InvalidDigest(_))
+            ));
+        }
     }
     Ok(())
 }
