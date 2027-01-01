@@ -8,6 +8,7 @@ use agent::proof_gate::person::{self, Claim, Seen, Shows, Unproven};
 use agent::verifier::PocRequest;
 use proxy::ReplayRequest;
 use proxy::authz::roles::ANONYMOUS;
+use proxy::tags::{Piece, check};
 use tokio::sync::oneshot;
 use weft::kit::Tone;
 use weft::{Cx, El};
@@ -92,10 +93,22 @@ pub struct Form {
 }
 
 /// The control offered first: a tab of the same group, else an earlier send that differs, else
-/// another tab.
+/// another tab, else the first there is. One with a tag that makes a new value each time is never
+/// it, since a proof refuses it.
 fn first_control(tabs: &[Tab], tab: &Tab, controls: &[Control]) -> usize {
-    let at = |wanted: &dyn Fn(&Control) -> bool| controls.iter().position(wanted);
     let other_tab = |id: &String| tabs.iter().find(|t| t.id == *id);
+    let fixed = |text: &str, tags: bool| !tags || matches!(check(&[Piece::Text(text)]), Ok(None));
+    let offered = |control: &Control| match control {
+        Control::Tab(id) => other_tab(id).is_some_and(|t| fixed(&t.text, t.tags)),
+        Control::Send(at) => tab
+            .sends
+            .iter()
+            .find(|sent| sent.sent_at_ms == *at)
+            .is_some_and(|sent| fixed(&sent.raw, sent.tags)),
+        Control::NoLogin | Control::Role(_) => true,
+    };
+    let at =
+        |wanted: &dyn Fn(&Control) -> bool| controls.iter().position(|c| wanted(c) && offered(c));
     at(&|c| {
         matches!(c, Control::Tab(id)
             if tab.group.is_some() && other_tab(id).is_some_and(|t| t.group == tab.group))
@@ -109,6 +122,7 @@ fn first_control(tabs: &[Tab], tab: &Tab, controls: &[Control]) -> usize {
             .find_map(|sent| at(&|c| *c == Control::Send(sent.sent_at_ms)))
     })
     .or_else(|| at(&|c| matches!(c, Control::Tab(_))))
+    .or_else(|| at(&|_| true))
     .unwrap_or(0)
 }
 
@@ -290,15 +304,16 @@ fn poc(request: ReplayRequest) -> Result<PocRequest, String> {
     })
 }
 
+/// The refusals of a tag that makes a new value each time, for the attack and for the control.
+const ATTACK_VARIES: &str = "repeater.prove.error.varies";
+const CONTROL_VARIES: &str = "repeater.prove.error.control_varies";
+
 /// The request `draft` is sent as. A proof sends the same request again, so one with a tag that
-/// makes a new value each time proves nothing.
-fn request_of(draft: Draft) -> Result<PocRequest, String> {
+/// makes a new value each time proves nothing: `varies` says so.
+fn request_of(draft: Draft, varies: &str) -> Result<PocRequest, String> {
     let prepared = draft.prepare()?;
     match prepared.varies {
-        Some(tag) => Err(crate::i18n::format(
-            "repeater.prove.error.varies",
-            &[("tag", &tag)],
-        )),
+        Some(tag) => Err(crate::i18n::format(varies, &[("tag", &tag)])),
         None => poc(prepared.request),
     }
 }
@@ -340,7 +355,7 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
         .iter()
         .find(|t| t.id == form.tab)
         .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-    let attack = request_of(tab.draft())?;
+    let attack = request_of(tab.draft(), ATTACK_VARIES)?;
     let mut control_role = None;
     let mut control_seen = None;
     let control = match form.controls.get(form.control) {
@@ -354,7 +369,7 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .shown()
                 .filter(|sent| other.holds(sent))
                 .and_then(answer);
-            request_of(other.draft())?
+            request_of(other.draft(), CONTROL_VARIES)?
         }
         Some(Control::Send(at)) => {
             let sent = tab
@@ -363,12 +378,13 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .find(|sent| sent.sent_at_ms == *at)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
             control_seen = answer(sent);
-            request_of(Draft {
+            let draft = Draft {
                 text: &sent.raw,
                 target: &sent.target,
                 tags: sent.tags,
                 ..tab.draft()
-            })?
+            };
+            request_of(draft, CONTROL_VARIES)?
         }
         Some(Control::NoLogin) => {
             control_role = Some(ANONYMOUS.to_string());

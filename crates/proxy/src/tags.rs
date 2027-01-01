@@ -174,7 +174,7 @@ pub enum Place {
     RequestLine,
     /// A header's name or value.
     Header,
-    /// On its own, as text.
+    /// On its own, as the text a payload is made from.
     Text,
     /// Any bytes.
     Body,
@@ -214,6 +214,8 @@ pub enum Why {
     Space,
     /// Bytes that are not text for a header or the request line.
     NotText,
+    /// Bytes that are not text for a value a payload is made from.
+    BaseNotText,
     /// What the conversion said.
     Failed(String),
 }
@@ -263,6 +265,10 @@ impl fmt::Display for TagError {
             Why::NotText => write!(
                 f,
                 "puts bytes that are not text in the request line or a header"
+            ),
+            Why::BaseNotText => write!(
+                f,
+                "makes bytes that are not text, so no payload can be made from it"
             ),
             Why::Failed(why) => write!(f, "failed: {why}"),
         }
@@ -453,19 +459,21 @@ impl Run {
 
     /// Why `made` cannot stand where the output is now.
     fn refused(&self, made: &[u8]) -> Option<Why> {
+        let not_text = std::str::from_utf8(made).is_err();
         let request_line = match self.place {
             Place::Body => return None,
+            Place::Text => return not_text.then_some(Why::BaseNotText),
             Place::RequestLine => true,
             Place::Head => !self.out.bytes.contains(&b'\n'),
-            Place::Header | Place::Text => false,
+            Place::Header => false,
         };
-        if self.place != Place::Text && made.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        if made.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return Some(Why::LineBreak);
         }
         if request_line && made.iter().any(u8::is_ascii_whitespace) {
             return Some(Why::Space);
         }
-        std::str::from_utf8(made).is_err().then_some(Why::NotText)
+        not_text.then_some(Why::NotText)
     }
 
     /// The first tag that makes a handle together with the text round it.

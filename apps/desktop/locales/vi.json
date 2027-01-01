@@ -8872,7 +8872,8 @@
   "repeater.prove.typed_secret": "Kiểm tra lại lưu nguyên cookie hoặc token bạn gõ trong workspace. Hãy giữ kín workspace, hoặc chứng minh bằng tài khoản đã lưu.",
   "repeater.prove.confirm.title_most": "Lần chứng minh này đổi dữ liệu. Gửi tối đa {count} request?",
   "repeater.prove.confirm.body_most": "{method} {url}\nRequest này làm thay đổi dữ liệu trên đích. Lần chứng minh gửi tối đa {count} request: tấn công, đối chứng và tấn công lặp lại.",
-  "repeater.prove.error.varies": "Thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy viết một giá trị cố định thay vào.",
+  "repeater.prove.error.varies": "Trong request này, thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy viết một giá trị cố định thay vào.",
+  "repeater.prove.error.control_varies": "Trong đối chứng, thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy chọn đối chứng khác, hoặc một tab có giá trị cố định thay vào.",
   "organizer.status.new": "Mới",
   "organizer.status.in_progress": "Đang xử lý",
   "organizer.status.postponed": "Hoãn",
@@ -9620,5 +9621,6 @@
   "tags.why.space": "tạo ra khoảng trắng trong dòng request",
   "tags.why.not_text": "tạo ra byte không phải văn bản trong header",
   "tags.preview.later": "Quy tắc Match and replace, phiên đăng nhập và giá trị trong Vault được thêm sau, khi gửi.",
-  "tags.why.empty_line": "không tạo ra gì và để lại một dòng trống trong header"
+  "tags.why.empty_line": "không tạo ra gì và để lại một dòng trống trong header",
+  "tags.why.base_not_text": "tạo ra byte không phải văn bản nên không thể tạo payload từ đó"
 }

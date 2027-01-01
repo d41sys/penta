@@ -1153,23 +1153,33 @@ pub fn position_count(cfg: &IntruderConfig) -> usize {
 }
 
 /// The value each position has in the request, which a payload can be made from: with tags on,
-/// what the tags inside the position make.
-pub fn base_values(cfg: &IntruderConfig) -> Result<Vec<String>, TagError> {
+/// what the tags inside the position make. A value none of `sets` makes a payload from stays as
+/// it is written, so what its tags make need not be text.
+pub fn base_values(cfg: &IntruderConfig, sets: &[PayloadSet]) -> Result<Vec<String>, TagError> {
     let defaults = CompiledTemplates::compile(cfg).defaults();
     if !cfg.tags {
         return Ok(defaults);
     }
     defaults
         .into_iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(position, value)| {
+            // A Sniper attack puts its one set in every position.
+            let set = match cfg.mode {
+                IntruderMode::Sniper => 0,
+                _ => position,
+            };
+            if !sets.get(set).is_some_and(uses_base) {
+                return Ok(value);
+            }
             let made = tags::expand(&[Piece::Text(&value)], Place::Text)?;
             Ok(String::from_utf8_lossy(&made.bytes).into_owned())
         })
         .collect()
 }
 
-fn bases_of(cfg: &IntruderConfig) -> Result<Vec<String>, String> {
-    base_values(cfg).map_err(|e| format!("the value of a payload position: {e}"))
+fn bases_of(cfg: &IntruderConfig, sets: &[PayloadSet]) -> Result<Vec<String>, String> {
+    base_values(cfg, sets).map_err(|e| format!("the value of a payload position: {e}"))
 }
 
 /// The request template with `payload_lists` generated from the attack's payload sets. Set `k`
@@ -1180,7 +1190,7 @@ fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, Stri
     let mut cfg = attack.request.clone();
     if !attack.payload_sets.is_empty() {
         let limit = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
-        let bases = bases_of(&cfg)?;
+        let bases = bases_of(&cfg, &attack.payload_sets)?;
         cfg.payload_lists = match attack.payload_sets.first() {
             Some(set) if cfg.mode == IntruderMode::Sniper && bases.len() > 1 && uses_base(set) => {
                 bases
@@ -1300,7 +1310,7 @@ fn chain_plan(attack: &IntruderAttack, cfg: &IntruderConfig) -> Result<Option<Ch
     }
     let rule = grep.compile().map_err(|e| e.to_string())?;
     let processor = PayloadProcessor::compile(set).map_err(|e| e.to_string())?;
-    let bases = bases_of(cfg)?;
+    let bases = bases_of(cfg, &attack.payload_sets)?;
     let positions = bases.len();
     if positions == 0 {
         return Err("recursive grep needs a payload position; mark one with §".into());
@@ -1555,8 +1565,8 @@ fn request_total(
     if planned < cap || cfg.mode == IntruderMode::ClusterBomb || is_recursive(attack) {
         return Ok(as_planned);
     }
-    let bases = bases_of(cfg)?;
     let sets = &attack.payload_sets;
+    let bases = bases_of(cfg, sets)?;
     let size = |k: usize, position: usize| -> Result<(usize, bool), String> {
         if sets.is_empty() {
             return Ok((cfg.payload_lists.get(k).map_or(0, Vec::len), false));

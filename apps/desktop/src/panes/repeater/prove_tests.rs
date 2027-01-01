@@ -184,7 +184,7 @@ fn prove_sends_what_the_tabs_tags_make() {
 fn prove_refuses_a_tag_that_makes_a_new_value_each_time() {
     let (port, seen) = target(Duration::ZERO);
     let (_temp, mut rt) = window(port, "GET");
-    for at in [0, 1] {
+    for (at, varies) in [(0, ATTACK_VARIES), (1, CONTROL_VARIES)] {
         rt.update(|app, _| {
             let tab = &mut app.repeater.tabs[at];
             tab.text = tab.text.replacen("\n\n", "\nX-N: <@uuid/>\n\n", 1);
@@ -192,15 +192,66 @@ fn prove_refuses_a_tag_that_makes_a_new_value_each_time() {
         });
         // The first round has it in the attack, the second in the control alone.
         rt.update(|app, _| app.repeater.tabs[0].tags = at == 0);
-        fill(&mut rt, |_| {});
+        fill(&mut rt, |form| {
+            let other = Control::Tab("rep-2".to_string());
+            form.control = form.controls.iter().position(|c| *c == other).unwrap();
+        });
         press(&mut rt, "repeater-prove-primary");
         until(&mut rt, "the refusal", |app| {
             settled(app) && form(app).error.is_some()
         });
-        let error = form(rt.state()).error.clone().unwrap();
-        assert!(error.contains("uuid"), "{error}");
+        assert_eq!(
+            form(rt.state()).error,
+            Some(crate::i18n::format(varies, &[("tag", &"uuid")]))
+        );
         rt.update(|app, _| close(app));
     }
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+/// Once the tag is replaced by a fixed value, the send that still has it is not offered first.
+#[test]
+fn a_send_with_a_new_value_each_time_is_not_the_first_control() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.text = tab.text.replacen("\n\n", "\nX-N: <@uuid/>\n\n", 1);
+        tab.tags = true;
+    });
+    answered(&mut rt, "no results");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.sends[0].tags = true;
+        tab.text = tab.text.replace("<@uuid/>", "1");
+    });
+    let first = |app: &App| form(app).controls[form(app).control].clone();
+    opened(&mut rt, |app| open(app, "results.tpl failed"));
+    assert_eq!(first(rt.state()), Control::Tab("rep-2".to_string()));
+    rt.update(|app, _| {
+        close(app);
+        app.repeater.tabs.truncate(1);
+    });
+    opened(&mut rt, |app| open(app, "results.tpl failed"));
+    assert_eq!(first(rt.state()), Control::NoLogin);
+    rt.update(|app, _| close(app));
+
+    // It can still be chosen, and the refusal names the control.
+    fill(&mut rt, |form| {
+        form.control = form
+            .controls
+            .iter()
+            .position(|c| matches!(c, Control::Send(_)))
+            .unwrap();
+    });
+    press(&mut rt, "repeater-prove-primary");
+    until(&mut rt, "the refusal", |app| {
+        settled(app) && form(app).error.is_some()
+    });
+    assert_eq!(
+        form(rt.state()).error,
+        Some(crate::i18n::format(CONTROL_VARIES, &[("tag", &"uuid")]))
+    );
     assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
 

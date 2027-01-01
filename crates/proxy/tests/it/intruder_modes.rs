@@ -857,6 +857,16 @@ async fn a_payload_is_made_from_what_the_positions_tags_make()
     let res = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!(res.total_sent, 0);
     assert!(snapshot_recorded(&recorded).is_empty());
+
+    // Bytes that are not text only matter to a payload made from them.
+    attack.request.body_template = "§<@gzip_compress>x</@gzip_compress>§".to_string();
+    let why = preview_intruder_attack(&attack).error.unwrap_or_default();
+    assert!(why.contains("no payload can be made from it"), "{why}");
+    attack.payload_sets[0].processing.clear();
+    let res = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
+    assert_eq!(res.total_sent, 1);
+    let sent = snapshot_recorded(&recorded);
+    assert_eq!(sent[0].body, "{base}!");
     server.abort();
     Ok(())
 }

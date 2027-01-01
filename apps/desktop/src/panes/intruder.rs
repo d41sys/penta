@@ -1086,10 +1086,10 @@ fn request_config(
     })
 }
 
-/// The attack of the current pane state, and the value each position has in its request.
+/// The attack of the current pane state, and the values its payloads can be made from.
 fn attack_and_bases(state: &State) -> Result<(IntruderAttack, Vec<String>), BuildError> {
     let attack = build_attack(state)?;
-    let bases = base_values(&attack.request).map_err(BuildError::Base)?;
+    let bases = base_values(&attack.request, &attack.payload_sets).map_err(BuildError::Base)?;
     Ok((attack, bases))
 }
 
@@ -1309,6 +1309,15 @@ mod tests {
             panic!("{:?}", s.build_error);
         };
         assert_eq!(error.tag, "hex_decode");
+        // One that is not text says so, and only to a set that makes payloads from it.
+        s.raw = s.raw.replace("hex_decode", "gzip_compress");
+        s.refresh_preview();
+        let why = s.build_error.clone().unwrap().say(crate::i18n::format);
+        assert!(why.contains("no payload can be made from it"), "{why}");
+        s.payload_sets = vec![EditablePayloadSet::new(&["plain"])];
+        s.refresh_preview();
+        assert_eq!(s.build_error, None);
+        assert_eq!(s.samples, Ok(vec![vec!["plain".to_string()]]));
     }
 
     #[test]

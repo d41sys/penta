@@ -8839,7 +8839,8 @@
   "repeater.prove.typed_secret": "Retest keeps the cookie or token you typed in the workspace, as it is. Treat the workspace as secret, or prove with a saved account.",
   "repeater.prove.confirm.title_most": "This proof changes data. Send up to {count} requests?",
   "repeater.prove.confirm.body_most": "{method} {url}\nIt changes data on the target. The proof sends up to {count} requests: the attack, the control and the attack again.",
-  "repeater.prove.error.varies": "Tag {tag} makes a new value each time, and a proof sends the same request again. Write a fixed value in its place.",
+  "repeater.prove.error.varies": "In this request, tag {tag} makes a new value each time, and a proof sends the same request again. Write a fixed value in its place.",
+  "repeater.prove.error.control_varies": "In the control, tag {tag} makes a new value each time, and a proof sends the same request again. Choose another control, or a tab with a fixed value in its place.",
   "organizer.status.new": "New",
   "organizer.status.in_progress": "In progress",
   "organizer.status.postponed": "Postponed",
@@ -9587,5 +9588,6 @@
   "tags.why.space": "it makes a space in the request line",
   "tags.why.not_text": "it makes bytes that are not text in the headers",
   "tags.preview.later": "Match and replace rules, login sessions and Vault values are added later, when it is sent.",
-  "tags.why.empty_line": "it makes nothing and leaves an empty line in the headers"
+  "tags.why.empty_line": "it makes nothing and leaves an empty line in the headers",
+  "tags.why.base_not_text": "it makes bytes that are not text, so no payload can be made from it"
 }

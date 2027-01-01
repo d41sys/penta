@@ -220,6 +220,7 @@ fn why(error: &TagError) -> String {
         Why::LineBreak => t("tags.why.line_break"),
         Why::Space => t("tags.why.space"),
         Why::NotText => t("tags.why.not_text"),
+        Why::BaseNotText => t("tags.why.base_not_text"),
         Why::Failed(said) => said.clone(),
     }
 }
