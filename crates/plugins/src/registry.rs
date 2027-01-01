@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use policy::{ActionRisk, SigningKeyPair, verify_ed25519_hex};
+use policy::{ActionRisk, SigningKeyPair};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Domain separation prefix for canonical Ed25519 signatures over `PluginRegistry` metadata.
-pub const REGISTRY_SIGNING_DOMAIN: &str = "penta-plugin-registry-v2";
+use crate::provenance::{
+    self, Content, PluginSignature, Provenance, ProvenanceError, TrustRoots, Unsigned,
+};
 
 /// Minimum leading `'0'` hex nibbles (192 zero bits) treated as a sequential stub placeholder.
 const MAX_LEADING_ZERO_HEX_CHARS: usize = 48;
@@ -27,8 +28,18 @@ pub enum RegistryError {
     Json(#[from] serde_json::Error),
     #[error("invalid registry schema: {0}")]
     InvalidSchema(String),
-    #[error("registry signature verification failed: {0}")]
-    InvalidSignature(String),
+    #[error("the plugin registry is refused: {0}")]
+    Signature(#[from] ProvenanceError),
+    #[error(
+        "the plugin registry is not signed, and this release takes only the signed one it came \
+         with. Download Penta again"
+    )]
+    Unsigned,
+    #[error(
+        "the key {0} is not among `registry_keys` in trust_roots.json, so no build would accept \
+         its signature"
+    )]
+    UnknownKey(String),
     #[error("SHA-256 verification failed: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("invalid SHA-256 digest '{0}'")]
@@ -103,6 +114,52 @@ pub struct PluginRegistry {
     pub plugins: Vec<RegistryEntry>,
 }
 
+/// What is known about who made a registry that was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrySignature {
+    Signed {
+        key_id: String,
+    },
+    /// This build trusts a key, and the registry carries no signature (debug builds only).
+    Unsigned,
+    /// This build trusts no key for the registry, so none is checked.
+    NoKey,
+}
+
+/// The signature file of the registry at `path`: `registry.json.sig` beside it.
+fn signature_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+/// Sign the registry at `path` with `key`, which must be one of this build's `registry_keys`,
+/// and write the signature beside it. Returns the key's id.
+pub fn sign_registry(path: &Path, key: &SigningKeyPair) -> Result<String, RegistryError> {
+    sign_registry_trusting(path, key, &TrustRoots::bundled()?)
+}
+
+/// [`sign_registry`] for a build that trusts `trust`.
+pub fn sign_registry_trusting(
+    path: &Path,
+    key: &SigningKeyPair,
+    trust: &TrustRoots,
+) -> Result<String, RegistryError> {
+    let public_key = key.public_key_hex();
+    let id = trust
+        .registry_keys
+        .iter()
+        .find(|k| k.public_key.trim().eq_ignore_ascii_case(&public_key))
+        .map(|k| k.id.clone())
+        .ok_or(RegistryError::UnknownKey(public_key))?;
+    let raw = fs::read(path)?;
+    let signature = PluginSignature::sign(Content::Registry, &sha256_hex(&raw), &id, key);
+    provenance::write_signature_file(&signature_path(path), &signature)?;
+    // What was written is checked as every build will.
+    PluginRegistry::load_trusting(path, trust, Unsigned::Refuse)?;
+    Ok(id)
+}
+
 /// Locate the `registry/registry.json` that Penta came with. A release build trusts only what
 /// ships with the running program (see [`shipped_registries`]). A debug build looks first where a
 /// developer runs from: `registry` under the directory it was started in (the repository root),
@@ -156,104 +213,45 @@ fn shipped_registries(exe: &Path) -> Vec<PathBuf> {
 }
 
 impl PluginRegistry {
-    /// Load and validate a registry JSON file from disk.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, RegistryError> {
-        let raw = fs::read_to_string(path)?;
-        let reg: Self = serde_json::from_str(&raw)?;
-        reg.validate()?;
-        Ok(reg)
+    /// Read the registry at `path` and check who signed it against the keys built into this
+    /// release ([`TrustRoots::registry_keys`]). A release that trusts a key takes only a signed
+    /// registry; a debug build, which reads the one being worked on, also an unsigned one. A
+    /// signature that is there and wrong is always refused.
+    pub fn load(path: impl AsRef<Path>) -> Result<(Self, RegistrySignature), RegistryError> {
+        let unsigned = if cfg!(debug_assertions) {
+            Unsigned::Allow
+        } else {
+            Unsigned::Refuse
+        };
+        Self::load_trusting(path.as_ref(), &TrustRoots::bundled()?, unsigned)
     }
 
-    /// Deterministically serialize registry metadata into a domain-separated canonical byte
-    /// representation independent of JSON whitespace or array/object formatting order.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2048);
-        push_len_prefixed_bytes(&mut out, REGISTRY_SIGNING_DOMAIN.as_bytes());
-        out.push(0);
-        push_len_prefixed_str(&mut out, &self.registry_version);
-
-        let mut suites: Vec<&DomainSuiteMeta> = self.suites.iter().collect();
-        suites.sort_by(|a, b| a.id.cmp(&b.id));
-        push_u64(&mut out, suites.len() as u64);
-        for suite in suites {
-            push_len_prefixed_str(&mut out, &suite.id);
-            push_len_prefixed_str(&mut out, &suite.name);
-            push_len_prefixed_str(&mut out, &suite.summary);
-            push_str_slice(&mut out, &suite.standards);
-            push_str_slice(&mut out, &suite.workflow_ids);
-            out.push(u8::from(suite.default_passive_only));
-        }
-
-        let mut packs: Vec<&DataPackEntry> = self.data_packs.iter().collect();
-        packs.sort_by(|a, b| a.id.cmp(&b.id));
-        push_u64(&mut out, packs.len() as u64);
-        for pack in packs {
-            push_len_prefixed_str(&mut out, &pack.id);
-            push_len_prefixed_str(&mut out, &pack.name);
-            push_len_prefixed_str(&mut out, &pack.summary);
-            out.push(pack.layer);
-            out.push(u8::from(pack.air_gap_safe));
-        }
-
-        let mut plugins: Vec<&RegistryEntry> = self.plugins.iter().collect();
-        plugins.sort_by(|a, b| a.id.cmp(&b.id));
-        push_u64(&mut out, plugins.len() as u64);
-        for plugin in plugins {
-            push_len_prefixed_str(&mut out, &plugin.id);
-            push_len_prefixed_str(&mut out, &plugin.name);
-            push_len_prefixed_str(&mut out, &plugin.version);
-            push_len_prefixed_str(&mut out, &plugin.summary);
-            push_len_prefixed_str(&mut out, &plugin.suite);
-            out.push(plugin.tier);
-            push_len_prefixed_str(&mut out, risk_tag(plugin.risk));
-            push_str_slice(&mut out, &plugin.capabilities);
-            push_str_slice(&mut out, &plugin.suggest_tech);
-            push_len_prefixed_str(&mut out, &plugin.manifest_path);
-            push_opt_str(&mut out, plugin.manifest_sha256.as_deref());
-            push_opt_str(&mut out, plugin.bundle_sha256.as_deref());
-            push_opt_str(&mut out, plugin.container_image.as_deref());
-            push_u64(&mut out, plugin.artifact_digests.len() as u64);
-            for (k, v) in &plugin.artifact_digests {
-                push_len_prefixed_str(&mut out, k);
-                push_len_prefixed_str(&mut out, v);
+    /// [`Self::load`] against `trust`.
+    pub fn load_trusting(
+        path: &Path,
+        trust: &TrustRoots,
+        unsigned: Unsigned,
+    ) -> Result<(Self, RegistrySignature), RegistryError> {
+        let raw = fs::read(path)?;
+        let signature = if trust.registry_keys.is_empty() {
+            RegistrySignature::NoKey
+        } else {
+            match provenance::inspect(
+                Content::Registry,
+                &sha256_hex(&raw),
+                provenance::read_signature_file(&signature_path(path))?.as_ref(),
+                trust,
+            )? {
+                Provenance::Signed { key_id } => RegistrySignature::Signed { key_id },
+                Provenance::Unsigned if unsigned == Unsigned::Refuse => {
+                    return Err(RegistryError::Unsigned);
+                }
+                Provenance::Unsigned => RegistrySignature::Unsigned,
             }
-            out.push(u8::from(plugin.ephemeral_supported));
-        }
-
-        out
-    }
-
-    /// Validate schema + strict digests and sign canonicalized registry metadata with Ed25519.
-    pub fn sign_canonical(&self, keypair: &SigningKeyPair) -> Result<String, RegistryError> {
-        self.validate()?;
-        Ok(keypair.sign_hex(&self.canonical_bytes()))
-    }
-
-    /// Strictly verify an Ed25519 signature (`verify_strict`) over canonicalized registry metadata
-    /// and enforce schema + digest integrity.
-    pub fn verify_canonical_signature(
-        &self,
-        public_key_hex: &str,
-        signature_hex: &str,
-    ) -> Result<(), RegistryError> {
-        let canonical = self.canonical_bytes();
-        verify_ed25519_hex(public_key_hex, &canonical, signature_hex)
-            .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
-        self.validate()?;
-        Ok(())
-    }
-
-    /// Deserialize `raw_json`, strictly verify its Ed25519 signature over canonicalized metadata,
-    /// and enforce schema + SHA-256 digest validation.
-    pub fn from_canonical_signed_json(
-        raw_json: &[u8],
-        public_key_hex: &str,
-        signature_hex: &str,
-    ) -> Result<Self, RegistryError> {
-        let reg: Self = serde_json::from_slice(raw_json)?;
-        reg.verify_canonical_signature(public_key_hex, signature_hex)?;
-        Ok(reg)
+        };
+        let registry: Self = serde_json::from_slice(&raw)?;
+        registry.validate()?;
+        Ok((registry, signature))
     }
 
     /// Enforce strict 64-character lowercase hex SHA-256 (and OCI `@sha256:`) format validation
@@ -450,12 +448,6 @@ fn is_safe_relative_manifest_path(raw: &str) -> bool {
     has_component
 }
 
-/// Validate every plugin entry's digests in `registry` under strict 64-char lowercase hex / OCI
-/// `@sha256:` rules, rejecting missing, placeholder, uppercase, or malformed digests.
-pub fn validate_registry_digests(registry: &PluginRegistry) -> Result<(), RegistryError> {
-    registry.validate_registry_digests()
-}
-
 /// Strictly validate a 64-character lowercase hexadecimal SHA-256 digest, rejecting empty values,
 /// whitespace, uppercase hex, non-hex characters, and placeholder stubs (all-same-char runs,
 /// sequential zero-padded stubs, or trivial hex ramps).
@@ -503,44 +495,6 @@ pub fn validate_oci_image_digest(image_ref: &str) -> Result<(), RegistryError> {
         return Err(RegistryError::InvalidDigest(image_ref.to_string()));
     }
     validate_sha256_digest_strict(digest)
-}
-
-fn risk_tag(risk: ActionRisk) -> &'static str {
-    match risk {
-        ActionRisk::Passive => "passive",
-        ActionRisk::Active => "active",
-        ActionRisk::Intrusive => "intrusive",
-    }
-}
-
-fn push_u64(buf: &mut Vec<u8>, value: u64) {
-    buf.extend_from_slice(&value.to_be_bytes());
-}
-
-fn push_len_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
-    push_u64(buf, bytes.len() as u64);
-    buf.extend_from_slice(bytes);
-}
-
-fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
-    push_len_prefixed_bytes(buf, value.as_bytes());
-}
-
-fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
-    match value {
-        Some(v) => {
-            buf.push(1);
-            push_len_prefixed_str(buf, v);
-        }
-        None => buf.push(0),
-    }
-}
-
-fn push_str_slice(buf: &mut Vec<u8>, values: &[String]) {
-    push_u64(buf, values.len() as u64);
-    for value in values {
-        push_len_prefixed_str(buf, value);
-    }
 }
 
 /// Compute lowercase hex SHA-256 digest of raw bytes.

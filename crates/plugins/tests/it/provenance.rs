@@ -259,7 +259,13 @@ fn finalize_install_refuses_tampered_added_unknown_and_revoked_content() -> Test
     let forged = f.install(&f.trust, Unsigned::Allow, |staged| {
         let path = staged.join(SIGNATURE_FILE);
         let mut sig: PluginSignature = serde_json::from_slice(&fs::read(&path)?)?;
-        sig.signature = SigningKeyPair::generate().sign_hex(b"other");
+        sig.signature = PluginSignature::sign(
+            Content::Bundle,
+            &sig.sha256,
+            "test-key",
+            &SigningKeyPair::generate(),
+        )
+        .signature;
         fs::write(path, serde_json::to_vec(&sig)?)
     })?;
     assert!(matches!(refused(forged), ProvenanceError::BadSignature));

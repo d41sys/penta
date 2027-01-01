@@ -62,6 +62,17 @@ jobs:
           mkdir -p dist/resources/examples
           cp -R registry dist/resources/registry
           cp -R examples/plugins dist/resources/examples/plugins
+      # The owner's Ed25519 seed; its public key is in crates/plugins/trust_roots.json. Once that
+      # file names a key, the built programs refuse an unsigned registry and the listing below fails.
+      - name: Sign the plugin registry
+        env: &registry
+          PENTA_REGISTRY_SIGNING_KEY: ${{ secrets.PENTA_REGISTRY_SIGNING_KEY }}
+        run: |
+          if [ -n "${PENTA_REGISTRY_SIGNING_KEY}" ]; then
+            target/release/penta-cli plugin sign-registry dist/resources/registry/registry.json
+          else
+            echo "::notice::The secret PENTA_REGISTRY_SIGNING_KEY is not set: the plugin registry is not signed."
+          fi
       - name: Package it
         run: tar -czf dist/penta-cli-macos-arm64.tar.gz -C target/release penta-cli -C "${PWD}/dist" licenses resources
       - name: Unpack it and list the plugins it came with
@@ -110,6 +121,14 @@ jobs:
           mkdir -p dist/resources/examples
           cp -R registry dist/resources/registry
           cp -R examples/plugins dist/resources/examples/plugins
+      - name: Sign the plugin registry
+        env: *registry
+        run: |
+          if [ -n "${PENTA_REGISTRY_SIGNING_KEY}" ]; then
+            target/release/penta-cli plugin sign-registry dist/resources/registry/registry.json
+          else
+            echo "::notice::The secret PENTA_REGISTRY_SIGNING_KEY is not set: the plugin registry is not signed."
+          fi
 
       - name: Lay out Penta.app
         env:

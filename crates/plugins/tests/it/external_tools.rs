@@ -834,3 +834,33 @@ fn only_a_proxied_tier_one_plugin_may_name_the_proxy() -> TestResult {
     assert!(parse(&tier3(&host)).is_err());
     Ok(())
 }
+
+/// The parser httpx ships with, over lines as its `-json` prints them.
+#[test]
+fn httpx_lines_become_a_table_of_what_answered() -> TestResult {
+    let parser = fs::read_to_string(repo_root().join("examples/plugins/httpx/parser.luau"))?;
+    let printed = concat!(
+        r#"{"timestamp":"2027-01-01T00:00:00Z","url":"https://shop.example","title":"Shop","webserver":"nginx","tech":["Nginx","React"],"status_code":200,"failed":false}"#,
+        "\n[WRN] a line that is no JSON\n",
+        r#"{"url":"http://api.shop.example:8080","status_code":404}"#,
+    );
+    let Some(plugins::ParsedOutput::View(view)) = plugins::run_output_parser(&parser, printed)?
+    else {
+        return Err("httpx's parser returns a view".into());
+    };
+    assert_eq!(
+        view.props["rows"],
+        serde_json::json!([
+            [
+                "https://shop.example",
+                "200",
+                "Shop",
+                "nginx",
+                "Nginx, React"
+            ],
+            ["http://api.shop.example:8080", "404", "", "", ""]
+        ])
+    );
+    assert_eq!(plugins::run_output_parser(&parser, "\n")?, None);
+    Ok(())
+}
