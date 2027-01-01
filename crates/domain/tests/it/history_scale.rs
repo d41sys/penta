@@ -115,7 +115,10 @@ fn every_match_of_a_filtered_history_is_listed_however_many()
     let (ids, unread) = store.matching_traffic_ids(
         &domain::store::TrafficQueryFilter::default(),
         domain::store::TrafficSort::default(),
-        Some(&keep),
+        Some(domain::store::ScopeCheck {
+            contains: &keep,
+            only: true,
+        }),
     )?;
     assert_eq!((ids.len(), unread), (33_000, 0));
     Ok(())

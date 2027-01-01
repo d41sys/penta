@@ -19,8 +19,17 @@
 //! (`req.raw` and `resp.raw` are the whole messages; `like` takes `%` and `_`).
 //! A body that could not be read whole answers only what its readable part proves; an exchange
 //! the expression cannot be decided for is left out.
+//!
+//! Fields with several values (`req.header.<name>`, `resp.header_name`, `resp.cookie.<name>`,
+//! `req.param.<name>`, `req.param_value`, `resp.json.<path>`, `resp.cookie_without`) hold when
+//! any value satisfies the condition; `!=` and `not` hold when none does.
 
 use regex::{Regex, RegexBuilder};
+
+use super::traffic_values::{
+    Collect, CompiledRule, Message, ValueRule, ValueSide, cookies, cookies_without, params_of,
+};
+use crate::HeaderList;
 
 const MAX_EXPRESSION_BYTES: usize = 4096;
 const MAX_REGEX_BYTES: usize = 1 << 20;
@@ -54,6 +63,128 @@ pub(crate) enum Field {
     RespBody,
     Req,
     Resp,
+    Account,
+    InScope,
+    /// Several values of the exchange, as [`Picker`] number `.0` of the expression reads them.
+    Values(u16),
+}
+
+/// What a field with several values reads.
+#[derive(Debug, Clone)]
+enum Picker {
+    Rule(CompiledRule),
+    HeaderNames(ValueSide),
+    HeaderValues(ValueSide),
+    CookieNames(ValueSide),
+    ParamNames,
+    ParamValues,
+    CookieWithout,
+}
+
+impl Picker {
+    /// `None` when `name` is not such a field; `Err` when its rule does not read.
+    fn parse(name: &str) -> Option<Result<Self, String>> {
+        let (side, rest) = name.split_once('.')?;
+        let side = match side.to_ascii_lowercase().as_str() {
+            "req" => ValueSide::Request,
+            "resp" => ValueSide::Response,
+            _ => return None,
+        };
+        let request = side == ValueSide::Request;
+        Some(Ok(match rest.to_ascii_lowercase().as_str() {
+            "header_name" => Self::HeaderNames(side),
+            "header_value" => Self::HeaderValues(side),
+            "cookie_name" => Self::CookieNames(side),
+            "param_name" if request => Self::ParamNames,
+            "param_value" if request => Self::ParamValues,
+            "cookie_without" if !request => Self::CookieWithout,
+            _ => {
+                let (kind, value) = rest.split_once('.')?;
+                if value.is_empty()
+                    || !["header", "cookie", "param", "json"]
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(kind))
+                {
+                    return None;
+                }
+                return Some(
+                    ValueRule::parse(name)
+                        .and_then(CompiledRule::new)
+                        .map(Self::Rule),
+                );
+            }
+        }))
+    }
+
+    /// Whether it reads the request body, or the response body.
+    fn bodies(&self) -> (bool, bool) {
+        match self {
+            Self::ParamNames | Self::ParamValues => (true, false),
+            Self::Rule(rule) if rule.needs_body() => (
+                rule.rule().side == ValueSide::Request,
+                rule.rule().side == ValueSide::Response,
+            ),
+            _ => (false, false),
+        }
+    }
+
+    /// The values, and whether the body was only partly read.
+    fn read(&self, view: &ExchangeView<'_>) -> (Vec<String>, bool) {
+        let headers = |side| {
+            let json = match side {
+                ValueSide::Request => view.req_headers_json,
+                ValueSide::Response => view.resp_headers_json,
+            };
+            HeaderList::from_json(json).unwrap_or_default()
+        };
+        let mut out = Collect::new(usize::MAX);
+        match self {
+            Self::Rule(rule) => {
+                let side = rule.rule().side;
+                let body = match side {
+                    ValueSide::Request => view.req_body,
+                    ValueSide::Response => view.resp_body,
+                };
+                let found = rule.values(
+                    &Message {
+                        side,
+                        path: view.path,
+                        headers: &headers(side),
+                        body: body.as_bytes(),
+                    },
+                    usize::MAX,
+                );
+                return (found.values, found.body_cut);
+            }
+            Self::HeaderNames(side) => headers(*side).iter().for_each(|(k, _)| out.push(k)),
+            Self::HeaderValues(side) => headers(*side).iter().for_each(|(_, v)| out.push(v)),
+            Self::CookieNames(side) => {
+                for (name, _) in cookies(*side, &headers(*side)) {
+                    out.push(name);
+                }
+            }
+            Self::ParamNames | Self::ParamValues => {
+                let names = matches!(self, Self::ParamNames);
+                params_of(
+                    view.path,
+                    &headers(ValueSide::Request),
+                    view.req_body.as_bytes(),
+                    &mut |name, value| out.push(if names { name } else { value }),
+                );
+            }
+            Self::CookieWithout => {
+                for attribute in cookies_without(&headers(ValueSide::Response)) {
+                    out.push(attribute);
+                }
+            }
+        }
+        (out.found.values, out.found.more)
+    }
+}
+
+/// Whether `name` names a field.
+fn is_field(name: &str) -> bool {
+    Field::parse(name).is_some() || Picker::parse(name).is_some()
 }
 
 impl Field {
@@ -66,7 +197,7 @@ impl Field {
             "url" | "req.url" => Self::Url,
             "tls" | "https" => Self::Tls,
             "status" | "resp.status" | "resp.code" | "code" => Self::Status,
-            "length" | "resp.length" => Self::Length,
+            "length" | "resp.length" | "size" => Self::Length,
             "mime" | "resp.mime" => Self::Mime,
             "title" | "resp.title" => Self::Title,
             "ext" | "extension" => Self::Ext,
@@ -90,6 +221,8 @@ impl Field {
             "resp.len" => Self::Length,
             "resp.roundtrip" => Self::Duration,
             "row.id" => Self::Id,
+            "account" => Self::Account,
+            "in_scope" => Self::InScope,
             _ => return None,
         })
     }
@@ -125,7 +258,7 @@ impl Field {
     const fn boolean(self) -> bool {
         matches!(
             self,
-            Self::Tls | Self::Params | Self::Bookmarked | Self::HasNote
+            Self::Tls | Self::Params | Self::Bookmarked | Self::HasNote | Self::InScope
         )
     }
 }
@@ -169,7 +302,10 @@ enum Node {
 #[derive(Debug, Clone)]
 pub struct FilterExpr {
     root: Node,
+    pickers: Vec<Picker>,
     needs_text: bool,
+    needs_headers: bool,
+    uses_scope: bool,
 }
 
 /// Field values of one exchange. Text fields are empty when not loaded.
@@ -197,6 +333,12 @@ pub(crate) struct ExchangeView<'a> {
     pub resp_headers: &'a str,
     pub req_body: &'a str,
     pub resp_body: &'a str,
+    pub account: &'a str,
+    /// Whether the scope allows the URL; read only by `in_scope`.
+    pub in_scope: bool,
+    /// The headers as stored, for the fields that read one header, cookie or parameter.
+    pub req_headers_json: &'a str,
+    pub resp_headers_json: &'a str,
     /// The body given is only the readable start of the real one.
     pub req_partial: bool,
     pub resp_partial: bool,
@@ -206,11 +348,25 @@ enum FieldValue<'a> {
     Text(std::borrow::Cow<'a, str>),
     Number(f64),
     Bool(bool),
+    /// Several values, and whether there may be more of them in what was not read.
+    Many(Vec<String>, bool),
+}
+
+/// The header lines as a message has them; the stored text when it is not a header list.
+fn head_text(json: &str) -> std::borrow::Cow<'_, str> {
+    match HeaderList::from_json(json) {
+        Ok(headers) => headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\n"))
+            .collect::<String>()
+            .into(),
+        Err(_) => json.into(),
+    }
 }
 
 impl ExchangeView<'_> {
     #[allow(clippy::cast_precision_loss)]
-    fn get(&self, field: Field) -> FieldValue<'_> {
+    fn get(&self, field: Field, pickers: &[Picker]) -> FieldValue<'_> {
         use std::borrow::Cow::{Borrowed, Owned};
         let num = |v: i64| FieldValue::Number(v as f64);
         match field {
@@ -245,12 +401,26 @@ impl ExchangeView<'_> {
             Field::RespBody => FieldValue::Text(Borrowed(self.resp_body)),
             Field::Req => FieldValue::Text(Owned(format!(
                 "{} {}\n{}\n\n{}",
-                self.method, self.path, self.req_headers, self.req_body
+                self.method,
+                self.path,
+                head_text(self.req_headers),
+                self.req_body
             ))),
             Field::Resp => FieldValue::Text(Owned(format!(
-                "{} {}\n\n{}",
-                self.status, self.resp_headers, self.resp_body
+                "{}\n{}\n{}",
+                self.status,
+                head_text(self.resp_headers),
+                self.resp_body
             ))),
+            Field::Account => FieldValue::Text(Borrowed(self.account)),
+            Field::InScope => FieldValue::Bool(self.in_scope),
+            Field::Values(at) => match pickers.get(usize::from(at)) {
+                Some(picker) => {
+                    let (values, partial) = picker.read(self);
+                    FieldValue::Many(values, partial)
+                }
+                None => FieldValue::Many(Vec::new(), false),
+            },
         }
     }
 }
@@ -268,14 +438,42 @@ impl FilterExpr {
             tokens,
             at: 0,
             depth: 0,
+            pickers: Vec::new(),
         };
         let root = p.or()?;
         if let Some((tok, col)) = p.tokens.get(p.at) {
             return Err(format!("unexpected {} at column {col}", tok.describe()));
         }
-        let mut needs_text = false;
-        visit(&root, &mut |f| needs_text |= f.needs_text());
-        Ok(Self { root, needs_text })
+        let pickers = p.pickers;
+        let (mut needs_text, mut needs_headers, mut uses_scope) = (false, false, false);
+        visit(&root, &mut |f| {
+            needs_text |= f.needs_text();
+            uses_scope |= f == Field::InScope;
+            if let Field::Values(at) = f {
+                needs_headers = true;
+                needs_text |= pickers
+                    .get(usize::from(at))
+                    .is_some_and(|p| p.bodies() != (false, false));
+            }
+        });
+        Ok(Self {
+            root,
+            pickers,
+            needs_text,
+            needs_headers,
+            uses_scope,
+        })
+    }
+
+    /// Whether evaluation reads the stored headers.
+    pub(crate) const fn needs_headers(&self) -> bool {
+        self.needs_headers
+    }
+
+    /// Whether the expression names `in_scope`.
+    #[must_use]
+    pub const fn uses_scope(&self) -> bool {
+        self.uses_scope
     }
 
     /// Whether evaluation reads headers or bodies.
@@ -286,7 +484,7 @@ impl FilterExpr {
 
     /// Whether the exchange matches; `None` when a body that could not be read whole decides.
     pub(crate) fn matches(&self, view: &ExchangeView<'_>) -> Option<bool> {
-        eval(&self.root, view)
+        eval(&self.root, view, &self.pickers)
     }
 }
 
@@ -305,33 +503,52 @@ fn visit(node: &Node, f: &mut impl FnMut(Field)) {
     }
 }
 
-fn eval(node: &Node, view: &ExchangeView<'_>) -> Option<bool> {
+fn eval(node: &Node, view: &ExchangeView<'_>, pickers: &[Picker]) -> Option<bool> {
     let partial = |field: Field| {
-        let (req, resp) = field.bodies();
+        let (req, resp) = match field {
+            Field::Values(at) => pickers
+                .get(usize::from(at))
+                .map_or((false, false), Picker::bodies),
+            other => other.bodies(),
+        };
         req && view.req_partial || resp && view.resp_partial
     };
     match node {
-        Node::And(a, b) => match (eval(a, view), eval(b, view)) {
+        Node::And(a, b) => match (eval(a, view, pickers), eval(b, view, pickers)) {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
-        Node::Or(a, b) => match (eval(a, view), eval(b, view)) {
+        Node::Or(a, b) => match (eval(a, view, pickers), eval(b, view, pickers)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), Some(false)) => Some(false),
             _ => None,
         },
-        Node::Not(a) => eval(a, view).map(|hit| !hit),
+        Node::Not(a) => eval(a, view, pickers).map(|hit| !hit),
         Node::Truthy(field) => {
-            let hit = match view.get(*field) {
+            let mut open = partial(*field);
+            let hit = match view.get(*field, pickers) {
                 FieldValue::Text(t) => !t.is_empty(),
                 FieldValue::Number(n) => n != 0.0,
                 FieldValue::Bool(b) => b,
+                FieldValue::Many(values, cut) => {
+                    open |= cut;
+                    !values.is_empty()
+                }
             };
-            (hit || !partial(*field)).then_some(hit)
+            (hit || !open).then_some(hit)
         }
         Node::Compare(field, op, value) => {
-            let hit = compare(&view.get(*field), *op, value);
+            let actual = view.get(*field, pickers);
+            if let FieldValue::Many(values, cut) = actual {
+                // `!=` is "none equals"; every other operator asks whether any value does.
+                let positive = if *op == Op::Ne { Op::Eq } else { *op };
+                let any = values
+                    .into_iter()
+                    .any(|v| compare(&FieldValue::Text(v.into()), positive, value));
+                return (any || !(cut || partial(*field))).then_some(any != (*op == Op::Ne));
+            }
+            let hit = compare(&actual, *op, value);
             if !partial(*field) {
                 return Some(hit);
             }
@@ -390,6 +607,19 @@ fn compare(actual: &FieldValue<'_>, op: Op, value: &Value) -> bool {
             }
         }
         (FieldValue::Text(t), Value::Text(s)) => {
+            // Numbers read out of a message order as numbers: 9 is less than 100.
+            if let (Ok(a), Ok(b)) = (t.parse::<f64>(), s.parse::<f64>())
+                && let Some(order) = a.partial_cmp(&b)
+                && let Some(hit) = match op {
+                    Op::Lt => Some(order.is_lt()),
+                    Op::Le => Some(order.is_le()),
+                    Op::Gt => Some(order.is_gt()),
+                    Op::Ge => Some(order.is_ge()),
+                    _ => None,
+                }
+            {
+                return hit;
+            }
             let (t, s) = (t.to_lowercase(), s.to_lowercase());
             match op {
                 Op::Eq => t == s,
@@ -610,26 +840,32 @@ fn tokenize(src: &str) -> Result<Vec<(Token, usize)>, String> {
         }
         if c.is_alphanumeric() || c == '_' {
             let start = i;
-            while chars
-                .get(i)
-                .is_some_and(|d| d.is_alphanumeric() || matches!(d, '_' | '.' | '-'))
-            {
+            while let Some(&d) = chars.get(i) {
+                // A JSON path goes on through its brackets.
+                let path = matches!(d, '[' | ']' | '*' | '$') && {
+                    let word: String = chars[start..i].iter().collect();
+                    let word = word.to_ascii_lowercase();
+                    word.starts_with("req.json.") || word.starts_with("resp.json.")
+                };
+                if !(d.is_alphanumeric() || matches!(d, '_' | '.' | '-') || path) {
+                    break;
+                }
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
             // `field:value` shorthand, and Caido's `field.op:value`.
             let colon = chars.get(i) == Some(&':');
-            if colon && Field::parse(&word).is_some() {
-                out.push((Token::Ident(word), col));
-                out.push((Token::Op("="), i + 1));
-                i += 1;
-            } else if colon
+            if colon
                 && let Some((field, op)) = word.rsplit_once('.')
-                && Field::parse(field).is_some()
+                && is_field(field)
                 && let Some(op) = CAIDO_OPS.iter().find(|o| op.eq_ignore_ascii_case(o))
             {
                 out.push((Token::Ident(field.to_string()), col));
                 out.push((Token::Op(op), i + 1));
+                i += 1;
+            } else if colon && is_field(&word) {
+                out.push((Token::Ident(word), col));
+                out.push((Token::Op("="), i + 1));
                 i += 1;
             } else {
                 out.push((Token::Ident(word), col));
@@ -645,6 +881,7 @@ struct Parser {
     tokens: Vec<(Token, usize)>,
     at: usize,
     depth: usize,
+    pickers: Vec<Picker>,
 }
 
 impl Parser {
@@ -716,13 +953,24 @@ impl Parser {
             }
             Some((Token::Ident(name), _)) => {
                 self.at += 1;
-                let Some(field) = Field::parse(&name) else {
-                    if self.op().is_some() {
-                        return Err(format!(
-                            "unknown field '{name}' at column {col}; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp"
-                        ));
+                let field = match (Field::parse(&name), Picker::parse(&name)) {
+                    (Some(field), _) => field,
+                    (None, Some(picker)) => {
+                        let picker = picker.map_err(|e| format!("{e} (column {col})"))?;
+                        // At most one per token, and the expression is a few KiB.
+                        let at = u16::try_from(self.pickers.len())
+                            .map_err(|_| format!("too many fields at column {col}"))?;
+                        self.pickers.push(picker);
+                        Field::Values(at)
                     }
-                    return Ok(Node::Text(name.to_lowercase()));
+                    (None, None) => {
+                        if self.op().is_some() {
+                            return Err(format!(
+                                "unknown field '{name}' at column {col}; try method, host, path, url, status, length, mime, title, ext, tool, duration, account, in_scope, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp, req.header.<name>, req.param.<name>, req.cookie.<name>, resp.header.<name>, resp.json.<path>, resp.cookie_without"
+                            ));
+                        }
+                        return Ok(Node::Text(name.to_lowercase()));
+                    }
                 };
                 let negated = matches!(self.peek(), Some(Token::Op("ncont" | "nlike" | "nregex")));
                 let like = matches!(self.peek(), Some(Token::Op("like" | "nlike")));

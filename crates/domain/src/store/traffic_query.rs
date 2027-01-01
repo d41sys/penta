@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 
 use super::traffic_filter::{ExchangeView, FilterExpr};
+use super::traffic_values::{CompiledRule, ValueRule};
 use super::{
     MAX_QUERY_LIMIT, StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore,
     clamp_query_limit, map_traffic_row, truncate_fts_body,
@@ -258,12 +259,15 @@ pub enum TrafficSortColumn {
     Cookies,
     /// The query string of the path.
     Query,
+    /// A column of the person's own, which [`WorkspaceStore::query_traffic_by_value`] sorts;
+    /// anywhere else this is id order.
+    Value,
 }
 
 impl TrafficSortColumn {
     const fn sql(self) -> &'static str {
         match self {
-            Self::Id => "t.id",
+            Self::Id | Self::Value => "t.id",
             Self::Host => "t.host",
             Self::Method => "t.method",
             Self::Url => "t.host || t.path",
@@ -365,6 +369,28 @@ pub struct TrafficQueryResult {
     /// Rows the search or expression could not decide because a body could not be read whole.
     /// They are not in `rows`, whether the search is negated or not.
     pub unread: u64,
+    /// Rows past [`MAX_SORTED_BY_VALUE`], which stand after the sorted ones in id order.
+    pub unsorted: u64,
+}
+
+/// The most rows a sort by a column of the person's own covers: the newest that match.
+pub const MAX_SORTED_BY_VALUE: usize = 50_000;
+
+/// The workspace scope, for `in_scope` and for showing only what it allows.
+#[derive(Clone, Copy)]
+pub struct ScopeCheck<'a> {
+    /// Whether the scope allows a full URL (`scheme://host:port/path?query`).
+    pub contains: &'a dyn Fn(&str) -> bool,
+    /// Keep only the rows it allows.
+    pub only: bool,
+}
+
+impl std::fmt::Debug for ScopeCheck<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeCheck")
+            .field("only", &self.only)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the site map shows of one exchange: no headers or bodies, so that all of History fits.
@@ -447,8 +473,7 @@ impl WorkspaceStore {
         self.query_traffic_where(filter, sort, page, None)
     }
 
-    /// [`Self::query_traffic`] that also keeps only rows whose full URL
-    /// (`scheme://host:port/path?query`) passes `keep_url`, such as a workspace scope check.
+    /// [`Self::query_traffic`] with the workspace scope known.
     ///
     /// # Errors
     /// `StoreError::InvalidInput` for a search regex that does not compile.
@@ -457,15 +482,16 @@ impl WorkspaceStore {
         filter: &TrafficQueryFilter,
         sort: TrafficSort,
         page: TrafficPage,
-        keep_url: Option<&dyn Fn(&str) -> bool>,
+        scope: Option<ScopeCheck<'_>>,
     ) -> Result<TrafficQueryResult, StoreError> {
         let page = (page.offset, clamp_query_limit(page.limit));
-        match self.traffic_where(filter, sort, Some(page), keep_url)? {
+        match self.traffic_where(filter, sort, Some(page), scope)? {
             Matched::Page(found) => Ok(found),
             Matched::All { unread, .. } => Ok(TrafficQueryResult {
                 rows: Vec::new(),
                 total: 0,
                 unread,
+                unsorted: 0,
             }),
         }
     }
@@ -477,9 +503,9 @@ impl WorkspaceStore {
         &self,
         filter: &TrafficQueryFilter,
         sort: TrafficSort,
-        keep_url: Option<&dyn Fn(&str) -> bool>,
+        scope: Option<ScopeCheck<'_>>,
     ) -> Result<(Vec<i64>, u64), StoreError> {
-        match self.traffic_where(filter, sort, None, keep_url)? {
+        match self.traffic_where(filter, sort, None, scope)? {
             Matched::All { ids, unread } => Ok((ids, unread)),
             // Asked for no page, so none is returned.
             Matched::Page(found) => Ok((
@@ -489,12 +515,92 @@ impl WorkspaceStore {
         }
     }
 
+    /// [`Self::query_traffic_where`] ordered by the first value `rule` finds in each exchange:
+    /// numbers as numbers and before words, and the rows without one last either way.
+    ///
+    /// # Errors
+    /// `StoreError::InvalidInput` for a rule or a filter that does not read.
+    pub fn query_traffic_by_value(
+        &self,
+        filter: &TrafficQueryFilter,
+        rule: &ValueRule,
+        descending: bool,
+        page: TrafficPage,
+        scope: Option<ScopeCheck<'_>>,
+    ) -> Result<TrafficQueryResult, StoreError> {
+        let rule = CompiledRule::new(rule.clone()).map_err(StoreError::InvalidInput)?;
+        let (mut ids, unread) = self.matching_traffic_ids(filter, TrafficSort::default(), scope)?;
+        let total = ids.len();
+        let rest = ids.split_off(total.min(MAX_SORTED_BY_VALUE));
+        let unsorted = rest.len();
+        let values = self.first_values(&ids, &rule)?;
+        let keys: HashMap<i64, (Option<f64>, String)> = values
+            .into_iter()
+            .map(|(id, v)| {
+                let number = v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+                (id, (number, v.to_lowercase()))
+            })
+            .collect();
+        // Stable, so equal values stay newest first.
+        ids.sort_by(|a, b| match (keys.get(a), keys.get(b)) {
+            (Some(a), Some(b)) => {
+                let order = match (a.0, b.0) {
+                    (Some(a), Some(b)) => a.total_cmp(&b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.1.cmp(&b.1),
+                };
+                if descending { order.reverse() } else { order }
+            }
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+        ids.extend(rest);
+        let rows = self.rows_in_order(&ids, page.offset, clamp_query_limit(page.limit))?;
+        Ok(TrafficQueryResult {
+            rows,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            unread,
+            unsorted: u64::try_from(unsorted).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// The page of `ids` at `offset`, as rows in that order.
+    fn rows_in_order(
+        &self,
+        ids: &[i64],
+        offset: u64,
+        limit: i64,
+    ) -> Result<Vec<TrafficQueryRow>, StoreError> {
+        let page_ids: Vec<i64> = ids
+            .iter()
+            .copied()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(MAX_QUERY_LIMIT))
+            .collect();
+        let mut by_id = HashMap::with_capacity(page_ids.len());
+        if !page_ids.is_empty() {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let placeholders = vec!["?"; page_ids.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {QUERY_COLUMNS} {QUERY_FROM} WHERE t.id IN ({placeholders})"
+            ))?;
+            for row in stmt.query_map(rusqlite::params_from_iter(page_ids.iter()), map_query_row)? {
+                let row = row?;
+                by_id.insert(row.record.id, row);
+            }
+        }
+        Ok(page_ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    }
+
     fn traffic_where(
         &self,
         filter: &TrafficQueryFilter,
         sort: TrafficSort,
         page: Option<(u64, i64)>,
-        keep_url: Option<&dyn Fn(&str) -> bool>,
+        scope: Option<ScopeCheck<'_>>,
     ) -> Result<Matched, StoreError> {
         let search = match &filter.search {
             Some(search) if !search.term.is_empty() => {
@@ -509,6 +615,15 @@ impl WorkspaceStore {
             ),
             _ => None,
         };
+        if expression.as_ref().is_some_and(FilterExpr::uses_scope) && scope.is_none() {
+            return Err(StoreError::InvalidInput(
+                "filter: in_scope needs the workspace scope, which is not known here".to_string(),
+            ));
+        }
+        let keep_url = scope.filter(|s| s.only).map(|s| s.contains);
+        let in_scope = scope
+            .filter(|_| expression.as_ref().is_some_and(FilterExpr::uses_scope))
+            .map(|s| s.contains);
         let (where_sql, args) = filter_sql(filter);
         let direction = if sort.descending { "DESC" } else { "ASC" };
         let order_sql = format!("{} {direction}, t.id {direction}", sort.column.sql());
@@ -549,9 +664,16 @@ impl WorkspaceStore {
                 rows,
                 total: u64::try_from(total).unwrap_or(0),
                 unread: 0,
+                unsorted: 0,
             }));
         }
 
+        let [req_headers_sql, resp_headers_sql] =
+            if expression.as_ref().is_some_and(FilterExpr::needs_headers) {
+                ["t.request_headers_json", "t.response_headers_json"]
+            } else {
+                ["''", "''"]
+            };
         let ordered = {
             let mut stmt = conn.prepare(&format!(
                 "SELECT t.id, t.method, t.host, t.path, t.scheme, t.status_code, t.response_length,
@@ -560,7 +682,8 @@ impl WorkspaceStore {
                     COALESCE(a.tags_json, ''), t.request_blob_hash, t.response_blob_hash,
                     t.request_body_missing,
                     instr(t.state_reason, '{CUT_BODY_REASON}') > 0
-                        OR instr(t.state_reason, '{CAPTURE_CUT_REASON}') > 0
+                        OR instr(t.state_reason, '{CAPTURE_CUT_REASON}') > 0,
+                    t.account, {req_headers_sql}, {resp_headers_sql}
                  {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
             ))?;
             stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
@@ -586,14 +709,22 @@ impl WorkspaceStore {
                     resp_blob: row.get(18)?,
                     request_body_missing: row.get::<_, i64>(19)? != 0,
                     response_cut: row.get::<_, i64>(20)? != 0,
+                    account: row.get(21)?,
+                    headers: [row.get(22)?, row.get(23)?],
+                    in_scope: false,
                 })
             })?
             .collect::<Result<Vec<RowFields>, _>>()?
         };
-        let ordered: Vec<RowFields> = ordered
+        let mut ordered: Vec<RowFields> = ordered
             .into_iter()
             .filter(|r| keep_url.is_none_or(|keep| keep(&row_url(r))))
             .collect();
+        if let Some(contains) = in_scope {
+            for r in &mut ordered {
+                r.in_scope = contains(&row_url(r));
+            }
+        }
         let candidates: HashMap<i64, &RowFields> = ordered.iter().map(|r| (r.id, r)).collect();
         let needs_text = expression.as_ref().is_some_and(FilterExpr::needs_text);
         let judge = Judge {
@@ -660,14 +791,7 @@ impl WorkspaceStore {
                         .body_verdicts
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.len() >= MAX_BODY_VERDICTS {
-                        // A quarter goes; emptying it would reread every body at once.
-                        let mut nth = 0_u8;
-                        cache.retain(|_, _| {
-                            nth = (nth + 1) % 4;
-                            nth != 0
-                        });
-                    }
+                    make_room(&mut cache);
                     cache.insert(key, (columns, verdict));
                     verdict
                 }
@@ -686,31 +810,11 @@ impl WorkspaceStore {
         let Some((offset, limit)) = page else {
             return Ok(Matched::All { ids: kept, unread });
         };
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let page_ids: Vec<i64> = kept
-            .iter()
-            .copied()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-            .take(usize::try_from(limit).unwrap_or(MAX_QUERY_LIMIT))
-            .collect();
-        let mut by_id = HashMap::with_capacity(page_ids.len());
-        if !page_ids.is_empty() {
-            let placeholders = vec!["?"; page_ids.len()].join(", ");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {QUERY_COLUMNS} {QUERY_FROM} WHERE t.id IN ({placeholders})"
-            ))?;
-            for row in stmt.query_map(rusqlite::params_from_iter(page_ids.iter()), map_query_row)? {
-                let row = row?;
-                by_id.insert(row.record.id, row);
-            }
-        }
         Ok(Matched::Page(TrafficQueryResult {
-            rows: page_ids.iter().filter_map(|id| by_id.remove(id)).collect(),
+            rows: self.rows_in_order(&kept, offset, limit)?,
             total: u64::try_from(kept.len()).unwrap_or(u64::MAX),
             unread,
+            unsorted: 0,
         }))
     }
 }
@@ -728,10 +832,21 @@ pub const CUT_BODY_REASON: &str = "upstream response body failed";
 /// How a row's reason starts when History kept only the start of the response body.
 pub const CAPTURE_CUT_REASON: &str = "response body cut in History";
 
-/// Body verdicts kept before the cache starts again.
-const MAX_BODY_VERDICTS: usize = 200_000;
+/// Body verdicts, or first values, kept before a quarter of them go.
+const MAX_CACHED: usize = 200_000;
 
-fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+/// A full cache loses a quarter; emptying it would reread every body at once.
+pub(super) fn make_room<K, V>(cache: &mut HashMap<K, V>) {
+    if cache.len() >= MAX_CACHED {
+        let mut nth = 0_u8;
+        cache.retain(|_, _| {
+            nth = (nth + 1) % 4;
+            nth != 0
+        });
+    }
+}
+
+pub(super) fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
@@ -832,6 +947,10 @@ impl Judge<'_> {
                 resp_headers: texts.resp_headers,
                 req_body: texts.req_body,
                 resp_body: texts.resp_body,
+                account: &r.account,
+                in_scope: r.in_scope,
+                req_headers_json: &r.headers[0],
+                resp_headers_json: &r.headers[1],
                 req_partial: texts.req_partial,
                 resp_partial: texts.resp_partial,
             })
@@ -881,6 +1000,11 @@ struct RowFields {
     request_body_missing: bool,
     /// History holds only the start of the response body.
     response_cut: bool,
+    account: String,
+    /// Request and response, empty unless the expression reads them.
+    headers: [String; 2],
+    /// Set only when the expression asks.
+    in_scope: bool,
 }
 
 impl RowFields {
@@ -1044,13 +1168,6 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     if let Some(hosts) = &filter.hosts {
         push_in("t.host", false, texts(hosts));
     }
-    if let Some(ids) = &filter.ids {
-        push_in(
-            "t.id",
-            false,
-            ids.iter().map(|&id| Value::Integer(id)).collect(),
-        );
-    }
     if !filter.status_classes.is_empty() {
         let classes = filter
             .status_classes
@@ -1108,6 +1225,12 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     }
     if filter.only_with_params {
         clauses.push(HAS_PARAMS_SQL.to_string());
+    }
+    // One value however many ids: a long choice would pass SQLite's limit on placeholders.
+    if let Some(ids) = &filter.ids {
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        clauses.push("t.id IN (SELECT value FROM json_each(?))".to_string());
+        args.push(Value::Text(format!("[{}]", ids.join(","))));
     }
     if filter.has_note {
         clauses.push("COALESCE(a.note, '') <> ''".to_string());
@@ -1897,7 +2020,10 @@ mod tests {
                 offset: 0,
                 limit: 1,
             },
-            Some(&keep),
+            Some(ScopeCheck {
+                contains: &keep,
+                only: true,
+            }),
         )?;
         assert_eq!(result.total, 2);
         assert_eq!(result.rows.len(), 1);

@@ -9,7 +9,7 @@ use weft::{
 };
 
 use super::actions::{self as a, set_filter};
-use super::{Log, Open, Panel, Paused, grid, import};
+use super::{Log, Open, Panel, Paused, grid, import, own, values};
 use crate::App;
 use ui::{self, Kind, Size, Tokens};
 
@@ -70,6 +70,10 @@ pub(super) fn set_panel(s: &mut App, log: Log, panel: Panel, on: bool) {
 fn more_entries(app: &App, cx: &Cx, log: Log) -> Vec<MenuOption<App>> {
     let total = log.of(app).total > 0;
     let mut entries = vec![
+        MenuOption::new(cx.text("history.values.menu"))
+            .icon(Builtin::Search)
+            .disabled(!total)
+            .on_press(move |s: &mut App, _| values::open(s, log)),
         MenuOption::new(cx.text("history.more.export_har"))
             .icon(Builtin::Download)
             .disabled(!total)
@@ -148,7 +152,8 @@ fn live_switch(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
 /// Filter, Table settings, Send to Repeater and More (HAR, purges).
 pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App> {
     let h = log.of(app);
-    let filtering = !h.filter.describe().is_empty()
+    let filtering = h.picked.is_some()
+        || !h.filter.describe().is_empty()
         || !h.filter.expression.is_empty()
         || !h.filter.search.is_empty();
     let mut out = ui::header_tools(&log.key("search-row"));
@@ -167,6 +172,13 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
         if h.unread > 0 {
             count.push_str(" · ");
             count.push_str(&cx.format("history.unread", &[("count", &h.unread)]));
+        }
+        if h.unsorted > 0 {
+            count.push_str(" · ");
+            count.push_str(&cx.format(
+                "history.own.sorted_first",
+                &[("count", &domain::store::MAX_SORTED_BY_VALUE)],
+            ));
         }
         out = out
             .search(
@@ -227,10 +239,56 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
         .w_full()
         .shrink(0.0)
         .children(import::report_dialog(app, cx, log));
+    if let Some(picked) = &log.of(app).picked {
+        out = out.child(picked_line(cx, log, picked));
+    }
     if log.of(app).panel == Panel::Purge {
         out = out.child(purge_panel(app, cx, log));
     }
     out
+}
+
+/// Which value the rows are narrowed to, and the way back.
+fn picked_line(cx: &Cx, log: Log, picked: &super::Picked) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let value: String = picked
+        .value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let words = cx.plural(
+        "history.values.showing",
+        picked.ids.len() as f64,
+        &[("count", &picked.ids.len()), ("value", &value)],
+    );
+    row()
+        .key(log.key("picked"))
+        .w_full()
+        .pad_xy(tk.inset, ui::space::XS)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            ui::text::body(t, words.clone())
+                .key(log.key("picked-words"))
+                .max_lines(1)
+                .tooltip(words)
+                .w(0.0)
+                .grow(1.0),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                &log.key("picked-clear"),
+                cx.text("history.values.clear"),
+                Builtin::Close,
+            )
+            .on_press(move |s: &mut App, _| {
+                log.of_mut(s).picked = None;
+                super::reload(s, log);
+            })
+            .build(cx),
+        )
 }
 
 /// Chips and fields that wrap at the gap.
@@ -446,12 +504,15 @@ fn columns_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
         d
     };
     let changed = log.of(app).shown != defaults;
+    let own = own::manage(app, cx, log);
     ui::popover_panel(
         &log.key("columns-panel"),
         &log.key("chip-columns"),
         cx.text("history.columns.title"),
     )
-    .width(ui::space::XXL * 7.0)
+    .width(ui::space::XXL * 8.0)
+    // First: below the long list of the catalog's they would be out of sight.
+    .child(own)
     .child(ui::table_settings(
         cx,
         &log.key("col"),
@@ -541,6 +602,7 @@ fn httpql_help(cx: &Cx, log: Log) -> El<App> {
         "history.help.logic",
         "history.help.text",
         "history.help.examples",
+        "history.help.many",
     ]
     .into_iter()
     .map(|key| ui::text_w(tk.text.label.size, cx.text(key)))
@@ -578,6 +640,10 @@ fn httpql_help(cx: &Cx, log: Log) -> El<App> {
                     cx.text("history.help.fields_text"),
                 ))
                 .child(entry(
+                    cx.text("history.help.many"),
+                    cx.text("history.help.many_text"),
+                ))
+                .child(entry(
                     cx.text("history.help.operators"),
                     cx.text("history.help.operators_text"),
                 ))
@@ -596,7 +662,7 @@ fn httpql_help(cx: &Cx, log: Log) -> El<App> {
                 .child(entry(
                     cx.text("history.help.examples"),
                     &format!(
-                        "{HTTPQL_EXAMPLE}\nreq.host:127.0.0.1:3000 and resp.code>=400\nadmin and not tag:reviewed"
+                        "{HTTPQL_EXAMPLE}\nreq.host:127.0.0.1:3000 and resp.code>=400\nadmin and not tag:reviewed\nresp.cookie_without:secure and account:alice"
                     ),
                 ))
                 .child(
@@ -608,7 +674,8 @@ fn httpql_help(cx: &Cx, log: Log) -> El<App> {
 
 /// The HTTPQL reference and the Purge All confirmation, when open.
 pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
-    let mut out = Vec::new();
+    let mut out = own::editor(app, cx, log);
+    out.extend(values::dialog(app, cx, log));
     if log.of(app).httpql_help && log.of(app).panel == Panel::Filter {
         out.push(httpql_help(cx, log));
     }

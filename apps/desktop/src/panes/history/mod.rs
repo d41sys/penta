@@ -16,8 +16,10 @@ mod grid;
 mod har_export;
 pub(crate) mod host;
 mod import;
+mod own;
 mod refused;
 mod toolbar;
+mod values;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -195,6 +197,15 @@ pub struct NoteEdit {
 pub enum Open {
     Expressions,
     Presets,
+    /// The kind of a rule, in the column editor or Values.
+    RuleKind,
+}
+
+/// The exchanges a chosen value was found in: only they are shown.
+pub struct Picked {
+    pub value: String,
+    /// In id order.
+    pub ids: Vec<i64>,
 }
 
 pub struct State {
@@ -205,6 +216,17 @@ pub struct State {
     pub total: u64,
     /// Rows the search or filter could not decide, because a body could not be read.
     pub unread: u64,
+    /// Rows a sort by an own column did not reach.
+    unsorted: u64,
+    /// Columns of the person's own, and the one the rows are sorted by.
+    own: Vec<own::OwnColumn>,
+    sort_by: Option<usize>,
+    /// Bumped when the own columns change; older values are dropped.
+    own_generation: u64,
+    own_busy: bool,
+    column_editor: Option<own::Editor>,
+    values: values::State,
+    picked: Option<Picked>,
     /// The chosen rows and the row the keys are on.
     pub grid: grid::Selection,
     /// The columns the grid shows.
@@ -288,6 +310,14 @@ impl State {
             rows: Vec::new(),
             total: 0,
             unread: 0,
+            unsorted: 0,
+            own: Vec::new(),
+            sort_by: None,
+            own_generation: 0,
+            own_busy: false,
+            column_editor: None,
+            values: values::State::default(),
+            picked: None,
             grid: grid::Selection::default(),
             shown,
             sort: TrafficSort::default(),
@@ -369,6 +399,7 @@ impl State {
         Rc::new(GridRow {
             data,
             rev: self.next_rev,
+            own: None,
         })
     }
 
@@ -392,7 +423,24 @@ impl State {
     fn query(&self) -> TrafficQueryFilter {
         TrafficQueryFilter {
             up_to_id: self.paused.map(|p| p.up_to),
+            ids: self.picked.as_ref().map(|p| p.ids.clone()),
             ..self.filter.to_native()
+        }
+    }
+
+    /// [`Self::query`] for rows `asked` only.
+    fn query_for(&self, asked: &[i64]) -> TrafficQueryFilter {
+        let ids = match &self.picked {
+            Some(p) => asked
+                .iter()
+                .copied()
+                .filter(|id| p.ids.binary_search(id).is_ok())
+                .collect(),
+            None => asked.to_vec(),
+        };
+        TrafficQueryFilter {
+            ids: Some(ids),
+            ..self.query()
         }
     }
 
@@ -435,6 +483,7 @@ impl State {
         };
         self.total = res.total;
         self.unread = res.unread;
+        self.unsorted = res.unsorted;
         self.rows = self.wrap_all(res.rows);
         self.keep_loaded_choice();
     }
@@ -446,6 +495,7 @@ impl State {
         self.rows = self.wrap_all(res.rows);
         self.total = res.total;
         self.unread = res.unread;
+        self.unsorted = res.unsorted;
         let loaded: HashSet<i64> = self.rows.iter().map(|r| r.data.record.id).collect();
         let beyond: Vec<i64> = if self.total > self.rows.len() as u64 {
             self.grid.ids().filter(|id| !loaded.contains(id)).collect()
@@ -515,10 +565,11 @@ pub fn reload(app: &mut App, log: Log) {
     h.want_tail = false;
     h.want_settle.clear();
     let generation = h.generation;
-    let fut = host.query_traffic(
+    let fut = host.query_traffic_sorted(
         h.query(),
         h.filter.in_scope_only,
         h.sort,
+        h.sorted_rule(),
         TrafficPage {
             offset: 0,
             limit: PAGE,
@@ -534,6 +585,7 @@ pub fn reload(app: &mut App, log: Log) {
                 let h = log.of_mut(app);
                 h.error = None;
                 h.reloaded(res);
+                own::compute(app, log);
             }
             Err(e) => {
                 log.of_mut(app).loaded = true;
@@ -555,10 +607,11 @@ fn load_more(app: &mut App, log: Log) -> bool {
     }
     h.paging = true;
     let generation = h.generation;
-    let fut = host.query_traffic(
+    let fut = host.query_traffic_sorted(
         h.query(),
         h.filter.in_scope_only,
         h.sort,
+        h.sorted_rule(),
         TrafficPage {
             offset: h.rows.len() as u64,
             limit: PAGE,
@@ -588,6 +641,7 @@ fn load_more(app: &mut App, log: Log) -> bool {
                 } else {
                     res.total.max(h.rows.len() as u64)
                 };
+                own::compute(app, log);
             }
             Err(e) => query_failed(app, log, &e),
         }
@@ -713,6 +767,7 @@ fn pump(app: &mut App, log: Log) {
     if !log.visible(app) {
         return;
     }
+    own::compute(app, log);
     match next_step(log.of(app)) {
         Step::Idle => {}
         Step::Count => {
@@ -741,10 +796,11 @@ fn tail(app: &mut App, log: Log) {
     if h.sort.column != TrafficSortColumn::Id {
         // New rows can land anywhere in a non-id order: re-read the loaded window.
         let want = h.rows.len().clamp(PAGE, WINDOW_CAP);
-        let fut = host.query_traffic(
+        let fut = host.query_traffic_sorted(
             h.query(),
             h.filter.in_scope_only,
             h.sort,
+            h.sorted_rule(),
             TrafficPage {
                 offset: 0,
                 limit: want,
@@ -869,10 +925,7 @@ fn confirm_beyond_edge(app: &mut App, log: Log, ids: Vec<i64>) {
     let Some(host) = app.host.clone() else { return };
     let h = log.of(app);
     let generation = h.generation;
-    let filter = TrafficQueryFilter {
-        ids: Some(ids.clone()),
-        ..h.query()
-    };
+    let filter = h.query_for(&ids);
     let page = TrafficPage {
         offset: 0,
         limit: ids.len(),
@@ -922,10 +975,7 @@ fn settle(app: &mut App, log: Log, ids: Vec<i64>) {
     let h = log.of_mut(app);
     h.live_busy = true;
     let generation = h.generation;
-    let filter = TrafficQueryFilter {
-        ids: Some(ids.clone()),
-        ..h.query()
-    };
+    let filter = h.query_for(&ids);
     let page = TrafficPage {
         offset: 0,
         limit: ids.len(),
@@ -1071,6 +1121,7 @@ mod tests {
             rows: Vec::new(),
             total,
             unread: 0,
+            unsorted: 0,
         }
     }
 
@@ -1193,6 +1244,84 @@ mod tests {
         apply_expression(&mut app, "");
         assert_eq!(app.history.httpql_error, None);
         assert_eq!(app.history.filter.expression, "");
+    }
+
+    #[test]
+    fn a_chosen_value_narrows_every_later_read_of_the_rows() {
+        use super::{Log, Picked, State};
+        let mut log = State::new(Log::History);
+        assert_eq!(log.query_for(&[1, 2, 3]).ids, Some(vec![1, 2, 3]));
+        log.picked = Some(Picked {
+            value: "7".into(),
+            ids: vec![2, 9],
+        });
+        assert_eq!(log.query().ids, Some(vec![2, 9]));
+        // A changed row, or a window's edge, is asked about: never outside the chosen value.
+        assert_eq!(log.query_for(&[1, 2, 3]).ids, Some(vec![2]));
+    }
+
+    #[test]
+    fn own_columns_and_a_saved_filter_survive_reopening_the_workspace() {
+        use super::Log;
+        use std::time::{Duration, Instant};
+        fn until(rt: &mut weft::Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(rt.state()) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                rt.run_proxied();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn open(dir: &std::path::Path) -> weft::Runtime<App> {
+            let mut rt = weft::Runtime::new(
+                App::new(dir, true),
+                crate::view,
+                (1280.0, 800.0),
+                1.0,
+                false,
+            );
+            crate::setup(&mut rt, true);
+            rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::History));
+            rt.run_proxied();
+            rt
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let saved = |app: &App| {
+            let h = &app.history;
+            (h.own_columns(), h.presets.len())
+        };
+
+        let mut rt = open(&dir);
+        until(&mut rt, "the first load", |a| a.history.loaded);
+        rt.update(|app, _| {
+            super::own::add(app, Log::History, "Role", "resp.json.user.role");
+            super::own::add(app, Log::History, "Tenant", "req.header.x-tenant");
+            app.history.filter.expression = "resp.cookie_without:secure".to_string();
+            app.history.preset_name = "Weak cookies".to_string();
+            super::actions::save_preset(app, Log::History);
+        });
+        for _ in 0..20 {
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(rt);
+
+        let mut rt = open(&dir);
+        until(&mut rt, "the saved columns and filter", |a| {
+            saved(a)
+                == (
+                    vec![
+                        "Role resp.json.user.role".to_string(),
+                        "Tenant req.header.x-tenant".to_string(),
+                    ],
+                    1,
+                )
+        });
+        assert_eq!(
+            rt.state().history.presets[0].filter.expression,
+            "resp.cookie_without:secure"
+        );
     }
 
     mod pause {
