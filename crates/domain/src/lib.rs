@@ -121,7 +121,8 @@ pub use export::{
     lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, fingerprint_id, normalize_vuln_class,
+    compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,
+    normalize_vuln_class, recorded_origin,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
@@ -359,6 +360,8 @@ mod tests {
                 "0039_session_logins",
                 "0040_finding_identity",
                 "0041_traffic_account",
+                "0042_traffic_device",
+                "0044_finding_evidence_index",
             ]
         );
 

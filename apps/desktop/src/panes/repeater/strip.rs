@@ -8,8 +8,8 @@ use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, WheelEvent, e
 use super::groups::{self, TabGroup};
 use super::wire::method_of;
 use super::{
-    RACE_MAX, Tab, close_others, close_tab, commit_rename, duplicate_tab, move_tab, select_tab,
-    start_rename,
+    RACE_MAX, Tab, close_others, close_tab, commit_rename, duplicate_tab, move_tab, prove,
+    select_tab, start_rename,
 };
 use crate::App;
 use proxy::group_send::GroupSendMode;
@@ -286,6 +286,13 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
             s.repeater.tab_menu.close();
             start_rename(s, act, &rename_id);
         }),
+        item(cx.text("repeater.prove.menu"), |s, id| {
+            if let Some(at) = s.repeater.tabs.iter().position(|t| t.id == id) {
+                select_tab(s, at);
+                prove::open(s, "");
+            }
+        })
+        .disabled(busy),
         item(cx.text("repeater.tab.duplicate"), duplicate_tab),
         item(cx.text("repeater.tab.move_left"), |s, id| {
             move_tab(s, id, -1)

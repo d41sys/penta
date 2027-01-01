@@ -86,6 +86,8 @@ pub struct Host {
     pub(crate) mentor: Arc<Mutex<MentorLens>>,
     pub(crate) llm_breakers: BreakerRegistry,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    /// The port the person's phone may use, while they have it open.
+    pub(crate) phone: crate::shell::phone::Slot,
     /// The testing browsers of accounts that are open.
     pub(crate) account_browsers: OpenBrowsers,
     pub(crate) active_lab: Arc<Mutex<Option<RunningLab>>>,
@@ -285,6 +287,7 @@ impl Host {
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
             proxy,
+            phone: crate::shell::phone::Slot::default(),
             account_browsers: OpenBrowsers::default(),
             active_lab: Arc::new(Mutex::new(None)),
             active_socks5,

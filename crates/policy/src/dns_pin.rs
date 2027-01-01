@@ -5,7 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::LookupIpStrategy;
+use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use thiserror::Error;
 use url::Url;
 
@@ -60,6 +61,30 @@ impl PinnedResolver {
                 message: e.to_string(),
             })?;
         Ok(Self { resolver })
+    }
+
+    /// A resolver that asks only the DNS server at `at`, never the system's settings or hosts
+    /// file: for a test that decides what a name resolves to.
+    ///
+    /// # Errors
+    /// The resolver cannot be built.
+    pub fn asking(at: SocketAddr) -> Result<Self, DnsPinError> {
+        let mut server = NameServerConfig::udp(at.ip());
+        for connection in &mut server.connections {
+            connection.port = at.port();
+        }
+        let mut builder = TokioResolver::builder_with_config(
+            ResolverConfig::from_parts(None, Vec::new(), vec![server]),
+            TokioRuntimeProvider::default(),
+        );
+        builder.options_mut().use_hosts_file = ResolveHosts::Never;
+        builder
+            .build()
+            .map(|resolver| Self { resolver })
+            .map_err(|e| DnsPinError::ResolveFailed {
+                host: at.to_string(),
+                message: e.to_string(),
+            })
     }
 
     /// Resolve `host:port`, validate scope AND every returned IP address, and return pinned `SocketAddr`s.
@@ -316,8 +341,6 @@ fn parse_http_redirect_url(location_url: &str) -> Result<Url, DnsPinError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
-    use hickory_resolver::net::runtime::TokioRuntimeProvider;
 
     /// Against a DNS server that never answers: addresses and `localhost` are not asked of it,
     /// and another name fails after [`LOOKUP_DEADLINE`], not after every retry has run out.

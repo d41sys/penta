@@ -417,11 +417,15 @@ impl Prober<'_, '_> {
             let (first, id) = self
                 .answer(target, &mut conn, &attack[..attack_end])
                 .await?;
-            let (second, _) = self.answer(target, &mut conn, &normal).await?;
-            traffic_id = id;
-            if self.turned_away(&first) || self.turned_away(&second) {
+            // A busy server may close the connection behind this answer.
+            if self.turned_away(&first) {
                 return None;
             }
+            let (second, _) = self.answer(target, &mut conn, &normal).await?;
+            if self.turned_away(&second) {
+                return None;
+            }
+            traffic_id = id;
             if second.status != canary_resp.status || second.status == normal_resp.status {
                 return None;
             }

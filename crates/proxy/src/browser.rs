@@ -4,6 +4,7 @@
 //!
 //! The CDP connection is a plain WebSocket on loopback, framed with [`crate::websocket`].
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::api_audit::ApiAuditSeverity;
+use crate::api_import::shown_url;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::login::{DESTRUCTIVE_WORDS, form_signs_out_or_destroys, unsafe_to_follow};
@@ -31,19 +33,28 @@ const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// The DevTools events the crawler and the renderer act on; the others, like console messages,
 /// are not kept.
-const FOLLOWED_EVENTS: [&str; 8] = [
+const FOLLOWED_EVENTS: [&str; 10] = [
     "Fetch.requestPaused",
     "Network.loadingFailed",
     "Network.loadingFinished",
     "Network.requestWillBeSent",
+    "Page.frameNavigated",
+    "Page.frameScheduledNavigation",
     "Page.javascriptDialogOpening",
     "Page.loadEventFired",
     "Runtime.bindingCalled",
     "Runtime.executionContextCreated",
 ];
-/// The events a page's load hangs on, kept whatever the queue holds. Neither can flood: a tab
-/// shows one dialog at a time and loads one page at a time.
-const NEVER_DROPPED: [&str; 2] = ["Page.javascriptDialogOpening", "Page.loadEventFired"];
+/// Whether a page's load hangs on the event, which is then kept whatever the queue holds. None
+/// can flood: a tab shows one dialog at a time and loads one page at a time. A page may open
+/// frames without end, so only the main frame's navigation, which has no parent, counts.
+fn never_dropped(method: &str, params: &Value) -> bool {
+    match method {
+        "Page.javascriptDialogOpening" | "Page.loadEventFired" => true,
+        "Page.frameNavigated" => params["frame"]["parentId"].is_null(),
+        _ => false,
+    }
+}
 /// How many events, and how many bytes of them, wait to be handled; past either, events are
 /// dropped and counted, so a page cannot grow the queue without bound.
 const MAX_QUEUED_EVENTS: usize = 8192;
@@ -62,6 +73,16 @@ const MAX_SLOW_TAINTED_LOADS: usize = 3;
 /// so slowly even when the crawl is late to stop it.
 const TAINTED_LATENCY: Duration = Duration::from_millis(100);
 const MAX_CLICKS_PER_PAGE: usize = 15;
+/// How many of the requests that carried a marker on second visits a report names.
+const MAX_MARKED_REQUESTS: usize = 50;
+/// How much of such a request's address and of its method is kept, in characters.
+const MAX_MARKED_URL: usize = 500;
+const MAX_MARKED_METHOD: usize = 32;
+/// How many parameters of such an address are named, and how long a name may be, in characters.
+const MAX_MARKED_PARAMS: usize = 20;
+const MAX_MARKED_PARAM_NAME: usize = 40;
+/// How much longer a page is waited for while the browser has yet to hand over a request's body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Written before the canary in a value that is a bare origin, so that the host stays valid.
 const BARE_ORIGIN_LEAD: &str = "/;";
 
@@ -77,6 +98,10 @@ const SOURCES: [(char, &str); 8] = [
     ('s', "sessionStorage"),
     ('c', "cookie"),
 ];
+/// The sources planted on a second visit only.
+const SECOND_VISIT_TAGS: [char; 3] = ['l', 's', 'c'];
+/// The sink of a script that sends the page to a `javascript:` address.
+const SCRIPT_ADDRESS_SINK: &str = "javascript: URL";
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -166,6 +191,8 @@ impl Backlog {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// The answer to a DevTools call; it closes without one when the connection does.
+type Answer = oneshot::Receiver<Result<Value, String>>;
 
 /// A DevTools protocol connection.
 struct Cdp {
@@ -229,7 +256,8 @@ impl Cdp {
         let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             let mut decoder =
-                WsFrameDecoder::with_limits(MAX_CDP_MESSAGE_BYTES, MAX_CDP_MESSAGE_BYTES);
+                WsFrameDecoder::with_limits(MAX_CDP_MESSAGE_BYTES, MAX_CDP_MESSAGE_BYTES)
+                    .skipping_oversized();
             let mut bytes = leftover;
             let mut chunk = vec![0_u8; 64 * 1024];
             'read: while let Ok(frames) = decoder.push_and_drain(&bytes) {
@@ -241,6 +269,9 @@ impl Cdp {
                         0x8 => break 'read,
                         _ => {}
                     }
+                }
+                for head in decoder.take_skipped() {
+                    skipped(&head, &reader_pending, &reader_backlog);
                 }
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
@@ -266,6 +297,22 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> Result<Value, BrowserError> {
+        let answer = self.start(session, method, params)?;
+        match tokio::time::timeout(CDP_CALL_TIMEOUT, answer).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(e))) => Err(BrowserError::Protocol(format!("{method}: {e}"))),
+            Ok(Err(_)) => Err(BrowserError::Protocol("browser connection closed".into())),
+            Err(_) => Err(BrowserError::Protocol(format!("{method} timed out"))),
+        }
+    }
+
+    /// Send a call; its answer arrives on the channel.
+    fn start(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Answer, BrowserError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
@@ -287,12 +334,7 @@ impl Cdp {
         self.out
             .send(frame)
             .map_err(|_| BrowserError::Protocol("browser connection closed".into()))?;
-        match tokio::time::timeout(CDP_CALL_TIMEOUT, rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(BrowserError::Protocol(format!("{method}: {e}"))),
-            Ok(Err(_)) => Err(BrowserError::Protocol("browser connection closed".into())),
-            Err(_) => Err(BrowserError::Protocol(format!("{method} timed out"))),
-        }
+        Ok(rx)
     }
 
     /// Next event, waiting until `deadline` for one; one already queued is returned even after
@@ -327,6 +369,21 @@ impl Cdp {
     }
 }
 
+/// A message over [`MAX_CDP_MESSAGE_BYTES`] was passed over: the call it answers fails, and an
+/// event counts as dropped. `head` is its start, where the browser writes the call's number.
+fn skipped(head: &[u8], pending: &Pending, backlog: &Backlog) {
+    let id = std::str::from_utf8(head.split(|b| *b == b',').next().unwrap_or_default())
+        .ok()
+        .and_then(|first| first.strip_prefix("{\"id\":")?.parse::<u64>().ok());
+    let Some(id) = id else {
+        backlog.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if let Some(tx) = pending.lock().ok().and_then(|mut m| m.remove(&id)) {
+        let _ = tx.send(Err("the answer is too large".into()));
+    }
+}
+
 fn dispatch(
     payload: &[u8],
     pending: &Pending,
@@ -352,7 +409,7 @@ fn dispatch(
         // Only this task adds to the queue, so what is read here can only have shrunk since.
         let full = backlog.events.load(Ordering::Relaxed) >= MAX_QUEUED_EVENTS
             || backlog.bytes.load(Ordering::Relaxed) + bytes > MAX_QUEUED_EVENT_BYTES;
-        if full && !NEVER_DROPPED.contains(&method) {
+        if full && !never_dropped(method, &msg["params"]) {
             backlog.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1030,6 +1087,19 @@ pub struct DomSinkHit {
     pub stack: String,
 }
 
+/// A request of a second visit that carried a marker, which the server may have saved. The
+/// marker stands behind the value the page really had stored, which may be a secret: the address
+/// is without login and fragment, and the value of each parameter and a part that held the marker
+/// are a `…`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkedRequest {
+    pub method: String,
+    pub url: String,
+    /// The browser did not hand over the body, so it may hold a marker and may not.
+    pub body_unread: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserCrawlReport {
@@ -1037,6 +1107,25 @@ pub struct BrowserCrawlReport {
     pub script_requests: Vec<ScriptRequest>,
     pub forms: Vec<PageForm>,
     pub dom_hits: Vec<DomSinkHit>,
+    /// Requests of any kind that second visits sent with a marker in the address, a header or the
+    /// body, each once, [`MAX_MARKED_REQUESTS`] at most. URL encoding and JSON escaping leave the
+    /// marker's letters and digits as they are, so both count.
+    ///
+    /// Not seen: WebSocket frames, a marker the page encoded otherwise (Base64, compression) or
+    /// streamed, one in a cookie the server set itself, and what DevTools does not tell of this
+    /// tab: requests of workers, other windows and frames of other sites, and those a page sends
+    /// while it is left, such as a beacon on `pagehide`. The address the crawl itself opened, what
+    /// the server redirects it to and the `Referer` that repeats it count only with a marker from
+    /// storage or a cookie: a first visit sends the others too.
+    #[serde(default)]
+    pub marked_requests: Vec<MarkedRequest>,
+    /// How many more there were.
+    #[serde(default)]
+    pub marked_requests_unlisted: usize,
+    /// How many pages were opened a second time, with a marker in the storage and cookies they
+    /// read.
+    #[serde(default)]
+    pub second_visits: usize,
     pub skipped_out_of_scope: usize,
     /// The page limit stopped the crawl.
     pub truncated: bool,
@@ -1088,17 +1177,22 @@ pub async fn browser_crawl(
         hooks: None,
         main_frame: target_id.clone(),
         origins: BTreeMap::new(),
+        frames: BTreeMap::new(),
         page_origin: None,
         reads: BTreeSet::new(),
         tainted: false,
         tainted_loads: 0,
+        second_visit: None,
+        body_reads: VecDeque::new(),
+        body_answer: None,
         last_page_request: Instant::now(),
         destinations: Vec::new(),
         report: BrowserCrawlReport::default(),
         seen_requests: BTreeSet::new(),
         seen_hits: BTreeSet::new(),
+        seen_marked: BTreeMap::new(),
         current_page: String::new(),
-        loaded: false,
+        load: PageLoad::default(),
         last_network: Instant::now(),
         dropped: cdp.dropped_events(),
     };
@@ -1262,6 +1356,7 @@ pub async fn browser_crawl(
     crawl
         .pump(Instant::now() + Duration::from_millis(200), &mut on_event)
         .await;
+    crawl.end_body_reads();
     crawl.report_dropped(&mut on_event);
     let _ = cdp
         .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
@@ -1285,6 +1380,93 @@ pub async fn browser_crawl(
     Ok(crawl.report)
 }
 
+/// The load of the page a navigation asked for. A load event does not say which page it is of,
+/// and one of the page before may still be queued when the navigation returns; but once the main
+/// frame has shown the page that was asked for, the one before loads no more.
+#[derive(Debug, Default)]
+struct PageLoad {
+    /// The document the navigation asked for.
+    loader: Option<String>,
+    shown: bool,
+    done: bool,
+}
+
+impl PageLoad {
+    /// What to wait for after `Page.navigate` answered `navigated`. Without a loader the address
+    /// is another place in the same document, and nothing loads.
+    fn of(navigated: &Value) -> Self {
+        let loader = navigated["loaderId"].as_str().map(str::to_string);
+        Self {
+            done: loader.is_none(),
+            loader,
+            shown: false,
+        }
+    }
+
+    fn see(&mut self, method: &str, params: &Value) {
+        let frame = &params["frame"];
+        match method {
+            "Page.frameNavigated" if frame["parentId"].is_null() => {
+                self.shown |=
+                    self.loader.is_some() && frame["loaderId"].as_str() == self.loader.as_deref();
+            }
+            // Also of a page the one asked for went on to before it had loaded.
+            "Page.loadEventFired" => self.done |= self.shown,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FrameDocument {
+    origin: String,
+    /// Without its fragment.
+    url: String,
+}
+
+/// A request whose body was not told with it, such as a Blob or a form with a file.
+#[derive(Debug)]
+struct BodyRead {
+    request_id: String,
+    method: String,
+    address: MarkedAddress,
+}
+
+/// The address of a request that carried a marker, as [`MarkedRequest`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MarkedAddress {
+    shown: String,
+    /// Of the address before it was cut, which tells apart two that look the same.
+    hash: [u8; 32],
+}
+
+impl MarkedAddress {
+    fn new(url: &str, canary: &str) -> Self {
+        let whole = marked_address(url, canary);
+        Self {
+            hash: blake3::hash(whole.as_bytes()).into(),
+            shown: cut_to(&whole, MAX_MARKED_URL),
+        }
+    }
+}
+
+/// The body in the answer to `Network.getRequestPostData`; `None` when the browser no longer has
+/// it. Waits for ever when nothing was asked.
+async fn body_of(answer: &mut Option<Answer>) -> Option<String> {
+    let Some(answer) = answer else {
+        return std::future::pending().await;
+    };
+    let answer = answer.await.ok()?.ok()?;
+    let body = answer["postData"].as_str()?;
+    if answer["base64Encoded"] != true {
+        return Some(body.to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 struct Crawl<'a> {
     cdp: &'a Cdp,
     session: &'a str,
@@ -1301,6 +1483,8 @@ struct Crawl<'a> {
     main_frame: String,
     /// The origin of each script context.
     origins: BTreeMap<i64, String>,
+    /// The document in each frame.
+    frames: BTreeMap<String, FrameDocument>,
     /// The origin of the page now open; `None` when it is out of scope.
     page_origin: Option<String>,
     /// Storage keys and cookies the page read, each with the tag of its source.
@@ -1309,6 +1493,14 @@ struct Crawl<'a> {
     tainted: bool,
     /// Requests for a page in the main frame during that visit.
     tainted_loads: usize,
+    /// The request that visit asked for its page with, once sent: those before it are of the page
+    /// before.
+    second_visit: Option<String>,
+    /// Requests of that visit whose bodies the browser has yet to hand over. One is asked for at
+    /// a time, as each may be large.
+    body_reads: VecDeque<BodyRead>,
+    /// The answer for the first of them.
+    body_answer: Option<Answer>,
     /// When the main frame last asked for a page.
     last_page_request: Instant,
     /// Where cancelled navigations were going.
@@ -1316,8 +1508,10 @@ struct Crawl<'a> {
     report: BrowserCrawlReport,
     seen_requests: BTreeSet<(String, String, String)>,
     seen_hits: BTreeSet<(String, String, String)>,
+    /// Method and address, and the place in the report of those it names.
+    seen_marked: BTreeMap<(String, MarkedAddress), Option<usize>>,
     current_page: String,
-    loaded: bool,
+    load: PageLoad,
     last_network: Instant,
     /// The connection's dropped events already reported.
     dropped: usize,
@@ -1379,9 +1573,9 @@ impl Crawl<'_> {
         Some(taint)
     }
 
-    /// Visit the page again with its storage and cookie reads tainted, then put back the hooks
-    /// and the speed of an ordinary visit. An error means they could not be: a later page would be
-    /// tainted too, and what it sends recorded.
+    /// Visit the page again with its storage and cookie reads tainted, then leave it and put back
+    /// the hooks and the speed of an ordinary visit. An error means that could not be done: a later
+    /// page would be tainted too, or what this one still sends taken for a later page's.
     async fn visit_tainted(
         &mut self,
         url: &str,
@@ -1397,6 +1591,10 @@ impl Crawl<'_> {
                 message,
             });
         }
+        let left = self.leave_tainted(on_event).await;
+        self.end_body_reads();
+        left?;
+        self.tainted = false;
         let paced = self.set_latency(Duration::ZERO).await;
         let hooked = self
             .install_hooks(&Value::Null)
@@ -1415,29 +1613,50 @@ impl Crawl<'_> {
         // With the planted fragment again the browser would only scroll, not load the page.
         let url = url.split('#').next().unwrap_or(url);
         self.tainted = true;
+        self.report.second_visits += 1;
         self.tainted_loads = 0;
-        let visited = self.navigate(url, timeout, on_event).await;
+        self.second_visit = None;
+        self.navigate(url, timeout, on_event).await
+    }
+
+    /// Stop the page of a second visit and open a blank one. An error means the tab may still
+    /// show the page.
+    async fn leave_tainted(
+        &mut self,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<(), String> {
         // A page can loop for ever on a value it does not know. Stop it, or no later page of its
         // site loads; and leave it, or it goes on sending the canary.
-        let _ = self.call("Runtime.terminateExecution", json!({})).await;
-        self.loaded = false;
-        let _ = self
-            .call("Page.navigate", json!({ "url": "about:blank" }))
-            .await;
-        // What it sent until then is part of this visit, and so is the blank page's load.
-        let end = Instant::now() + MAX_SETTLE;
-        loop {
-            let quiet = if self.loaded {
-                Instant::now() + LEFT_PAGE_IDLE
-            } else {
-                end
-            };
-            if !self.pump_one(quiet.min(end), on_event).await {
-                break;
+        if let Ok(mut stopped) =
+            self.cdp
+                .start(Some(self.session), "Runtime.terminateExecution", json!({}))
+        {
+            // An open dialog holds the answer back, so events are still handled. Giving up on one
+            // halfway loses nothing: what closes a dialog has been sent by then.
+            let deadline = Instant::now() + CDP_CALL_TIMEOUT;
+            while Instant::now() < deadline {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    handled = self.pump_one(deadline, on_event) => if !handled { break },
+                }
             }
         }
-        self.tainted = false;
-        visited
+        self.open(json!({ "url": "about:blank" })).await?;
+        let deadline = Instant::now() + CDP_CALL_TIMEOUT;
+        while !self.load.done {
+            if Instant::now() >= deadline || !self.pump_one(deadline, on_event).await {
+                return Err("the blank page did not load".into());
+            }
+        }
+        // What the page sent until then is part of its visit.
+        let end = Instant::now() + MAX_SETTLE;
+        while Instant::now() < end
+            && self
+                .pump_one((Instant::now() + LEFT_PAGE_IDLE).min(end), on_event)
+                .await
+        {}
+        Ok(())
     }
 
     /// Make every request of the page wait `latency` first.
@@ -1468,6 +1687,19 @@ impl Crawl<'_> {
         }
     }
 
+    /// Ask for a page; its load is then [`Self::load`].
+    async fn open(&mut self, params: Value) -> Result<(), String> {
+        let navigated = self
+            .call("Page.navigate", params)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(err) = navigated["errorText"].as_str().filter(|e| !e.is_empty()) {
+            return Err(err.to_string());
+        }
+        self.load = PageLoad::of(&navigated);
+        Ok(())
+    }
+
     /// Navigate and wait for the load event, then for the network to go quiet.
     async fn navigate(
         &mut self,
@@ -1476,7 +1708,6 @@ impl Crawl<'_> {
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> Result<(), String> {
         self.report_dropped(on_event);
-        self.loaded = false;
         self.current_page = strip_canary(url, &self.canary);
         let mut params = json!({ "url": url });
         if let Some(referrer) = self
@@ -1486,15 +1717,9 @@ impl Crawl<'_> {
         {
             params["referrer"] = json!(referrer);
         }
-        let nav = self
-            .call("Page.navigate", params)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
-            return Err(err.to_string());
-        }
+        self.open(params).await?;
         let deadline = Instant::now() + timeout;
-        while !self.loaded {
+        while !self.load.done {
             if Instant::now() >= deadline {
                 return Err("page load timed out".into());
             }
@@ -1524,12 +1749,17 @@ impl Crawl<'_> {
         let hard_stop = Instant::now() + MAX_SETTLE;
         self.last_network = Instant::now();
         loop {
-            let quiet_at = self.last_network + NETWORK_IDLE;
+            let owed = if self.body_reads.is_empty() {
+                Duration::ZERO
+            } else {
+                BODY_TIMEOUT
+            };
+            let quiet_at = self.last_network + NETWORK_IDLE + owed;
             let now = Instant::now();
             if now >= quiet_at || now >= hard_stop || self.loads_without_end() {
                 return now < quiet_at;
             }
-            self.pump(quiet_at.min(hard_stop), on_event).await;
+            self.pump_one(quiet_at.min(hard_stop), on_event).await;
         }
     }
 
@@ -1546,21 +1776,56 @@ impl Crawl<'_> {
         }
     }
 
-    /// Handle one event; `false` when none arrived before `until`.
+    /// Handle one event or one body that was asked for; `false` when none arrived before `until`.
     async fn pump_one(
         &mut self,
         until: Instant,
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> bool {
-        let Some(event) = self.cdp.next_event(until).await else {
+        let event = tokio::select! {
+            event = self.cdp.next_event(until) => event,
+            body = body_of(&mut self.body_answer) => {
+                self.body_read(body.as_deref());
+                return true;
+            }
+        };
+        let Some(event) = event else {
             return false;
         };
         if event.session_id.as_deref() != Some(self.session) {
             return true;
         }
         let p = &event.params;
+        self.load.see(&event.method, p);
         match event.method.as_str() {
-            "Page.loadEventFired" => self.loaded = true,
+            "Page.frameNavigated" => {
+                let frame = &p["frame"];
+                if frame["parentId"].is_null() {
+                    self.frames.clear();
+                }
+                if let (Some(id), Some(origin)) =
+                    (frame["id"].as_str(), frame["securityOrigin"].as_str())
+                {
+                    let document = FrameDocument {
+                        origin: origin.to_string(),
+                        url: frame["url"].as_str().unwrap_or_default().to_string(),
+                    };
+                    self.frames.insert(id.to_string(), document);
+                }
+            }
+            // The hooks cannot see a script send the page to a `javascript:` address, and the page
+            // can neither make this event up nor hold it back. As with the hooks, a frame of
+            // another site is not heard. It comes before the page's policy has its say, so a hit
+            // may be one that Content-Security-Policy or Trusted Types then stopped.
+            "Page.frameScheduledNavigation" if p["reason"] == "scriptInitiated" => {
+                let address = p["url"].as_str().unwrap_or_default();
+                if let Some(page) = self.heard_frame(p["frameId"].as_str().unwrap_or_default()) {
+                    for mut hit in script_address_hits(address, &self.canary) {
+                        hit["url"] = json!(page);
+                        self.record_hit(&hit);
+                    }
+                }
+            }
             "Page.javascriptDialogOpening" => {
                 let _ = self
                     .call("Page.handleJavaScriptDialog", json!({ "accept": true }))
@@ -1572,6 +1837,9 @@ impl Crawl<'_> {
                 if kind == "Document" && p["frameId"].as_str() == Some(&self.main_frame) {
                     self.tainted_loads += usize::from(self.tainted);
                     self.last_page_request = Instant::now();
+                }
+                if self.tainted {
+                    self.record_marked(p);
                 }
                 // A tainted visit only repeats the page's calls, with canaries in them.
                 if matches!(kind, "XHR" | "Fetch") && !self.tainted {
@@ -1642,6 +1910,137 @@ impl Crawl<'_> {
         true
     }
 
+    /// The address of the document in a frame of the page's own origin; `None` for another frame.
+    /// One the page wrote itself (`about:blank`, `srcdoc`) has none, and is known by the page's.
+    fn heard_frame(&self, id: &str) -> Option<String> {
+        let document = self.frames.get(id)?;
+        if Some(&document.origin) != self.page_origin.as_ref() {
+            return None;
+        }
+        let document = if is_web_address(&document.url) {
+            document
+        } else {
+            self.frames.get(&self.main_frame)?
+        };
+        Some(document.url.clone())
+    }
+
+    /// Keep a request of a second visit, as `Network.requestWillBeSent` tells of it, when it
+    /// carries a marker. One whose body was not told waits for it.
+    fn record_marked(&mut self, sent: &Value) {
+        let request = &sent["request"];
+        let id = sent["requestId"].as_str().unwrap_or_default();
+        let Some(visit) = &self.second_visit else {
+            if self.load.loader.as_deref() == Some(id) {
+                self.second_visit = Some(id.to_string());
+            }
+            return;
+        };
+        // The server sent the crawl's own request on, with what a first visit carries too.
+        let redirected = visit == id;
+        let url = request["url"].as_str().unwrap_or_default();
+        if !is_web_address(url) {
+            return;
+        }
+        let canary = self.canary.as_str();
+        let holds = |text: &str, second_visit_only: bool| {
+            text.match_indices(canary).any(|(at, _)| {
+                !second_visit_only || text[at + canary.len()..].starts_with(SECOND_VISIT_TAGS)
+            })
+        };
+        let method = request["method"].as_str().unwrap_or("GET");
+        let in_head = holds(url, redirected)
+            || holds(method, redirected)
+            || request["headers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(name, value)| {
+                    let repeats = redirected || name.eq_ignore_ascii_case("referer");
+                    holds(name, redirected) || holds(value.as_str().unwrap_or_default(), repeats)
+                });
+        // A page may make a method up, out of what it read too.
+        let method = if method.contains(canary) {
+            "…".to_string()
+        } else {
+            cut_to(method, MAX_MARKED_METHOD)
+        };
+        let address = MarkedAddress::new(url, canary);
+        if in_head {
+            self.add_marked(method, address, false);
+        } else if let Some(body) = request["postData"].as_str() {
+            if holds(body, false) {
+                self.add_marked(method, address, false);
+            }
+        } else if request["hasPostData"] == true {
+            self.body_reads.push_back(BodyRead {
+                request_id: id.to_string(),
+                method,
+                address,
+            });
+            self.ask_for_body();
+        }
+    }
+
+    /// Ask for the next body, unless one is being waited for.
+    fn ask_for_body(&mut self) {
+        if self.body_answer.is_none()
+            && let Some(read) = self.body_reads.front()
+        {
+            let params = json!({ "requestId": read.request_id });
+            // It fails only with the connection, and every read then ends unread.
+            self.body_answer = self
+                .cdp
+                .start(Some(self.session), "Network.getRequestPostData", params)
+                .ok();
+        }
+    }
+
+    /// The body asked for arrived, or `None` when the browser could not give it.
+    fn body_read(&mut self, body: Option<&str>) {
+        self.body_answer = None;
+        if let Some(read) = self.body_reads.pop_front()
+            && body.is_none_or(|body| body.contains(&self.canary))
+        {
+            self.add_marked(read.method, read.address, body.is_none());
+        }
+        self.ask_for_body();
+    }
+
+    /// The page is gone: bodies not handed over by now never are.
+    fn end_body_reads(&mut self) {
+        self.body_answer = None;
+        for read in std::mem::take(&mut self.body_reads) {
+            self.add_marked(read.method, read.address, true);
+        }
+    }
+
+    fn add_marked(&mut self, method: String, address: MarkedAddress, body_unread: bool) {
+        let report = &mut self.report;
+        match self.seen_marked.entry((method, address)) {
+            Entry::Occupied(seen) => {
+                if let Some(held) = seen.get().and_then(|at| report.marked_requests.get_mut(at)) {
+                    held.body_unread &= body_unread;
+                }
+            }
+            Entry::Vacant(new) => {
+                let at = report.marked_requests.len();
+                if at < MAX_MARKED_REQUESTS {
+                    let (method, address) = new.key();
+                    report.marked_requests.push(MarkedRequest {
+                        method: method.clone(),
+                        url: address.shown.clone(),
+                        body_unread,
+                    });
+                    new.insert(Some(at));
+                } else {
+                    report.marked_requests_unlisted += 1;
+                    new.insert(None);
+                }
+            }
+        }
+    }
+
     fn record_hit(&mut self, hit: &Value) {
         let tag = hit["source"].as_str().unwrap_or_default();
         let Some((_, source)) = SOURCES.iter().find(|(t, _)| tag.chars().eq([*t])) else {
@@ -1649,7 +2048,7 @@ impl Crawl<'_> {
         };
         // Storage and cookies are tainted on a second visit only: on a first one the page made
         // the tag up, and which source the value came from cannot be told.
-        if !self.tainted && matches!(tag, "l" | "s" | "c") {
+        if !self.tainted && tag.contains(SECOND_VISIT_TAGS) {
             return;
         }
         let stack = hit["stack"].as_str().unwrap_or_default();
@@ -1815,39 +2214,149 @@ fn is_bare_origin(value: &str) -> bool {
         .is_some_and(|host| !host.is_empty() && !host.contains(['/', '\\', '?', '#']))
 }
 
+/// What a script that sends the page to `address` runs, when that is a `javascript:` address: one
+/// hit for each source whose canary is in it.
+fn script_address_hits(address: &str, canary: &str) -> Vec<Value> {
+    const SCHEME: &str = "javascript:";
+    if !address
+        .get(..SCHEME.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
+    {
+        return Vec::new();
+    }
+    // The browser runs the address decoded.
+    let script = percent_encoding::percent_decode_str(address).decode_utf8_lossy();
+    let mut seen = BTreeSet::new();
+    script
+        .match_indices(canary)
+        .filter_map(|(at, _)| {
+            let after = &script[at + canary.len()..];
+            let source = after.chars().next().filter(|tag| seen.insert(*tag))?;
+            let probes: String = after.chars().skip(1).take(4).collect();
+            let from = script.floor_char_boundary(at.saturating_sub(120));
+            let to = script.floor_char_boundary(at + 160);
+            Some(json!({
+                "sink": SCRIPT_ADDRESS_SINK,
+                "source": source.to_string(),
+                "value": script[from..to],
+                "unencoded": "<>\"'".chars().filter(|c| probes.contains(*c)).collect::<String>(),
+            }))
+        })
+        .collect()
+}
+
+fn is_web_address(url: &str) -> bool {
+    matches!(url.split(':').next(), Some("http" | "https"))
+}
+
+/// The http(s) address of a request that carried the canary, without what may be a stored value.
+fn marked_address(url: &str, canary: &str) -> String {
+    let shown = shown_url(url);
+    let (scheme, rest) = shown.split_once("://").unwrap_or(("http", &shown));
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // The labels before the canary may be of the same value.
+    let host = match host.rfind(canary) {
+        Some(at) => {
+            let end = host[at..].find(['.', ':']).map_or(host.len(), |n| at + n);
+            format!("…{}", &host[end..])
+        }
+        None => host.to_string(),
+    };
+    let path: Vec<&str> = path
+        .split('/')
+        .map(|part| if part.contains(canary) { "…" } else { part })
+        .collect();
+    let mut out = format!("{scheme}://{host}{}", path.join("/"));
+    let query = url.split('#').next().and_then(|url| url.split_once('?'));
+    let mut params = query
+        .into_iter()
+        .flat_map(|(_, query)| query.split('&'))
+        .filter(|param| !param.is_empty());
+    let mut before = '?';
+    for param in params.by_ref().take(MAX_MARKED_PARAMS) {
+        out.push(before);
+        before = '&';
+        // One without a `=` is a value, and so is one with its Base64 padding before the canary.
+        // A single `=` there may as well follow a name.
+        if let Some((name, value)) = param.split_once('=') {
+            let padding =
+                value.starts_with('=') && value.trim_start_matches('=').starts_with(canary);
+            let hidden =
+                padding || name.contains(canary) || name.chars().count() > MAX_MARKED_PARAM_NAME;
+            out.push_str(if hidden { "…" } else { name });
+            out.push('=');
+        }
+        out.push('…');
+    }
+    if params.next().is_some() {
+        out.push_str("&…");
+    }
+    out
+}
+
+/// The first `max` characters of `text`, and a `…` when there are more.
+fn cut_to(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// How many bytes `probe` takes at the start of `text`: as it is, or percent-encoded any number
+/// of times over. `hex` is its code.
+fn probe_len(text: &str, probe: char, hex: &str) -> Option<usize> {
+    if text.starts_with(probe) {
+        return Some(probe.len_utf8());
+    }
+    let mut code = text.strip_prefix('%')?;
+    while let Some(rest) = code.strip_prefix("25") {
+        code = rest;
+    }
+    code.get(..2)?
+        .eq_ignore_ascii_case(hex)
+        .then(|| text.len() - code.len() + 2)
+}
+
+/// `text` without the canary, its source tag, and the probe characters after it (raw, escaped or
+/// percent-encoded): each once, in order, as a quote after them is the page's own.
+fn without_canary(text: &str, canary: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(i) = out.find(canary) {
+        let mut end = i + canary.len();
+        if out[end..].starts_with(|c| SOURCES.iter().any(|(tag, _)| *tag == c)) {
+            end += 1;
+        }
+        for (probe, hex) in [('<', "3C"), ('>', "3E"), ('"', "22"), ('\'', "27")] {
+            let rest = &out[end..];
+            let escape = if probe == '"' {
+                probe_len(rest, '\\', "5C").unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(len) = probe_len(&rest[escape..], probe, hex) {
+                end += escape + len;
+            }
+        }
+        let mut start = i;
+        if let Some(before) = out[..i].strip_suffix(BARE_ORIGIN_LEAD) {
+            if is_bare_origin(before) {
+                start = before.len();
+            } else if before.is_empty() {
+                // A path alone: it keeps its slash, unless the page added one after.
+                start = usize::from(!out[end..].starts_with('/'));
+            }
+        }
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
 /// Remove planted canaries (and the dedicated parameter) from a URL.
 fn strip_canary(url: &str, canary: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
         return url.to_string();
     };
-    // The canary, its source tag, and the probe characters after it (raw or percent-encoded).
-    let clean = |v: &str| {
-        const TAIL: [&str; 8] = ["<", ">", "\"", "'", "%3C", "%3E", "%22", "%27"];
-        let mut out = v.to_string();
-        while let Some(i) = out.find(canary) {
-            let mut end = i + canary.len();
-            if out[end..].starts_with(|c| SOURCES.iter().any(|(tag, _)| *tag == c)) {
-                end += 1;
-            }
-            while let Some(t) = TAIL
-                .iter()
-                .find(|t| out[end..].to_ascii_uppercase().starts_with(*t))
-            {
-                end += t.len();
-            }
-            let mut start = i;
-            if let Some(before) = out[..i].strip_suffix(BARE_ORIGIN_LEAD) {
-                if is_bare_origin(before) {
-                    start = before.len();
-                } else if before.is_empty() {
-                    // A path alone: it keeps its slash, unless the page added one after.
-                    start = usize::from(!out[end..].starts_with('/'));
-                }
-            }
-            out.replace_range(start..end, "");
-        }
-        out
-    };
+    let clean = |v: &str| without_canary(v, canary);
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(k, _)| k != canary_param(canary))
@@ -1875,6 +2384,7 @@ const EXEC_SINKS: &[&str] = &[
     "setInterval",
     "script.text",
     "script.src",
+    SCRIPT_ADDRESS_SINK,
 ];
 
 fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
@@ -1912,6 +2422,12 @@ fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
     } else {
         format!("unencoded characters after the canary: {}", hit.unencoded)
     };
+    // DevTools tells of a script that set the address, not of which one.
+    let stack = if hit.stack.is_empty() {
+        String::new()
+    } else {
+        format!("\nStack:\n{}", hit.stack)
+    };
     EndpointFinding {
         rule_id: format!(
             "dom-{}-{}",
@@ -1927,10 +2443,7 @@ fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
         severity,
         confidence: None,
         title,
-        evidence: format!(
-            "{} value: {}\n{encoded_note}\nStack:\n{}",
-            hit.sink, hit.value, hit.stack
-        ),
+        evidence: format!("{} value: {}\n{encoded_note}{stack}", hit.sink, hit.value),
         remediation: "Do not pass attacker-controllable page sources to HTML, script or URL \
             sinks. Use textContent or safe DOM APIs, validate URLs against an allowlist of \
             schemes and origins, and check event.origin in message handlers."
@@ -1984,7 +2497,8 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
 })"##;
 
 /// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
-/// navigation to an address the canary's source decides is reported too, and cancelled. Also
+/// navigation to an address the canary's source decides is reported too, and cancelled; one to a
+/// `javascript:` address sends no `navigate` event, so [`Crawl::pump_one`] sees to it. Also
 /// plants the canary in `window.name` and sends it by `postMessage`.
 ///
 /// Storage keys and cookies the page reads are reported as well. On a tainted visit those reads
@@ -2301,6 +2815,93 @@ mod tests {
     }
 
     #[test]
+    fn a_canary_is_stripped_however_often_it_was_encoded() {
+        let canary = "pnt0000abcd";
+        let mut value = planted(canary, 'q');
+        for _ in 0..4 {
+            let mut url = String::from("https://a.test/p?back=");
+            url.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+            assert_eq!(
+                strip_canary(&url, canary),
+                "https://a.test/p?back=",
+                "{url}"
+            );
+            value = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_marked_request_shows_nothing_of_the_stored_value() {
+        let canary = "pnt0000abcd";
+        for (url, shown) in [
+            (
+                "https://u:p@a.test/p?token=s3cretpnt0000abcdl#s3cret",
+                "https://a.test/p?token=…",
+            ),
+            (
+                "https://a.test/p?action=save&&s3cretpnt0000abcdl=1&v=s3cret=x&s3cret",
+                "https://a.test/p?action=…&…=…&v=…&…",
+            ),
+            ("https://a.test?s3cretpnt0000abcdl", "https://a.test?…"),
+            (
+                "https://a.test/t?czNjcmV0MQ==pnt0000abcdl&id==1",
+                "https://a.test/t?…=…&id=…",
+            ),
+            (
+                "https://a.test/t/s3cretpnt0000abcdl%3C%3E/end",
+                "https://a.test/t/…/end",
+            ),
+            (
+                "https://s3.cretpnt0000abcdl.b.test:8443/p",
+                "https://….b.test:8443/p",
+            ),
+        ] {
+            assert_eq!(marked_address(url, canary), shown);
+        }
+        let long = format!(
+            "https://a.test/p?{}=1&{}",
+            "n".repeat(41),
+            "a=1&".repeat(30)
+        );
+        let shown = format!("https://a.test/p?…=…{}&…", "&a=…".repeat(19));
+        assert_eq!(marked_address(&long, canary), shown);
+    }
+
+    /// A browser's side of the connection: one answer over the limit, then one to the next call.
+    #[tokio::test]
+    async fn an_answer_over_the_limit_fails_only_its_own_call()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut head = [0_u8; 1024];
+            let _ = stream.read(&mut head).await?;
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .await?;
+            let mut big = br#"{"id":1,"result":{"postData":""#.to_vec();
+            big.resize(MAX_CDP_MESSAGE_BYTES + 1, b'a');
+            for answer in [big, br#"{"id":2,"result":{"ok":true}}"#.to_vec()] {
+                let _ = stream.read(&mut head).await?;
+                let frame = encode_ws_frame(true, 0, 0x1, None, &answer);
+                stream.write_all(&frame).await?;
+            }
+            let _ = stream.read(&mut head).await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let cdp = Cdp::connect(port, "/").await?;
+        let first = cdp
+            .call(None, "Network.getRequestPostData", json!({}))
+            .await;
+        let message = first.err().ok_or("the large answer was taken")?.to_string();
+        assert!(message.contains("too large"), "{message}");
+        let second = cdp.call(None, "Page.enable", json!({})).await?;
+        assert_eq!(second, json!({ "ok": true }));
+        Ok(())
+    }
+
+    #[test]
     fn a_redirect_to_a_bare_origin_stays_an_address_with_the_canary_in_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let canary = "pnt0000abcd";
@@ -2333,5 +2934,35 @@ mod tests {
             Some("https://partner.example/cb")
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_the_load_of_the_page_asked_for_ends_the_wait() {
+        let shown = |loader: &str| {
+            let frame = json!({ "frame": { "id": "main", "loaderId": loader } });
+            ("Page.frameNavigated", frame)
+        };
+        let loaded = || ("Page.loadEventFired", json!({ "timestamp": 1 }));
+        let in_a_frame = (
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "child", "parentId": "main", "loaderId": "blank" } }),
+        );
+        let done = |events: &[(&str, Value)]| {
+            let mut load = PageLoad::of(&json!({ "frameId": "main", "loaderId": "blank" }));
+            for (method, params) in events {
+                load.see(method, params);
+            }
+            load.done
+        };
+        // The page before loads late, and may have gone on to another first.
+        assert!(!done(&[loaded()]));
+        assert!(!done(&[shown("before"), loaded()]));
+        assert!(!done(&[in_a_frame, loaded()]));
+        assert!(!done(&[loaded(), shown("blank")]));
+        assert!(done(&[loaded(), shown("blank"), loaded()]));
+        // The page asked for sends the visitor on before it has loaded.
+        assert!(done(&[shown("blank"), shown("after"), loaded()]));
+        // Only the fragment changed: no page loads.
+        assert!(PageLoad::of(&json!({ "frameId": "main" })).done);
     }
 }

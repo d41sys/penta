@@ -1845,6 +1845,9 @@ pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bo
 fn stop_jobs_and_exit(app: &mut App, act: &mut weft::Act, quit: bool) {
     app.extensions.plugins.dialog = None;
     app.extensions.plugins.exit_confirmed = true;
+    if !app.mac_proxy_lets_go() {
+        return;
+    }
     // Stops the jobs (waiting for their teardown), then the workspace's services.
     app.shutdown_for_exit();
     if quit {
