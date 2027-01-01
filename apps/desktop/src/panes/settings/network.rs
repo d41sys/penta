@@ -482,7 +482,11 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     cx,
                     "mac-proxy",
                     cx.text("shell.mac_proxy.use"),
-                    cx.text("settings.network.mac_proxy_help"),
+                    cx.text(if app.mac_proxy.is_on() {
+                        "settings.network.mac_proxy_help_on"
+                    } else {
+                        "settings.network.mac_proxy_help"
+                    }),
                     app.mac_proxy.is_on(),
                     |s: &mut App, _, _| s.toggle_mac_proxy(),
                 ));
