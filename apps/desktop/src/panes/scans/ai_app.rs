@@ -721,7 +721,6 @@ pub fn check_area(
                 app.scans.ai_exchange = chosen;
                 select_finding(app, SelectedFinding::AiCheck(at), ids.get(chosen).copied());
             })
-            .chrome()
             // Beside the title in the narrowest half of the split.
             .max_w(184.0)
             .build(cx)
