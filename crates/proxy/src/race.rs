@@ -17,7 +17,8 @@ use url::Url;
 use crate::dial;
 use crate::group_send::{NO_VAULT, answer_through_pipeline, holds_handle, through_pipeline};
 use crate::login::{LoginUse, SessionRegistry};
-use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
+use crate::race_h2;
+use crate::raw_http::{RawReadError, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_request, replay_with_options,
 };
@@ -404,18 +405,52 @@ pub struct LastByteOutcome {
     pub error: Option<String>,
 }
 
+/// How a race's requests were released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "way")]
+pub enum RaceRelease {
+    /// HTTP/1.1, a connection each: their last bytes were written one after another.
+    #[serde(rename_all = "camelCase")]
+    LastByte {
+        /// Microseconds between releasing the first and the last request.
+        spread_us: u64,
+    },
+    /// HTTP/2, one connection: their final frames were written at once.
+    #[serde(rename_all = "camelCase")]
+    Http2 {
+        /// Bytes of the released frames, before TLS.
+        bytes: usize,
+        /// TCP segments those take; 1 is a single packet from this machine.
+        packets: usize,
+        /// Final frames in that write. Fewer than the requests: the others did not go with
+        /// them.
+        held: usize,
+        /// The write stopped waiting for a final frame that could not be written.
+        forced: bool,
+        /// An upstream proxy carried them and may have split them again.
+        via_proxy: bool,
+        /// Requests the server had answered before their final frame left.
+        answered_early: usize,
+        /// Names of typed headers HTTP/2 does not carry.
+        dropped: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LastByteRaceReport {
     pub outcomes: Vec<LastByteOutcome>,
-    /// Microseconds between releasing the first and the last request.
-    pub release_spread_us: u64,
+    pub release: RaceRelease,
     pub status_histogram: BTreeMap<u16, usize>,
 }
 
-/// Send up to [`MAX_RACE_CONCURRENCY`] HTTP/1.1 requests on separate connections, each held
-/// back by its final byte, then release all final bytes together so the server receives the
-/// requests within a fraction of a millisecond (last-byte synchronisation).
+/// Send up to [`MAX_RACE_CONCURRENCY`] requests so that the server gets them together.
+///
+/// When all of them go to one HTTPS origin whose server offers HTTP/2, they share one
+/// connection, each sent but for its final frame, and those frames leave in one write (the
+/// single-packet technique). Otherwise, or with [`ReplayOptions::race_over_http1`], each goes
+/// on an HTTP/1.1 connection of its own, held back by its final byte, and the final bytes are
+/// released together (last-byte synchronisation). [`LastByteRaceReport::release`] says which.
 ///
 /// Every request is scope-checked as an active action, and every exchange is recorded.
 /// Connections go the way `upstream` says; `None` is what the workspace saved.
@@ -505,40 +540,30 @@ async fn run_last_byte_race_now(
             slots.push(pipeline.pace_egress(host).await);
         }
     }
-    let mut conns =
-        futures_util::future::join_all(prepared.iter().map(|(target, _)| target.connect()))
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-    for (conn, (_, bytes)) in conns.iter_mut().zip(&prepared) {
-        conn.write(&bytes[..bytes.len() - 1]).await?;
-    }
-    // Let the server parse everything it has before the release.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut released = Vec::with_capacity(conns.len());
-    for (conn, (_, bytes)) in conns.iter_mut().zip(&prepared) {
-        conn.write(&bytes[bytes.len() - 1..]).await?;
-        released.push(Instant::now());
-    }
-    let release_spread_us = released
-        .last()
-        .zip(released.first())
-        .map_or(0, |(last, first)| {
-            u64::try_from(last.duration_since(*first).as_micros()).unwrap_or(u64::MAX)
-        });
-
-    let responses =
-        futures_util::future::join_all(conns.iter_mut().zip(&released).zip(requests).map(
-            |((conn, at), req)| async move {
-                let head_only = req.method.eq_ignore_ascii_case("HEAD");
-                let resp = conn.read_response(timeout, head_only).await;
-                (
-                    resp,
-                    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                )
+    let mut over_h2 = None;
+    let targets: Vec<&RawTarget> = prepared.iter().map(|(t, _)| t).collect();
+    if !options.race_over_http1
+        && let Some((planned, dropped)) = race_h2::plan(requests, &targets)
+        && let Some((io, cert_error)) = targets[0].connect_h2().await?
+    {
+        let released = race_h2::run(io, cert_error, planned, timeout).await?;
+        over_h2 = Some((
+            released.answers,
+            RaceRelease::Http2 {
+                bytes: released.bytes,
+                packets: released.packets,
+                held: released.held,
+                forced: released.forced,
+                via_proxy: targets[0].proxied(),
+                answered_early: released.answered_early,
+                dropped,
             },
-        ))
-        .await;
+        ));
+    }
+    let (responses, release) = match over_h2 {
+        Some(answered) => answered,
+        None => release_last_bytes(requests, &prepared, timeout).await?,
+    };
 
     let mut outcomes = Vec::with_capacity(requests.len());
     let mut status_histogram = BTreeMap::new();
@@ -604,20 +629,69 @@ async fn run_last_byte_race_now(
                 body_len: 0,
                 traffic_id: None,
                 response_ms,
-                error: Some(match err {
-                    RawReadError::Timeout => "no response before the timeout".into(),
-                    RawReadError::Closed => "connection closed without a response".into(),
-                    RawReadError::Invalid(e) => e,
-                }),
+                error: Some(err),
             },
         };
         outcomes.push(outcome);
     }
     Ok(LastByteRaceReport {
         outcomes,
-        release_spread_us,
+        release,
         status_histogram,
     })
+}
+
+/// The answers of a race, in its requests' order, each with the milliseconds it took.
+type Answers = Vec<(Result<RawResponse, String>, u64)>;
+
+/// Last-byte synchronisation: a connection each, all but the final byte, then the final bytes.
+async fn release_last_bytes(
+    requests: &[ReplayRequest],
+    prepared: &[(RawTarget, Vec<u8>)],
+    timeout: Duration,
+) -> Result<(Answers, RaceRelease), ReplayError> {
+    let mut conns =
+        futures_util::future::join_all(prepared.iter().map(|(target, _)| target.connect()))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+    for (conn, (_, bytes)) in conns.iter_mut().zip(prepared) {
+        conn.write(&bytes[..bytes.len() - 1]).await?;
+    }
+    // Let the server parse everything it has before the release.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut released = Vec::with_capacity(conns.len());
+    for (conn, (_, bytes)) in conns.iter_mut().zip(prepared) {
+        conn.write(&bytes[bytes.len() - 1..]).await?;
+        released.push(Instant::now());
+    }
+    let spread_us = released
+        .last()
+        .zip(released.first())
+        .map_or(0, |(last, first)| {
+            u64::try_from(last.duration_since(*first).as_micros()).unwrap_or(u64::MAX)
+        });
+
+    let responses =
+        futures_util::future::join_all(conns.iter_mut().zip(&released).zip(requests).map(
+            |((conn, at), req)| async move {
+                let head_only = req.method.eq_ignore_ascii_case("HEAD");
+                let resp = conn
+                    .read_response(timeout, head_only)
+                    .await
+                    .map_err(|err| match err {
+                        RawReadError::Timeout => "no response before the timeout".into(),
+                        RawReadError::Closed => "connection closed without a response".into(),
+                        RawReadError::Invalid(e) => e,
+                    });
+                (
+                    resp,
+                    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            },
+        ))
+        .await;
+    Ok((responses, RaceRelease::LastByte { spread_us }))
 }
 
 #[cfg(test)]

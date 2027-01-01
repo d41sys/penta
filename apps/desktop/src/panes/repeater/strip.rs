@@ -103,7 +103,7 @@ pub(super) fn strip_h(tk: &Tokens) -> f32 {
 }
 
 /// A group's send modes, in its menu's order.
-const GROUP_SENDS: [(GroupSendMode, &str); 3] = [
+const GROUP_SENDS: [(GroupSendMode, &str); 4] = [
     (
         GroupSendMode::SingleConnection,
         "repeater.group.send_one_connection",
@@ -113,6 +113,10 @@ const GROUP_SENDS: [(GroupSendMode, &str); 3] = [
         "repeater.group.send_separate",
     ),
     (GroupSendMode::Parallel, "repeater.group.send_parallel"),
+    (
+        GroupSendMode::ParallelHttp1,
+        "repeater.group.send_parallel_http1",
+    ),
 ];
 
 /// The words of a highlight colour's name; the workspace's tabs name the same colours.
@@ -270,7 +274,7 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
     let busy = r.busy.is_some();
     let send_all = |label: &str, mode: GroupSendMode| {
         MenuOption::new(label)
-            .disabled(busy || (mode == GroupSendMode::Parallel && r.tabs.len() > RACE_MAX))
+            .disabled(busy || (mode.is_parallel() && r.tabs.len() > RACE_MAX))
             .on_press(move |s: &mut App, _| {
                 s.repeater.tab_menu.close();
                 let ids = groups::all_tabs(&s.repeater);
@@ -300,6 +304,10 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
         send_all(
             cx.text("repeater.tab.send_all_parallel"),
             GroupSendMode::Parallel,
+        ),
+        send_all(
+            cx.text("repeater.tab.send_all_parallel_http1"),
+            GroupSendMode::ParallelHttp1,
         ),
         MenuOption::separator(),
         item(cx.text("ui.close"), close_tab).disabled(!many),
@@ -445,7 +453,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .map(|&(mode, label)| {
             let gid = g.id.clone();
             MenuOption::new(cx.text(label))
-                .disabled(busy || (mode == GroupSendMode::Parallel && count > RACE_MAX))
+                .disabled(busy || (mode.is_parallel() && count > RACE_MAX))
                 .on_press(move |s: &mut App, _| {
                     s.repeater.group_menu.close();
                     let ids = groups::group_tabs(&s.repeater, &gid);

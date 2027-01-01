@@ -54,6 +54,7 @@ pub mod payloads;
 mod pool;
 pub mod privacy_audit;
 pub mod race;
+mod race_h2;
 mod raw_http;
 mod relay;
 pub mod replay;

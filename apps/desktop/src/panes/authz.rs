@@ -3664,7 +3664,7 @@ mod tests {
         assert!(first.contains("/one"), "{first}");
         let race = host
             .runtime()
-            .spawn(host.race(vec![request("/race"), request("/race")]));
+            .spawn(host.race(vec![request("/race"), request("/race")], false));
         let _race_replies = (held(&mut wire).await, held(&mut wire).await);
 
         let answer = host::stop::stop_here("test").await;
