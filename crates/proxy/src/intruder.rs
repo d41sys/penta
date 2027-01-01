@@ -33,6 +33,7 @@ use crate::replay::{
     ReplayOptions, ReplayRequest, ReplayResponse, next_hop, replay_with_options, replay_written,
 };
 use crate::suite::ToolSource;
+use crate::tags::{self, Piece, Place, TagError};
 
 /// Hard ceiling on requests one attack may generate.
 pub const MAX_INTRUDER_REQUESTS: usize = 10_000;
@@ -59,7 +60,7 @@ pub struct ExpandedIntruderRequest {
     pub method: String,
     pub url: String,
     pub headers: HeaderList,
-    pub body: String,
+    pub body: Vec<u8>,
     /// The parts of the request a position marks, which no session fills.
     #[serde(default)]
     pub tested: Vec<Slot>,
@@ -80,6 +81,10 @@ pub struct IntruderConfig {
     pub payload_lists: Vec<Vec<String>>,
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
+    /// The template's conversion tags ([`crate::tags`]) run on each request as it is sent, after
+    /// its payloads are put in. Only a person turns it on, so it is not read from a description.
+    #[serde(skip)]
+    pub tags: bool,
 }
 
 fn default_max_requests() -> usize {
@@ -499,20 +504,37 @@ impl CompiledTemplates {
         cfg: &IntruderConfig,
         payloads: Vec<String>,
         mut pick: F,
-    ) -> Result<ExpandedIntruderRequest, String>
+    ) -> Result<ExpandedIntruderRequest, Refused>
     where
         F: FnMut(usize) -> Option<String>,
     {
-        let method = render_field(&cfg.method, &self.method_markers, &mut pick);
-        let url = render_field(&cfg.url_template, &self.url_markers, &mut pick);
+        let mut field =
+            |text: &str, markers: &[MarkerSpan], place: Place| -> Result<Vec<u8>, Refused> {
+                if cfg.tags {
+                    Ok(expand_field(text, markers, place, &mut pick)?)
+                } else {
+                    Ok(render_field(text, markers, &mut pick).into_bytes())
+                }
+            };
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).map_err(|e| e.to_string());
+        let method = text(field(
+            &cfg.method,
+            &self.method_markers,
+            Place::RequestLine,
+        )?)?;
+        let url = text(field(
+            &cfg.url_template,
+            &self.url_markers,
+            Place::RequestLine,
+        )?)?;
         let mut headers = HeaderList::new();
         for (k, k_markers, v, v_markers) in &self.header_templates {
-            let rendered_k = render_field(k, k_markers, &mut pick);
-            let rendered_v = render_field(v, v_markers, &mut pick);
+            let rendered_k = text(field(k, k_markers, Place::Header)?)?;
+            let rendered_v = text(field(v, v_markers, Place::Header)?)?;
             validate_header_pair(&rendered_k, &rendered_v)?;
             headers.push(rendered_k, rendered_v);
         }
-        let body = render_field(&cfg.body_template, &self.body_markers, &mut pick);
+        let body = field(&cfg.body_template, &self.body_markers, Place::Body)?;
         validate_method_and_url(&method, &url)?;
         Ok(ExpandedIntruderRequest {
             payloads,
@@ -522,6 +544,25 @@ impl CompiledTemplates {
             body,
             tested: self.tested_slots(),
         })
+    }
+
+    /// The first tag of the template that is not written right, with the payloads of `planned`.
+    fn tags_written_wrong(&self, cfg: &IntruderConfig, planned: &Planned) -> Option<TagError> {
+        let line = [
+            (&cfg.method, &self.method_markers),
+            (&cfg.url_template, &self.url_markers),
+        ];
+        let headers = self
+            .header_templates
+            .iter()
+            .flat_map(|(k, ks, v, vs)| [(k, ks), (v, vs)]);
+        let body = (&cfg.body_template, &self.body_markers);
+        line.into_iter()
+            .chain(headers)
+            .chain([body])
+            .find_map(|(text, markers)| {
+                with_pieces(text, markers, &mut |i| planned.value(i), tags::check).err()
+            })
     }
 
     /// Every part a position marks, whether or not this request changes it.
@@ -680,20 +721,123 @@ pub fn try_expand_intruder_requests(
     cfg: &IntruderConfig,
 ) -> Result<Vec<ExpandedIntruderRequest>, String> {
     let compiled = CompiledTemplates::compile(cfg);
-    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+    plan_requests(cfg, compiled.total_markers)?
+        .iter()
+        .map(|planned| {
+            planned
+                .render(&compiled, cfg)
+                .map_err(|why| why.to_string())
+        })
+        .collect()
+}
 
-    if compiled.total_markers == 0 {
-        validate_method_and_url(&cfg.method, &cfg.url_template)?;
-        for (k, v) in &cfg.headers {
-            validate_header_pair(k, v)?;
+/// Why a request of an attack cannot be made.
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    #[error(transparent)]
+    Tag(#[from] TagError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+/// What the positions of a request hold.
+#[derive(Debug)]
+enum Values {
+    /// Each its default: the baseline, and a template without positions.
+    Defaults,
+    /// The payload in one position, its default in every other.
+    At(usize),
+    /// The one payload in every position.
+    Everywhere,
+    /// A payload for each position, in order.
+    Each,
+    /// What a recursive-grep chain puts in each position; `None` is its default.
+    Given(Vec<Option<String>>),
+}
+
+/// A request of the attack that is not made yet.
+#[derive(Debug)]
+struct Planned {
+    payloads: Vec<String>,
+    values: Values,
+}
+
+impl Planned {
+    fn baseline() -> Self {
+        Self {
+            payloads: Vec::new(),
+            values: Values::Defaults,
         }
-        return Ok(vec![ExpandedIntruderRequest {
+    }
+
+    fn render(
+        &self,
+        compiled: &CompiledTemplates,
+        cfg: &IntruderConfig,
+    ) -> Result<ExpandedIntruderRequest, Refused> {
+        compiled.render(cfg, self.payloads.clone(), |position| self.value(position))
+    }
+
+    /// What `position` holds; `None` is its default.
+    fn value(&self, position: usize) -> Option<String> {
+        match &self.values {
+            Values::Defaults => None,
+            Values::At(at) if *at != position => None,
+            Values::At(_) | Values::Everywhere => self.payloads.first().cloned(),
+            Values::Each => self.payloads.get(position).cloned(),
+            Values::Given(values) => values.get(position).cloned().flatten(),
+        }
+    }
+}
+
+/// Refuse an attack that cannot be sent as planned. Without tags every request is made once to
+/// see that it can be. With tags a request is made as it is sent and a payload that a tag cannot
+/// convert costs its own row only, so here the first one shows whether the template itself is
+/// written right.
+fn check_requests(
+    cfg: &IntruderConfig,
+    compiled: &CompiledTemplates,
+    planned: &[Planned],
+) -> Result<(), String> {
+    if cfg.tags {
+        let baseline = Planned::baseline();
+        let first = planned.first().unwrap_or(&baseline);
+        return match compiled.tags_written_wrong(cfg, first) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(()),
+        };
+    }
+    for request in planned {
+        request
+            .render(compiled, cfg)
+            .map_err(|why| why.to_string())?;
+    }
+    Ok(())
+}
+
+/// The first request `attack` sends with a payload, as it would go out now.
+pub fn first_request(attack: &IntruderAttack) -> Result<ExpandedIntruderRequest, Refused> {
+    let cfg = resolve_payload_lists(attack)?;
+    let compiled = CompiledTemplates::compile(&cfg);
+    plan_requests(&cfg, compiled.total_markers)?
+        .first()
+        .ok_or_else(|| "the attack has no request to send".to_string())?
+        .render(&compiled, &cfg)
+}
+
+/// The requests `cfg` stands for, in the order they are sent, for a template of `positions`.
+fn plan_requests(cfg: &IntruderConfig, positions: usize) -> Result<Vec<Planned>, String> {
+    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+    if positions == 0 {
+        return Ok(vec![Planned {
             payloads: vec!["(no markers)".to_string()],
-            method: cfg.method.clone(),
-            url: cfg.url_template.clone(),
-            headers: cfg.headers.clone(),
-            body: cfg.body_template.clone(),
-            tested: Vec::new(),
+            values: Values::Defaults,
         }]);
     }
 
@@ -703,9 +847,8 @@ pub fn try_expand_intruder_requests(
             let Some(first) = cfg.payload_lists.first() else {
                 return Ok(generated);
             };
-            let per_position =
-                compiled.total_markers > 1 && cfg.payload_lists.len() == compiled.total_markers;
-            for pos_idx in 0..compiled.total_markers {
+            let per_position = positions > 1 && cfg.payload_lists.len() == positions;
+            for pos_idx in 0..positions {
                 let list = if per_position {
                     &cfg.payload_lists[pos_idx]
                 } else {
@@ -715,14 +858,10 @@ pub fn try_expand_intruder_requests(
                     if generated.len() >= cap {
                         return Ok(generated);
                     }
-                    let item = compiled.render(cfg, vec![payload.clone()], |i| {
-                        if i == pos_idx {
-                            Some(payload.clone())
-                        } else {
-                            None
-                        }
-                    })?;
-                    generated.push(item);
+                    generated.push(Planned {
+                        payloads: vec![payload.clone()],
+                        values: Values::At(pos_idx),
+                    });
                 }
             }
         }
@@ -730,19 +869,18 @@ pub fn try_expand_intruder_requests(
             let Some(list) = cfg.payload_lists.first() else {
                 return Ok(generated);
             };
-            for payload in list.iter().take(cap) {
-                let item =
-                    compiled.render(cfg, vec![payload.clone()], |_| Some(payload.clone()))?;
-                generated.push(item);
-            }
+            generated.extend(list.iter().take(cap).map(|payload| Planned {
+                payloads: vec![payload.clone()],
+                values: Values::Everywhere,
+            }));
         }
         IntruderMode::Pitchfork => {
-            let min_len = (0..compiled.total_markers)
+            let min_len = (0..positions)
                 .map(|i| cfg.payload_lists.get(i).map_or(0, Vec::len))
                 .min()
                 .unwrap_or(0);
             for row_idx in 0..min_len.min(cap) {
-                let row_vals: Vec<String> = (0..compiled.total_markers)
+                let row_vals: Vec<String> = (0..positions)
                     .map(|i| {
                         cfg.payload_lists
                             .get(i)
@@ -751,14 +889,16 @@ pub fn try_expand_intruder_requests(
                             .unwrap_or_default()
                     })
                     .collect();
-                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
-                generated.push(item);
+                generated.push(Planned {
+                    payloads: row_vals,
+                    values: Values::Each,
+                });
             }
         }
         IntruderMode::ClusterBomb => {
             let mut total: usize = 1;
-            let mut lengths = Vec::with_capacity(compiled.total_markers);
-            for i in 0..compiled.total_markers {
+            let mut lengths = Vec::with_capacity(positions);
+            for i in 0..positions {
                 let len = cfg.payload_lists.get(i).map_or(0, Vec::len);
                 if len == 0 {
                     return Ok(Vec::new());
@@ -777,9 +917,9 @@ pub fn try_expand_intruder_requests(
             }
 
             generated.reserve(total);
-            let mut indices = vec![0usize; compiled.total_markers];
+            let mut indices = vec![0usize; positions];
             for _ in 0..total {
-                let row_vals: Vec<String> = (0..compiled.total_markers)
+                let row_vals: Vec<String> = (0..positions)
                     .map(|i| {
                         cfg.payload_lists
                             .get(i)
@@ -788,11 +928,13 @@ pub fn try_expand_intruder_requests(
                             .unwrap_or_default()
                     })
                     .collect();
-                let item = compiled.render(cfg, row_vals.clone(), |i| row_vals.get(i).cloned())?;
-                generated.push(item);
+                generated.push(Planned {
+                    payloads: row_vals,
+                    values: Values::Each,
+                });
 
                 // Increment odometer from rightmost marker position
-                for pos in (0..compiled.total_markers).rev() {
+                for pos in (0..positions).rev() {
                     indices[pos] += 1;
                     if indices[pos] < lengths[pos] {
                         break;
@@ -814,7 +956,10 @@ pub fn expand_intruder_requests(cfg: &IntruderConfig) -> Vec<(Vec<String>, Strin
     match try_expand_intruder_requests(cfg) {
         Ok(items) => items
             .into_iter()
-            .map(|item| (item.payloads, item.url, item.body))
+            .map(|item| {
+                let body = String::from_utf8_lossy(&item.body).into_owned();
+                (item.payloads, item.url, body)
+            })
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -863,6 +1008,45 @@ where
     }
     out.push_str(&text[last..]);
     out
+}
+
+/// [`render_field`] with the tags of `text` run on what the positions then hold.
+fn expand_field<F>(
+    text: &str,
+    markers: &[MarkerSpan],
+    place: Place,
+    pick: &mut F,
+) -> Result<Vec<u8>, TagError>
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    with_pieces(text, markers, pick, |pieces| tags::expand(pieces, place)).map(|made| made.bytes)
+}
+
+/// `read` over `text` and what its positions hold. A payload is what a tag round it converts,
+/// never a tag itself.
+fn with_pieces<F, T>(
+    text: &str,
+    markers: &[MarkerSpan],
+    pick: &mut F,
+    read: impl FnOnce(&[Piece<'_>]) -> T,
+) -> T
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    let values: Vec<Option<String>> = markers.iter().map(|m| pick(m.global_idx)).collect();
+    let mut pieces = Vec::with_capacity(markers.len() * 2 + 1);
+    let mut last = 0;
+    for (span, value) in markers.iter().zip(&values) {
+        pieces.push(Piece::Text(&text[last..span.start]));
+        pieces.push(match value {
+            Some(payload) => Piece::Data(payload),
+            None => Piece::Text(&span.default_val),
+        });
+        last = span.end;
+    }
+    pieces.push(Piece::Text(&text[last..]));
+    read(&pieces)
 }
 
 fn is_valid_http_token(token: &str) -> bool {
@@ -972,6 +1156,42 @@ impl CompiledTemplates {
     }
 }
 
+/// How many payload positions the template `cfg` has.
+#[must_use]
+pub fn position_count(cfg: &IntruderConfig) -> usize {
+    CompiledTemplates::compile(cfg).total_markers
+}
+
+/// The value each position has in the request, which a payload can be made from: with tags on,
+/// what the tags inside the position make. A value none of `sets` makes a payload from stays as
+/// it is written, so what its tags make need not be text.
+pub fn base_values(cfg: &IntruderConfig, sets: &[PayloadSet]) -> Result<Vec<String>, TagError> {
+    let defaults = CompiledTemplates::compile(cfg).defaults();
+    if !cfg.tags {
+        return Ok(defaults);
+    }
+    defaults
+        .into_iter()
+        .enumerate()
+        .map(|(position, value)| {
+            // A Sniper attack puts its one set in every position.
+            let set = match cfg.mode {
+                IntruderMode::Sniper => 0,
+                _ => position,
+            };
+            if !sets.get(set).is_some_and(uses_base) {
+                return Ok(value);
+            }
+            let made = tags::expand(&[Piece::Text(&value)], Place::Text)?;
+            Ok(String::from_utf8_lossy(&made.bytes).into_owned())
+        })
+        .collect()
+}
+
+fn bases_of(cfg: &IntruderConfig, sets: &[PayloadSet]) -> Result<Vec<String>, String> {
+    base_values(cfg, sets).map_err(|e| format!("the value of a payload position: {e}"))
+}
+
 /// The request template with `payload_lists` generated from the attack's payload sets. Set `k`
 /// gets the default value of position `k` as its base value; in a Sniper attack over several
 /// positions whose set uses the base value, set 0 is built once per position, with that
@@ -980,7 +1200,7 @@ fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, Stri
     let mut cfg = attack.request.clone();
     if !attack.payload_sets.is_empty() {
         let limit = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
-        let bases = CompiledTemplates::compile(&cfg).defaults();
+        let bases = bases_of(&cfg, &attack.payload_sets)?;
         cfg.payload_lists = match attack.payload_sets.first() {
             Some(set) if cfg.mode == IntruderMode::Sniper && bases.len() > 1 && uses_base(set) => {
                 bases
@@ -1100,7 +1320,7 @@ fn chain_plan(attack: &IntruderAttack, cfg: &IntruderConfig) -> Result<Option<Ch
     }
     let rule = grep.compile().map_err(|e| e.to_string())?;
     let processor = PayloadProcessor::compile(set).map_err(|e| e.to_string())?;
-    let bases = CompiledTemplates::compile(cfg).defaults();
+    let bases = bases_of(cfg, &attack.payload_sets)?;
     let positions = bases.len();
     if positions == 0 {
         return Err("recursive grep needs a payload position; mark one with §".into());
@@ -1291,6 +1511,14 @@ fn next_chain_payload(
     Ok(payload)
 }
 
+/// The plan of `cfg`, every request of which can be sent as far as is known before it is.
+fn checked_plan(cfg: &IntruderConfig) -> Result<Vec<Planned>, String> {
+    let compiled = CompiledTemplates::compile(cfg);
+    let planned = plan_requests(cfg, compiled.total_markers)?;
+    check_requests(cfg, &compiled, &planned)?;
+    Ok(planned)
+}
+
 /// Positions, payload counts and the number of requests an attack would send.
 #[must_use]
 pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
@@ -1309,12 +1537,11 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
         }
     };
     let payload_counts = cfg.payload_lists.iter().map(Vec::len).collect();
-    let (planned_requests, error) =
-        match (chain_plan(attack, &cfg), try_expand_intruder_requests(&cfg)) {
-            (Err(reason), _) | (_, Err(reason)) => (0, Some(reason)),
-            (Ok(Some(plan)), Ok(_)) => (plan.planned(), None),
-            (Ok(None), Ok(items)) => (items.len(), None),
-        };
+    let (planned_requests, error) = match (chain_plan(attack, &cfg), checked_plan(&cfg)) {
+        (Err(reason), _) | (_, Err(reason)) => (0, Some(reason)),
+        (Ok(Some(plan)), Ok(_)) => (plan.planned(), None),
+        (Ok(None), Ok(planned)) => (planned.len(), None),
+    };
     let (asked, error) = match error {
         Some(error) => (RequestTotal::default(), Some(error)),
         None => match request_total(attack, &cfg, planned_requests) {
@@ -1348,8 +1575,8 @@ fn request_total(
     if planned < cap || cfg.mode == IntruderMode::ClusterBomb || is_recursive(attack) {
         return Ok(as_planned);
     }
-    let bases = CompiledTemplates::compile(cfg).defaults();
     let sets = &attack.payload_sets;
+    let bases = bases_of(cfg, sets)?;
     let size = |k: usize, position: usize| -> Result<(usize, bool), String> {
         if sets.is_empty() {
             return Ok((cfg.payload_lists.get(k).map_or(0, Vec::len), false));
@@ -1481,6 +1708,8 @@ impl CompiledGrep {
 
 struct AttackShared<'a> {
     ctx: AttackContext<'a>,
+    cfg: &'a IntruderConfig,
+    compiled: &'a CompiledTemplates,
     control: &'a AttackControl,
     pool: &'a ResourcePool,
     grep: CompiledGrep,
@@ -1702,7 +1931,43 @@ impl Sent {
     }
 }
 
-async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntruderRequest) -> Sent {
+/// Send request `index` of the attack. With tags it is made again once the pacer lets it go, so
+/// that a time in it is the time it is sent at.
+async fn send_one(shared: &AttackShared<'_>, index: usize, planned: Planned) -> Sent {
+    let ctx = shared.ctx;
+    let unsent = |(url, why): (String, String)| {
+        Sent::unsent(IntruderRow::failed(
+            index,
+            planned.payloads.clone(),
+            url,
+            why,
+        ))
+    };
+    let make = || {
+        let item = planned
+            .render(shared.compiled, shared.cfg)
+            .map_err(|why| (shared.cfg.url_template.clone(), why.to_string()))?;
+        match ctx.policy.evaluate_url(&item.url, ActionRisk::Active) {
+            PolicyDecision::Allow => Ok(item),
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                Err((item.url, reason))
+            }
+        }
+    };
+    let mut item = match make() {
+        Ok(item) => item,
+        Err(why) => return unsent(why),
+    };
+    let host = host_of(&item.url);
+    let Some(slot) = pace(shared, &host).await else {
+        return unsent((item.url, "Stopped before it was sent.".to_string()));
+    };
+    if shared.cfg.tags {
+        item = match make() {
+            Ok(item) => item,
+            Err(why) => return unsent(why),
+        };
+    }
     let ExpandedIntruderRequest {
         payloads,
         method,
@@ -1711,23 +1976,12 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
         body,
         tested,
     } = item;
-    let ctx = shared.ctx;
-    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
-        ctx.policy.evaluate_url(&url, ActionRisk::Active)
-    {
-        return Sent::unsent(IntruderRow::failed(index, payloads, url, reason));
-    }
-    let host = host_of(&url);
-    let Some(slot) = pace(shared, &host).await else {
-        let why = "Stopped before it was sent.".to_string();
-        return Sent::unsent(IntruderRow::failed(index, payloads, url, why));
-    };
     shared.sent.fetch_add(1, Ordering::Relaxed);
     let req = ReplayRequest {
         method,
         url: url.clone(),
         headers,
-        body: body.into_bytes(),
+        body,
     };
     let mut attempt = 0u8;
     let outcome = loop {
@@ -1881,7 +2135,7 @@ where
     };
     let prepared = resolve_payload_lists(attack).and_then(|cfg| {
         let chain = chain_plan(attack, &cfg)?;
-        let items = try_expand_intruder_requests(&cfg)?;
+        let items = checked_plan(&cfg)?;
         let grep = CompiledGrep::compile(&attack.grep)?;
         Ok((cfg, items, grep, chain))
     });
@@ -1895,6 +2149,8 @@ where
         }
     };
 
+    let compiled = CompiledTemplates::compile(&cfg);
+
     // Parameterized batch fuzzing/enumeration is always at least Active (even for GET),
     // so fail closed up front when passive_only_lock is enabled.
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
@@ -1905,7 +2161,10 @@ where
             .into_iter()
             .enumerate()
             .map(|(idx, item)| {
-                IntruderRow::failed(idx + 1, item.payloads, item.url, reason.clone())
+                let url = item
+                    .render(&compiled, &cfg)
+                    .map_or_else(|_| cfg.url_template.clone(), |made| made.url);
+                IntruderRow::failed(idx + 1, item.payloads, url, reason.clone())
             })
             .collect();
         rows.iter().for_each(&mut on_row);
@@ -1917,6 +2176,8 @@ where
         cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS) + usize::from(attack.send_baseline);
     let shared = AttackShared {
         ctx,
+        cfg: &cfg,
+        compiled: &compiled,
         control,
         pool: &attack.pool,
         grep,
@@ -1956,16 +2217,12 @@ where
     };
 
     if attack.send_baseline && control.proceed().await {
-        let row = match CompiledTemplates::compile(&cfg).render(&cfg, Vec::new(), |_| None) {
-            Ok(item) => send_one(&shared, 0, item).await.row,
-            Err(reason) => IntruderRow::failed(0, Vec::new(), cfg.url_template.clone(), reason),
-        };
+        let row = send_one(&shared, 0, Planned::baseline()).await.row;
         record(row, None, &mut rows);
     }
     if let Some(plan) = chain {
         // One request at a time, whatever the pool's concurrency: each payload comes from
         // the response before.
-        let compiled = CompiledTemplates::compile(&cfg);
         let mut index = 0;
         'runs: for run in &plan.runs {
             let mut payload = run.first.clone();
@@ -1992,21 +2249,15 @@ where
                     .filter(|&(p, f)| !matches!(f, Fill::Chain) || Some(p) == first_chain)
                     .filter_map(|(_, f)| value(f))
                     .collect();
-                let rendered =
-                    compiled.render(&cfg, values.clone(), |p| run.fill.get(p).and_then(value));
+                let planned = Planned {
+                    payloads: values,
+                    values: Values::Given(run.fill.iter().map(value).collect()),
+                };
                 let Sent {
                     mut row,
                     sample,
                     response,
-                } = match rendered {
-                    Ok(item) => send_one(&shared, index, item).await,
-                    Err(reason) => Sent::unsent(IntruderRow::failed(
-                        index,
-                        values,
-                        cfg.url_template.clone(),
-                        reason,
-                    )),
-                };
+                } = send_one(&shared, index, planned).await;
                 let next = match response {
                     Some(resp) => {
                         let headers: String = resp
@@ -2223,6 +2474,7 @@ mod tests {
                 mode,
                 payload_lists: Vec::new(),
                 max_requests,
+                tags: false,
             },
             payload_sets,
             grep: GrepSettings::default(),
@@ -2494,6 +2746,7 @@ mod tests {
                 mode: IntruderMode::Sniper,
                 payload_lists: Vec::new(),
                 max_requests: 10,
+                tags: false,
             },
             payload_sets: vec![PayloadSet {
                 source: PayloadSource::List {
@@ -2548,6 +2801,7 @@ mod tests {
             mode: IntruderMode::Sniper,
             payload_lists: vec![(1..=10).map(|n| n.to_string()).collect()],
             max_requests: 10,
+            tags: false,
         };
         let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
             .with_passive_only_lock(true);

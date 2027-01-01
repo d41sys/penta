@@ -209,6 +209,7 @@ async fn an_intruder_payload_in_the_path_reaches_the_server_as_written() -> Test
             mode: IntruderMode::Sniper,
             payload_lists: vec![payloads.map(String::from).to_vec()],
             max_requests: 10,
+            tags: false,
         },
         payload_sets: Vec::new(),
         grep: GrepSettings::default(),
@@ -256,6 +257,7 @@ async fn an_attack_cut_by_its_limit_says_how_many_of_how_many() -> TestResult {
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests: 5,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source: PayloadSource::List { items: items(8) },
