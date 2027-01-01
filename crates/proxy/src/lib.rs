@@ -935,6 +935,13 @@ pub async fn start_proxy_with_options(
             .ok()
     });
     let (running, stopped) = watch::channel(());
+    if let Some(leases) = state
+        .vault_broker
+        .as_ref()
+        .and_then(AgentVaultBroker::leases)
+    {
+        tokio::spawn(sweep_leases(leases.clone(), running.subscribe()));
+    }
     let port = dial::OwnPort::proxy(addr);
     let serving = Arc::clone(&state);
     let accepting = tokio::spawn(async move {
@@ -959,6 +966,20 @@ pub async fn start_proxy_with_options(
         accepting,
         _announced: announced,
     })
+}
+
+/// End the leases that ran out, once a minute, until the proxy that holds the sender of `stopped`
+/// is gone.
+async fn sweep_leases(leases: protect::LeaseBroker, mut stopped: watch::Receiver<()>) {
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => return,
+            () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+        }
+        let leases = leases.clone();
+        // What fails is tried again in a minute; each request checks its lease by itself.
+        let _ = tokio::task::spawn_blocking(move || leases.sweep()).await;
+    }
 }
 
 pub(crate) const fn traffic_tool(from_crawler: bool) -> TrafficTool {

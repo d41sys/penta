@@ -63,6 +63,10 @@ pub enum LeaseRefusal {
     IdentityRevoked(String),
     #[error("the lease of machine identity '{0}' has expired")]
     Expired(String),
+    #[error(
+        "the lease of machine identity '{0}' was ended because this computer's clock was set back"
+    )]
+    ClockSetBack(String),
     #[error("the lease of machine identity '{0}' has been revoked")]
     Revoked(String),
     #[error("machine identity '{0}' has no lease on it")]
@@ -90,6 +94,8 @@ struct StoredIdentity {
 pub enum LeaseState {
     Active,
     Expired,
+    /// The clock was set back while it ran, so nobody can say how much of it is left.
+    ClockSetBack,
     Revoked,
 }
 
@@ -126,7 +132,11 @@ pub fn end_leases(leases: &mut [Lease], seen_ms: u64, now_ms: u64) -> Vec<Lease>
         .iter_mut()
         .filter(|lease| lease.ended.is_none() && (all || over_at >= lease.expires_at_ms))
         .map(|lease| {
-            lease.ended = Some(LeaseState::Expired);
+            lease.ended = Some(if all && now_ms < lease.expires_at_ms {
+                LeaseState::ClockSetBack
+            } else {
+                LeaseState::Expired
+            });
             lease.clone()
         })
         .collect()
@@ -199,6 +209,11 @@ impl LeaseBroker {
     fn settle(&self, book: &mut Book) -> Vec<Lease> {
         let now_ms = now_ms();
         let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
+        if book.identities.is_empty() {
+            // Nobody to lend to: no time has to be kept yet.
+            *clock = None;
+            return Vec::new();
+        }
         // What the clock must show by now if nobody set it.
         let ran_to = clock
             .filter(|seen| seen.set_back == book.set_back)
@@ -437,7 +452,7 @@ impl LeaseBroker {
         let changed = !ended.is_empty()
             || book.set_back != set_back
             || book.seen_ms >= seen_ms.saturating_add(TIME_KEPT_EVERY_MS);
-        if book.leases.is_empty() || !changed {
+        if !changed {
             return Ok((book, Ok(())));
         }
         let stored = self.state.update(DOCUMENT, |book: &mut Book| {
@@ -448,18 +463,27 @@ impl LeaseBroker {
         Ok((book, stored.map(|ended| self.record_ended(&ended))))
     }
 
-    /// End the leases that ran out.
-    fn sweep(&self) -> Result<(), LeaseError> {
+    /// End the leases that ran out, and note the time. Called once a minute while secrets are
+    /// lent, it has a clock that was set back noticed before the next lease is granted.
+    ///
+    /// # Errors
+    /// The stored leases cannot be read or written.
+    pub fn sweep(&self) -> Result<(), LeaseError> {
         self.current()?.1
     }
 
     fn record_ended(&self, ended: &[Lease]) {
         for lease in ended {
+            let why = if lease.ended == Some(LeaseState::ClockSetBack) {
+                "was ended: this computer's clock was set back"
+            } else {
+                "ran out"
+            };
             self.record(
                 "lease_expired",
                 &lease.lease_id,
                 AuditDecision::Revoked,
-                format!("'{}' lent to {} ran out", lease.secret_key, lease.client_id),
+                format!("'{}' lent to {} {why}", lease.secret_key, lease.client_id),
             );
         }
     }
@@ -488,6 +512,7 @@ impl LeaseBroker {
         let who = client_id.to_string();
         Err(match last {
             Some(LeaseState::Expired) => LeaseRefusal::Expired(who),
+            Some(LeaseState::ClockSetBack) => LeaseRefusal::ClockSetBack(who),
             Some(_) => LeaseRefusal::Revoked(who),
             None => LeaseRefusal::NoLease(who),
         })
@@ -586,7 +611,7 @@ mod tests {
         assert_eq!(active(&leases)?, 0);
         assert!(matches!(
             leases.check(&ci.client_id, "prod/token"),
-            Err(LeaseRefusal::Expired(_))
+            Err(LeaseRefusal::ClockSetBack(_))
         ));
         let lease = open()?.grant(&vault, &ci.client_id, "prod/token", 60)?;
         assert!(lease.expires_at_ms <= now_ms() + 60_000);

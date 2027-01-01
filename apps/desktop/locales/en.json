@@ -413,6 +413,7 @@
   "protect.vault.import.done": {"one": "{count} secret imported.", "other": "{count} secrets imported."},
   "protect.vault.leases.first.body": "Add a program first. Then lend it a secret for a limited time.",
   "protect.vault.leases.first_secret.body": "Add a secret first. Then lend it to a program for a limited time.",
+  "protect.vault.clock_set_back": "Clock set back",
   "settings.assistant.file_count": {"one": "{count} file", "other": "{count} files"},
   "settings.assistant.task_runs": {"one": "{describe} ({count} run).", "other": "{describe} ({count} runs)."},
   "settings.logs.entries_buffered": {"one": "{count} entry buffered. Secrets are always scrubbed before retention or export.", "other": "{count} entries buffered. Secrets are always scrubbed before retention or export."},

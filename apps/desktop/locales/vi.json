@@ -750,6 +750,7 @@
   "protect.vault.import.done": {"other": "Đã nhập {count} bí mật."},
   "protect.vault.leases.first.body": "Hãy thêm chương trình trước, rồi cho nó mượn bí mật trong thời gian có hạn.",
   "protect.vault.leases.first_secret.body": "Hãy thêm bí mật trước, rồi cho chương trình mượn trong thời gian có hạn.",
+  "protect.vault.clock_set_back": "Đồng hồ bị lùi",
   "settings.assistant.file_count": {"other": "{count} tệp"},
   "settings.assistant.task_runs": {"other": "{describe} (đã chạy {count} lần)."},
   "settings.logs.entries_buffered": {"other": "Đang giữ {count} mục. Bí mật luôn được xoá trước khi lưu hoặc xuất."},

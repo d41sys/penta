@@ -569,7 +569,7 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
         Col::fill(cx.text("protect.vault.secret"), 120.0),
         Col::text(cx.text("protect.vault.program"), 140.0).drops(2),
         Col::text(cx.text("protect.vault.ends"), 136.0).drops(1),
-        Col::text(cx.text("ui.state"), 96.0),
+        Col::text(cx.text("ui.state"), 112.0),
         Col::text("", action_w(cx)),
     ];
     let rows = st.books.leases.iter().map(|lease| {
@@ -592,6 +592,7 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
                 match state {
                     LeaseState::Active => "protect.vault.active",
                     LeaseState::Expired => "protect.vault.expired",
+                    LeaseState::ClockSetBack => "protect.vault.clock_set_back",
                     LeaseState::Revoked => "protect.vault.revoked",
                 },
                 state == LeaseState::Active,

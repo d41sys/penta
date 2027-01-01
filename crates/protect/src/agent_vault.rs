@@ -591,10 +591,10 @@ impl AgentVaultBroker {
         self
     }
 
-    /// Whether a machine identity can sign in here at all.
+    /// What machine identities are lent here; without it none can sign in.
     #[must_use]
-    pub fn has_leases(&self) -> bool {
-        self.leases.is_some()
+    pub fn leases(&self) -> Option<&LeaseBroker> {
+        self.leases.as_ref()
     }
 
     /// Have `vault` hold the secret `handle` as it is stored now; one that cannot be read is not

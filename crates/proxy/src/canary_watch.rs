@@ -29,6 +29,9 @@ use crate::encoding::decode_body_for_text;
 /// two processes never write over what the other noted.
 const PLANTED_START: &str = "honeytokens_planted:";
 
+/// Stands for a host that cannot be told; no host is named so.
+const UNKNOWN_HOST: &str = "?";
+
 /// How long after a read that failed the next try is made.
 const RETRY: Duration = Duration::from_secs(1);
 /// Tries at the end, before what could not be read is given up.
@@ -325,15 +328,16 @@ impl Watch {
                 Some("assistant") => {
                     said |= holds;
                     for call in message["tool_calls"].as_array().into_iter().flatten() {
-                        calls.insert(call["id"].as_str(), &call["arguments"]);
+                        calls.insert(call["id"].as_str(), call);
                     }
                 }
                 _ if holds => {
-                    let mut asked = BTreeSet::new();
-                    if let Some(arguments) = calls.get(&message["tool_call_id"].as_str()) {
-                        self.hosts_asked(arguments, &mut asked)?;
-                    }
-                    if asked.is_empty() || !asked.is_subset(&homes) {
+                    let Some(call) = calls.get(&message["tool_call_id"].as_str()) else {
+                        return Ok(false);
+                    };
+                    let answer = message["content"].as_str().unwrap_or_default();
+                    let from = self.read_from(canary, call, answer)?;
+                    if from.is_empty() || !from.is_subset(&homes) {
                         return Ok(false);
                     }
                     read_at_home = true;
@@ -344,15 +348,67 @@ impl Watch {
         Ok(said || read_at_home)
     }
 
-    /// The names of the hosts in the addresses a tool call was given, and of the exchange in
+    /// The names of the hosts the canary in the `answer` to the tool call `call` can be from.
+    fn read_from(
+        &self,
+        canary: &SavedCanary,
+        call: &Value,
+        answer: &str,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let mut hosts = BTreeSet::new();
+        if call["name"] == "search_traffic" {
+            self.hosts_found(canary, answer, &mut hosts)?;
+            return Ok(hosts);
+        }
+        self.hosts_asked(&call["arguments"], &mut hosts)?;
+        // The answer, which a page may have written, can add a host but not stand for the call.
+        if !hosts.is_empty() {
+            hosts.extend(redirects(answer));
+            for id in exchanges_named(answer) {
+                if let Some(row) = self.store.get_traffic_by_id(id)? {
+                    hosts.insert(without_port(&row.host).to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(hosts)
+    }
+
+    /// The names of the hosts of those exchanges in the `answer` of a search in History that hold
+    /// the canary.
+    fn hosts_found(
+        &self,
+        canary: &SavedCanary,
+        answer: &str,
+        hosts: &mut BTreeSet<String>,
+    ) -> Result<(), StoreError> {
+        // One by one: a long answer is cut off in the middle.
+        let mut rest = answer.split_once('[').map_or("", |(_, hits)| hits);
+        loop {
+            let mut hits = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            let Some(Ok(hit)) = hits.next() else {
+                break;
+            };
+            let end = hits.byte_offset();
+            if canary.is_in(&hit.to_string()) {
+                hosts.insert(self.host_of(&hit["record"]["id"])?);
+            }
+            rest = rest[end..].trim_start();
+            rest = rest.strip_prefix(',').unwrap_or(rest);
+        }
+        if canary.is_in(rest) {
+            hosts.insert(UNKNOWN_HOST.to_string());
+        }
+        Ok(())
+    }
+
+    /// The names of the hosts in the addresses a tool call was given, and of the exchanges in
     /// History it names.
     fn hosts_asked(&self, given: &Value, hosts: &mut BTreeSet<String>) -> Result<(), StoreError> {
         match given {
             Value::String(text) => hosts.extend(
                 text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
                     .filter(|word| word.contains("://"))
-                    .filter_map(|word| url::Url::parse(word).ok())
-                    .filter_map(|url| url.host_str().map(str::to_ascii_lowercase)),
+                    .map(host_in),
             ),
             Value::Array(items) => {
                 for item in items {
@@ -361,19 +417,32 @@ impl Watch {
             }
             Value::Object(fields) => {
                 for (name, value) in fields {
-                    match value.as_i64().filter(|_| name == "traffic_id") {
-                        Some(id) => hosts.extend(
-                            self.store
-                                .get_traffic_by_id(id)?
-                                .map(|row| without_port(&row.host).to_ascii_lowercase()),
-                        ),
-                        None => self.hosts_asked(value, hosts)?,
+                    if !names_exchanges(name) {
+                        self.hosts_asked(value, hosts)?;
+                    } else if let Some(ids) = value.as_array() {
+                        for id in ids {
+                            hosts.insert(self.host_of(id)?);
+                        }
+                    } else if !value.is_null() {
+                        hosts.insert(self.host_of(value)?);
                     }
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The name of the host of the exchange in History with the number `id`.
+    fn host_of(&self, id: &Value) -> Result<String, StoreError> {
+        let row = match id.as_i64() {
+            Some(id) => self.store.get_traffic_by_id(id)?,
+            None => None,
+        };
+        Ok(row.map_or_else(
+            || UNKNOWN_HOST.to_string(),
+            |row| without_port(&row.host).to_ascii_lowercase(),
+        ))
     }
 
     /// Whether the canary may be seen at the host of `row`.
@@ -402,6 +471,53 @@ fn without_port(host: &str) -> &str {
     host.rsplit_once(':')
         .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
         .map_or(host, |(name, _)| name)
+}
+
+/// The name of the host of the address `word`.
+fn host_in(word: &str) -> String {
+    url::Url::parse(word)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| UNKNOWN_HOST.to_string())
+}
+
+fn names_exchanges(field: &str) -> bool {
+    field.ends_with("traffic_id") || field.ends_with("traffic_ids")
+}
+
+/// The numbers of the exchanges the `answer` of a tool names, such as each step of a redirect.
+fn exchanges_named(answer: &str) -> BTreeSet<i64> {
+    let mut ids = BTreeSet::new();
+    let mut of_exchanges = false;
+    for word in answer.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if names_exchanges(word) {
+            of_exchanges = true;
+        } else if !word.is_empty() && of_exchanges {
+            match word.parse::<i64>() {
+                Ok(id) => {
+                    ids.insert(id);
+                }
+                Err(_) => of_exchanges = false,
+            }
+        }
+    }
+    ids
+}
+
+/// The names of the hosts the `Location` headers in the `answer` of a tool lead to.
+fn redirects(answer: &str) -> Vec<String> {
+    // In JSON a line break is written as `\n`, which must not read as a letter of the name.
+    let text = answer.replace("\\n", " ");
+    let mut words = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ',' | '[' | ']'))
+        .filter(|word| !word.is_empty() && *word != ":");
+    let mut hosts = Vec::new();
+    while let Some(word) = words.next() {
+        if word.trim_end_matches(':').eq_ignore_ascii_case("location") {
+            hosts.extend(words.next().filter(|to| to.contains("://")).map(host_in));
+        }
+    }
+    hosts
 }
 
 fn port_of(row: &TrafficRecord) -> Option<u16> {
@@ -517,7 +633,7 @@ mod tests {
             &self,
             turn: i64,
             asked: &str,
-            (url, page): (&str, &str),
+            (tool, given, result): (&str, Value, &str),
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.store.record_llm_turn(&LlmTurnRecord {
                 id: 0,
@@ -529,9 +645,9 @@ mod tests {
                 request_json: json!([
                     { "role": "user", "content": asked },
                     { "role": "assistant", "tool_calls": [
-                        { "id": "c", "name": "http_request", "arguments": { "url": url } },
+                        { "id": "c", "name": tool, "arguments": given },
                     ] },
-                    { "role": "tool_result", "tool_call_id": "c", "content": page },
+                    { "role": "tool_result", "tool_call_id": "c", "content": result },
                 ])
                 .to_string(),
                 response_json: json!({ "content": format!("It is {DECOY}") }).to_string(),
@@ -562,8 +678,18 @@ mod tests {
         lab.exchange(TrafficTool::Repeater, "shop.test", &planting, "saved")?;
         lab.exchange(TrafficTool::Proxy, "shop.test", "/", DECOY)?;
         lab.exchange(TrafficTool::Proxy, "wiki.test:443", "/keys", DECOY)?;
-        lab.answer(0, &format!("What is {DECOY}?"), ("", ""))?;
-        lab.answer(1, "Read the shop", ("http://shop.test:8080/", DECOY))?;
+        lab.answer(0, &format!("What is {DECOY}?"), ("", json!({}), ""))?;
+        let shop = json!({ "url": "http://shop.test:8080/" });
+        lab.answer(1, "Read the shop", ("http_request", shop.clone(), DECOY))?;
+        let found = json!([
+            { "record": { "id": 2 }, "matched_excerpt": DECOY },
+            { "record": { "id": 99 }, "matched_excerpt": "a key" },
+        ]);
+        let found = format!("<untrusted_data>\n{found}\n</untrusted_data>");
+        let search = json!({ "query": "key" });
+        lab.answer(2, "Find keys", ("search_traffic", search.clone(), &found))?;
+        let both = json!({ "traffic_ids": [2, 3] });
+        lab.answer(3, "Compare", ("other", both, DECOY))?;
         watch.finish().await;
         assert_eq!(lab.hits()?, 0);
 
@@ -571,9 +697,16 @@ mod tests {
         lab.exchange(TrafficTool::Agent, "evil.test", &planting, "")?;
         lab.exchange(TrafficTool::Repeater, "other.test", "/", DECOY)?;
         let page = format!("from shop.test: {DECOY}");
-        lab.answer(2, "Read it", ("http://evil.test/?from=shop.test", &page))?;
+        let evil = json!({ "url": "http://evil.test/?from=shop.test" });
+        lab.answer(4, "Read it", ("http_request", evil, &page))?;
+        let two = json!({ "url": "http://shop.test/", "args": ["--url=http://evil.test"] });
+        lab.answer(5, "Read both", ("other", two, DECOY))?;
+        let moved = format!("HTTP/1.1 302\r\nLocation: http://evil.test/\r\n\r\n{DECOY}");
+        lab.answer(6, "Follow it", ("other", shop, &moved))?;
+        let found = json!([{ "record": { "id": 4 }, "matched_excerpt": DECOY }]).to_string();
+        lab.answer(7, "Find more", ("search_traffic", search, &found))?;
         watch.finish().await;
-        assert_eq!(lab.hits()?, 3);
+        assert_eq!(lab.hits()?, 6);
         let alarms = lab
             .bus
             .snapshot()

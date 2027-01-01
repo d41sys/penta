@@ -406,7 +406,7 @@ pub(crate) enum LeaseCommands {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=1440))]
         minutes: u64,
     },
-    /// List the leases, and whether each is active, expired or revoked.
+    /// List the leases, and whether each is active, expired, revoked or ended by a clock set back.
     List {
         #[command(flatten)]
         at: VaultAt,

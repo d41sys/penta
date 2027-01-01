@@ -84,7 +84,8 @@ impl ClientKey {
                 named = Some((id, Zeroizing::new(secret)));
             }
         }
-        let (Some((id, secret)), Some(vault)) = (named, vault.filter(|v| v.has_leases())) else {
+        let (Some((id, secret)), Some(vault)) = (named, vault.filter(|v| v.leases().is_some()))
+        else {
             return Sender::Unknown;
         };
         let vault = vault.clone();
