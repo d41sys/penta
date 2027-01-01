@@ -195,8 +195,19 @@ pub fn set_manifest_scope(
             layout.config_file.display()
         )));
     }
+    // What lies at the temporary name came with the folder or from a write that broke off. It is
+    // removed, never written through: it may be a link to a file outside the workspace.
     let tmp = layout.root.join(".penta.yaml.tmp");
-    fs::write(&tmp, text)?;
+    match fs::remove_file(&tmp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
     fs::rename(tmp, &layout.config_file)
 }
 
@@ -450,6 +461,28 @@ plugins: []
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    /// Two writers of a workspace folder may be two people: a link left at the temporary name
+    /// must not turn a scope change into a write somewhere else.
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_scope_never_writes_through_a_planted_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let layout = init_workspace(&dir.path().join("ws"), "lab", &["old.example".to_string()])?;
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "untouched")?;
+        std::os::unix::fs::symlink(&outside, layout.root.join(".penta.yaml.tmp"))?;
+
+        let scope = WorkspaceScopeConfig {
+            allow: vec!["new.example".to_string()],
+            ..load_manifest(&layout)?.scope
+        };
+        set_manifest_scope(&layout, &scope)?;
+        assert_eq!(fs::read_to_string(&outside)?, "untouched");
+        assert_eq!(load_manifest(&layout)?.scope.allow, ["new.example"]);
         Ok(())
     }
 }
