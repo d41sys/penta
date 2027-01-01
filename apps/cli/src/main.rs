@@ -3310,38 +3310,6 @@ fn write_export(report: &LinkedReport, out: Option<&Path>) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Render verified findings into strict GitHub-compatible SARIF 2.1.0 JSON for CI/CD code scanning.
-#[must_use]
-pub fn render_sarif(findings: &[FindingRecord]) -> Value {
-    let enriched = domain::enrich_findings(findings, &[], &[], &[]);
-    domain::export_findings_sarif_value(&enriched)
-}
-
-#[must_use]
-pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) -> String {
-    let mut out = format!("# Penta Report — {workspace_name}\n\n");
-    if findings.is_empty() {
-        out.push_str("No verified findings recorded.\n");
-        return out;
-    }
-    for f in findings {
-        out.push_str(&format!(
-            "## {} — {} [{} / {}]\n\n- **Class:** {}\n- **Asset:** {}\n\n{}\n",
-            f.id,
-            f.title,
-            f.severity.to_uppercase(),
-            f.status,
-            f.vuln_class,
-            f.asset_id.as_deref().unwrap_or("unassigned"),
-            f.summary
-        ));
-        if let Some(poc) = &f.poc_script {
-            out.push_str(&format!("\n```bash\n{poc}\n```\n\n"));
-        }
-    }
-    out
-}
-
 /// The workspace a command writes.
 enum Writes<'a> {
     /// One it creates when missing.

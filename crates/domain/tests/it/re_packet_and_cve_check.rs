@@ -1,4 +1,4 @@
-//! Integration tests for `re_llm_packet` (Staticbench bounded LLM packets + replay cache)
+//! Integration tests for `re_llm_packet` (Staticbench bounded LLM packets)
 //! and `cve_patch_check` (Kraftwerk dpkg/rpm/semver backport comparator + guard heuristics).
 
 use std::cmp::Ordering;
@@ -24,7 +24,7 @@ fn sample_header(question: &str) -> RePacketHeader {
 }
 
 #[test]
-fn byte_range_truncates_at_4kib_and_dry_run_preview_reports_exact_counts() {
+fn byte_range_truncates_at_4kib_and_reports_exact_counts() {
     let payload = vec![0x41u8; MAX_PACKET_RANGE_BYTES + 1_024];
     let header = sample_header("Identify the encoding loop in .text");
     let subject = RePacketSubject::ByteRange {
@@ -35,16 +35,11 @@ fn byte_range_truncates_at_4kib_and_dry_run_preview_reports_exact_counts() {
     };
 
     let packet = build_re_llm_packet(&header, &subject, &[], "deadbeef01234567");
-    let preview = packet.dry_run_preview();
 
     assert!(packet.truncated);
-    assert!(preview.truncated);
     assert_eq!(packet.sample_bytes_included, MAX_PACKET_RANGE_BYTES);
-    assert_eq!(preview.sample_bytes_included, MAX_PACKET_RANGE_BYTES);
-    assert_eq!(preview.evidence_records_included, 0);
-    assert_eq!(preview.total_prompt_bytes, packet.prompt_text.len());
-    assert_eq!(preview.preview_text, packet.prompt_text);
-    assert_eq!(preview.cache_key_blake3.len(), 64);
+    assert_eq!(packet.evidence_records_included, 0);
+    assert_eq!(packet.cache_key_blake3.len(), 64);
     assert!(packet.prompt_text.contains("included_bytes: 4096 / 5120"));
     assert!(
         packet

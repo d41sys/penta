@@ -164,19 +164,6 @@ impl PluginRegistry {
         Ok(reg)
     }
 
-    /// Verify Ed25519 signature over `bytes`, deserialize, and validate schema + digest invariants.
-    pub fn from_signed_bytes(
-        bytes: &[u8],
-        signature_hex: &str,
-        pubkey_hex: &str,
-    ) -> Result<Self, RegistryError> {
-        verify_ed25519_hex(pubkey_hex, bytes, signature_hex)
-            .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
-        let reg: Self = serde_json::from_slice(bytes)?;
-        reg.validate()?;
-        Ok(reg)
-    }
-
     /// Deterministically serialize registry metadata into a domain-separated canonical byte
     /// representation independent of JSON whitespace or array/object formatting order.
     #[must_use]
@@ -436,18 +423,6 @@ impl PluginRegistry {
         self.plugins
             .iter()
             .filter(|p| p.capabilities.iter().any(|c| c.eq_ignore_ascii_case(query)))
-            .collect()
-    }
-
-    #[must_use]
-    pub fn suggest_by_tech(&self, tech: &str) -> Vec<&RegistryEntry> {
-        let query = tech.trim();
-        if query.is_empty() {
-            return Vec::new();
-        }
-        self.plugins
-            .iter()
-            .filter(|p| p.suggest_tech.iter().any(|t| t.eq_ignore_ascii_case(query)))
             .collect()
     }
 }

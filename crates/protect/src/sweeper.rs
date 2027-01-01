@@ -856,13 +856,6 @@ impl VaultSecretFingerprint {
             min_token_len: MIN_SECRET_FINGERPRINT_LEN,
         })
     }
-
-    /// Override the minimum candidate token length, clamped to at least [`MIN_SECRET_FINGERPRINT_LEN`].
-    #[must_use]
-    pub fn with_min_token_len(mut self, min_len: usize) -> Self {
-        self.min_token_len = min_len.max(MIN_SECRET_FINGERPRINT_LEN);
-        self
-    }
 }
 
 /// Detection engine that flagged an exposure finding.
@@ -917,11 +910,6 @@ impl CrossWorkspaceExposureAuditor {
         Self {
             scanner: SecretScanner::new(),
         }
-    }
-
-    #[must_use]
-    pub fn with_scanner(scanner: SecretScanner) -> Self {
-        Self { scanner }
     }
 
     pub fn audit(

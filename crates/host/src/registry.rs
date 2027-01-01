@@ -1,5 +1,5 @@
-//! Dynamic block registry uniting Penta's built-in workbench panes and Luau plugin panes
-//! under one [`BlockDescriptor`] model with multi-instance support.
+//! Block registry of Penta's built-in workbench panes under one [`BlockDescriptor`] model
+//! with multi-instance support.
 
 use std::collections::BTreeMap;
 
@@ -28,8 +28,6 @@ pub enum RegistryError {
     DuplicateBlock(String),
     #[error("block `{0}` is not registered")]
     UnknownBlock(String),
-    #[error("block `{0}` allows only a single open instance")]
-    SingleInstanceOnly(String),
 }
 
 fn valid_block_id(id: &str) -> bool {
@@ -40,7 +38,7 @@ fn valid_block_id(id: &str) -> bool {
         })
 }
 
-/// Dynamic registry of built-in and plugin-contributed workbench blocks.
+/// Registry of workbench blocks and their open instances.
 #[derive(Debug, Default)]
 pub struct BlockRegistry {
     descriptors: BTreeMap<String, BlockDescriptor>,
@@ -135,55 +133,9 @@ impl BlockRegistry {
         Ok(())
     }
 
-    pub fn register_plugin_block(
-        &mut self,
-        plugin_id: &str,
-        block_id: &str,
-        title: &str,
-        multi_instance: bool,
-    ) -> Result<(), RegistryError> {
-        let qualified = format!("plugin.{plugin_id}.{block_id}");
-        self.register(BlockDescriptor {
-            id: qualified,
-            title: title.to_string(),
-            category: BlockCategory::Plugin,
-            shortcut: None,
-            owner_plugin: Some(plugin_id.to_string()),
-            multi_instance,
-        })
-    }
-
-    pub fn unregister_plugin_blocks(&mut self, plugin_id: &str) -> usize {
-        let removed_ids: Vec<String> = self
-            .descriptors
-            .iter()
-            .filter(|(_, d)| d.owner_plugin.as_deref() == Some(plugin_id))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for id in &removed_ids {
-            self.descriptors.remove(id);
-        }
-        self.instances
-            .retain(|_, inst| inst.plugin_id.as_deref() != Some(plugin_id));
-        removed_ids.len()
-    }
-
-    #[must_use]
-    pub fn get(&self, block_id: &str) -> Option<&BlockDescriptor> {
-        self.descriptors.get(block_id)
-    }
-
     #[must_use]
     pub fn list(&self) -> Vec<&BlockDescriptor> {
         self.descriptors.values().collect()
-    }
-
-    #[must_use]
-    pub fn list_by_category(&self, category: BlockCategory) -> Vec<&BlockDescriptor> {
-        self.descriptors
-            .values()
-            .filter(|d| d.category == category)
-            .collect()
     }
 
     /// Open a new instance of `block_id`, enforcing single-instance limits.
@@ -212,14 +164,5 @@ impl BlockRegistry {
         };
         self.instances.insert(id, inst.clone());
         Ok(inst)
-    }
-
-    pub fn close_instance(&mut self, id: BlockInstanceId) -> bool {
-        self.instances.remove(&id).is_some()
-    }
-
-    #[must_use]
-    pub fn instances(&self) -> Vec<&BlockInstance> {
-        self.instances.values().collect()
     }
 }

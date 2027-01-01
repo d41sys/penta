@@ -204,19 +204,6 @@ impl OsKeychainSealer {
         &self.service
     }
 
-    /// Check whether the host OS credential store is available in this runtime environment.
-    #[must_use]
-    pub fn is_available() -> bool {
-        #[cfg(feature = "os-keychain")]
-        {
-            keyring::Entry::store_status().is_ok()
-        }
-        #[cfg(not(feature = "os-keychain"))]
-        {
-            false
-        }
-    }
-
     #[cfg(feature = "os-keychain")]
     fn account_for(workspace_id: &str) -> String {
         format!("workspace:{workspace_id}")

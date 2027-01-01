@@ -4,8 +4,8 @@
 //! 1. Linear `O(N)` bounded HTTP route extraction across common web frameworks
 //!    (Express, Fastify, Next.js, Rust Axum/Actix/Rocket, Python FastAPI/Flask/Django,
 //!    Go `net/http`/Gin/Chi, and Java/Kotlin Spring) with zero regular expressions.
-//! 2. Bidirectional mapping between extracted [`SourceRoute`] declarations,
-//!    captured [`AssetGraph`] endpoints, and HTTP [`TrafficRecord`] entries with
+//! 2. Mapping from extracted [`SourceRoute`] declarations to captured
+//!    [`AssetGraph`] endpoints and HTTP [`TrafficRecord`] entries with
 //!    deterministic confidence scoring (`0..=100`).
 //! 3. Safe, YAML-injection-proof `Opengrep`/Semgrep-compatible YAML rule generation
 //!    from confirmed findings and a confined pure-Rust deterministic variant scanner
@@ -17,7 +17,7 @@ use std::path::Path;
 
 use domain::{
     AssetGraph, AssetKind, AssetNode, CodeReviewAnnotationRecord, CodeReviewError, ConfinedRepo,
-    FindingRecord, TrafficRecord,
+    TrafficRecord,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -207,25 +207,15 @@ pub struct RouteCorrelation {
     pub matched_traffic: Vec<TrafficRouteMatch>,
 }
 
-/// Black-box -> White-box jump target ranked by deterministic confidence and route specificity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceJumpTarget {
-    pub route: SourceRoute,
-    pub confidence: u8,
-    pub captured_params: BTreeMap<String, String>,
-}
-
-/// Bidirectional index bridging white-box source routes with black-box [`AssetGraph`]
-/// endpoints and HTTP [`TrafficRecord`] entries.
+/// Index from white-box source routes to black-box [`AssetGraph`] endpoints and HTTP
+/// [`TrafficRecord`] entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteJumpIndex {
     pub correlations: Vec<RouteCorrelation>,
-    pub traffic_to_source: BTreeMap<i64, Vec<SourceJumpTarget>>,
-    pub asset_to_source: BTreeMap<String, Vec<SourceJumpTarget>>,
 }
 
 impl RouteJumpIndex {
-    /// Build a bidirectional white-box <-> black-box jump index.
+    /// Build the white-box -> black-box jump index.
     #[must_use]
     pub fn build(routes: &[SourceRoute], graph: &AssetGraph, traffic: &[TrafficRecord]) -> Self {
         let snapshot = graph.export_snapshot();
@@ -242,10 +232,6 @@ impl RouteJumpIndex {
             .collect();
 
         let mut correlations = Vec::with_capacity(routes.len());
-        let mut traffic_to_source: BTreeMap<i64, Vec<(SourceJumpTarget, usize, usize)>> =
-            BTreeMap::new();
-        let mut asset_to_source: BTreeMap<String, Vec<(SourceJumpTarget, usize, usize)>> =
-            BTreeMap::new();
 
         for (route, template_segs) in &compiled_routes {
             let mut matched_assets = Vec::new();
@@ -261,23 +247,11 @@ impl RouteJumpIndex {
                             label: ep.label.clone(),
                             normalized_path: ep.normalized_path.clone(),
                             confidence: m.confidence,
-                            captured_params: m.captured_params.clone(),
+                            captured_params: m.captured_params,
                         },
                         m.literal_count,
                         m.param_count,
                     ));
-                    asset_to_source
-                        .entry(ep.asset_id.clone())
-                        .or_default()
-                        .push((
-                            SourceJumpTarget {
-                                route: (*route).clone(),
-                                confidence: m.confidence,
-                                captured_params: m.captured_params,
-                            },
-                            m.literal_count,
-                            m.param_count,
-                        ));
                 }
             }
 
@@ -298,15 +272,6 @@ impl RouteJumpIndex {
                             raw_path: rec.path.clone(),
                             normalized_path: norm_path,
                             status_code: rec.status_code,
-                            confidence: m.confidence,
-                            captured_params: m.captured_params.clone(),
-                        },
-                        m.literal_count,
-                        m.param_count,
-                    ));
-                    traffic_to_source.entry(rec.id).or_default().push((
-                        SourceJumpTarget {
-                            route: (*route).clone(),
                             confidence: m.confidence,
                             captured_params: m.captured_params,
                         },
@@ -347,63 +312,7 @@ impl RouteJumpIndex {
                 .then_with(|| a.route.normalized_path.cmp(&b.route.normalized_path))
         });
 
-        let sort_targets =
-            |mut list: Vec<(SourceJumpTarget, usize, usize)>| -> Vec<SourceJumpTarget> {
-                list.sort_by(|a, b| {
-                    b.0.confidence
-                        .cmp(&a.0.confidence)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                        .then_with(|| a.0.route.file_path.cmp(&b.0.route.file_path))
-                        .then_with(|| a.0.route.line.cmp(&b.0.route.line))
-                        .then_with(|| a.0.route.method.cmp(&b.0.route.method))
-                });
-                list.into_iter().map(|(t, _, _)| t).collect()
-            };
-
-        let traffic_to_source = traffic_to_source
-            .into_iter()
-            .map(|(k, v)| (k, sort_targets(v)))
-            .collect();
-        let asset_to_source = asset_to_source
-            .into_iter()
-            .map(|(k, v)| (k, sort_targets(v)))
-            .collect();
-
-        Self {
-            correlations,
-            traffic_to_source,
-            asset_to_source,
-        }
-    }
-
-    /// Jump from a source file (and optional line number) to correlated black-box endpoints/traffic.
-    #[must_use]
-    pub fn jump_source_to_blackbox(
-        &self,
-        file_path: &str,
-        line: Option<u32>,
-    ) -> Vec<&RouteCorrelation> {
-        self.correlations
-            .iter()
-            .filter(|c| c.route.file_path == file_path && line.is_none_or(|ln| c.route.line == ln))
-            .collect()
-    }
-
-    /// Jump from a captured HTTP [`TrafficRecord`] ID to ranked white-box source routes.
-    #[must_use]
-    pub fn jump_traffic_to_source(&self, traffic_id: i64) -> &[SourceJumpTarget] {
-        self.traffic_to_source
-            .get(&traffic_id)
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Jump from an [`AssetGraph`] endpoint ID to ranked white-box source routes.
-    #[must_use]
-    pub fn jump_asset_to_source(&self, asset_id: &str) -> &[SourceJumpTarget] {
-        self.asset_to_source
-            .get(asset_id)
-            .map_or(&[], Vec::as_slice)
+        Self { correlations }
     }
 }
 
@@ -505,27 +414,6 @@ pub struct VariantFindingInput {
 }
 
 impl VariantFindingInput {
-    /// Construct a variant input from a persisted Penta [`FindingRecord`] plus source anchor.
-    #[must_use]
-    pub fn from_finding_record(
-        finding: &FindingRecord,
-        file_path: impl Into<String>,
-        line: u32,
-        sink_snippet: impl Into<String>,
-    ) -> Self {
-        Self {
-            finding_id: finding.id.clone(),
-            title: finding.title.clone(),
-            severity: finding.severity.clone(),
-            vuln_class: finding.vuln_class.clone(),
-            file_path: file_path.into(),
-            line,
-            sink_snippet: sink_snippet.into(),
-            language_hint: None,
-            sink_kind: None,
-        }
-    }
-
     /// Construct a variant input from a line-anchored [`CodeReviewAnnotationRecord`].
     #[must_use]
     pub fn from_code_review_annotation(
@@ -2308,56 +2196,6 @@ pub fn parse_opengrep_rule_yaml(yaml: &str) -> Result<OpengrepRuleFile, VariantE
         }
     }
     Ok(parsed)
-}
-
-/// Build safe, shell-free CLI arguments for running an external `opengrep` binary when requested.
-pub fn build_opengrep_cli_args(
-    rule_file: &Path,
-    target_dir: &Path,
-) -> Result<Vec<String>, VariantError> {
-    let rule_str = validate_cli_path_arg("rule_file", rule_file, true)?;
-    let target_str = validate_cli_path_arg("target_dir", target_dir, false)?;
-    Ok(vec![
-        "scan".to_string(),
-        "--json".to_string(),
-        "--quiet".to_string(),
-        "--no-git-ignore".to_string(),
-        "--config".to_string(),
-        rule_str.to_string(),
-        "--".to_string(),
-        target_str.to_string(),
-    ])
-}
-
-fn validate_cli_path_arg<'a>(
-    field: &str,
-    path: &'a Path,
-    reject_scheme: bool,
-) -> Result<&'a str, VariantError> {
-    let raw = path
-        .to_str()
-        .ok_or_else(|| VariantError::InvalidInput(format!("{field} path must be valid UTF-8")))?;
-    if raw.trim().is_empty() {
-        return Err(VariantError::InvalidInput(format!(
-            "{field} path cannot be empty or whitespace"
-        )));
-    }
-    if raw.chars().any(char::is_control) {
-        return Err(VariantError::InvalidInput(format!(
-            "{field} path cannot contain control or NUL characters"
-        )));
-    }
-    if raw.trim_start().starts_with('-') {
-        return Err(VariantError::InvalidInput(format!(
-            "{field} path cannot start with '-'"
-        )));
-    }
-    if reject_scheme && raw.contains("://") {
-        return Err(VariantError::InvalidInput(format!(
-            "{field} must be a local path, not a URL"
-        )));
-    }
-    Ok(raw)
 }
 
 fn sanitize_rule_id(sink_kind: VariantSinkKind, seed: &str) -> String {

@@ -215,17 +215,6 @@ pub struct FirmwareAuditChecklist {
     pub items: Vec<FirmwareAuditCheckItem>,
 }
 
-impl FirmwareAuditChecklist {
-    /// Return checklist items matching a specific hardening category.
-    #[must_use]
-    pub fn items_by_category(&self, category: HardeningCategory) -> Vec<&FirmwareAuditCheckItem> {
-        self.items
-            .iter()
-            .filter(|item| item.category == category)
-            .collect()
-    }
-}
-
 /// Return the deterministic default firmware and container-isolation hardening checklist.
 #[must_use]
 pub fn default_firmware_hardening_checklist() -> FirmwareAuditChecklist {

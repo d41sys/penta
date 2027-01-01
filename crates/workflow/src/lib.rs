@@ -60,7 +60,7 @@ pub use detection_runner::{
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,
-    compute_recon_delta, hash_js_bundle,
+    compute_recon_delta,
 };
 pub use distiller::{
     DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_HIGHLIGHTS, DistilledToolDelta, distill_tool_output,
@@ -68,13 +68,13 @@ pub use distiller::{
 pub use engine::{
     NodeExecutionRecord, NodeExecutionStatus, WorkflowCleanupHook, WorkflowEngineError,
     WorkflowRunContext, WorkflowRunState, WorkflowRunStatus, WorkflowRuntime,
-    load_workflow_checkpoint, run_workflow, run_workflow_with_hooks, run_workflow_with_runtime,
+    load_workflow_checkpoint, run_workflow, run_workflow_with_hooks,
 };
 pub use eval_inspect::{
     EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, InspectCases, InspectEvalLog, InspectSample,
     InspectTarget, InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
-    import_inspect_eval_log_json, import_inspect_task_json, manifest_from_inspect_task_json,
-    record_eval_replay_session, run_eval_suite_replay, run_eval_suite_with_backend,
+    import_inspect_eval_log_json, manifest_from_inspect_task_json, record_eval_replay_session,
+    run_eval_suite_replay, run_eval_suite_with_backend,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,
@@ -83,8 +83,7 @@ pub use policy_sspm::{
     MAX_POLICY_ARTIFACTS, MAX_POLICY_BYTES, MAX_POLICY_FINDINGS, MAX_SSPM_SNAPSHOTS,
     POLICY_SSPM_REPORT_SCHEMA_VERSION, PolicyArtifact, PolicyArtifactKind, PolicySeverity,
     PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
-    SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy, audit_policy_as_code,
-    audit_sspm_posture, audit_sspm_posture_with_policy,
+    SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy,
 };
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
@@ -108,9 +107,9 @@ pub use variant::{
     AssetEndpointMatch, HttpMethod, MAX_LINE_SCAN_BYTES, MAX_ROUTE_PATH_LEN, MAX_ROUTES_PER_FILE,
     MAX_ROUTES_PER_REPO, MAX_RULE_ID_LEN, MAX_RULES_PER_FILE, MAX_SWEEP_FILES, MAX_YAML_RULE_BYTES,
     OpengrepPatternClause, OpengrepRuleFile, OpengrepRuleMetadata, OpengrepRuleSpec,
-    OpengrepVariantRule, RouteCorrelation, RouteFramework, RouteJumpIndex, SourceJumpTarget,
-    SourceRoute, TrafficRouteMatch, VariantError, VariantFindingInput, VariantSinkKind,
-    build_opengrep_cli_args, correlate_routes_with_blackbox, extract_routes_from_repo,
-    extract_routes_from_source, generate_opengrep_variant_rule, normalize_concrete_path,
-    normalize_route_template, parse_opengrep_rule_yaml,
+    OpengrepVariantRule, RouteCorrelation, RouteFramework, RouteJumpIndex, SourceRoute,
+    TrafficRouteMatch, VariantError, VariantFindingInput, VariantSinkKind,
+    correlate_routes_with_blackbox, extract_routes_from_repo, extract_routes_from_source,
+    generate_opengrep_variant_rule, normalize_concrete_path, normalize_route_template,
+    parse_opengrep_rule_yaml,
 };

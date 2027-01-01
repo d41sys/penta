@@ -13,12 +13,6 @@ use domain::{Actor, EventBus, EventKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Compute a deterministic BLAKE3 hex digest for a JavaScript bundle body.
-#[must_use]
-pub fn hash_js_bundle(body: &[u8]) -> String {
-    blake3::hash(body).to_hex().to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostObservation {
     pub host: String,
@@ -319,10 +313,7 @@ mod tests {
                 status_code: 403,
                 open_ports: vec![443],
                 tech: vec!["nginx".to_string()],
-                js_bundle_hashes: BTreeMap::from([(
-                    "app.js".to_string(),
-                    hash_js_bundle(b"console.log('v1')"),
-                )]),
+                js_bundle_hashes: BTreeMap::from([("app.js".to_string(), "v1".to_string())]),
                 endpoints: vec!["/api/v1/health".to_string()],
             },
         );
@@ -333,7 +324,7 @@ mod tests {
             h.status_code = 200;
             h.open_ports.push(8443);
             h.js_bundle_hashes
-                .insert("app.js".to_string(), hash_js_bundle(b"console.log('v2')"));
+                .insert("app.js".to_string(), "v2".to_string());
             h.endpoints.push("/api/v3/auth/token".to_string());
         }
         cur.hosts.insert(
@@ -368,9 +359,7 @@ mod tests {
 
     #[test]
     fn tracks_removed_hosts_closed_ports_tech_changes_removals_and_deduplicates() {
-        let h1 = hash_js_bundle(b"bundle-v1");
-        assert_eq!(h1.len(), 64);
-        assert_ne!(h1, hash_js_bundle(b"bundle-v2"));
+        let h1 = "bundle-v1".to_string();
 
         let base = ReconSnapshot {
             label: "base".to_string(),
@@ -385,7 +374,7 @@ mod tests {
                         tech: vec!["nginx".to_string(), "nginx".to_string(), "php".to_string()],
                         js_bundle_hashes: BTreeMap::from([
                             ("main.js".to_string(), h1.clone()),
-                            ("legacy.js".to_string(), hash_js_bundle(b"old")),
+                            ("legacy.js".to_string(), "old".to_string()),
                         ]),
                         endpoints: vec![
                             "/api/v1".to_string(),

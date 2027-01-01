@@ -261,11 +261,6 @@ impl ArtifactDownloadPolicy {
             allow_loopback: true,
         }
     }
-
-    #[must_use]
-    pub const fn allows_loopback(self) -> bool {
-        self.allow_loopback
-    }
 }
 
 /// Download a plugin artifact over strict HTTPS from a public routable host, enforcing bounded
