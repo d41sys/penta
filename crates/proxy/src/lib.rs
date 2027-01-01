@@ -971,7 +971,11 @@ async fn accept_connections(
         tokio::select! {
             _ = stopped.changed() => break,
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue; };
+                let Ok((stream, peer)) = accepted else {
+                    // Out of descriptors, most likely: it fails again until some are closed.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
                 tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
             }
         }

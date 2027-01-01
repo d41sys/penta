@@ -7,17 +7,30 @@ use super::*;
 use weft::Runtime;
 
 /// Keeps each setting of each service in a file beside it, and answers as `networksetup` does.
-/// A line of `refuse` names a command that is refused.
+/// A line of `refuse` names a command that is refused. `places` has a line for each service:
+/// its id, its network location and its name; `location` is the current one.
 const STAND_IN: &str = r#"#!/bin/sh
 d=$(dirname "$0")/services
 if grep -qx -e "$1 $2" "$d/../refuse"; then
   echo "** Error: Command requires admin privileges."
   exit 14
 fi
+p="$d/../places"
 case "$1" in
+  -extract)
+    here=$(cat "$d/../location")
+    case "$2" in
+      CurrentSet) printf '/Sets/%s' "$here" ;;
+      Sets.$here.Network.Service) sed -n "s/|$here|.*//p" "$p" ;;
+      NetworkServices) cut -d'|' -f1 "$p" ;;
+      NetworkServices.*.UserDefinedName)
+        id=${2#NetworkServices.}; sed -n "s/^${id%.UserDefinedName}|[^|]*|//p" "$p" ;;
+      *) exit 1 ;;
+    esac ;;
   -listallnetworkservices)
     echo "An asterisk (*) denotes that a network service is disabled."
-    ls "$d" ;;
+    here=$(cat "$d/../location")
+    sed -n "s/^[^|]*|$here|//p" "$p" ;;
   -getinfo) cat "$d/$2/info" ;;
   -getwebproxy|-getsecurewebproxy)
     IFS='|' read -r on server port auth < "$d/$2/${1#-get}"
@@ -61,7 +74,16 @@ impl Mac {
         );
         mac.service("Cable", "none", "No||0|0", "No||0|0", "No", "Off");
         mac.service("*VPN", "10.9.0.2", "No||0|0", "No||0|0", "No", "Off");
+        mac.write(
+            "places",
+            "A1|home|Wi-Fi\nA2|home|USB Dock\nA3|home|Cable\nA4|home|*VPN\nB1|work|Office\n",
+        );
+        mac.write("location", "home");
         mac
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.0.path().join(file), text).unwrap();
     }
 
     fn service(&self, name: &str, ip: &str, web: &str, secure: &str, config: &str, disc: &str) {
@@ -104,14 +126,18 @@ impl Mac {
     }
 
     fn penta(&self) -> Arc<SystemProxy> {
-        SystemProxy::over(
-            &self.0.path().join("networksetup"),
-            self.0.path().join("run"),
-        )
+        let at = |file: &str| self.0.path().join(file);
+        let programs = Programs {
+            networksetup: at("networksetup"),
+            plutil: at("networksetup"),
+            preferences: at("places"),
+        };
+        SystemProxy::over(programs, at("run"))
     }
 }
 
-fn on(penta: &SystemProxy) -> Result<(), Fault> {
+/// Turn it on; whether there was a proxy before.
+fn on(penta: &SystemProxy) -> Result<bool, Fault> {
     penta.turn_on("127.0.0.1:8788".parse().unwrap(), penta.asked())
 }
 
@@ -120,7 +146,7 @@ fn off_leaves_every_setting_as_it_was() {
     let mac = Mac::new();
     let before = mac.all();
     let penta = mac.penta();
-    on(&penta).unwrap();
+    assert_eq!(on(&penta), Ok(true));
     assert!(penta.is_on());
     for service in ["Wi-Fi", "USB Dock"] {
         assert_eq!(mac.setting(service, "webproxy"), PENTA);
@@ -133,10 +159,63 @@ fn off_leaves_every_setting_as_it_was() {
     let mode = std::fs::metadata(mac.saved()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 
-    assert_eq!(penta.turn_off(), Ok(true));
+    assert_eq!(penta.turn_off(), Ok(Back::All));
     assert_eq!(mac.all(), before);
     assert!(!mac.saved().exists());
-    assert_eq!(penta.turn_off(), Ok(false));
+    assert_eq!(penta.turn_off(), Ok(Back::NotOn));
+}
+
+#[test]
+fn a_service_with_a_new_name_is_put_back_and_a_removed_one_is_forgotten() {
+    let mac = Mac::new();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    let services = mac.0.path().join("services");
+    std::fs::rename(services.join("Wi-Fi"), services.join("Home net")).unwrap();
+    mac.write("places", "A1|home|Home net\n");
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    assert_eq!(mac.setting("Home net", "webproxy"), "No||0|0");
+    assert_eq!(mac.setting("Home net", "securewebproxy"), "No||0|0");
+    assert!(!mac.saved().exists());
+}
+
+#[test]
+fn another_network_location_waits_until_it_is_back() {
+    let mac = Mac::new();
+    mac.service("Office", "10.1.0.2", "No||0|0", "No||0|0", "No", "Off");
+    let before = mac.all();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    mac.write("location", "work");
+    let left = Ok(Back::ButFor("Wi-Fi, USB Dock".to_string()));
+    assert_eq!(penta.turn_off(), left);
+    assert!(!penta.is_on() && mac.saved().exists());
+    assert_eq!(mac.setting("Wi-Fi", "webproxy"), PENTA);
+
+    // Used here meanwhile: the old settings of the other location are kept.
+    on(&penta).unwrap();
+    assert_eq!(mac.setting("Office", "webproxy"), PENTA);
+    assert_eq!(penta.turn_off(), left);
+    assert_eq!(mac.setting("Office", "webproxy"), "No||0|0");
+    drop(penta);
+
+    let next = mac.penta();
+    assert_eq!(next.recover(), left);
+    mac.write("location", "home");
+    assert_eq!(next.recover(), Ok(Back::All));
+    assert_eq!(mac.all(), before);
+    assert!(!mac.saved().exists());
+}
+
+#[test]
+fn the_address_of_penta_is_never_kept_as_an_old_setting() {
+    let mac = Mac::new();
+    mac.service("Wi-Fi", "10.0.0.2", PENTA, PENTA, "No", "Off");
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    assert!(mac.setting("Wi-Fi", "webproxy").starts_with("No|"));
+    assert!(mac.setting("Wi-Fi", "securewebproxy").starts_with("No|"));
 }
 
 #[test]
@@ -148,14 +227,14 @@ fn the_next_start_after_a_crash_puts_the_settings_back() {
 
     // While it runs, another Penta neither undoes it nor takes over.
     let next = mac.penta();
-    assert_eq!(next.recover(), Ok(false));
+    assert_eq!(next.recover(), Ok(Back::NotOn));
     assert_eq!(on(&next), Err(Fault::InUse));
     assert_eq!(mac.setting("Wi-Fi", "webproxy"), PENTA);
 
     drop(crashed);
-    assert_eq!(next.recover(), Ok(true));
+    assert_eq!(next.recover(), Ok(Back::All));
     assert_eq!(mac.all(), before);
-    assert_eq!(next.recover(), Ok(false));
+    assert_eq!(next.recover(), Ok(Back::NotOn));
 }
 
 #[test]
@@ -189,7 +268,7 @@ fn what_could_not_be_put_back_is_tried_again() {
     assert_eq!(mac.setting("Wi-Fi", "webproxy"), "No||0|0");
     mac.refuse("");
     drop(penta);
-    assert_eq!(mac.penta().recover(), Ok(true));
+    assert_eq!(mac.penta().recover(), Ok(Back::All));
     assert_eq!(mac.all(), before);
 }
 
@@ -198,12 +277,14 @@ fn a_setting_a_person_changed_meanwhile_stays() {
     let mac = Mac::new();
     let penta = mac.penta();
     on(&penta).unwrap();
-    std::fs::write(
-        mac.0.path().join("services/Wi-Fi/webproxy"),
-        "Yes|mine.test|9000|0\n",
-    )
-    .unwrap();
-    assert_eq!(penta.turn_off(), Ok(true));
+    for service in ["Wi-Fi", "USB Dock"] {
+        let setting = format!("services/{service}/webproxy");
+        mac.write(&setting, "Yes|mine.test|9000|0\n");
+    }
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    // Its configuration file would be asked before the proxy the person chose.
+    assert_eq!(mac.setting("USB Dock", "config"), "No");
+    assert_eq!(mac.setting("USB Dock", "discovery"), "Off");
     assert_eq!(mac.setting("Wi-Fi", "webproxy"), "Yes|mine.test|9000|0");
     assert_eq!(mac.setting("Wi-Fi", "securewebproxy"), "No||0|0");
 }
@@ -277,6 +358,18 @@ fn the_switch_starts_the_proxy_and_stopping_it_or_leaving_puts_the_mac_back() {
 
     settled(&mut rt, App::toggle_mac_proxy);
     assert_eq!(mac.setting("Wi-Fi", "webproxy"), penta);
+    // While the old settings cannot be put back, the workspace stays and quitting warns once.
+    mac.refuse("-setwebproxystate Wi-Fi");
+    let other =
+        crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("v"), "V")
+            .unwrap();
+    rt.update(|app, act| app.switch_workspace(act, other));
+    assert_eq!(rt.state().host.as_ref().unwrap().folder, host.folder);
+    assert!(rt.state().proxy_addr.is_some());
+    rt.update(|app, _| assert!(!app.mac_proxy_lets_go()));
+    assert!(rt.state().mac_proxy.is_on());
+    rt.update(|app, _| assert!(app.mac_proxy_lets_go()));
+    mac.refuse("");
     rt.update(|app, _| app.shutdown_for_exit());
     assert_eq!(mac.all(), before);
 }

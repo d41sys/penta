@@ -149,6 +149,8 @@ fn note(app: &App, note: &str) -> String {
                 app.format("toast.stop.note.authz_unsaved", &[("error", &error)])
             } else if let Some(e) = other.strip_prefix(system_proxy::NOTE_NOT_BACK) {
                 app.format("shell.mac_proxy.not_back", &[("e", &e)])
+            } else if let Some(names) = other.strip_prefix(system_proxy::NOTE_ELSEWHERE) {
+                app.format("shell.mac_proxy.elsewhere", &[("names", &names)])
             } else {
                 other.to_string()
             }
