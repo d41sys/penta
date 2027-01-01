@@ -73,10 +73,13 @@ pub enum UntestedReason {
     /// Part of a body could not be read for inputs: it does not parse, is coded in a way that
     /// is not undone, or nests or runs past what is read.
     Unreadable,
+    /// Whether the target called back could not be learned: the callbacks could not be fetched,
+    /// or some of them were lost.
+    CallbacksUnknown,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -91,6 +94,7 @@ impl UntestedReason {
         Self::FormDestroys,
         Self::RequestDestroys,
         Self::Unreadable,
+        Self::CallbacksUnknown,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use domain::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
+use domain::{EventBus, OastCallbackRecord, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -503,14 +503,16 @@ impl Conn {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
         };
-        let _ = self.sink.store.record_oast_callback(&record);
         self.sink.hits.fetch_add(1, Ordering::Relaxed);
-        self.sink.bus.publish_with_payload(
-            Actor::System,
-            EventKind::TrafficExchangeCaptured,
-            summary,
-            json!({ "oast": true, "smtp": true, "recipients": path }),
-        );
+        if let Ok(id) = self.sink.store.record_oast_callback(&record) {
+            crate::oast_hit::tell(
+                &self.sink.store,
+                &self.sink.bus,
+                id,
+                &summary,
+                json!({ "smtp": true, "recipients": path }),
+            );
+        }
     }
 
     /// Reply to a rejected command; `false` once the client has sent too many.
@@ -812,7 +814,7 @@ async fn expect_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oast::{attribute_oast_callback, generate_oast_identifier};
+    use crate::oast::generate_oast_identifier;
     use tokio::io::AsyncReadExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -941,10 +943,6 @@ mod tests {
             conv.turns.last(),
             Some(&SmtpTurn::Server("250 2.0.0 Ok: message recorded".into()))
         );
-        assert_eq!(
-            attribute_oast_callback(r, ["unrelated", id.as_str()]),
-            Some(id.as_str())
-        );
         assert_eq!(c.hits_total.load(Ordering::Relaxed), 1);
         c.shutdown().await;
         Ok(())
@@ -1003,8 +1001,7 @@ mod tests {
         assert_eq!(conv.outcome, SmtpOutcome::NoMessage);
         assert_eq!(conv.mail_from, "");
         assert_eq!(records[0].token, "nobody");
-        let known = generate_oast_identifier();
-        assert_eq!(attribute_oast_callback(&records[0], [known.as_str()]), None);
+        assert_eq!(store.all_oast_hits()?[0].payload_id, None);
         Ok(())
     }
 
@@ -1418,10 +1415,7 @@ mod tests {
         c.test_mail_target().send(&address).await?;
         let records = store.list_oast_callbacks(10)?;
         assert_eq!(records.len(), 1);
-        assert_eq!(
-            attribute_oast_callback(&records[0], [id.as_str()]),
-            Some(id.as_str())
-        );
+        assert_eq!(records[0].token, id);
         assert!(c.test_mail_target().send("bad address").await.is_err());
         Ok(())
     }

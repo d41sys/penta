@@ -9,11 +9,13 @@ description = "Built-in MITM HTTP/HTTPS recording proxy and traffic evidence sto
 [dependencies]
 aes = "0.8"
 aes-gcm.workspace = true
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64.workspace = true
 blake3.workspace = true
 brotli = { version = "8", default-features = false, features = ["std"] }
 brotli-decompressor.workspace = true
 bytes.workspace = true
+ctr = "0.9"
 flate2.workspace = true
 h2 = "0.4"
 hex.workspace = true

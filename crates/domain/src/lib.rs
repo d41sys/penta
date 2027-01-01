@@ -265,6 +265,7 @@ pub use store::{
     set_new_workspaces_local_only, trust_problem,
 };
 pub use store::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
+pub use store::{OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastHit, OastPayload, OastRun};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use store::{TrustStamp, trust_stamp};
 pub use triage::{
@@ -389,6 +390,7 @@ mod tests {
                 "0040_finding_identity",
                 "0041_traffic_account",
                 "0042_traffic_device",
+                "0043_oast_payloads",
             ]
         );
 

@@ -4,7 +4,7 @@
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -227,6 +227,8 @@ pub struct ReplayOptions<'a> {
     /// Set when the answer returned failed the login's check and was not cleared: nothing is
     /// to be judged clean from it.
     pub dead_answer: Option<&'a AtomicBool>,
+    /// Set to the History id of a send that got no answer, when it was recorded.
+    pub failed_row: Option<&'a AtomicI64>,
     /// A race keeps to last-byte synchronisation over HTTP/1.1, a connection each, even where
     /// the server speaks HTTP/2 ([`crate::race::run_last_byte_race`]).
     pub race_over_http1: bool,
@@ -254,6 +256,7 @@ impl Default for ReplayOptions<'_> {
             tested: &[],
             keep_typed: false,
             dead_answer: None,
+            failed_row: None,
             race_over_http1: false,
             timeout: None,
         }
@@ -712,6 +715,7 @@ async fn exchange(
         redactor: injected.as_ref().map(|i| &i.redactor),
         started: Instant::now(),
         armed: false,
+        row: options.failed_row,
     };
     let route = match dial::route(
         policy,
@@ -1640,6 +1644,8 @@ pub(crate) struct Attempt<'a> {
     pub redactor: Option<&'a protect::ResponseRedactor>,
     pub started: Instant,
     pub armed: bool,
+    /// Told the id of the row marked failed.
+    pub row: Option<&'a AtomicI64>,
 }
 
 impl Attempt<'_> {
@@ -1701,6 +1707,9 @@ impl Attempt<'_> {
             "",
             duration_ms,
         )?;
+        if let Some(row) = self.row {
+            row.store(traffic_id, Ordering::Relaxed);
+        }
         if let Some(bus) = self.bus {
             bus.publish_with_payload(
                 Actor::System,

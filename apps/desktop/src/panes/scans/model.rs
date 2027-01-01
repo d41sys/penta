@@ -608,6 +608,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
         UntestedReason::RequestDestroys => "scans.untested.request_destroys",
         UntestedReason::Unreadable => "scans.untested.unreadable",
+        UntestedReason::CallbacksUnknown => "scans.untested.callbacks",
     }
 }
 

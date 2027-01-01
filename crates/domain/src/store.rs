@@ -26,10 +26,12 @@ pub use attachments::{
 };
 mod logins;
 mod model_sends;
+mod oast;
 mod verdicts;
 mod ws_history;
 pub use logins::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
+pub use oast::{OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastHit, OastPayload, OastRun};
 pub use verdicts::{
     FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,
     VerdictStanding, finding_verdict_label,
@@ -840,6 +842,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
     (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
+    (oast::MIGRATION_0043_NAME, oast::MIGRATION_0043_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1501,6 +1504,10 @@ pub struct WorkspaceStore {
     body_verdicts: BodyVerdicts,
     /// The first value a sort read from each exchange.
     first_values: FirstValues,
+    /// The payload ids handed out, which every request written is searched for.
+    oast_ids: Arc<std::sync::Mutex<oast::KnownIds>>,
+    /// The scans under way that wait for their callbacks.
+    oast_runs: oast::Runs,
     /// Shared by every clone: what recording has lost.
     health: Arc<recording::Health>,
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
@@ -1650,6 +1657,8 @@ impl WorkspaceStore {
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
             first_values: FirstValues::default(),
+            oast_ids: Arc::default(),
+            oast_runs: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1679,6 +1688,8 @@ impl WorkspaceStore {
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
             first_values: FirstValues::default(),
+            oast_ids: Arc::default(),
+            oast_runs: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1769,6 +1780,8 @@ impl WorkspaceStore {
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
             first_values: FirstValues::default(),
+            oast_ids: Arc::default(),
+            oast_runs: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -2062,6 +2075,14 @@ impl WorkspaceStore {
             self.account.as_deref(),
             self.device.as_deref(),
         )?;
+        oast::link_payloads(
+            &tx,
+            &self.oast_ids,
+            id,
+            record,
+            &record.request_headers_json,
+            req_body_text,
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -2209,6 +2230,14 @@ impl WorkspaceStore {
             &response_headers,
             req_body_text,
             resp_body_text,
+        )?;
+        oast::link_payloads(
+            &tx,
+            &self.oast_ids,
+            id,
+            record,
+            &request_headers,
+            req_body_text,
         )?;
         tx.commit()?;
         Ok(true)
@@ -4193,67 +4222,6 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<i64, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO oast_callbacks (token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                cb.token,
-                cb.label,
-                cb.method,
-                cb.path,
-                cb.headers_json,
-                cb.body_preview,
-                cb.remote_addr,
-                cb.timestamp_ms
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
-        self.oast_callbacks(clamp_query_limit(limit))
-    }
-
-    /// Every out-of-band callback, newest first: what hits are counted over.
-    pub fn all_oast_callbacks(&self) -> Result<Vec<OastCallbackRecord>, StoreError> {
-        // SQLite reads a negative limit as none.
-        self.oast_callbacks(-1)
-    }
-
-    fn oast_callbacks(&self, lim: i64) -> Result<Vec<OastCallbackRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
-             FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![lim], |row| {
-            Ok(OastCallbackRecord {
-                id: row.get(0)?,
-                token: row.get(1)?,
-                label: row.get(2)?,
-                method: row.get(3)?,
-                path: row.get(4)?,
-                headers_json: row.get(5)?,
-                body_preview: row.get(6)?,
-                remote_addr: row.get(7)?,
-                timestamp_ms: row.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
     pub fn upsert_audit_template(&self, tpl: &AuditTemplateRecord) -> Result<(), StoreError> {
         let conn = self
             .conn
@@ -4671,7 +4639,10 @@ impl WorkspaceStore {
                 [],
             )?;
             let forgotten = match purge {
-                Some(purge) => purge_ledger(&tx, purge)?,
+                Some(purge) => {
+                    oast::purge_payloads(&tx, &self.oast_runs)?;
+                    purge_ledger(&tx, purge)?
+                }
                 None => 0,
             };
             let deleted = tx.execute(

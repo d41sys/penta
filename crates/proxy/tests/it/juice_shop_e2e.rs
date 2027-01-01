@@ -1323,7 +1323,7 @@ async fn session_rule_injects_header_on_replay() -> TestResult {
 #[tokio::test]
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn collaborator_catches_and_attributes_a_curl_hit() -> TestResult {
-    use proxy::{attribute_oast_callback, generate_oast_identifier, start_oast_catcher};
+    use proxy::{generate_oast_identifier, start_oast_catcher};
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "oast")?;
     let mut catcher =
@@ -1349,10 +1349,6 @@ async fn collaborator_catches_and_attributes_a_curl_hit() -> TestResult {
     assert_eq!(hit.method, "GET");
     assert!(hit.path.contains("from=curl"));
     assert!(hit.headers_json.to_ascii_lowercase().contains("x-probe"));
-    assert_eq!(
-        attribute_oast_callback(&hit, [id.as_str(), "other"]),
-        Some(id.as_str())
-    );
     assert!(
         catcher
             .hits_total

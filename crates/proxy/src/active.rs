@@ -5,8 +5,11 @@
 //! confirmed differential evidence into findings. Every probe is recorded as Scanner traffic, so
 //! each issue links to the exact request and response that prove it.
 
+mod late;
 mod points;
 mod tries;
+pub(crate) use late::callback_came;
+pub use late::{CallbackTest, callback_test, payload_place, possible_attempts, settle_callbacks};
 pub use points::is_encoded;
 pub use points::{
     InsertionKind, InsertionPoint, ValueSpans, body_value_spans, cookie_value_spans, inject,
@@ -17,12 +20,12 @@ pub(crate) use points::{after_scheme, multipart_fields};
 use tries::{RequestTries, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::{Arc, LazyLock};
 
 use domain::{
-    FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
-    VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
+    FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, OastPayload, Role, StoreError,
+    TryReason, VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
 };
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
@@ -43,6 +46,8 @@ use crate::login::{
     SessionRegistry, SignInMode, Slot, Standing, account_login, request_unsafe_to_follow, send_as,
     strip_all_sessions,
 };
+use crate::oast::generate_oast_identifier;
+use crate::oast_server::{CallbackServer, ServerZone};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
@@ -50,7 +55,7 @@ use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 use crate::sql_error::{self, SqlErrorKind};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
-use crate::traffic_schema::{baseline_refusal, unanswered};
+use crate::traffic_schema::{baseline_refusal, request_subjects, unanswered};
 
 /// Hard ceiling on probes one audit may send.
 pub const MAX_AUDIT_REQUESTS: usize = 50_000;
@@ -192,6 +197,11 @@ pub struct ActiveAuditConfig {
     /// and add `nslookup` command-injection probes.
     #[serde(default)]
     pub oast_dns_zone: Option<String>,
+    /// The callback server whose hosts the out-of-band probes name, in place of this computer's
+    /// own listeners.
+    #[serde(default)]
+    #[serde(skip)]
+    pub oast_server: Option<CallbackServer>,
     /// Operator-defined checks with an `active` section.
     #[serde(default)]
     pub custom_checks: Vec<AuditTemplate>,
@@ -252,6 +262,7 @@ impl Default for ActiveAuditConfig {
             test_headers: default_test_headers(),
             oast_callback_base: None,
             oast_dns_zone: None,
+            oast_server: None,
             custom_checks: Vec::new(),
             time_delay_secs: default_delay_secs(),
             max_requests: default_max_requests(),
@@ -701,6 +712,8 @@ pub(crate) struct Scan<'a, 'c> {
     anonymous: bool,
     /// An answer failed the login's check and was not cleared: nothing is clean from it.
     pub(crate) dead: bool,
+    /// The History id of the last request that got no answer, when it has one.
+    failed_row: Option<i64>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -725,6 +738,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             tested: Vec::new(),
             anonymous: false,
             dead: false,
+            failed_row: None,
         }
     }
 }
@@ -820,6 +834,7 @@ impl<'a> Scan<'a, '_> {
     }
 
     async fn answer(&mut self, req: &AuditRequest) -> Result<Probe, UntestedReason> {
+        self.failed_row = None;
         if let Some(reason) = self.over() {
             return Err(reason);
         }
@@ -871,6 +886,7 @@ impl<'a> Scan<'a, '_> {
         }
         self.sent += 1;
         let dead = AtomicBool::new(false);
+        let failed_row = AtomicI64::new(0);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
@@ -884,6 +900,7 @@ impl<'a> Scan<'a, '_> {
             },
             tested: &self.tested,
             dead_answer: Some(&dead),
+            failed_row: Some(&failed_row),
             ..ReplayOptions::default()
         };
         let mut timed = true;
@@ -932,6 +949,7 @@ impl<'a> Scan<'a, '_> {
                 }
             }
         };
+        self.failed_row = Some(failed_row.into_inner()).filter(|id| *id > 0);
         let resp = match sent {
             Ok(resp) => resp,
             Err(err @ ReplayError::Unrecorded { .. }) => {
@@ -1092,12 +1110,6 @@ pub(crate) fn canary(seed: &str) -> String {
     format!("x{}", &hex::encode(digest)[..10])
 }
 
-/// Whether `text` has the shape [`canary`] gives.
-pub(crate) fn is_canary(text: &str) -> bool {
-    text.strip_prefix('x')
-        .is_some_and(|hex| hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 /// Different for every run.
 fn run_id() -> u128 {
     std::time::SystemTime::now()
@@ -1111,8 +1123,8 @@ struct OastToken {
     check: CheckId,
     /// Index of the request probed.
     request: usize,
-    /// The exchange that carried the token.
-    traffic_id: i64,
+    /// The probe that carried the token was answered.
+    answered: bool,
     point: InsertionPoint,
     payload: String,
     moved: Option<MovedFrom>,
@@ -1125,45 +1137,210 @@ struct MovedFrom {
     note: String,
 }
 
+/// Where the callbacks of an audit come to.
+enum OastSource {
+    Server(CallbackServer, ServerZone),
+    Zone(String),
+    Base(String),
+}
+
+impl OastSource {
+    /// The one `cfg` names. A host under a zone shows a fetch as a lookup even when HTTP egress
+    /// is blocked, so a zone goes first.
+    fn of(cfg: &ActiveAuditConfig) -> Option<Self> {
+        if let Some(server) = &cfg.oast_server
+            && let Some(zone) = server.zone()
+        {
+            return Some(Self::Server(server.clone(), zone));
+        }
+        let zone = cfg
+            .oast_dns_zone
+            .as_deref()
+            .map(|zone| zone.trim().trim_matches('.'))
+            .filter(|zone| !zone.is_empty());
+        match (zone, cfg.oast_callback_base.as_deref()) {
+            (Some(zone), _) => Some(Self::Zone(zone.to_string())),
+            (None, Some(base)) => Some(Self::Base(base.trim_end_matches('/').to_string())),
+            (None, None) => None,
+        }
+    }
+
+    /// An id nobody can guess, that no other payload has.
+    fn id(&self) -> String {
+        match self {
+            Self::Server(_, zone) => zone.payload_id(),
+            Self::Zone(_) | Self::Base(_) => generate_oast_identifier(),
+        }
+    }
+
+    /// The host name of the payload `id`, where names are caught.
+    fn host(&self, id: &str) -> Option<String> {
+        match self {
+            Self::Server(_, zone) => Some(zone.payload_host(id)),
+            Self::Zone(zone) => Some(format!("{id}.{zone}")),
+            Self::Base(_) => None,
+        }
+    }
+
+    fn url(&self, id: &str) -> String {
+        match self {
+            Self::Base(base) => format!("{base}/{id}"),
+            Self::Server(_, zone) => format!("http://{}/", zone.payload_host(id)),
+            Self::Zone(zone) => format!("http://{id}.{zone}/"),
+        }
+    }
+
+    fn server(&self) -> &str {
+        match self {
+            Self::Server(_, zone) => &zone.host,
+            Self::Zone(_) | Self::Base(_) => "",
+        }
+    }
+}
+
 /// The callbacks an audit waits for.
-struct OastWatch {
-    /// Makes the tokens of this run its own: a callback an earlier run caused confirms nothing.
-    run: u128,
-    /// Index of the request being probed.
+struct OastWatch<'a> {
+    source: Option<OastSource>,
+    run: String,
+    /// The requests audited, and the index of the one being probed.
+    requests: &'a [AuditRequest],
     request: usize,
+    /// The exchange of the request being probed as it was, and as whom it went.
+    base: Option<i64>,
+    role: Role,
+    account: Option<&'a str>,
     tokens: Vec<OastToken>,
     /// The input being probed, when it was moved.
     moved: Option<MovedFrom>,
 }
 
-impl OastWatch {
-    fn new() -> Self {
-        Self {
-            run: run_id(),
-            request: 0,
-            tokens: Vec::new(),
-            moved: None,
-        }
-    }
-
+impl OastWatch<'_> {
+    /// Write down that `token` is about to be sent and what its callback means, so that one that
+    /// comes after this scan, or after a restart, still finds it. Not to be sent otherwise.
     fn expect(
         &mut self,
-        token: String,
+        store: &WorkspaceStore,
+        token: &str,
         check: CheckId,
-        traffic_id: i64,
         point: &InsertionPoint,
-        payload: String,
-    ) {
+        payload: &str,
+    ) -> Result<(), StoreError> {
+        let asked = &self.requests[self.request];
+        let mut detail = self
+            .moved
+            .as_ref()
+            .map_or_else(String::new, |moved| moved.note.clone());
+        if let Some(account) = self.account {
+            detail.push_str(&signed_in_as(account));
+        }
+        // What the input held may be a secret: it is not kept, here or in the payload.
+        let bare = InsertionPoint {
+            base_value: String::new(),
+            ..point.clone()
+        };
+        let sent = payload.strip_prefix(&point.base_value).unwrap_or(payload);
+        let tested = late::Tested {
+            issue: AuditIssue::new(
+                check,
+                self.moved.as_ref().map_or(asked, |moved| &moved.req),
+                bare,
+                Found {
+                    confidence: Confidence::Certain,
+                    payload: sent.to_string(),
+                    evidence: vec![token.to_string()],
+                    detail,
+                    exchanges: Vec::new(),
+                },
+            ),
+            subjects: request_subjects(&asked.method, &asked.url, &asked.body),
+            base: self.base.filter(|_| self.moved.is_none()),
+            role: (&self.role).into(),
+        };
+        store.add_oast_payloads(&[OastPayload {
+            id: token.to_string(),
+            created_at_ms: crate::now_ms(),
+            server: self
+                .source
+                .as_ref()
+                .map_or("", OastSource::server)
+                .to_string(),
+            run: self.run.clone(),
+            probe_json: serde_json::to_string(&tested)?,
+            settled: false,
+        }])?;
         self.tokens.push(OastToken {
-            token,
+            token: token.to_string(),
             check,
             request: self.request,
-            traffic_id,
+            answered: false,
             point: point.clone(),
-            payload,
+            payload: payload.to_string(),
             moved: self.moved.clone(),
         });
+        Ok(())
     }
+
+    /// The probe of the token expected last went out in the exchange `traffic_id`.
+    fn sent(&mut self, store: &WorkspaceStore, traffic_id: Option<i64>, answered: bool) {
+        if let Some(expected) = self.tokens.last_mut() {
+            expected.answered = answered;
+            // History finds it by itself unless the input hides it (encoded, say).
+            if let Some(id) = traffic_id {
+                let _ = store.link_oast_attempt(&expected.token, id);
+            }
+        }
+    }
+}
+
+/// Send a payload for every out-of-band check `point` is open to. `None` once one got no answer.
+async fn out_of_band(
+    scan: &mut Scan<'_, '_>,
+    req: &AuditRequest,
+    point: &InsertionPoint,
+    oast: &mut OastWatch<'_>,
+) -> Option<()> {
+    let store = scan.ctx.store;
+    let source = oast.source.as_ref()?;
+    let token = source.id();
+    let url = source.url(&token);
+    let mut probes: Vec<(String, CheckId, String)> = Vec::new();
+    if point.kind != InsertionKind::Xml {
+        for (before, after) in [("|", "|"), ("$(", ")"), ("&", "&")] {
+            let lookup = source.id();
+            if let Some(host) = source.host(&lookup) {
+                let payload = format!("{}{before}nslookup {host}{after}", point.base_value);
+                probes.push((lookup, CheckId::CommandInjection, payload));
+            }
+        }
+    }
+    let entity = with_external_entity(req, point, &url);
+    let check = if entity.is_some() {
+        CheckId::XxeFile
+    } else {
+        CheckId::OutOfBand
+    };
+    probes.push((token, check, url));
+    for (token, check, payload) in probes {
+        // A payload nobody would know again is not worth sending.
+        if oast.expect(store, &token, check, point, &payload).is_err() {
+            scan.missed = Some(UntestedReason::NotSent);
+            if let Some(watch) = &mut scan.watch {
+                watch.missed = Some(UntestedReason::NotSent);
+            }
+            return None;
+        }
+        let probe = match (&entity, check) {
+            (Some(attack), CheckId::XxeFile) => scan.send(attack).await,
+            _ => scan.probe(req, point, &payload).await,
+        };
+        let Some(probe) = probe else {
+            // It may have arrived all the same, and its callback with it.
+            oast.sent(store, scan.failed_row, false);
+            return None;
+        };
+        oast.sent(store, Some(probe.traffic_id), true);
+    }
+    Some(())
 }
 
 /// Run one check against one insertion point.
@@ -1174,7 +1351,7 @@ async fn run_check(
     req: &AuditRequest,
     point: &InsertionPoint,
     base: &Baseline,
-    oast: &mut OastWatch,
+    oast: &mut OastWatch<'_>,
 ) -> Option<Found> {
     let sigs = &*SIGNATURES;
     let v = &point.base_value;
@@ -1538,50 +1715,7 @@ async fn run_check(
         }
         CheckId::CachePoisoning | CheckId::Custom => None,
         CheckId::OutOfBand => {
-            let zone = cfg
-                .oast_dns_zone
-                .as_deref()
-                .map(|z| z.trim().trim_matches('.'))
-                .filter(|z| !z.is_empty());
-            let token = canary(&format!(
-                "oob{}{}{}{}",
-                oast.run,
-                req.url,
-                point.name,
-                oast.tokens.len()
-            ));
-            // A host under the DNS zone shows a fetch as a lookup even when HTTP egress is blocked.
-            let url = match (zone, cfg.oast_callback_base.as_deref()) {
-                (Some(zone), _) => format!("http://{token}.{zone}/"),
-                (None, Some(base)) => format!("{}/{token}", base.trim_end_matches('/')),
-                (None, None) => return None,
-            };
-            if let Some(zone) = zone
-                && point.kind != InsertionKind::Xml
-            {
-                for (at, (before, after)) in [("|", "|"), ("$(", ")"), ("&", "&")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let lookup = canary(&format!("{token}cmd{at}"));
-                    let payload = format!("{v}{before}nslookup {lookup}.{zone}{after}");
-                    let probe = scan.probe(req, point, &payload).await?;
-                    oast.expect(
-                        lookup,
-                        CheckId::CommandInjection,
-                        probe.traffic_id,
-                        point,
-                        payload,
-                    );
-                }
-            }
-            if let Some(attack) = with_external_entity(req, point, &url) {
-                let probe = scan.send(&attack).await?;
-                oast.expect(token, CheckId::XxeFile, probe.traffic_id, point, url);
-            } else {
-                let probe = scan.probe(req, point, &url).await?;
-                oast.expect(token, CheckId::OutOfBand, probe.traffic_id, point, url);
-            }
+            out_of_band(scan, req, point, oast).await;
             None
         }
     }
@@ -1910,15 +2044,39 @@ fn fingerprint_of(issue: &AuditIssue) -> Option<(String, String)> {
     Some((asset, fingerprint))
 }
 
-/// Store and announce `issue`, or count it when it is one repeat too many.
+/// What an issue says of the account it was found as.
+fn signed_in_as(account: &str) -> String {
+    format!(" Found signed in as {account}.")
+}
+
+/// What became of an issue.
+struct Emitted {
+    finding: Option<String>,
+    /// Nothing of it is left to store: the finding and its evidence are, or it is only counted.
+    settled: bool,
+}
+
+/// [`emit`] for an issue that is not stored again later: its finding.
 fn emit_issue(
+    ctx: AttackContext<'_>,
+    on_event: &mut impl FnMut(AuditEvent),
+    report: &mut AuditReport,
+    noise: &mut Noise,
+    issue: AuditIssue,
+    account: Option<&AuditAccount>,
+) -> Option<String> {
+    emit(ctx, on_event, report, noise, issue, account).finding
+}
+
+/// Store and announce `issue`, or count it when it is one repeat too many.
+fn emit(
     ctx: AttackContext<'_>,
     on_event: &mut impl FnMut(AuditEvent),
     report: &mut AuditReport,
     noise: &mut Noise,
     mut issue: AuditIssue,
     account: Option<&AuditAccount>,
-) -> Option<String> {
+) -> Emitted {
     if let Some((origin, parameter)) = noise.folds(ctx.store, &issue) {
         match report
             .folded
@@ -1933,15 +2091,17 @@ fn emit_issue(
                 count: 1,
             }),
         }
-        return None;
+        return Emitted {
+            finding: None,
+            settled: true,
+        };
     }
     if let Some(account) = account {
-        issue
-            .detail
-            .push_str(&format!(" Found signed in as {}.", account.name));
+        issue.detail.push_str(&signed_in_as(&account.name));
     }
-    let stored = persist(ctx, &issue);
+    let stored = persist(ctx.store, &issue);
     issue.finding_id = stored.as_ref().map(|(id, _)| id.clone());
+    let settled = matches!(&stored, Some((_, Ok(()))));
     on_event(AuditEvent::Issue {
         issue: Box::new(issue.clone()),
     });
@@ -1953,7 +2113,7 @@ fn emit_issue(
     }
     let finding = issue.finding_id.clone();
     report.issues.push(issue);
-    finding
+    Emitted { finding, settled }
 }
 
 fn scope_of(tpl: &AuditTemplate) -> ActiveScope {
@@ -2187,7 +2347,7 @@ const SCAN_SUMMARY: &str = "\nInsertion point: ";
 
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
-fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
+fn persist(store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
     let (asset, fingerprint) = fingerprint_of(issue)?;
     let class = issue.class();
     let id = format!("scan-{}", fingerprint_id(&fingerprint));
@@ -2198,12 +2358,11 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     // Every SQL check has the same class: a lead and the injection it turns out to be are one
     // finding, which keeps the first title unless told.
-    let known = ctx
-        .store
+    let known = store
         .find_finding_by_fingerprint(&fingerprint)
         .ok()
         .flatten()
-        .and_then(|id| ctx.store.get_finding(&id).ok().flatten());
+        .and_then(|id| store.get_finding(&id).ok().flatten());
     // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
     // only adds its evidence. An agent may have written over a scan's own finding, which keeps
     // its id. One that nobody but the proof gate dismissed is reopened below.
@@ -2211,10 +2370,10 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         && (!known.id.starts_with("scan-")
             || !known.summary.contains(SCAN_SUMMARY)
             || known.status == "verified")
-        && !ctx.store.dismissed_by_gate(&known.id).ok()?
+        && !store.dismissed_by_gate(&known.id).ok()?
     {
-        let stored = seen_again(ctx.store, &known.id, issue, now_ms)
-            .and(attach_evidence(ctx.store, &known.id, issue, now_ms));
+        let stored = seen_again(store, &known.id, issue, now_ms)
+            .and(attach_evidence(store, &known.id, issue, now_ms));
         return Some((known.id.clone(), stored));
     }
     let known_is_lead = known
@@ -2224,7 +2383,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         && !known_is_lead
         && let Some(proven) = known
     {
-        let noted = seen_again(ctx.store, &proven.id, issue, now_ms);
+        let noted = seen_again(store, &proven.id, issue, now_ms);
         return Some((proven.id, noted));
     }
     let summary = format!(
@@ -2260,14 +2419,13 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         poc_script: None,
         created_at_ms: now_ms,
     };
-    let (id, _) = ctx
-        .store
+    let (id, _) = store
         .upsert_finding_dedup_with_fingerprint(&record, &fingerprint, VerdictSource::Scan)
         .ok()?;
     let retitled = if known_is_lead && !issue.is_sql_lead() {
-        ctx.store.get_finding(&id).and_then(|merged| {
+        store.get_finding(&id).and_then(|merged| {
             merged.map_or(Ok(()), |merged| {
-                ctx.store.upsert_finding(
+                store.upsert_finding(
                     &FindingRecord {
                         title: record.title,
                         ..merged
@@ -2279,7 +2437,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     } else {
         Ok(())
     };
-    let stored = attach_evidence(ctx.store, &id, issue, now_ms).and(retitled);
+    let stored = attach_evidence(store, &id, issue, now_ms).and(retitled);
     Some((id, stored))
 }
 
@@ -2338,6 +2496,8 @@ struct Audited {
     points: BTreeSet<(InsertionKind, String, usize)>,
     seen: bool,
     done: bool,
+    /// Which request it was, the latest of them.
+    index: usize,
 }
 
 /// An out-of-band check whose answer waits for callbacks.
@@ -2412,7 +2572,28 @@ where
     {
         scan.halted = Some(ScanEnding::Refused { reason });
     }
-    let mut oast = OastWatch::new();
+    let run = format!("scan-{}", run_id());
+    let mut oast = OastWatch {
+        source: OastSource::of(cfg).filter(|_| checks.contains(&CheckId::OutOfBand)),
+        run: run.clone(),
+        requests,
+        request: 0,
+        base: None,
+        role: Role::Unknown,
+        account: cfg.account.as_ref().map(|account| account.name.as_str()),
+        tokens: Vec::new(),
+        moved: None,
+    };
+    // While it is held, the callbacks of this run are for this run to make issues of.
+    let waits = oast
+        .source
+        .is_some()
+        .then(|| ctx.store.begin_oast_run(run.clone()));
+    // From now on it is asked as often as callbacks may come.
+    let lost = match &oast.source {
+        Some(OastSource::Server(server, _)) => server.scan_begins(),
+        _ => 0,
+    };
     let (request_checks, point_checks): (Vec<&AuditTemplate>, Vec<&AuditTemplate>) = cfg
         .custom_checks
         .iter()
@@ -2420,11 +2601,12 @@ where
         .partition(|t| scope_of(t) == ActiveScope::Request);
     let mut audited: BTreeMap<(&str, &str, &[u8]), Audited> = BTreeMap::new();
     let unsent = Refusals::default();
-    let run = format!("scan-{}", oast.run);
     let mut unwritten: Option<String> = None;
     let identities = SavedIdentities::load(ctx.store);
     // Out-of-band checks say nothing until their callbacks had time to come.
     let mut waiting: Vec<Waiting> = Vec::new();
+    // The requests tested to the end, each by the one it repeats.
+    let mut finished: Vec<usize> = Vec::new();
 
     // Once the scan is over, the requests left are still gone through, to list their inputs.
     for (index, req) in requests.iter().enumerate() {
@@ -2467,12 +2649,13 @@ where
                 .add_uncounted(unreadable, UntestedReason::Unreadable);
         }
         if earlier.seen && points.is_empty() {
-            report.items_done += usize::from(earlier.done);
+            finished.extend(earlier.done.then_some(earlier.index));
             continue;
         }
         // What the earlier request did not finish leaves this one unfinished too.
         let mut done = !earlier.seen || earlier.done;
         earlier.seen = true;
+        earlier.index = index;
         earlier.done = false;
         earlier.points.extend(points.iter().map(identity));
         let mut ledger = RequestTries::new(req, &run, &identities);
@@ -2534,7 +2717,7 @@ where
                 && req.method.eq_ignore_ascii_case("GET"));
         if points.is_empty() && inputs > 0 && !whole_request {
             earlier.done = done;
-            report.items_done += usize::from(done);
+            finished.extend(done.then_some(index));
             write(&mut ledger, ctx.store, &mut unwritten);
             continue;
         }
@@ -2602,6 +2785,8 @@ where
                     .then_some(TryReason::BaselineRejected)
             })
         };
+        oast.base = ledger.base;
+        oast.role = ledger.role.clone();
         // A sign-in that is over is said as such, when the next request is reached. A page
         // that is not there was answered: nothing turned the sender away.
         let refused =
@@ -2806,7 +2991,7 @@ where
             });
         }
         earlier.done = done;
-        report.items_done += usize::from(done);
+        finished.extend(done.then_some(index));
         write(&mut ledger, ctx.store, &mut unwritten);
     }
     if std::mem::take(&mut scan.dead)
@@ -2818,85 +3003,144 @@ where
     }
 
     // Out-of-band callbacks arrive asynchronously; give late ones a moment, then match tokens.
+    let mut unheard: Option<String> = None;
     if !oast.tokens.is_empty() {
+        let server = oast.source.as_ref().map_or("", OastSource::server);
         if !control.is_stopped() {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-        let callbacks = ctx.store.list_oast_callbacks(1_000);
-        if callbacks.is_err() {
-            // Nobody knows who called, so none of those waiting is clean.
-            for waited in &mut waiting {
-                waited.watch.missed = Some(UntestedReason::NoAnswer);
+            let heard = async {
+                let asked = match &oast.source {
+                    Some(OastSource::Server(server, zone)) => Some((server, zone)),
+                    _ => None,
+                };
+                // A callback server writes down what it gets before it hands it over.
+                let moment = if asked.is_some() { 5 } else { 2 };
+                tokio::time::sleep(std::time::Duration::from_secs(moment)).await;
+                match asked {
+                    Some((server, zone)) => server.caught_up(zone, lost).await,
+                    None => Ok(()),
+                }
+            };
+            tokio::select! {
+                heard = heard => unheard = heard.err().map(|why| why.to_string()),
+                () = control.stopped() => {}
             }
         }
-        if let Ok(callbacks) = callbacks {
-            // A command that ran in more than one form is one issue.
-            let mut called: Vec<(CheckId, usize, InsertionPoint)> = Vec::new();
-            for expected in oast.tokens {
-                let of = (expected.check, expected.request, expected.point.clone());
-                if called.contains(&of) {
-                    continue;
-                }
-                let token = expected.token;
-                let Some(hit) = callbacks
-                    .iter()
-                    .find(|cb| cb.token == token || cb.path.contains(&token))
-                else {
-                    continue;
+        // A command that ran in more than one form is one issue. With each, whether nothing of
+        // it is left to store.
+        let mut called: Vec<(CheckId, usize, InsertionPoint, bool)> = Vec::new();
+        let mut silent: Vec<&OastToken> = Vec::new();
+        for expected in &oast.tokens {
+            let token = &expected.token;
+            let found = late::called(ctx.store, token).and_then(|hit| {
+                let Some(hit) = hit else {
+                    return Ok(None);
                 };
-                called.push(of);
-                let mut late = RequestTries::new(&requests[expected.request], &run, &identities);
-                if let Some(waited) = waiting
-                    .iter_mut()
-                    .find(|w| w.request == expected.request && w.point == expected.point)
-                {
-                    late.base = Some(waited.base);
-                    late.role = waited.role.clone();
-                    waited.answered |= expected.check == CheckId::OutOfBand;
+                let proof = late::proof(ctx.store, token, &hit, !server.is_empty())?;
+                Ok(Some((hit, proof)))
+            });
+            let (hit, proof) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    silent.push(expected);
+                    continue;
                 }
-                late.issue(
-                    Some(&expected.point),
-                    expected.check.slug(),
-                    false,
-                    &[ProofExchange::attack(expected.traffic_id)],
+                Err(e) => {
+                    unheard.get_or_insert_with(|| e.to_string());
+                    silent.push(expected);
+                    continue;
+                }
+            };
+            let of = called.iter().find(|(check, request, point, _)| {
+                (*check, *request, point) == (expected.check, expected.request, &expected.point)
+            });
+            if let Some((.., settled)) = of {
+                if *settled {
+                    let _ = ctx.store.settle_oast_payload(token);
+                }
+                continue;
+            }
+            let mut late = RequestTries::new(&requests[expected.request], &run, &identities);
+            if let Some(waited) = waiting
+                .iter_mut()
+                .find(|w| w.request == expected.request && w.point == expected.point)
+            {
+                late.base = Some(waited.base);
+                late.role = waited.role.clone();
+                waited.answered |= expected.check == CheckId::OutOfBand;
+            }
+            late.issue(Some(&expected.point), expected.check.slug(), false, &proof);
+            let detail = late::detail_of(&hit, server)
+                + expected.moved.as_ref().map_or("", |m| m.note.as_str());
+            let emitted = emit(
+                ctx,
+                &mut on_event,
+                &mut report,
+                &mut noise,
+                AuditIssue::new(
+                    expected.check,
+                    expected
+                        .moved
+                        .as_ref()
+                        .map_or(&requests[expected.request], |m| &m.req),
+                    expected.point.clone(),
+                    Found {
+                        confidence: Confidence::Certain,
+                        payload: expected.payload.clone(),
+                        evidence: vec![token.clone()],
+                        detail,
+                        exchanges: proof,
+                    },
+                ),
+                cfg.account.as_ref(),
+            );
+            // Not before it is stored: what is not settled is made an issue of again.
+            if emitted.settled {
+                let _ = ctx.store.settle_oast_payload(token);
+            }
+            called.push((
+                expected.check,
+                expected.request,
+                expected.point.clone(),
+                emitted.settled,
+            ));
+            late.found(emitted.finding);
+            write(&mut late, ctx.store, &mut unwritten);
+        }
+
+        // Nobody knows who else called, so nothing that was not called for is clean.
+        if unheard.is_some() {
+            let mut unsure: Vec<(usize, &InsertionPoint)> = Vec::new();
+            for expected in silent {
+                let of = (expected.request, &expected.point);
+                // One that got no answer is listed as that.
+                if !expected.answered
+                    || unsure.contains(&of)
+                    || called.iter().any(|(check, request, point, _)| {
+                        (*check, *request, point) == (expected.check, of.0, of.1)
+                    })
+                {
+                    continue;
+                }
+                unsure.push(of);
+                report.untested.add(
+                    expected
+                        .moved
+                        .as_ref()
+                        .map_or(&requests[expected.request], |m| &m.req),
+                    std::slice::from_ref(&expected.point),
+                    UntestedReason::CallbacksUnknown,
                 );
-                let detail = if hit.label == "dns" {
-                    format!(
-                        "The server looked up {} ({}) at the DNS callback catcher from {}.",
-                        hit.path, hit.method, hit.remote_addr
-                    )
-                } else {
-                    format!(
-                        "The server made a {} request for {} to the callback catcher from {}.",
-                        hit.method, hit.path, hit.remote_addr
-                    )
-                } + expected.moved.as_ref().map_or("", |m| m.note.as_str());
-                late.found(emit_issue(
-                    ctx,
-                    &mut on_event,
-                    &mut report,
-                    &mut noise,
-                    AuditIssue::new(
-                        expected.check,
-                        expected
-                            .moved
-                            .as_ref()
-                            .map_or(&requests[expected.request], |m| &m.req),
-                        expected.point,
-                        Found {
-                            confidence: Confidence::Certain,
-                            payload: expected.payload,
-                            evidence: vec![token],
-                            detail,
-                            exchanges: vec![ProofExchange::attack(expected.traffic_id)],
-                        },
-                    ),
-                    cfg.account.as_ref(),
-                ));
-                write(&mut late, ctx.store, &mut unwritten);
+            }
+            finished.retain(|index| unsure.iter().all(|(request, _)| request != index));
+            for waited in &mut waiting {
+                waited
+                    .watch
+                    .missed
+                    .get_or_insert(UntestedReason::CallbacksUnknown);
             }
         }
     }
+    report.items_done = finished.len();
 
     // No callback came for what is still waiting.
     for waited in waiting.into_iter().filter(|waited| !waited.answered) {
@@ -2910,6 +3154,11 @@ where
         }
         late.clean(Some(&waited.point), CheckId::OutOfBand.slug(), &watch);
         write(&mut late, ctx.store, &mut unwritten);
+    }
+    // One that came since the last look is late.
+    if let Some(run) = waits {
+        drop(run);
+        settle_callbacks(ctx.store, ctx.bus);
     }
 
     report.requests_sent = scan.sent;
@@ -2926,6 +3175,13 @@ where
             Some(warning.map_or_else(|| lost.clone(), |w| format!("{w} {lost}")))
         }
     };
+    if let Some(why) = unheard {
+        let why = format!("Out-of-band checks were not tested to the end: {why}.");
+        report.warning = Some(match report.warning.take() {
+            Some(warning) => format!("{why} {warning}"),
+            None => why,
+        });
+    }
     if !refused_places.is_empty() {
         let refused = refused_places.join(" ");
         report.warning = Some(match report.warning.take() {

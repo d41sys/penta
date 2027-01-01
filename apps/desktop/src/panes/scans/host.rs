@@ -415,7 +415,7 @@ fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<Stri
 
 /// The request History holds under `id`; `Err` is one whose body is larger than
 /// [`DEFAULT_MAX_DECODED_BYTES`], without it.
-fn request_from_traffic(
+pub(crate) fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
@@ -485,6 +485,8 @@ pub(crate) struct ScanDeps {
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    /// The callback server new payloads name in place of this computer's listeners.
+    pub(crate) callback_server: Option<proxy::oast_server::CallbackServer>,
 }
 
 impl ScanDeps {
@@ -501,6 +503,7 @@ impl ScanDeps {
             proxy: Arc::clone(&host.proxy),
             active_oast: Arc::clone(&host.active_oast),
             active_oast_dns: Arc::clone(&host.active_oast_dns),
+            callback_server: Some(host.callback_server.clone()),
         }
     }
 }
@@ -1305,7 +1308,15 @@ pub(crate) async fn run_task_in_registry(
         });
         audit.custom_checks = enabled_active_checks(&deps.store);
         audit.form_requests = form_requests;
-        if spec.use_oast {
+        // As it is set now: the crawl before may have taken long.
+        let callback_server = deps
+            .callback_server
+            .clone()
+            .filter(|server| spec.use_oast && server.zone_for_new().is_some());
+        let silent = callback_server.as_ref().and_then(|server| server.silent());
+        if callback_server.is_some() {
+            audit.oast_server = callback_server;
+        } else if spec.use_oast {
             audit.oast_callback_base =
                 collaborator_callback_base(&deps.store, &deps.active_oast).await;
             audit.oast_dns_zone = collaborator_dns_zone(&deps.active_oast_dns).await;
@@ -1325,11 +1336,22 @@ pub(crate) async fn run_task_in_registry(
                     audit.custom_checks.len()
                 ),
             );
-            if spec.use_oast && audit.oast_callback_base.is_none() && audit.oast_dns_zone.is_none()
+            if let Some(why) = &silent {
+                e.log(
+                    "warn",
+                    format!(
+                        "Callbacks are not being fetched now: {why}. Out-of-band checks count as not tested unless they are fetched when the scan ends"
+                    ),
+                );
+            }
+            if spec.use_oast
+                && audit.oast_server.is_none()
+                && audit.oast_callback_base.is_none()
+                && audit.oast_dns_zone.is_none()
             {
                 e.log(
                     "warn",
-                    "Out-of-band probes skipped: neither the HTTP nor DNS Collaborator catcher is running",
+                    "Out-of-band probes skipped: neither the HTTP nor DNS Collaborator catcher is running, and no callback server is set",
                 );
             }
         });

@@ -817,6 +817,7 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
             }
         }
     });
+    host.listen_for_callbacks();
 }
 
 /// Stop every active network listener, background task, and PTY session owned by `old_host`
@@ -844,6 +845,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
         if let Some(mut oast_smtp) = old_host.active_oast_smtp.lock().await.take() {
             oast_smtp.shutdown().await;
         }
+        old_host.callback_server.shutdown().await;
         old_host.pty_sessions.lock().await.clear();
         if old_host.get_rest_api_status().running {
             let saved_rest_kv = old_host.store.get_kv("rest_api_config").ok().flatten();

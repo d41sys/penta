@@ -247,6 +247,17 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     pane_seed::seed_panes(&folder);
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    // The payload of a scan that is over: what the Collaborator page's request carries.
+    store
+        .add_oast_payloads(&[domain::OastPayload {
+            id: "lintpayload000000001".to_string(),
+            created_at_ms: 1,
+            server: String::new(),
+            run: "earlier scan".to_string(),
+            probe_json: String::new(),
+            settled: false,
+        }])
+        .unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
     // Its upstream rules, certificate and passthrough host name no host another case sends to.
     let listener = serde_json::json!({

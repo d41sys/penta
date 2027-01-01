@@ -51,6 +51,13 @@ pub fn echo_server() -> u16 {
                         "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                         page.len()
                     )
+                } else if target.starts_with("/callbacks/") {
+                    // A callback server that takes every session and was never called.
+                    let json = r#"{"message":"ok","data":null}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
                 } else if target.starts_with("/json") {
                     let json = format!(
                         r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#

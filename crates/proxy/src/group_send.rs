@@ -476,6 +476,7 @@ fn unanswered(
         redactor: None,
         started,
         armed: false,
+        row: None,
     }
     .failed(err);
 }

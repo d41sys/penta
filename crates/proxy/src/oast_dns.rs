@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use domain::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
+use domain::{EventBus, OastCallbackRecord, WorkspaceStore};
 use serde_json::json;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -137,13 +137,15 @@ pub async fn start_dns_catcher(
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
             };
-            let _ = store.record_oast_callback(&record);
-            bus.publish_with_payload(
-                Actor::System,
-                EventKind::TrafficExchangeCaptured,
-                format!("DNS callback {qtype} {} from {peer}", query.name),
-                json!({ "oast": true, "dns": true, "name": query.name, "qtype": qtype }),
-            );
+            if let Ok(id) = store.record_oast_callback(&record) {
+                crate::oast_hit::tell(
+                    &store,
+                    &bus,
+                    id,
+                    &format!("DNS callback {qtype} {} from {peer}", query.name),
+                    json!({ "dns": true, "name": query.name, "qtype": qtype }),
+                );
+            }
         }
     });
     Ok(RunningDnsCatcher {

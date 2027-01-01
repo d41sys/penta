@@ -555,6 +555,7 @@ impl Prober<'_, '_> {
                 .checked_sub(self.timeout)
                 .unwrap_or_else(Instant::now),
             armed: false,
+            row: None,
         }
         .unanswered(&format!(
             "no response within {}ms",

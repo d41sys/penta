@@ -722,6 +722,7 @@ pub(crate) async fn send_verbatim(
         redactor: None,
         started: Instant::now(),
         armed: false,
+        row: None,
     };
     let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk, |err| {
         attempt().failed(err);
