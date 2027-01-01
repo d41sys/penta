@@ -838,7 +838,7 @@ fn only_a_proxied_tier_one_plugin_may_name_the_proxy() -> TestResult {
 /// The parser httpx ships with, over lines as its `-json` prints them.
 #[test]
 fn httpx_lines_become_a_table_of_what_answered() -> TestResult {
-    let parser = fs::read_to_string(repo_root().join("examples/plugins/httpx/parser.luau"))?;
+    let parser = std::fs::read_to_string(repo_root().join("examples/plugins/httpx/parser.luau"))?;
     let printed = concat!(
         r#"{"timestamp":"2027-01-01T00:00:00Z","url":"https://shop.example","title":"Shop","webserver":"nginx","tech":["Nginx","React"],"status_code":200,"failed":false}"#,
         "\n[WRN] a line that is no JSON\n",

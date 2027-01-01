@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use domain::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
+use domain::{Actor, EventKind, WorkspaceEvent};
 use policy::{
     BurpScope, MAX_BURP_SCOPE_BYTES, MAX_SIGNED_SCOPE_BYTES, ScopePolicy, ScopeProtocol, ScopeRule,
     ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedScope, parse_burp_scope,
@@ -1717,6 +1717,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use domain::WorkspaceStore;
+
     use super::*;
 
     fn english() -> Strings {
