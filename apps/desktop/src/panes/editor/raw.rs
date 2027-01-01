@@ -7,6 +7,13 @@
 //! view: query and form text URL-encoded, a cookie in cookie syntax, a header as one line. An
 //! edit that would break that syntax (a line break in a header, a `;` in a cookie value) is
 //! refused with the reason ([`Edit`]) rather than changed behind the person's back.
+//!
+//! With conversion tags on ([`Raw::with_tags`]) a tag is one piece of text: nothing is split
+//! inside it, and it is read and written as it is typed while the text round it is encoded.
+
+use std::borrow::Cow;
+
+use proxy::tags;
 
 use super::convert::{url_decode, url_encode};
 
@@ -44,6 +51,8 @@ pub struct Raw {
     pub eol: &'static str,
     /// The body's length when parsed: `Content-Length` is rewritten only when it changes.
     parsed_len: usize,
+    /// Whether its conversion tags run ([`proxy::tags`]).
+    tags: bool,
 }
 
 /// A head line's header name and value (trimmed), or `None` for a line that is not a header:
@@ -62,6 +71,11 @@ impl Raw {
     /// line ending is the one its first line break uses, so an LF head keeps a CRLF body
     /// (a multipart one) whole.
     pub fn parse(text: &str) -> Raw {
+        Raw::with_tags(text, false)
+    }
+
+    /// [`Raw::parse`] of a text whose conversion tags run or not.
+    pub fn with_tags(text: &str, tags: bool) -> Raw {
         let crlf = text.find("\r\n\r\n");
         let lf = text.find("\n\n");
         let (head, body, blank) = match (crlf, lf) {
@@ -70,19 +84,124 @@ impl Raw {
             (Some(c), None) => (&text[..c], &text[c + 4..], "\r\n"),
             (None, None) => (text, "", "\r\n"),
         };
-        let eol = match head.find('\n') {
-            Some(at) if head[..at].ends_with('\r') => "\r\n",
+        let shape = shape(head, tags);
+        let eol = match shape.find('\n') {
+            Some(at) if shape[..at].ends_with('\r') => "\r\n",
             Some(_) => "\n",
             None => blank,
         };
-        let mut parts = head.split(eol);
-        let start = parts.next().unwrap_or_default().to_string();
+        let mut at = 0;
+        let mut parts = shape.split(eol).map(|line| {
+            let from = at;
+            at += line.len() + eol.len();
+            head[from..from + line.len()].to_string()
+        });
         Raw {
-            start,
-            lines: parts.map(str::to_string).collect(),
+            start: parts.next().unwrap_or_default(),
+            lines: parts.collect(),
             body: body.to_string(),
             eol,
             parsed_len: body.len(),
+            tags,
+        }
+    }
+
+    /// `text` of this message with its tags covered, for finding what parts it.
+    fn shape<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        shape(text, self.tags)
+    }
+
+    /// `text` with `change` made to all but what is written for the tags.
+    fn round_tags(&self, text: &str, change: impl Fn(&str) -> String) -> String {
+        if !self.tags {
+            return change(text);
+        }
+        tags::pieces(text)
+            .into_iter()
+            .map(|(tag, piece)| match tag {
+                true => Cow::Borrowed(piece),
+                false => Cow::Owned(change(piece)),
+            })
+            .collect()
+    }
+
+    /// Plain text that was decoded, as it is typed in this message: a `<@` in it is no tag.
+    fn plain(&self, text: String) -> String {
+        if self.tags {
+            tags::escape(&text).into_owned()
+        } else {
+            text
+        }
+    }
+
+    /// A query or form value as a person reads it.
+    fn form_read(&self, text: &str) -> String {
+        self.round_tags(text, |plain| self.plain(form_decode(plain)))
+    }
+
+    /// A value typed into the Inspector, written into a query or form.
+    fn form_written(&self, text: &str) -> String {
+        self.round_tags(text, |plain| url_encode(plain, true))
+    }
+
+    /// A JSON string of the body as a person reads it; as written when it is none.
+    fn json_read(&self, raw: &str) -> String {
+        if !self.tags {
+            return json_unquote(raw);
+        }
+        let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+            return raw.to_string();
+        };
+        let mut out = String::with_capacity(inner.len());
+        for (tag, piece) in tags::pieces(inner) {
+            if tag {
+                out.push_str(piece);
+                continue;
+            }
+            match serde_json::from_str::<String>(&format!("\"{piece}\"")) {
+                Ok(text) => out.push_str(&self.plain(text)),
+                Err(_) => return raw.to_string(),
+            }
+        }
+        out
+    }
+
+    /// `text` as a JSON string of the body.
+    fn json_written(&self, text: &str) -> String {
+        let inner = self.round_tags(text, |plain| {
+            let quoted = json_string(plain);
+            quoted[1..quoted.len() - 1].to_string()
+        });
+        format!("\"{inner}\"")
+    }
+
+    /// Whether `text` reads as JSON, a tag in it standing for a value or for part of a string.
+    fn reads_as_json(&self, text: &str) -> bool {
+        let filled: String = if self.tags {
+            tags::pieces(text)
+                .into_iter()
+                .map(|(tag, piece)| if tag { "1" } else { piece })
+                .collect()
+        } else {
+            text.to_string()
+        };
+        serde_json::from_str::<serde_json::Value>(&filled).is_ok()
+    }
+
+    /// `text` without the characters `is` holds of, but those in a tag.
+    fn without(&self, text: &str, is: fn(char) -> bool) -> String {
+        let shape = self.shape(text);
+        text.char_indices()
+            .filter(|&(at, c)| !is(c) || shape.as_bytes()[at] != text.as_bytes()[at])
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    /// The target's path and query (`/a?b=1` gives `("/a", Some("b=1"))`).
+    fn split_target<'a>(&self, target: &'a str) -> (&'a str, Option<&'a str>) {
+        match self.shape(target).find('?') {
+            Some(at) => (&target[..at], Some(&target[at + 1..])),
+            None => (target, None),
         }
     }
 
@@ -106,8 +225,13 @@ impl Raw {
         for line in &self.lines {
             text.push_str(self.eol);
             match (&len, header_field(line)) {
-                (Some(len), Some((n, _))) if n.eq_ignore_ascii_case("content-length") => {
+                (Some(len), Some((n, v))) if n.eq_ignore_ascii_case("content-length") => {
                     found = true;
+                    // One a tag makes is the tag's.
+                    if self.tags && tags::names_tag(v) {
+                        text.push_str(line);
+                        continue;
+                    }
                     text.push_str(n);
                     text.push_str(": ");
                     text.push_str(len);
@@ -189,7 +313,13 @@ impl Raw {
 
     /// The request line's method, target and version.
     pub fn request_line(&self) -> (&str, &str, &str) {
-        let mut parts = self.start.splitn(3, ' ');
+        let shape = self.shape(&self.start);
+        let mut at = 0;
+        let mut parts = shape.splitn(3, ' ').map(|part| {
+            let from = at;
+            at += part.len() + 1;
+            &self.start[from..from + part.len()]
+        });
         (
             parts.next().unwrap_or_default(),
             parts.next().unwrap_or_default(),
@@ -209,6 +339,15 @@ impl Raw {
         self.header("content-type")
             .unwrap_or_default()
             .to_ascii_lowercase()
+    }
+}
+
+/// `text` with its tags covered when they run, else as it is.
+fn shape(text: &str, tags: bool) -> Cow<'_, str> {
+    if tags {
+        tags::masked(text)
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -249,18 +388,19 @@ fn segs(text: &str) -> Vec<Seg> {
     out
 }
 
-/// The segments' names and values, decoded for reading.
-fn decoded_segs(text: &str) -> Vec<(String, String)> {
-    segs(text)
+/// The names and values of the segments of `text` in `raw`, decoded for reading.
+fn decoded_segs(raw: &Raw, text: &str) -> Vec<(String, String)> {
+    segs(&raw.shape(text))
         .into_iter()
-        .map(|s| (form_decode(s.name(text)), form_decode(s.value(text))))
+        .map(|s| (raw.form_read(s.name(text)), raw.form_read(s.value(text))))
         .collect()
 }
 
-/// `text` with segment `index`'s name or value replaced by `with` (already encoded); a
+/// `text` of `raw` with segment `index`'s name or value replaced by `with`, encoded; a
 /// segment written without `=` gains one for its value. The other segments stay as written.
-fn set_seg(text: &str, index: usize, field: Field, with: &str) -> String {
-    let Some(s) = segs(text).get(index).copied() else {
+fn set_seg(raw: &Raw, text: &str, index: usize, field: Field, with: &str) -> String {
+    let with = &raw.form_written(with);
+    let Some(s) = segs(&raw.shape(text)).get(index).copied() else {
         return text.to_string();
     };
     match (field, s.eq) {
@@ -270,8 +410,9 @@ fn set_seg(text: &str, index: usize, field: Field, with: &str) -> String {
     }
 }
 
-/// `text` with `name=value` (already encoded) added last.
-fn add_seg(text: &str, name: &str, value: &str) -> String {
+/// `text` of `raw` with `name=value`, encoded, added last.
+fn add_seg(raw: &Raw, text: &str, name: &str, value: &str) -> String {
+    let (name, value) = (raw.form_written(name), raw.form_written(value));
     let sep = if text.is_empty() || text.ends_with('&') {
         ""
     } else {
@@ -280,9 +421,9 @@ fn add_seg(text: &str, name: &str, value: &str) -> String {
     format!("{text}{sep}{name}={value}")
 }
 
-/// `text` without segment `index` and one `&` beside it.
-fn remove_seg(text: &str, index: usize) -> String {
-    let Some(s) = segs(text).get(index).copied() else {
+/// `text` of `raw` without segment `index` and one `&` beside it.
+fn remove_seg(raw: &Raw, text: &str, index: usize) -> String {
+    let Some(s) = segs(&raw.shape(text)).get(index).copied() else {
         return text.to_string();
     };
     let span = if text[s.end..].starts_with('&') {
@@ -297,21 +438,8 @@ fn remove_seg(text: &str, index: usize) -> String {
 
 /// A query or form value as a person reads it: `+` is a space, `%XX` decoded; as written when
 /// its bytes are not text.
-pub fn form_decode(text: &str) -> String {
+fn form_decode(text: &str) -> String {
     url_decode(&text.replace('+', " ")).unwrap_or_else(|_| text.to_string())
-}
-
-/// A value typed into the Inspector, written into a query or form.
-pub fn form_encode(text: &str) -> String {
-    url_encode(text, true)
-}
-
-/// The target's path and query (`/a?b=1` gives `("/a", Some("b=1"))`).
-pub fn split_target(target: &str) -> (&str, Option<&str>) {
-    match target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (target, None),
-    }
 }
 
 /// Which part of a request a parameter row edits.
@@ -324,14 +452,17 @@ pub enum Field {
 /// The query parameters of a request, decoded for reading.
 pub fn query_params(raw: &Raw) -> Vec<(String, String)> {
     let (_, target, _) = raw.request_line();
-    split_target(target).1.map(decoded_segs).unwrap_or_default()
+    raw.split_target(target)
+        .1
+        .map(|query| decoded_segs(raw, query))
+        .unwrap_or_default()
 }
 
 /// The request with its query rewritten by `edit`; a query left empty drops its `?`.
 fn with_query(raw: &Raw, edit: impl FnOnce(&str) -> String) -> Raw {
     let mut out = raw.clone();
     let (method, target, version) = raw.request_line();
-    let (path, query) = split_target(target);
+    let (path, query) = raw.split_target(target);
     let query = edit(query.unwrap_or_default());
     let target = if query.is_empty() {
         path.to_string()
@@ -344,21 +475,17 @@ fn with_query(raw: &Raw, edit: impl FnOnce(&str) -> String) -> Raw {
 
 /// The request with query parameter `index`'s name or value replaced by `text` (encoded).
 pub fn set_query_param(raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
-    Ok(with_query(raw, |q| {
-        set_seg(q, index, field, &form_encode(text))
-    }))
+    Ok(with_query(raw, |q| set_seg(raw, q, index, field, text)))
 }
 
 /// The request with `name=value` (encoded) added as its last query parameter.
 pub fn add_query_param(raw: &Raw, name: &str, value: &str) -> Edit {
-    Ok(with_query(raw, |q| {
-        add_seg(q, &form_encode(name), &form_encode(value))
-    }))
+    Ok(with_query(raw, |q| add_seg(raw, q, name, value)))
 }
 
 /// The request without query parameter `index`.
 pub fn remove_query_param(raw: &Raw, index: usize) -> Raw {
-    with_query(raw, |q| remove_seg(q, index))
+    with_query(raw, |q| remove_seg(raw, q, index))
 }
 
 /// One cookie of a Cookie header: the head line it is on and, in that line, the spans of its
@@ -390,6 +517,7 @@ fn crumbs(raw: &Raw) -> Vec<Crumb> {
         if !Raw::is_cookie_line(line) {
             continue;
         }
+        let line = &*raw.shape(line);
         let Some(colon) = line.find(':') else {
             continue;
         };
@@ -429,8 +557,9 @@ pub fn cookies(raw: &Raw) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether `text` can be written as a cookie's name or value.
-fn cookie_text(field: Field, text: &str) -> Result<(), Refused> {
+/// Whether `text` can be written as the name or value of a cookie of `raw`.
+fn cookie_text(raw: &Raw, field: Field, text: &str) -> Result<(), Refused> {
+    let text = &*raw.shape(text);
     match field {
         Field::Name if text.contains(['=', ';', ',', ' ', '\t', '\r', '\n']) => Err(COOKIE_NAME),
         Field::Value if has_line_break(text) => Err(LINE_BREAK),
@@ -441,7 +570,7 @@ fn cookie_text(field: Field, text: &str) -> Result<(), Refused> {
 
 /// The request with cookie `index`'s name or value replaced: only that cookie's text changes.
 pub fn set_cookie(raw: &Raw, index: usize, field: Field, text: &str) -> Edit {
-    cookie_text(field, text)?;
+    cookie_text(raw, field, text)?;
     let mut out = raw.clone();
     let Some(c) = crumbs(raw).get(index).copied() else {
         return Ok(out);
@@ -461,8 +590,8 @@ pub fn add_cookie(raw: &Raw, name: &str, value: &str) -> Edit {
     if name.is_empty() {
         return Err(NO_NAME);
     }
-    cookie_text(Field::Name, name)?;
-    cookie_text(Field::Value, value)?;
+    cookie_text(raw, Field::Name, name)?;
+    cookie_text(raw, Field::Value, value)?;
     let mut out = raw.clone();
     let last = raw.lines.iter().rposition(|l| Raw::is_cookie_line(l));
     match last.and_then(|li| Some((li, raw.lines[li].find(':')?))) {
@@ -565,7 +694,7 @@ pub enum Attribute {
 
 pub fn set_attribute(raw: &Raw, attr: Attribute, text: &str) -> Raw {
     let mut out = raw.clone();
-    let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let clean = raw.without(text, char::is_whitespace);
     let (m, t, v) = raw.request_line();
     match attr {
         Attribute::Method => out.set_request_line(&clean, t, v),
@@ -811,7 +940,7 @@ fn parts(body: &str, boundary: &str) -> Vec<Part> {
 /// not shown).
 pub fn body_params(raw: &Raw) -> Vec<BodyParam> {
     match body_kind(raw) {
-        Some(BodyKind::Form) => decoded_segs(&raw.body)
+        Some(BodyKind::Form) => decoded_segs(raw, &raw.body)
             .into_iter()
             .map(|(name, value)| BodyParam {
                 name,
@@ -819,15 +948,15 @@ pub fn body_params(raw: &Raw) -> Vec<BodyParam> {
                 editable_value: true,
             })
             .collect(),
-        Some(BodyKind::Json) => members(&raw.body)
+        Some(BodyKind::Json) => members(&raw.shape(&raw.body))
             .unwrap_or_default()
             .into_iter()
             .map(|m| {
                 let value = &raw.body[m.value.0..m.value.1];
                 BodyParam {
-                    name: json_unquote(&raw.body[m.key.0..m.key.1]),
+                    name: raw.json_read(&raw.body[m.key.0..m.key.1]),
                     value: if value.starts_with('"') {
-                        json_unquote(value)
+                        raw.json_read(value)
                     } else {
                         value.to_string()
                     },
@@ -892,11 +1021,11 @@ fn part_value(text: &str, boundary: &str) -> Result<(), Refused> {
 
 /// A value added to a JSON object: as typed when it reads as JSON (a number, `true`, an
 /// object, a quoted string), else as a JSON string.
-fn json_value(text: &str) -> String {
+fn json_value(raw: &Raw, text: &str) -> String {
     if serde_json::from_str::<serde_json::Value>(text).is_ok() {
         text.trim().to_string()
     } else {
-        json_string(text)
+        raw.json_written(text)
     }
 }
 
@@ -906,20 +1035,19 @@ pub fn set_body_param(raw: &Raw, index: usize, field: Field, text: &str) -> Edit
     let mut out = raw.clone();
     match body_kind(raw) {
         Some(BodyKind::Form) => {
-            out.body = set_seg(&raw.body, index, field, &form_encode(text));
+            out.body = set_seg(raw, &raw.body, index, field, text);
         }
         Some(BodyKind::Json) => {
-            if let Some(m) = members(&raw.body).and_then(|ms| ms.get(index).copied()) {
+            let members = members(&raw.shape(&raw.body));
+            if let Some(m) = members.and_then(|ms| ms.get(index).copied()) {
                 out.body = match field {
-                    Field::Name => splice(&raw.body, m.key, &json_string(text)),
+                    Field::Name => splice(&raw.body, m.key, &raw.json_written(text)),
                     Field::Value => {
                         let was_string = raw.body[m.value.0..].starts_with('"');
-                        let written = if !was_string
-                            && serde_json::from_str::<serde_json::Value>(text).is_ok()
-                        {
+                        let written = if !was_string && raw.reads_as_json(text) {
                             text.trim().to_string()
                         } else {
-                            json_string(text)
+                            raw.json_written(text)
                         };
                         splice(&raw.body, m.value, &written)
                     }
@@ -955,12 +1083,12 @@ pub fn add_body_param(raw: &Raw, name: &str, value: &str) -> Edit {
     let mut out = raw.clone();
     match body_kind(raw) {
         Some(BodyKind::Form) => {
-            out.body = add_seg(&raw.body, &form_encode(name), &form_encode(value));
+            out.body = add_seg(raw, &raw.body, name, value);
         }
         Some(BodyKind::Json) => {
-            let ms = members(&raw.body).ok_or(NOT_OBJECT)?;
+            let ms = members(&raw.shape(&raw.body)).ok_or(NOT_OBJECT)?;
             let body = &raw.body;
-            let (key, val) = (json_string(name), json_value(value));
+            let (key, val) = (raw.json_written(name), json_value(raw, value));
             out.body = match ms.as_slice() {
                 [] => {
                     let open = skip_ws(body.as_bytes(), 0) + 1;
@@ -1004,9 +1132,9 @@ pub fn add_body_param(raw: &Raw, name: &str, value: &str) -> Edit {
 pub fn remove_body_param(raw: &Raw, index: usize) -> Raw {
     let mut out = raw.clone();
     match body_kind(raw) {
-        Some(BodyKind::Form) => out.body = remove_seg(&raw.body, index),
+        Some(BodyKind::Form) => out.body = remove_seg(raw, &raw.body, index),
         Some(BodyKind::Json) => {
-            let ms = members(&raw.body).unwrap_or_default();
+            let ms = members(&raw.shape(&raw.body)).unwrap_or_default();
             let span = match (index.checked_sub(1), ms.get(index), ms.get(index + 1)) {
                 (_, Some(m), Some(next)) => Some((m.key.0, next.key.0)),
                 (Some(prev), Some(m), None) => ms.get(prev).map(|p| (p.value.1, m.value.1)),
@@ -1038,10 +1166,10 @@ fn param_list(raw: &Raw) -> Vec<(String, String)> {
         .collect()
 }
 
-fn form_body(params: &[(String, String)]) -> String {
+fn form_body(raw: &Raw, params: &[(String, String)]) -> String {
     params
         .iter()
-        .map(|(n, v)| format!("{}={}", form_encode(n), form_encode(v)))
+        .map(|(n, v)| format!("{}={}", raw.form_written(n), raw.form_written(v)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -1071,7 +1199,7 @@ pub fn change_body_encoding(raw: &Raw, kind: BodyKind) -> Option<Raw> {
     let mut out = raw.clone();
     match kind {
         BodyKind::Form => {
-            out.body = form_body(&params);
+            out.body = form_body(raw, &params);
             out.set_header(
                 "Content-Type",
                 "application/x-www-form-urlencoded".to_string(),
@@ -1080,7 +1208,7 @@ pub fn change_body_encoding(raw: &Raw, kind: BodyKind) -> Option<Raw> {
         BodyKind::Json => {
             let fields = params
                 .iter()
-                .map(|(n, v)| format!("{}:{}", json_string(n), json_string(v)))
+                .map(|(n, v)| format!("{}:{}", raw.json_written(n), raw.json_written(v)))
                 .collect::<Vec<_>>()
                 .join(",");
             out.body = format!("{{{fields}}}");
@@ -1094,10 +1222,7 @@ pub fn change_body_encoding(raw: &Raw, kind: BodyKind) -> Option<Raw> {
             let b = fresh_boundary(&all);
             let mut body = String::new();
             for (n, v) in &params {
-                let name: String = n
-                    .chars()
-                    .filter(|c| !matches!(c, '"' | '\r' | '\n'))
-                    .collect();
+                let name = raw.without(n, |c| matches!(c, '"' | '\r' | '\n'));
                 body.push_str(&format!(
                     "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{v}\r\n"
                 ));
@@ -1116,7 +1241,7 @@ pub fn change_body_encoding(raw: &Raw, kind: BodyKind) -> Option<Raw> {
 /// Content-Length and Transfer-Encoding dropped; no line break reaches the request line).
 pub fn change_method(raw: &Raw) -> Raw {
     let (method, target, version) = raw.request_line();
-    let (path, query) = split_target(target);
+    let (path, query) = raw.split_target(target);
     let mut out = raw.clone();
     out.remove_header("transfer-encoding");
     if method.eq_ignore_ascii_case("GET") {
@@ -1138,10 +1263,10 @@ pub fn change_method(raw: &Raw) -> Raw {
         // A chunked body's text is framed, not parameters.
         _ if chunked => String::new(),
         Some(BodyKind::Form) => raw.body.clone(),
-        Some(_) => form_body(&param_list(raw)),
+        Some(_) => form_body(raw, &param_list(raw)),
         None => String::new(),
     };
-    let moved: String = moved.trim().chars().filter(|c| !c.is_control()).collect();
+    let moved = raw.without(moved.trim(), char::is_control);
     let joined: Vec<&str> = query
         .into_iter()
         .chain((!moved.is_empty()).then_some(moved.as_str()))
@@ -1222,6 +1347,7 @@ pub fn request_for_url(text: &str, current: Option<&Raw>) -> Option<(String, Str
         body: String::new(),
         eol,
         parsed_len: 0,
+        tags: false,
     };
     Some((format!("{scheme}://{host}{target}"), raw.to_text()))
 }
@@ -1682,6 +1808,155 @@ mod tests {
         assert_eq!(add_body_param(&list, "a", "1"), Err(NOT_OBJECT));
         let plain = Raw::parse("POST / HTTP/1.1\r\nContent-Type: text/plain\r\n\r\nhi");
         assert_eq!(add_body_param(&plain, "a", "1"), Err(NO_PARAMS));
+    }
+
+    const SIGNED: &str = "<@hmac_sha256('k&=;\"')>a=1&b=2</@hmac_sha256>";
+
+    fn with_body(target: &str, kind: &str, body: &str) -> String {
+        format!(
+            "POST {target} HTTP/1.1\r\nHost: a\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn target_of(raw: &Raw) -> String {
+        raw.request_line().1.to_string()
+    }
+
+    fn named(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_tag_in_a_row_stays_as_typed_and_only_the_text_round_it_is_encoded() {
+        let text = with_body(
+            "/<@url_encode>a? b</@url_encode>?v=<@base64_encode>bob</@base64_encode>&k=1",
+            "application/x-www-form-urlencoded",
+            &format!("s={SIGNED}&n=x"),
+        );
+        let raw = Raw::with_tags(&text, true);
+        assert_eq!(raw.to_text(), text);
+        assert_eq!(
+            query_params(&raw),
+            named(&[("v", "<@base64_encode>bob</@base64_encode>"), ("k", "1")])
+        );
+        let typed = "a b <@base64_encode>amy & co</@base64_encode>&c";
+        let out = set_query_param(&raw, 0, Field::Value, typed).unwrap();
+        assert_eq!(
+            target_of(&out),
+            "/<@url_encode>a? b</@url_encode>?v=a%20b%20<@base64_encode>amy & co</@base64_encode>%26c&k=1"
+        );
+        assert_eq!(query_params(&out)[0].1, typed);
+        let out = add_query_param(&raw, "t", "<@timestamp/>=").unwrap();
+        assert!(target_of(&out).ends_with("&k=1&t=<@timestamp/>%3d"));
+
+        assert_eq!(param_list(&raw), named(&[("s", SIGNED), ("n", "x")]));
+        let out = set_body_param(&raw, 1, Field::Value, "y z").unwrap();
+        assert_eq!(out.body, format!("s={SIGNED}&n=y%20z"));
+        assert_eq!(remove_body_param(&raw, 0).body, "n=x");
+        let out = set_attribute(&raw, Attribute::Path, "/ <@md5>a b</@md5> c");
+        assert_eq!(target_of(&out), "/<@md5>a b</@md5>c");
+
+        // With tags off it is text like any other.
+        let off = Raw::parse(&with_body(
+            "/?v=1",
+            "application/x-www-form-urlencoded",
+            &format!("s={SIGNED}"),
+        ));
+        assert_eq!(body_params(&off).len(), 3);
+        let out = set_query_param(&off, 0, Field::Value, "<@uuid/>").unwrap();
+        assert_eq!(target_of(&out), "/?v=%3c%40uuid%2f%3e");
+    }
+
+    #[test]
+    fn a_tag_typed_a_letter_at_a_time_reads_back_as_it_was_typed() {
+        let typed = "é&<<@md5>x&y=<@uuid/> z</@md5>+<@hmac_sha1('a&b')>c</@hmac_sha1>=<@@d%41";
+        let start = with_body(
+            "/?v=0&k=<@md5>1&2</@md5>",
+            "application/json",
+            r#"{"v":"0","k":"<@md5>",</@md5>"}"#,
+        );
+        for end in (1..=typed.len()).filter(|&at| typed.is_char_boundary(at)) {
+            let typed = &typed[..end];
+            let raw = Raw::with_tags(&start, true);
+            let raw = set_query_param(&raw, 0, Field::Value, typed).unwrap();
+            let raw = set_body_param(&raw, 0, Field::Value, typed).unwrap();
+            let raw = Raw::with_tags(&raw.to_text(), true);
+            assert_eq!(query_params(&raw)[0].1, typed);
+            assert_eq!(body_params(&raw)[0].value, typed);
+        }
+    }
+
+    #[test]
+    fn a_plain_tag_start_is_shown_escaped_so_that_an_edit_does_not_make_it_a_tag() {
+        let text = "GET /?v=%3C%40uuid%2F%3E HTTP/1.1\r\nHost: a\r\n\r\n";
+        let raw = Raw::with_tags(text, true);
+        assert_eq!(query_params(&raw), named(&[("v", "<@@uuid/>")]));
+        let out = set_query_param(&raw, 0, Field::Value, "<@@uuid/> ").unwrap();
+        assert_eq!(target_of(&out), "/?v=<@@uuid%2f%3e%20");
+        assert_eq!(
+            query_params(&Raw::parse(text)),
+            named(&[("v", "<@uuid/>")]),
+            "with tags off it is as it was"
+        );
+    }
+
+    #[test]
+    fn a_cookie_is_parted_outside_its_tags() {
+        let text = format!("GET / HTTP/1.1\r\nCookie: s={SIGNED}; k=1\r\n\r\n");
+        let raw = Raw::with_tags(&text, true);
+        assert_eq!(cookies(&raw), named(&[("s", SIGNED), ("k", "1")]));
+        let tag = "<@base64_encode>a;b</@base64_encode>";
+        let out = set_cookie(&raw, 1, Field::Value, tag).unwrap();
+        assert_eq!(out.to_text(), text.replace("k=1", &format!("k={tag}")));
+        assert_eq!(
+            set_cookie(&raw, 1, Field::Value, &format!("{tag};")),
+            Err(COOKIE_VALUE)
+        );
+    }
+
+    #[test]
+    fn a_body_changes_its_encoding_and_keeps_its_tags() {
+        let form = format!("s={SIGNED}&n=x%22y");
+        let json = format!(r#"{{"s":"{SIGNED}","n":"x\"y"}}"#);
+        let text = with_body("/", "application/x-www-form-urlencoded", &form);
+        let raw = Raw::with_tags(&text, true);
+        let as_json = change_body_encoding(&raw, BodyKind::Json).unwrap();
+        assert_eq!(as_json.body, json);
+        let as_json = Raw::with_tags(&as_json.to_text(), true);
+        let back = change_body_encoding(&as_json, BodyKind::Form).unwrap();
+        assert_eq!(back.body, form);
+        let parts = change_body_encoding(&raw, BodyKind::Multipart).unwrap();
+        assert!(parts.body.contains(&format!("\r\n\r\n{SIGNED}\r\n--")));
+
+        let get = change_method(&as_json);
+        assert_eq!(target_of(&get), format!("/?{form}"));
+        let post = change_method(&Raw::with_tags(&get.to_text(), true));
+        assert_eq!((target_of(&post), post.body), ("/".to_string(), form));
+    }
+
+    #[test]
+    fn a_json_value_that_is_a_tag_stays_without_quotes() {
+        let text = with_body("/", "application/json", r#"{"t":<@timestamp/>,"s":"a"}"#);
+        let raw = Raw::with_tags(&text, true);
+        assert_eq!(
+            param_list(&raw),
+            named(&[("t", "<@timestamp/>"), ("s", "a")])
+        );
+        let out = set_body_param(&raw, 0, Field::Value, "<@timestamp_ms/>").unwrap();
+        assert_eq!(out.body, r#"{"t":<@timestamp_ms/>,"s":"a"}"#);
+        let out = set_body_param(&raw, 1, Field::Value, "<@uuid/>\"").unwrap();
+        assert_eq!(out.body, r#"{"t":<@timestamp/>,"s":"<@uuid/>\""}"#);
+    }
+
+    #[test]
+    fn a_length_a_tag_makes_outlives_an_edit_of_the_body() {
+        let text = "POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: <@url_decode>3</@url_decode>\r\n\r\na=1";
+        let raw = Raw::with_tags(text, true);
+        let out = set_body_param(&raw, 0, Field::Value, "12").unwrap();
+        assert_eq!(out.to_text(), text.replace("a=1", "a=12"));
     }
 
     #[test]

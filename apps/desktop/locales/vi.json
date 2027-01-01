@@ -4109,6 +4109,7 @@
   "message.agent.not_recorded": "Không có trong History",
   "message.agent.explain_question": "Giải thích request đính kèm: nó làm gì, máy chủ quyết định dựa vào phần nào và nên thử gì.",
   "message.agent.prove_prompt": "Chứng minh hoặc bác bỏ lỗi bảo mật khả dĩ nhất trong request #{id} đính kèm. Gửi request đáng lẽ làm lộ lỗi và một request đối chứng không được làm lộ, so sánh hai response rồi kết luận.",
+  "message.gone": "#{id} không còn trong History.",
   "dashboard.tab.overview": "Tổng quan",
   "dashboard.tab.logger": "Logger",
   "dashboard.tab.logs": "Log",

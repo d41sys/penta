@@ -488,15 +488,24 @@ impl Host {
         &self,
         id: i64,
     ) -> impl Future<Output = Result<Detail, String>> + Send + 'static {
+        let read = self.find_traffic_detail(id);
+        async move {
+            read.await?
+                .ok_or_else(|| format!("Exchange #{id} is not in the workspace."))
+        }
+    }
+
+    /// The exchange `id` read in full; `None` when History no longer has it.
+    pub fn find_traffic_detail(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<Detail>, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let record = store
-                    .get_traffic_by_id(id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Exchange #{id} is not in the workspace."))?;
-                Ok(detail_from(&blobs, record))
+                let record = store.get_traffic_by_id(id).map_err(|e| e.to_string())?;
+                Ok(record.map(|record| detail_from(&blobs, record)))
             })
             .await
             .map_err(|e| e.to_string())?
