@@ -526,7 +526,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "protect",
-            "Secret/PII scanning, export redaction, honeytokens, Private PKI, and AES-256-GCM Vault.",
+            "Secret/PII scanning, export redaction, honeytokens, private CA, named keys, leases, and AES-256-GCM Vault.",
             true,
             true,
             false,
