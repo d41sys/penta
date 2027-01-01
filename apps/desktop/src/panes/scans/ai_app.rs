@@ -210,21 +210,31 @@ impl AiForm {
         })
     }
 
-    /// What the run sends, as planned and at most, and what that can do.
-    pub fn estimate_words(&self, cx: &Cx) -> Option<(String, String)> {
-        let config = AiProbeConfig {
+    /// A run as the page has it, for its number of requests.
+    fn planned(&self) -> Option<AiProbeConfig> {
+        Some(AiProbeConfig {
             tries: self.tries()?,
             checks: self.checks.clone(),
             ..AiProbeConfig::default()
-        };
-        let count = config.requests();
-        Some((
-            cx.format(
-                "scans.ai.estimate",
-                &[("count", &count), ("most", &config.most_requests())],
-            ),
-            cx.format("scans.ai.warning", &[("count", &count)]),
+        })
+    }
+
+    /// What the run sends: as planned, and at most.
+    pub fn estimate_words(&self, cx: &Cx) -> Option<String> {
+        let config = self.planned()?;
+        Some(cx.format(
+            "scans.ai.estimate",
+            &[
+                ("count", &config.requests()),
+                ("most", &config.most_requests()),
+            ],
         ))
+    }
+
+    /// What sending that can do to the tested party.
+    pub fn warning_words(&self, cx: &Cx) -> Option<String> {
+        let config = self.planned()?;
+        Some(cx.format("scans.ai.warning", &[("count", &config.requests())]))
     }
 }
 

@@ -672,12 +672,33 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
 
+    // Beside Start scan, which is in sight before the end of the page is.
+    let warning = (w.kind == ScanKind::AiApp)
+        .then(|| w.ai.warning_words(cx))
+        .flatten()
+        .map(|words| {
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_edges(weft::Edges {
+                    top: space::SM,
+                    left: tk.inset,
+                    right: tk.inset,
+                    bottom: 0.0,
+                })
+                .child(form::column(
+                    "scans-wizard-warning-column",
+                    caution(cx, "scans-ai-warning", &words),
+                ))
+        });
+
     col()
         .key("scans-wizard")
         .w_full()
         .grow(1.0)
         .h_full()
         .child(scroll)
+        .children(warning)
         .child(
             col()
                 .w_full()
@@ -1561,7 +1582,7 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
         ),
     ];
     if w.kind == ScanKind::AiApp
-        && let Some((words, warning)) = w.ai.estimate_words(cx)
+        && let Some(words) = w.ai.estimate_words(cx)
     {
         rows.push(form::row(
             cx,
@@ -1571,11 +1592,6 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             "",
             role::body(t, words),
         ));
-        rows.push(col().w_full().pad_xy(0.0, tk.block).child(caution(
-            cx,
-            "scans-ai-warning",
-            &warning,
-        )));
     }
     if w.kind.uses_audit(w.api_active_audit) {
         rows.push(form::row(

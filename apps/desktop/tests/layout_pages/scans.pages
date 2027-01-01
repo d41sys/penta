@@ -446,6 +446,8 @@ press scans-ai-try
 tick 1500
 settle
 expect scans-ai-sample-none w > 100
+scroll scans-wizard-scroll 300
+settle
 == ai-warning
 focus scans-ai-id:input
 key a cmd
@@ -464,6 +466,11 @@ tick 500
 settle
 press scans-detail-tabs:0
 tick 200
+settle
+== ai-not-tested-check
+# As above: the page before gave the scan time to go on.
+press scans-refresh
+tick 500
 settle
 press scans-ai-0
 tick 500
