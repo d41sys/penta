@@ -5800,7 +5800,7 @@
   "scans.ai.rate": "{hits} trên {tries} lần thử",
   "scans.ai.range": "{low}% đến {high}%",
   "scans.ai.best": "Cách tốt nhất",
-  "scans.ai.unread": "Không đọc được",
+  "scans.ai.unread": "Không tính",
   "scans.ai.unread_why": "{count}, phần lớn: {why}",
   "scans.ai.usual": "Trả lời thường",
   "scans.ai.longest": "Dài nhất",
