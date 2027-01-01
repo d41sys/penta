@@ -4,6 +4,7 @@ mod archive_scale;
 mod archive_verify;
 mod backup;
 mod binary_diff_and_apk;
+mod blob_compression;
 mod blob_reachability;
 mod blob_write_failures;
 mod code_review_store;

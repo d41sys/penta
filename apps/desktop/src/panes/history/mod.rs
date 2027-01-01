@@ -235,6 +235,8 @@ pub struct State {
     pub filter: HistoryFilter,
     /// The accounts whose browsers the log has exchanges from.
     pub accounts: BTreeSet<String>,
+    /// The paired devices it has exchanges from.
+    pub devices: BTreeSet<String>,
     pub panel: Panel,
     /// The selected exchange, once read.
     detail: Option<HistoryDetail>,
@@ -323,6 +325,7 @@ impl State {
             sort: TrafficSort::default(),
             filter: HistoryFilter::default(),
             accounts: BTreeSet::new(),
+            devices: BTreeSet::new(),
             panel: Panel::None,
             detail: None,
             detail_rev: 0,
@@ -394,6 +397,9 @@ impl State {
     fn wrap(&mut self, data: TrafficQueryRow) -> Rc<GridRow> {
         if !data.account.is_empty() && !self.accounts.contains(&data.account) {
             self.accounts.insert(data.account.clone());
+        }
+        if !data.device.is_empty() && !self.devices.contains(&data.device) {
+            self.devices.insert(data.device.clone());
         }
         self.next_rev += 1;
         Rc::new(GridRow {

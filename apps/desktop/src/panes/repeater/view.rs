@@ -13,7 +13,8 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::{content_length_mismatch, origin_of, unedited_bytes};
 use super::{
-    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, prove, race, send, set_text, show_hop,
+    strip,
 };
 use crate::App;
 use crate::http_text::response_text;
@@ -326,7 +327,8 @@ fn response_half<'a>(
         Shown::Live(hop) => {
             let (view, rev) = views(app, hop, tab.unpack);
             let half = Half::read(&view, Which::Response, rev, words)
-                .marks(crate::shell::find::marks(app, Pane::Repeater, 1));
+                .marks(crate::shell::find::marks(app, Pane::Repeater, 1))
+                .on_selection(cx.text("repeater.prove.selection"), prove::from_selection);
             let get: fn(&mut App) -> &mut ContextMenuModel = |s| &mut s.repeater.response_menu;
             // The message's menu is built only while it is open.
             match tab.shown().filter(|_| r.response_menu.is_open()) {
@@ -397,6 +399,9 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
     if let Some(command) = &r.curl {
         pane = pane.children(dialog::curl_dialog(command, cx));
+    }
+    if let Some(form) = &r.prove {
+        pane = pane.children(prove::dialog(app, form, cx));
     }
     pane = pane.children(strip::reveal(app));
     if r.pending_save {

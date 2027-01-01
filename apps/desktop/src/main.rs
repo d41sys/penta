@@ -66,8 +66,12 @@ pub struct App {
     pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
     pub proxy_addr: Option<String>,
-    /// A start or stop of the proxy is in flight.
+    /// A start or stop of the proxy, or of its use for this Mac, is in flight.
     pub proxy_busy: bool,
+    /// Whether the Mac's apps are sent to the proxy.
+    pub(crate) mac_proxy: Arc<shell::system_proxy::SystemProxy>,
+    /// The person was told that quitting leaves the Mac on a proxy that is going away.
+    mac_proxy_warned: bool,
     pub history: history::State,
     pub intercept: intercept::State,
     pub repeater: repeater::State,
@@ -106,6 +110,7 @@ pub struct App {
     pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
+    pub phone: shell::phone::State,
     pub code_review: code_review::State,
     pub bench: bench::State,
     pub dynamic_re: dynamic_re::State,
@@ -171,6 +176,8 @@ impl App {
             crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
+            mac_proxy: shell::system_proxy::SystemProxy::detached(),
+            mac_proxy_warned: false,
             history: history::State::default(),
             intercept: intercept::State::default(),
             repeater: repeater::State::default(),
@@ -206,6 +213,7 @@ impl App {
             note: note::State::default(),
             terminal: terminal::State::default(),
             scope: settings::State::default(),
+            phone: shell::phone::State::default(),
             code_review: code_review::State::default(),
             bench: bench::State::default(),
             dynamic_re: dynamic_re::State::default(),
@@ -526,10 +534,23 @@ impl App {
         }
         self.proxy_busy = true;
         if self.proxy_addr.is_some() {
-            self.spawn(host.stop_proxy(), |app, _, ()| {
+            let back = shell::system_proxy::turn_off(Arc::clone(&self.mac_proxy));
+            let stop = host.stop_proxy();
+            // While the Mac still uses the proxy, stopping it would cut every app off.
+            let stop = async move {
+                let back = back.await?;
+                stop.await;
+                Ok::<_, shell::system_proxy::Fault>(back)
+            };
+            self.spawn(stop, |app, _, result| {
                 app.proxy_busy = false;
+                let back = match result {
+                    Ok(back) => back,
+                    Err(e) => return app.mac_proxy_failed(&e),
+                };
                 app.proxy_addr = None;
                 app.toast(Tone::Neutral, app.text("shell.main.proxy_stopped"));
+                app.mac_proxy_left(&back);
                 intercept::refresh(app);
                 websockets::refresh_proxy(app);
             });
@@ -575,9 +596,14 @@ impl App {
         panes::findings::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
         self.stop_server = None;
+        let mac_is_back = self.mac_proxy.leave().is_ok();
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
+        }
+        // With its connections closed, the proxy no longer uses up what starting a program takes.
+        if !mac_is_back && let Err(e) = self.mac_proxy.leave() {
+            eprintln!("this Mac's proxy settings were not put back: {e:?}");
         }
     }
 
@@ -630,6 +656,11 @@ impl App {
             }
         };
 
+        // Before anything of the old workspace ends: its proxy may have to stay.
+        match self.mac_proxy.turn_off() {
+            Ok(back) => self.mac_proxy_left(&back),
+            Err(e) => return self.mac_proxy_failed(&e),
+        }
         let left = self.host.as_ref().map(|h| {
             (
                 h.folder.canonicalize().unwrap_or_else(|_| h.folder.clone()),
@@ -730,6 +761,7 @@ impl App {
     fn reset_pane_states(&mut self) {
         self.history = history::State::default();
         self.intercept = intercept::State::default();
+        self.phone = shell::phone::State::default();
         self.repeater = repeater::State::default();
         self.sitemap = sitemap::State::default();
         self.websockets = websockets::State::default();
@@ -820,6 +852,7 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
 /// before dropping it on the calling (non-Tokio) thread.
 fn shutdown_host_services(old_host: Arc<Host>) {
     old_host.runtime().block_on(async {
+        old_host.close_phone();
         // Before the proxy goes, so that what they send last is still recorded.
         old_host.account_browsers.end().await;
         if let Some(proxy) = old_host.proxy.lock().await.take() {
@@ -1203,7 +1236,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     // With plugin jobs running, the operator is asked first (the jobs are stopped, waiting
     // for their teardown, only after they agree); a system logout or shutdown is not asked.
     rt.on_close_request(|app: &mut App, act| {
-        if !panes::extensions::confirm_exit(app, act, false) {
+        if !panes::extensions::confirm_exit(app, act, false) || !app.mac_proxy_lets_go() {
             return false;
         }
         app.shutdown_for_exit();
@@ -1211,7 +1244,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     });
     rt.on_quit(|app: &mut App, act, reason| {
         if matches!(reason, weft::QuitReason::User)
-            && !panes::extensions::confirm_exit(app, act, true)
+            && (!panes::extensions::confirm_exit(app, act, true) || !app.mac_proxy_lets_go())
         {
             return false;
         }
@@ -1231,6 +1264,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             },
         );
     }
+    shell::system_proxy::watch(&rt.state().mac_proxy, ui.clone());
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         ui.send(|app: &mut App, _| {
@@ -1348,9 +1382,12 @@ fn pacing(r: &shell::rendering::RenderingPrefs) -> Pacing {
 }
 
 /// Children run in groups of their own, which the desktop's signals do not reach: a signal
-/// that ends the window ends them first.
-fn end_on_signals() -> std::io::Result<()> {
-    policy::stop::on_termination(|signal| {
+/// that ends the window ends them first. The Mac is not left on a proxy that is gone.
+fn end_on_signals(mac: Arc<shell::system_proxy::SystemProxy>) -> std::io::Result<()> {
+    policy::stop::on_termination(move |signal| {
+        if let Err(e) = mac.leave() {
+            eprintln!("this Mac's proxy settings were not put back: {e:?}");
+        }
         policy::stop::end_children();
         std::process::exit(128 + signal);
     })
@@ -1360,8 +1397,17 @@ fn main() -> Result<(), String> {
     ::host::diag::init("desktop");
     let args = Args::from_env()?;
     let headless = args.headless();
-    end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
-    let app = App::new(&host::workspace_folder(), headless);
+    let mac = if headless {
+        shell::system_proxy::SystemProxy::detached()
+    } else {
+        shell::system_proxy::SystemProxy::of_this_mac()
+    };
+    end_on_signals(Arc::clone(&mac)).map_err(|e| format!("cannot watch for signals: {e}"))?;
+    // A phone's port and a whole Mac's apps hold many connections, and the Finder allows 256
+    // open descriptors.
+    proxy::raise_open_file_limit();
+    let mut app = App::new(&host::workspace_folder(), headless);
+    app.mac_proxy = mac;
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)
     })

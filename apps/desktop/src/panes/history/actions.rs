@@ -593,10 +593,12 @@ pub fn load_settings(app: &mut App, log: Log) {
     let presets = host.history_setting(filter::presets_key(log, &ws));
     let expressions = host.history_setting(filter::expressions_key(log, &ws));
     let own_columns = host.history_setting(own::key(log, &ws));
-    // Every account recorded, not only those in the loaded page.
-    app.spawn(host.history_accounts(), move |app, _, accounts| {
-        if let Ok(accounts) = accounts {
-            log.of_mut(app).accounts.extend(accounts);
+    // Every account and device recorded, not only those in the loaded page.
+    app.spawn(host.history_senders(), move |app, _, senders| {
+        if let Ok((accounts, devices)) = senders {
+            let h = log.of_mut(app);
+            h.accounts.extend(accounts);
+            h.devices.extend(devices);
         }
     });
     app.spawn(

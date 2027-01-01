@@ -4980,6 +4980,9 @@ async fn run_command(command: Commands) -> Result<ExitCode, String> {
                     found.files_scanned,
                     if found.truncated { " (truncated)" } else { "" }
                 );
+                if workspace.join("blobs").is_dir() {
+                    println!("Recorded bodies are not searched here: use `penta-cli search`.");
+                }
             }
             Ok(())
         }

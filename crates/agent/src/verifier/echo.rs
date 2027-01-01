@@ -64,7 +64,7 @@ pub(super) fn holds_beyond_echo(
             Some((name.as_str(), kept))
         })
         .collect();
-    let body = sent.leave_out(String::from_utf8_lossy(&obs.body).into_owned());
+    let body = sent.leave_out(String::from_utf8_lossy(obs.read()).into_owned());
     holds_between(oracle, obs, &headers, &body)
 }
 
@@ -170,7 +170,7 @@ impl Sent {
         let (attack_fields, control_fields) = (folded_fields(attack), folded_fields(control));
         let (attack_whole, control_whole) =
             (places(whole_texts(attack)), places(whole_texts(control)));
-        let answer: Vec<Vec<u8>> = std::iter::once(shown_by.body.as_slice())
+        let answer: Vec<Vec<u8>> = std::iter::once(shown_by.read())
             .chain(shown_by.headers.iter().map(|(_, v)| v.as_bytes()))
             .map(|text| Decoded::new(text).bytes)
             .collect();
@@ -699,7 +699,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::verifier::{Filled, Oracle, PageScripts};
+    use crate::verifier::{Filled, Oracle, PageScripts, ReadAs};
 
     fn get(path: &str) -> PocRequest {
         PocRequest {
@@ -723,6 +723,8 @@ mod tests {
             script_ran: None,
             scripts: PageScripts::default(),
             filled: Filled::default(),
+            traffic_id: None,
+            read_as: ReadAs::AsSent,
         }
     }
 
