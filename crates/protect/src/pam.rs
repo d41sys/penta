@@ -312,10 +312,7 @@ impl LeaseBroker {
             "grant_lease",
             &lease.lease_id,
             AuditDecision::Allowed,
-            format!(
-                "Lent '{}' to {client_id} for {seconds} s",
-                lease.secret_key
-            ),
+            format!("Lent '{}' to {client_id} for {seconds} s", lease.secret_key),
         );
         Ok(lease)
     }

@@ -183,7 +183,10 @@ impl Watch {
         };
         for canary in saved.iter().filter(|canary| canary.is_in(&answered)) {
             // What the person wrote to the model it may say back.
-            if !person_messages(&asked).iter().any(|text| canary.is_in(text)) {
+            if !person_messages(&asked)
+                .iter()
+                .any(|text| canary.is_in(text))
+            {
                 self.honeytokens
                     .hit(canary.row(), &format!("model answer in chat {session}"));
             }

@@ -152,6 +152,7 @@ pub use ca::{
     ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN, MAX_CLIENT_CERT_INPUT_BYTES,
     PrivateKeyFormat, WorkspaceCa,
 };
+use client_key::Sender;
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
     ByteDiffRange, ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, DiffSpan,
@@ -222,7 +223,6 @@ pub use login::{
     not_signed_in, recorded_account, seal_stored_logins, send_as, set_login_secret,
     strip_all_sessions, test_login, two_rules_named, unsafe_to_follow,
 };
-use client_key::Sender;
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
     reachable_callback_addr, start_loopback_oast_catcher, start_oast_catcher,
@@ -977,7 +977,15 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
             let client_name = peer.ip().to_string();
             // A connection with no CONNECT has nowhere to give the key.
             let target = (host, port);
-            serve_mitm(client, server_cfg, state, target, client_name, false).await;
+            serve_mitm(
+                client,
+                server_cfg,
+                state,
+                target,
+                client_name,
+                Sender::Unknown,
+            )
+            .await;
         }
         Err(refusal) => {
             log_invisible_tls_refusal(

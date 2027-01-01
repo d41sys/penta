@@ -213,9 +213,7 @@ fn lend(app: &mut App) {
     };
     change(
         app,
-        move |state, vault| {
-            Ok(LeaseBroker::open(state)?.grant(vault, &program, &secret, seconds)?)
-        },
+        move |state, vault| Ok(LeaseBroker::open(state)?.grant(vault, &program, &secret, seconds)?),
         |app, lease| {
             let words = app.format("protect.vault.lent", &[("name", &lease.secret_key)]);
             finish(app, words);
@@ -640,8 +638,11 @@ fn certificates(app: &App, cx: &Cx) -> El<App> {
         let live = matches!(state, CertState::Valid | CertState::ExpiresSoon);
         let (serial, name) = (cert.serial.clone(), cert.common_name.clone());
         let cells = vec![
-            grid::words(&ink, cert.common_name.as_str(), ink.strong)
-                .tooltip(format!("{}\n{}", cert.sans.join(", "), cert.serial)),
+            grid::words(&ink, cert.common_name.as_str(), ink.strong).tooltip(format!(
+                "{}\n{}",
+                cert.sans.join(", "),
+                cert.serial
+            )),
             grid::words(&ink, cx.text(purpose_key(cert.template)), ink.body),
             grid::mono(&ink, cert.serial.as_str(), ink.body),
             grid::words(&ink, stamp(cert.expires_at_ms), ink.body),
@@ -735,32 +736,35 @@ fn words_of<const N: usize, T>(cx: &Cx, options: [(&str, T); N]) -> Vec<String> 
 
 pub(super) fn program_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
     let d = &st.draft;
-    ui::dialog("protect-vault-program", cx.text("protect.vault.add_program"))
-        .field(
-            ui::text::body(cx.theme(), cx.text("protect.vault.program.body"))
-                .color(cx.theme().colors.text_muted)
-                .w_full(),
-        )
-        .field(text_field(
-            cx,
-            "protect-vault-program-name",
-            cx.text("ui.name"),
-            &d.name,
-            cx.text("protect.vault.eg_program"),
-            |d, v| d.name = v,
-        ))
-        .field(dialog_error(cx, st))
-        .focus("protect-vault-program-name:input")
-        .primary_enabled(!st.busy && !d.name.trim().is_empty())
-        .primary(
-            cx.text("protect.vault.save_credentials"),
-            |s: &mut App, act| {
-                let title = s.text("protect.vault.save_credentials");
-                act.save_panel(PROGRAM_FILE, save_as(title, "penta-program.txt", "txt"));
-            },
-        )
-        .on_dismiss(|s: &mut App, _| close(s))
-        .build(cx)
+    ui::dialog(
+        "protect-vault-program",
+        cx.text("protect.vault.add_program"),
+    )
+    .field(
+        ui::text::body(cx.theme(), cx.text("protect.vault.program.body"))
+            .color(cx.theme().colors.text_muted)
+            .w_full(),
+    )
+    .field(text_field(
+        cx,
+        "protect-vault-program-name",
+        cx.text("ui.name"),
+        &d.name,
+        cx.text("protect.vault.eg_program"),
+        |d, v| d.name = v,
+    ))
+    .field(dialog_error(cx, st))
+    .focus("protect-vault-program-name:input")
+    .primary_enabled(!st.busy && !d.name.trim().is_empty())
+    .primary(
+        cx.text("protect.vault.save_credentials"),
+        |s: &mut App, act| {
+            let title = s.text("protect.vault.save_credentials");
+            act.save_panel(PROGRAM_FILE, save_as(title, "penta-program.txt", "txt"));
+        },
+    )
+    .on_dismiss(|s: &mut App, _| close(s))
+    .build(cx)
 }
 
 pub(super) fn lend_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {

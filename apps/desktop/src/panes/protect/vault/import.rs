@@ -274,9 +274,14 @@ pub(super) fn dialog(cx: &Cx, st: &Vault) -> Vec<El<App>> {
         .focus("protect-vault-import-project:input")
         .primary_enabled(
             !st.busy
-                && ![&form.server, &form.project, &form.environment, &form.client_id]
-                    .iter()
-                    .any(|v| v.trim().is_empty())
+                && ![
+                    &form.server,
+                    &form.project,
+                    &form.environment,
+                    &form.client_id,
+                ]
+                .iter()
+                .any(|v| v.trim().is_empty())
                 && !form.client_secret.is_empty(),
         )
         .primary(cx.text("protect.vault.import.look"), |s: &mut App, _| {

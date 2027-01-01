@@ -762,8 +762,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fetch_rejects_oversized_json_responses()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_fetch_rejects_oversized_json_responses() -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let srv = tokio::spawn(async move {

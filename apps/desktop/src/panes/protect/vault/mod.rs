@@ -319,9 +319,9 @@ impl State {
             }
         }
         if self.phase == Phase::Unlocked {
-            changed |= self.books.tick(
-                u64::try_from(crate::host::now_ms()).unwrap_or(0),
-            );
+            changed |= self
+                .books
+                .tick(u64::try_from(crate::host::now_ms()).unwrap_or(0));
             self.idle += seconds;
             // The longer of the two counts: awake time, and wall time (which includes sleep).
             let by_wall = now

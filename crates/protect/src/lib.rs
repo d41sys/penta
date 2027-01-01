@@ -55,9 +55,7 @@ pub use honeytokens::{
     StoredHoneytokens, canary_sightings,
 };
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
-pub use kms::{
-    DetachedSignature, EnvelopeCiphertext, KeyKind, KmsError, KmsKeyMetadata, LocalKms,
-};
+pub use kms::{DetachedSignature, EnvelopeCiphertext, KeyKind, KmsError, KmsKeyMetadata, LocalKms};
 pub use known::{KnownSecrets, SecretMatcher};
 pub use model_visible::{ModelVisibleScrubber, header_secrets, is_ordinary_cookie};
 pub use pam::{Lease, LeaseBroker, LeaseError, LeaseRefusal, LeaseState, MachineIdentity};
@@ -72,11 +70,11 @@ pub use privacy_lineage::{
     SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage, find_pii_matches,
     parse_privacy_lineage_input_json, sanitize_mermaid_label,
 };
+pub use private_file::write_private_file;
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,
 };
-pub use private_file::write_private_file;
 pub use sealed::{SealedError, SealedState};
 pub use topology::{
     BlastRadiusNode, ImportChange, ImportItem, InfisicalSecrets, InfisicalSyncConfig,

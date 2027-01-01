@@ -907,7 +907,13 @@ async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std
     ws.put("second").await?;
     let workspace = path_str(&ws.dir);
     let verify = |more: &'static [&'static str]| {
-        let mut args = vec!["protect", "vault", "audit-verify", "--workspace", &workspace];
+        let mut args = vec![
+            "protect",
+            "vault",
+            "audit-verify",
+            "--workspace",
+            &workspace,
+        ];
         args.extend(more);
         run_penta(&args, &[])
     };
@@ -1092,14 +1098,21 @@ async fn a_certificate_is_written_for_its_owner_only_and_a_revoked_one_is_refuse
             &["--cn", "api.test", "--for", "server", "--out-dir", &folder],
         )
         .await?;
-    let file = |name: &str| issued["files"][name].as_str().unwrap_or_default().to_string();
+    let file = |name: &str| {
+        issued["files"][name]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
     for name in ["certificate", "private_key", "authority"] {
         assert_owner_only(&file(name))?;
     }
     assert!(!issued.to_string().contains("PRIVATE KEY"));
     let certificate = file("certificate");
     ws.json("pki verify", &["--cert", &certificate]).await?;
-    let serial = issued["certificate"]["serial"].as_str().ok_or("no serial")?;
+    let serial = issued["certificate"]["serial"]
+        .as_str()
+        .ok_or("no serial")?;
     ws.json("pki revoke", &["--serial", serial]).await?;
     let verify = ws.protect("pki verify", &["--cert", &certificate]).await?;
     assert!(!verify.status.success());

@@ -24,9 +24,7 @@ const MAX_KEY_ID_CHARS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum KmsError {
-    #[error(
-        "a key name is 1 to {MAX_KEY_ID_CHARS} letters, digits, `.`, `_` or `-`, not '{0}'"
-    )]
+    #[error("a key name is 1 to {MAX_KEY_ID_CHARS} letters, digits, `.`, `_` or `-`, not '{0}'")]
     InvalidKeyId(String),
     #[error("there is no key '{0}'")]
     KeyNotFound(String),
@@ -267,7 +265,12 @@ impl LocalKms {
         if enabled {
             self.record("enable_key", key_id, AuditDecision::Allowed, "Switched on");
         } else {
-            self.record("disable_key", key_id, AuditDecision::Revoked, "Switched off");
+            self.record(
+                "disable_key",
+                key_id,
+                AuditDecision::Revoked,
+                "Switched off",
+            );
         }
         Ok(changed)
     }

@@ -221,9 +221,8 @@ async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestRe
         Some(AgentVaultBroker::new(vault.clone()).with_leases(leases()?)),
     )
     .await?;
-    let credentials = proxy::encode_body_b64(
-        format!("{}:{}", program.client_id, secret.as_str()).as_bytes(),
-    );
+    let credentials =
+        proxy::encode_body_b64(format!("{}:{}", program.client_id, secret.as_str()).as_bytes());
     let ask = async || -> Result<String, std::io::Error> {
         let mut client = TcpStream::connect(running.addr).await?;
         client
