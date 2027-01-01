@@ -541,7 +541,7 @@ mod tests {
 
     use domain::{BlobStore, EventBus, WorkspaceStore};
     use policy::{EgressPacer, NoiseProfile, ScopePolicy};
-    use proxy::browser::{BrowserCrawlReport, CrawledPage, PageForm, ScriptRequest};
+    use proxy::browser::{BrowserCrawlReport, CrawledPage, MarkedRequest, PageForm, ScriptRequest};
     use proxy::crawler::{CrawlReport, DiscoveredForm};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -549,7 +549,7 @@ mod tests {
 
     use super::host::{
         MAX_LOG_LINES, MAX_TASKS, ScanDeps, ScanRegistry, enabled_active_checks,
-        run_task_in_registry,
+        log_marked_requests, run_task_in_registry,
     };
     use super::model::{
         ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
@@ -1416,6 +1416,55 @@ mod tests {
                 .count(proxy::scan_report::UntestedReason::FormDestroys),
             3
         );
+    }
+
+    #[test]
+    fn the_log_names_the_requests_that_may_have_saved_the_crawls_test_value() {
+        let reg = ScanRegistry::new();
+        let mut spec = ScanTaskSpec::default_for(ScanKind::BrowserCrawlAndAudit);
+        spec.seeds = vec!["http://t/".into()];
+        let (id, _, _) = reg.insert_task(spec).unwrap();
+        let marked = |method: &str, url: &str, body_unread| MarkedRequest {
+            method: method.into(),
+            url: url.into(),
+            body_unread,
+        };
+        let report = BrowserCrawlReport {
+            marked_requests: vec![
+                marked("POST", "http://t/save", false),
+                marked("PUT", "http://t/upload", true),
+            ],
+            marked_requests_unlisted: 7,
+            second_visits: 2,
+            ..BrowserCrawlReport::default()
+        };
+        let lines = |report: &BrowserCrawlReport| {
+            let before = reg.get(id).unwrap().log.len();
+            reg.update(id, |e| log_marked_requests(e, report));
+            reg.get(id).unwrap().log.split_off(before)
+        };
+        let said = lines(&report);
+        assert!(said[2].message.ends_with("POST http://t/save"), "{said:?}");
+        assert!(
+            said[3].message.contains("PUT http://t/upload (not sure"),
+            "{said:?}"
+        );
+        assert!(said[4].message.contains("7 more"), "{said:?}");
+        // What cannot be seen is said when nothing was.
+        let unseen = lines(&BrowserCrawlReport {
+            second_visits: 2,
+            ..BrowserCrawlReport::default()
+        });
+        assert_eq!(unseen.len(), 1);
+        assert_eq!(unseen[0].message, said[0].message);
+        assert!(unseen[0].message.contains("WebSocket"), "{unseen:?}");
+        // What may have been saved is no request for the audit to send again.
+        assert!(
+            requests_from_browser_crawl(&report, &[])
+                .requests
+                .is_empty()
+        );
+        assert!(lines(&BrowserCrawlReport::default()).is_empty());
     }
 
     #[test]
