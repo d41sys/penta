@@ -848,7 +848,6 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     ]
 }
 
-/// Open browser: with accounts to open one for, a menu of them.
 /// The mark that a port is open to the network, there for as long as it is, with the way to
 /// close it. It also keeps the window up to date with the port.
 fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
@@ -890,6 +889,7 @@ fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
     .build(cx)
 }
 
+/// Open browser: with accounts to open one for, a menu of them.
 fn browser_tool(app: &App, cx: &Cx) -> El<App> {
     let label = cx.text("shell.topbar.open_browser_through_proxy");
     let button = tool(cx, "shell-browser", label, icons::global(), None);

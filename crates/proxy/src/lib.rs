@@ -683,11 +683,6 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
-    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
-    /// never held at Intercept. It also closes when this proxy stops.
-    ///
-    /// # Errors
-    /// No loopback port could be opened.
     /// Open a port on the private network for the person's own phones, recorded and handled
     /// like the main listener's traffic but for what [`phone`] says. It closes when the handle
     /// is dropped and when this proxy stops.
@@ -701,6 +696,11 @@ impl RunningProxy {
         phone::open(Arc::clone(&self.state), options, self.running.subscribe()).await
     }
 
+    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
+    /// never held at Intercept. It also closes when this proxy stops.
+    ///
+    /// # Errors
+    /// No loopback port could be opened.
     pub async fn crawler_listener(&self) -> std::io::Result<LoopbackListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
