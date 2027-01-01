@@ -1,10 +1,10 @@
 //! The providers a chat can use, as the picker shows them, and what a provider's failure
 //! means in words that say what to do.
 
-use agent::LlmProviderKind;
+use agent::{LlmProviderKind, ModelRole, ModelRoleRouting};
 use weft::Strings;
 
-use super::model::Backend;
+use super::model::{Backend, Setup};
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
 
 /// A linked provider: what the picker lists and what a request needs to be counted.
@@ -35,6 +35,7 @@ pub(crate) struct Linked {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub detected: Vec<DetectedAgent>,
+    pub roles: ModelRoleRouting,
 }
 
 impl Linked {
@@ -58,6 +59,7 @@ impl Linked {
             default_provider: view.settings.default_provider.clone(),
             acp_agents: view.settings.acp_agents.clone(),
             detected: view.detected.clone(),
+            roles: view.settings.roles.clone(),
         }
     }
 
@@ -74,6 +76,24 @@ impl Linked {
                 .provider(&self.default_provider)
                 .or_else(|| self.providers.first()),
         }
+    }
+
+    /// The provider set for `role`, when it is not the chat's own.
+    pub fn role_provider(&self, role: ModelRole) -> Option<&ProviderView> {
+        self.roles.get(role).and_then(|id| self.provider(id))
+    }
+
+    /// The provider that answers in a chat set up as `setup` because of its mode, whatever model
+    /// the chat has.
+    pub fn mode_provider(&self, setup: &Setup) -> Option<&ProviderView> {
+        let role = setup.mode.run_mode().model_role()?;
+        self.role_provider(role)
+    }
+
+    /// The provider that answers in a chat set up as `setup`; `None` for an external agent's.
+    pub fn answering(&self, setup: &Setup) -> Option<&ProviderView> {
+        self.mode_provider(setup)
+            .or_else(|| self.provider_for(setup.backend.as_ref()))
     }
 
     pub fn acp_agent(&self, id: &str) -> Option<&AcpAgentConfig> {

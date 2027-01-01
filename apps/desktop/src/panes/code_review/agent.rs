@@ -8,8 +8,8 @@ use domain::SentRefs;
 use std::sync::Arc;
 
 use ::agent::{
-    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, estimate_request_tokens,
-    request_body,
+    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, ModelRole,
+    estimate_request_tokens, request_body,
 };
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use protect::{AgentVaultBroker, SecretScanner};
@@ -257,7 +257,8 @@ pub(super) fn open(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let cfg = settings::llm_config(&host, None)?
+                let model = settings::role_provider(&host, ModelRole::Reasoning)?;
+                let cfg = settings::llm_config(&host, model.as_deref())?
                     .ok_or_else(|| words.get("code.agent.no_model_link").to_string())?;
                 let entry = LlmPoolEntry {
                     id: cfg.id.clone(),
@@ -354,7 +355,8 @@ pub(super) fn send(app: &mut App) {
             let cfg = tokio::task::spawn_blocking({
                 let host = Arc::clone(&host);
                 move || {
-                    let cfg = settings::llm_config(&host, None)?.ok_or(unlinked)?;
+                    let model = settings::role_provider(&host, ModelRole::Reasoning)?;
+                    let cfg = settings::llm_config(&host, model.as_deref())?.ok_or(unlinked)?;
                     let entry = LlmPoolEntry {
                         id: cfg.id.clone(),
                         name: cfg.name.clone(),

@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
-use agent::{AgentMessage, ToolDecision};
+use agent::{AgentMessage, ToolCall, ToolDecision};
 use domain::WorkspaceStore;
 use policy::ApprovalScope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::model::{AgentEntry, AgentTaskState, ChatId, Setup, ToolStatus};
+use super::model::{AgentEntry, AgentTaskState, Backend, ChatId, Setup, ToolStatus};
 use crate::App;
 use crate::host::now_ms;
 
@@ -26,6 +26,9 @@ fn chat_key(id: ChatId) -> String {
     format!("agent_chat_v1_{id}")
 }
 
+/// The note a fork starts with, under the messages it took along.
+pub(super) const FORKED: &str = "Forked from “{title}”. New messages stay in this chat.";
+pub(super) const NOTHING_TO_FORK: &str = "There is nothing to fork yet: send a message first.";
 const GONE: &str = "This chat no longer exists.";
 const NOT_WAITING: &str = "This tool call is no longer waiting for approval.";
 /// What a read failure starts with; the store's own words follow.
@@ -40,6 +43,7 @@ fn full_words() -> String {
 pub(super) fn say(app: &App, err: &str) -> String {
     match err {
         GONE => app.text("agent.chats.gone"),
+        NOTHING_TO_FORK => app.text("agent.fork.nothing"),
         NOT_WAITING => app.text("agent.chats.not_waiting"),
         _ if err == full_words() => app.format("agent.chats.full", &[("count", &MAX_CHATS)]),
         _ => err.to_string(),
@@ -179,6 +183,45 @@ impl TaskRecord {
         }
     }
 
+    /// The conversation an external agent's new session has to be told of: a fork brings one
+    /// along, and only a session of its own knows it.
+    pub fn untold(&self) -> Option<&[AgentMessage]> {
+        (self.acp_session.is_none() && !self.history.is_empty()).then_some(&*self.history)
+    }
+
+    /// The entries up to and including the reply made at `up_to` (all of them for `None`), and
+    /// the conversation the model is given of them. `None` when there is no such reply.
+    fn until(&self, up_to: Option<i64>) -> Option<(Vec<AgentEntry>, Vec<AgentMessage>)> {
+        let kept = match up_to {
+            None => self.entries.len(),
+            Some(at) => {
+                1 + self.entries.iter().rposition(
+                    |e| matches!(e, AgentEntry::Assistant { at_ms, .. } if *at_ms == at),
+                )?
+            }
+        };
+        let said = |e: &AgentEntry| {
+            matches!(
+                e,
+                AgentEntry::User { .. } | AgentEntry::Assistant { .. } | AgentEntry::Tool { .. }
+            )
+        };
+        let mut entries = self.entries[..kept].to_vec();
+        cancel_open_tools(&mut entries);
+        // The model's own record says more than the transcript does, but it has no marks to cut
+        // it at, and an external agent keeps its own.
+        let whole = !self.running
+            && !self.history.is_empty()
+            && !self.setup.backend.as_ref().is_some_and(Backend::is_acp)
+            && !self.entries[kept..].iter().any(said);
+        let history = if whole {
+            self.history.clone()
+        } else {
+            conversation(&entries)
+        };
+        Some((entries, history))
+    }
+
     fn view(&self) -> ChatView {
         ChatView {
             meta: self.meta.clone(),
@@ -222,6 +265,63 @@ pub(super) fn cancel_open_tools(entries: &mut [AgentEntry]) {
             *status = ToolStatus::Cancelled;
         }
     }
+}
+
+/// What the transcript shows, as the messages a model is given.
+fn conversation(entries: &[AgentEntry]) -> Vec<AgentMessage> {
+    let mut out: Vec<AgentMessage> = Vec::new();
+    let started = entries
+        .iter()
+        .skip_while(|e| !matches!(e, AgentEntry::User { .. }));
+    for entry in started {
+        match entry {
+            AgentEntry::User { text, goal, .. } => {
+                let words = goal.as_ref().unwrap_or(text);
+                if let Some(AgentMessage::User { content }) = out.last_mut() {
+                    content.push_str("\n\n");
+                    content.push_str(words);
+                } else {
+                    out.push(AgentMessage::User {
+                        content: words.clone(),
+                    });
+                }
+            }
+            AgentEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                out.push(AgentMessage::Assistant {
+                    content: text.clone(),
+                    tool_calls: Vec::new(),
+                });
+            }
+            AgentEntry::Tool {
+                call_id,
+                name,
+                arguments,
+                result,
+                ..
+            } => {
+                let call = ToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                };
+                if let Some(AgentMessage::Assistant { tool_calls, .. }) = out.last_mut() {
+                    tool_calls.push(call);
+                } else {
+                    out.push(AgentMessage::Assistant {
+                        content: String::new(),
+                        tool_calls: vec![call],
+                    });
+                }
+                out.push(AgentMessage::ToolResult {
+                    tool_call_id: call_id.clone(),
+                    name: name.clone(),
+                    content: result.clone().unwrap_or_else(|| "No result.".to_string()),
+                });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The chats of a workspace, safe to share between the UI thread and background runs.
@@ -303,6 +403,44 @@ impl TaskRegistry {
     }
 
     pub fn create(&self, title: &str, setup: Setup) -> Result<ChatId, String> {
+        self.add(&mut self.lock(), title, setup, None)
+    }
+
+    /// A new chat titled `title` with what was said in chat `from` up to the reply made at
+    /// `up_to` (all of it for `None`). The two share nothing from here on: no "Always allow"
+    /// answer and no external agent's session goes along.
+    pub fn fork(&self, from: ChatId, up_to: Option<i64>, title: &str) -> Result<ChatId, String> {
+        let mut guard = self.lock();
+        let source = guard.get(&from).ok_or(GONE)?;
+        let (mut entries, history) = source.until(up_to).ok_or(GONE)?;
+        if !entries
+            .iter()
+            .any(|e| matches!(e, AgentEntry::User { .. } | AgentEntry::Assistant { .. }))
+        {
+            return Err(NOTHING_TO_FORK.to_string());
+        }
+        entries.push(AgentEntry::Notice {
+            at_ms: now_ms(),
+            text: FORKED.replace("{title}", &source.meta.title),
+            error: false,
+        });
+        let setup = source.setup.clone();
+        let id = self.add(&mut guard, title, setup, Some(from))?;
+        if let Some(task) = guard.get_mut(&id) {
+            task.entries = entries;
+            task.history = history;
+        }
+        Ok(id)
+    }
+
+    /// Adds an empty chat; the one that makes room for it at the limit is never `keep`.
+    fn add(
+        &self,
+        tasks: &mut BTreeMap<ChatId, TaskRecord>,
+        title: &str,
+        setup: Setup,
+        keep: Option<ChatId>,
+    ) -> Result<ChatId, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let clean = title.trim();
         let now = now_ms();
@@ -328,19 +466,18 @@ impl TaskRegistry {
             running: false,
             stream_text: String::new(),
         };
-        let mut guard = self.lock();
-        if guard.len() >= MAX_CHATS {
-            let Some(oldest) = guard
+        if tasks.len() >= MAX_CHATS {
+            let Some(oldest) = tasks
                 .iter()
-                .filter(|(_, t)| !t.running && !t.meta.pinned)
+                .filter(|(id, t)| !t.running && !t.meta.pinned && Some(**id) != keep)
                 .min_by_key(|(_, t)| t.meta.updated_ms)
                 .map(|(k, _)| *k)
             else {
                 return Err(full_words());
             };
-            guard.remove(&oldest);
+            tasks.remove(&oldest);
         }
-        guard.insert(id, record);
+        tasks.insert(id, record);
         Ok(id)
     }
 
@@ -624,5 +761,59 @@ mod tests {
         assert_eq!(registry.view(b).unwrap().meta.title, "Renamed");
         registry.rename(b, "   ");
         assert_eq!(registry.view(b).unwrap().meta.title, "Renamed");
+    }
+
+    #[test]
+    fn a_fork_at_the_limit_keeps_its_source_and_answers_every_tool_call() {
+        let registry = TaskRegistry::default();
+        let source = registry.create("Source", Setup::default()).unwrap();
+        {
+            let mut guard = registry.lock();
+            let t = guard.get_mut(&source).unwrap();
+            t.push(said("look"));
+            for id in ["a", "b"] {
+                t.push(AgentEntry::Tool {
+                    at_ms: 2,
+                    call_id: id.into(),
+                    name: "http_request".into(),
+                    target: String::new(),
+                    arguments: json!({}),
+                    status: ToolStatus::Running,
+                    result: None,
+                });
+            }
+            t.grants.push(
+                super::super::grants::tool_scope(
+                    super::super::grants::grantee(std::path::Path::new("/ws"), source, None),
+                    "http_request",
+                    &json!({ "url": "http://127.0.0.1:3000/" }),
+                )
+                .unwrap(),
+            );
+            t.meta.updated_ms = 0;
+        }
+        for _ in 1..MAX_CHATS {
+            registry.create("Other", Setup::default()).unwrap();
+        }
+        let fork = registry.fork(source, None, "Fork").unwrap();
+        let guard = registry.lock();
+        assert!(guard.contains_key(&source), "the source made room for its fork");
+        assert_eq!(guard.len(), MAX_CHATS);
+        let fork = &guard[&fork];
+        assert!(fork.grants.is_empty(), "the fork inherited an approval");
+        let mut open = Vec::new();
+        for message in &fork.history {
+            match message {
+                AgentMessage::Assistant { tool_calls, .. } => {
+                    assert!(open.is_empty(), "{:?}", fork.history);
+                    open.extend(tool_calls.iter().map(|c| c.id.clone()));
+                }
+                AgentMessage::ToolResult { tool_call_id, .. } => {
+                    assert_eq!(open.pop().as_deref(), Some(tool_call_id.as_str()));
+                }
+                _ => {}
+            }
+        }
+        assert!(open.is_empty() && fork.history.len() == 5, "{:?}", fork.history);
     }
 }

@@ -1280,7 +1280,12 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 app.agent.acp.session = Some(view);
                 app.agent.acp.status = BridgeStatus::Ready;
                 let earlier = with_chat(app, chat_id, |t| {
+                    // What a fork brought along goes with its first message.
+                    let told = t.untold().is_some();
                     t.acp_session = resume;
+                    if told {
+                        return 0;
+                    }
                     t.entries
                         .iter()
                         .filter(|e| matches!(e, AgentEntry::User { .. }))

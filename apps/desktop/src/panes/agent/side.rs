@@ -3,14 +3,15 @@
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
 use agent::{
-    ContextDocument, LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool,
+    ContextDocument, LlmPool, ModelGate, ModelRole, SideQuestionExchange,
+    answer_side_question_with_pool,
 };
 use std::rc::Rc;
 
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_provider};
+use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_for, slash};
 use super::backend::{ProviderView, provider_error_words};
 use super::model::{Backend, ChatId};
 use super::said::said;
@@ -95,11 +96,7 @@ impl Default for SideState {
 
 /// The question of a `/btw <question>` message; `None` for anything else, and for `/btw` alone.
 pub fn question_of(raw: &str) -> Option<String> {
-    let rest = raw.trim().strip_prefix("/btw")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let question = rest.trim();
+    let question = slash(raw, "/btw")?;
     (!question.is_empty()).then(|| question.to_string())
 }
 
@@ -137,8 +134,8 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
 }
 
 /// The model that gets the attachment, when it is not the chat's own: beside an external
-/// agent's chat the default linked model answers, as [`resolve_provider`] picks it, and the
-/// fallbacks when it fails.
+/// agent's chat the model of the small jobs answers, or else the default linked one, as
+/// [`resolve_for`] picks it, and the fallbacks when it fails.
 pub(super) fn outside_model(app: &App) -> Option<String> {
     let attached = app.agent.side.attached.as_ref()?;
     if !attached.backend.as_ref().is_some_and(Backend::is_acp) {
@@ -146,7 +143,8 @@ pub(super) fn outside_model(app: &App) -> Option<String> {
     }
     let linked = &app.agent.linked;
     let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
-    let Some(first) = linked.provider_for(None) else {
+    let small = linked.role_provider(ModelRole::Small);
+    let Some(first) = small.or_else(|| linked.provider_for(None)) else {
         return Some(if linked.loaded {
             format!("{FALLBACK_MODEL} (Ollama)")
         } else {
@@ -229,7 +227,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             let resolved = tokio::task::spawn_blocking({
                 let host = std::sync::Arc::clone(&host);
                 move || {
-                    let r = resolve_provider(&host, backend.as_ref())?;
+                    let r = resolve_for(&host, Some(ModelRole::Small), backend.as_ref())?;
                     let Resolved { entry, name, kind } = r;
                     let base_url = entry.base_url.clone();
                     Ok::<_, String>((

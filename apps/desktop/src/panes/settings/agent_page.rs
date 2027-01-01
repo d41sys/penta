@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agent::BreakerStatus;
+use agent::{BreakerStatus, ModelRole};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, el, row};
 
@@ -28,6 +28,7 @@ pub(super) struct AgentPageState {
 
     // Select dropdown open flags
     pub default_provider_open: bool,
+    pub role_open: Option<ModelRole>,
     pub default_acp_open: bool,
     pub provider_kind_open: bool,
 
@@ -180,6 +181,8 @@ fn persist_agent_settings(
                 Ok((view, breakers)) => {
                     app.scope.agent_page.view = Some(view);
                     app.scope.agent_page.breakers = breakers;
+                    // The composer names the model that answers.
+                    crate::panes::agent::load_agent_settings(app);
                     let msg = app.text(toast_key);
                     app.toast(Tone::Success, msg);
                 }
@@ -409,6 +412,69 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Anthropic, "Anthropic"),
     (LlmKind::Ollama, "Ollama"),
 ];
+
+/// The model that does the work of `role`: the chat's own, or one of the linked providers.
+fn role_row(
+    app: &App,
+    cx: &Cx,
+    size: Size,
+    view: &AgentSettingsView,
+    role: ModelRole,
+) -> Row<App> {
+    let (base, label, help) = match role {
+        ModelRole::Small => (
+            "small",
+            "settings.agent_page.small_jobs",
+            "settings.agent_page.small_jobs_help",
+        ),
+        ModelRole::Reasoning => (
+            "reasoning",
+            "settings.agent_page.reasoning",
+            "settings.agent_page.reasoning_help",
+        ),
+    };
+    let ids: Vec<String> = view
+        .settings
+        .providers
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let chosen = view.settings.roles.get(role);
+    let chosen = chosen.and_then(|id| ids.iter().position(|have| have == id));
+    let names = view.settings.providers.iter().map(|p| p.name.clone());
+    let same = cx.text("settings.agent_page.same_as_chat").to_string();
+    let picker = ui::select(&format!("settings-agent-role-{base}"), cx.text(label))
+        .max_w(260.0)
+        .options(std::iter::once(same).chain(names))
+        .selected(Some(chosen.map_or(0, |i| i + 1)))
+        .open(app.scope.agent_page.role_open == Some(role))
+        .on_open(move |app: &mut App, open| {
+            app.scope.agent_page.role_open = open.then_some(role);
+        })
+        .on_choose(move |app: &mut App, i| {
+            let Some(view) = app.scope.agent_page.view.as_ref() else {
+                return;
+            };
+            let mut next = view.settings.clone();
+            let id = i.checked_sub(1).and_then(|i| ids.get(i)).cloned();
+            next.roles.set(role, id);
+            persist_agent_settings(
+                app,
+                next,
+                BTreeMap::new(),
+                "settings.agent_page.role_updated",
+            );
+        })
+        .build(cx);
+    Row::auto(
+        cx,
+        size,
+        &format!("settings-row-agent-role-{base}"),
+        cx.text(label),
+        cx.text(help),
+        picker,
+    )
+}
 
 fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
@@ -723,15 +789,21 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
         );
     }
 
-    vec![
-        Row::auto(
-            cx,
-            size,
-            "settings-row-agent-default-provider",
-            cx.text("settings.agent_page.default_provider"),
-            cx.text("settings.agent_page.model_autonomous_agent_and_side"),
-            default_picker,
-        ),
+    let mut rows = vec![Row::auto(
+        cx,
+        size,
+        "settings-row-agent-default-provider",
+        cx.text("settings.agent_page.default_provider"),
+        cx.text("settings.agent_page.model_autonomous_agent_and_side"),
+        default_picker,
+    )];
+    if !providers.is_empty() {
+        rows.extend(
+            [ModelRole::Small, ModelRole::Reasoning]
+                .map(|role| role_row(app, cx, size, view, role)),
+        );
+    }
+    rows.push(
         Row::stacked(
             cx,
             "settings-row-agent-providers",
@@ -740,7 +812,8 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             list_col,
         )
         .also(cx.text("settings.agent_page.llm_openai_anthropic_ollama_api")),
-    ]
+    );
+    rows
 }
 
 fn breakers_section(app: &App, cx: &Cx) -> Row<App> {

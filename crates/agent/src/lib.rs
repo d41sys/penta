@@ -106,8 +106,7 @@ pub use proof_gate::{
     ParsedSubmission, parse_submission, submit_finding,
 };
 pub use routing::{
-    BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
-    ProposalState, SessionBranch, SessionBranchTree,
+    ModelRole, ModelRoleRouting, PlaybookRefinementProposal, ProposalState,
 };
 pub use self_debug::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,

@@ -1,13 +1,13 @@
 //! The rail of saved chats: the chats of the workspace grouped by day (pinned ones first), each
-//! with its title, what it is doing or when it was last active, and a menu to rename, pin or
-//! delete it. Search (in the island's header) reads titles and messages.
+//! with its title, what it is doing or when it was last active, and a menu to rename, pin, fork
+//! or delete it. Search (in the island's header) reads titles and messages.
 
 use std::collections::BTreeSet;
 
 use weft::kit::MenuOption;
 use weft::{Align, Builtin, Cx, El, Strings, col, icon, row};
 
-use super::autonomous::{delete_chat, pin_chat, rename_chat, select_chat};
+use super::autonomous::{delete_chat, fork_chat, pin_chat, rename_chat, select_chat};
 use super::chats::ChatRow;
 use super::model::{AgentTaskState, ChatId, ago, day_label};
 use crate::App;
@@ -79,6 +79,12 @@ fn menu_items(app: &App, row: &ChatRow) -> Vec<MenuOption<App>> {
         }))
         .icon(Builtin::Pin)
         .on_press(move |app: &mut App, _| pin_chat(app, id, !pinned)),
+        MenuOption::new(app.text("agent.fork.chat"))
+            .icon(Builtin::GitFork)
+            .hint("/fork")
+            .on_press(move |app: &mut App, _| {
+                fork_chat(app, id, None);
+            }),
         MenuOption::separator(),
         MenuOption::new(app.text("ui.delete"))
             .icon(Builtin::Trash)
@@ -87,7 +93,7 @@ fn menu_items(app: &App, row: &ChatRow) -> Vec<MenuOption<App>> {
     ]
 }
 
-/// Rename, pin or delete the chat `row`, behind a "more" button keyed `<prefix>-<id>`.
+/// Rename, pin, fork or delete the chat `row`, behind a "more" button keyed `<prefix>-<id>`.
 pub fn chat_menu(app: &App, cx: &Cx, prefix: &str, row_data: &ChatRow) -> El<App> {
     let id = row_data.meta.id;
     let menu_key = format!("{prefix}-{id}");

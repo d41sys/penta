@@ -137,7 +137,7 @@ pub fn refresh(app: &mut App) {
     let target = (!setup.backend.as_ref().is_some_and(Backend::is_acp)).then(|| {
         app.agent
             .linked
-            .provider_for(setup.backend.as_ref())
+            .answering(&setup)
             .map_or_else(
                 || Target {
                     kind: LlmProviderKind::Ollama,

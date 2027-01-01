@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
-    LlmPoolEntry, LlmProviderKind, ModelGate, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
+    LlmBackend, LlmPoolEntry, LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute,
+    StopReason, ToolApprover,
     ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
     tool_reaches_target,
 };
@@ -363,6 +364,49 @@ pub fn select_chat(app: &mut App, id: ChatId) {
     meter::refresh(app);
 }
 
+/// Starts a new chat with what was said in chat `id`, up to the reply made at `up_to` (all of
+/// it for `None`), and opens it. False when there was nothing to take along.
+pub fn fork_chat(app: &mut App, id: ChatId, up_to: Option<i64>) -> bool {
+    let registry = Arc::clone(&app.agent.autonomous.registry);
+    let title = registry
+        .lock()
+        .get(&id)
+        .map(|t| t.meta.title.clone())
+        .unwrap_or_default();
+    let title = app.format("agent.fork.title", &[("title", &title)]);
+    match registry.fork(id, up_to, &title) {
+        Ok(fork) => {
+            select_chat(app, fork);
+            persist(app, fork);
+            app.toast(Tone::Success, app.text("agent.fork.done"));
+            true
+        }
+        Err(err) => {
+            let words = super::chats::say(app, &err);
+            app.toast(Tone::Warning, words);
+            false
+        }
+    }
+}
+
+/// `/fork` forks the open chat; words after it are the first message of the fork.
+fn fork_from_composer(app: &mut App, raw: String, words: String) {
+    let Some(id) = app.agent.autonomous.selected_id else {
+        app.toast(Tone::Warning, app.text("agent.fork.nothing"));
+        return;
+    };
+    // The chat that stays is not left with the command in its box.
+    app.agent.autonomous.prompt_text.clear();
+    if !fork_chat(app, id, None) {
+        app.agent.autonomous.prompt_text = raw;
+        return;
+    }
+    if !words.is_empty() {
+        app.agent.autonomous.prompt_text = words;
+        send_prompt(app);
+    }
+}
+
 pub fn delete_chat(app: &mut App, id: ChatId) {
     app.agent.autonomous.registry.delete(id);
     app.agent.autonomous.unsent.remove(&Some(id));
@@ -467,19 +511,19 @@ pub fn resolve_tool_call(app: &mut App, id: ChatId, call_id: String, decision: T
 
 // ---- Sending ------------------------------------------------------------------------------
 
+/// What follows the command `name` (`/btw`) in `raw`, which may be nothing; `None` when `raw`
+/// is not that command.
+pub(super) fn slash<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let rest = raw.trim().strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 /// A `/goal` message in Act mode: the goal and the words the model gets.
 fn parse_prompt_and_goal(raw: &str, acts: bool) -> (String, Option<String>) {
-    let trimmed = raw.trim();
-    if acts
-        && let Some(rest) = trimmed.strip_prefix("/goal")
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        let goal = rest.trim();
-        if !goal.is_empty() {
-            return (goal.to_string(), Some(goal.to_string()));
-        }
+    match slash(raw, "/goal").filter(|goal| acts && !goal.is_empty()) {
+        Some(goal) => (goal.to_string(), Some(goal.to_string())),
+        None => (raw.trim().to_string(), None),
     }
-    (trimmed.to_string(), None)
 }
 
 pub fn send_prompt(app: &mut App) {
@@ -487,6 +531,10 @@ pub fn send_prompt(app: &mut App) {
     if let Some(question) = side::question_of(&raw) {
         app.agent.autonomous.prompt_text.clear();
         side::open_and_ask(app, question, None);
+        return;
+    }
+    if let Some(words) = slash(&raw, "/fork").map(str::to_string) {
+        fork_from_composer(app, raw, words);
         return;
     }
     if send_turn(app, raw, true) {
@@ -663,9 +711,17 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         // An external agent's model gets the words too: credentials stay out of them.
         let scrubber = protect::ModelVisibleScrubber::new(Some(&host.vault));
         let mut words = scrubber.scrub(&words);
+        let mut documents = plan.documents();
+        documents.extend(
+            registry
+                .lock()
+                .get(&chat_id)
+                .and_then(|t| t.untold())
+                .map(earlier_conversation),
+        );
         // What is attached goes with them, framed as the built-in agent gets it.
         words.push_str(&::agent::build_documents_block(
-            &plan.documents(),
+            &documents,
             &policy::generate_run_nonce(),
             &scrubber,
         ));
@@ -683,6 +739,47 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         cancel,
     }));
     true
+}
+
+/// The conversation a fork brought along, as the reference an external agent's new session gets
+/// with the first message. Of a long one it is the newest part.
+fn earlier_conversation(history: &[AgentMessage]) -> ContextDocument {
+    /// Under what one document may take of a request.
+    const MAX_BYTES: usize = 40 * 1024;
+    const MAX_RESULT_CHARS: usize = 1_000;
+    let mut parts: Vec<String> = Vec::new();
+    let mut room = MAX_BYTES;
+    for message in history.iter().rev() {
+        let words = match message {
+            AgentMessage::System { .. } => continue,
+            AgentMessage::User { content } => format!("Operator: {content}"),
+            AgentMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let calls: String = tool_calls
+                    .iter()
+                    .map(|c| format!("\nCalled {} {}", c.name, c.arguments))
+                    .collect();
+                format!("Agent: {content}{calls}")
+            }
+            AgentMessage::ToolResult { name, content, .. } => {
+                let shown: String = content.chars().take(MAX_RESULT_CHARS).collect();
+                format!("Result of {name}: {shown}")
+            }
+        };
+        let Some(left) = room.checked_sub(words.len() + 2) else {
+            break;
+        };
+        room = left;
+        parts.push(words);
+    }
+    parts.reverse();
+    ContextDocument {
+        name: "Earlier conversation: this chat continues it".to_string(),
+        history_id: None,
+        text: parts.join("\n\n"),
+    }
 }
 
 struct RunRequest {
@@ -793,7 +890,7 @@ pub(super) struct Resolved {
     pub kind: LlmKind,
 }
 
-pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result<Resolved, String> {
+fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result<Resolved, String> {
     let id = match backend {
         Some(Backend::Provider(id)) => Some(id.as_str()),
         _ => None,
@@ -836,6 +933,20 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
     }
 }
 
+/// The provider that does the work of `role`, or the chat's own when none is set for it.
+pub(super) fn resolve_for(
+    host: &Host,
+    role: Option<ModelRole>,
+    backend: Option<&Backend>,
+) -> Result<Resolved, String> {
+    let own = role
+        .map(|role| settings::role_provider(host, role))
+        .transpose()?
+        .flatten()
+        .map(Backend::Provider);
+    resolve_provider(host, own.as_ref().or(backend))
+}
+
 fn finish_with_error(
     registry: &TaskRegistry,
     ui: &Option<Proxy<App>>,
@@ -873,14 +984,23 @@ async fn run_autonomous_task(req: RunRequest) {
     let resolved = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
         let backend = plan.setup.backend.clone();
-        move || resolve_provider(&host, backend.as_ref())
+        let role = plan.setup.mode.run_mode().model_role();
+        move || {
+            let main = resolve_for(&host, role, backend.as_ref())?;
+            // Only when one is set: the run's own model does the small jobs otherwise.
+            let small = match settings::role_provider(&host, ModelRole::Small)? {
+                Some(id) => Some(resolve_provider(&host, Some(&Backend::Provider(id)))?),
+                None => None,
+            };
+            Ok((main, small))
+        }
     })
     .await
     .map_err(|e| e.to_string())
     .and_then(|res| res);
     // Unreadable settings or secrets must stop the run, not quietly send it to a keyless local
     // model.
-    let resolved = match resolved {
+    let (resolved, small) = match resolved {
         Ok(resolved) => resolved,
         Err(err) => {
             finish_with_error(
@@ -898,6 +1018,14 @@ async fn run_autonomous_task(req: RunRequest) {
     let entries = settings::llm_pool_entries(&host, entry);
     let session = format!("agent-task-{chat_id}-{}", now_ms());
     let gate = ModelGate::for_workspace(&host.store, "agent", session.clone());
+    let small_backend = small.map(|small| {
+        let entries = settings::llm_pool_entries(&host, small.entry);
+        Arc::new(LlmPool::new(
+            entries,
+            host.llm_breakers.clone(),
+            gate.clone(),
+        )) as Arc<dyn LlmBackend>
+    });
     let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate)
         .with_reasoning_effort(plan.setup.effort.reasoning());
 
@@ -915,6 +1043,7 @@ async fn run_autonomous_task(req: RunRequest) {
     let options = AutonomousRunOptions {
         pacer: Some(pacer),
         controls: Some(host.traffic().unpaced()),
+        small_backend,
         cancel: Some(cancel),
         approver: Some(build_approver(
             Arc::clone(&host),

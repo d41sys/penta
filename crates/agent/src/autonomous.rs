@@ -626,6 +626,9 @@ pub struct AutonomousRunOptions {
     pub scope: Option<ScopeSource>,
     pub stream_callback: Option<StreamCallback>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
+    /// The model of the small jobs, when it is not the run's own: it writes the checkpoints
+    /// that shorten the history.
+    pub small_backend: Option<Arc<dyn LlmBackend>>,
     /// Asked before every tool call; a rejection is returned to the model as the tool result.
     pub approver: Option<ToolApprover>,
     /// The hosts a person allowed this run to change or delete data on. Without one, and
@@ -1574,6 +1577,7 @@ pub async fn run_autonomous_loop_with_options(
                         .max_total_tokens
                         .saturating_sub(total_prompt.saturating_add(total_completion)),
                 },
+                options.small_backend.as_deref(),
                 &mut messages,
                 cancel,
                 &emit,
@@ -1618,6 +1622,7 @@ pub async fn run_autonomous_loop_with_options(
                                     .max_total_tokens
                                     .saturating_sub(total_prompt.saturating_add(total_completion)),
                             },
+                            options.small_backend.as_deref(),
                             &mut messages,
                             cancel,
                             &emit,
@@ -3034,17 +3039,35 @@ async fn complete_turn(
     }
 }
 
-/// Shrinks the history: a checkpoint written by the model, or, when that fails, dropping the
-/// oldest turns. Reports it to the caller of the run. Returns what the summary call cost and whether the model wrote a checkpoint.
+/// Shrinks the history: a checkpoint written by the model (`small` when there is one, and the
+/// run's own if that fails), or, when that fails too, dropping the oldest turns. Reports it to
+/// the caller of the run. Returns what the summary call cost and whether the model wrote a checkpoint.
 async fn shrink_history(
     job: &CompactionJob<'_>,
+    small: Option<&dyn LlmBackend>,
     messages: &mut Vec<AgentMessage>,
     cancel: Option<&AtomicBool>,
     emit: &(dyn Fn(AgentRunEvent) + Sync),
 ) -> (TokenUsage, bool) {
     let before = messages.len();
     let tokens_before = compaction::estimate_tokens(messages, job.tools);
-    match job.run(messages, cancel).await {
+    // A replayed run asks no model for anything.
+    let small = small.filter(|_| job.backend.supports_summary());
+    let written = match small {
+        Some(backend) => {
+            let small_job = CompactionJob {
+                backend,
+                limits: backend.limits(),
+                ..*job
+            };
+            match small_job.run(messages, cancel).await {
+                Err(CompactionError::Llm(_)) => job.run(messages, cancel).await,
+                written => written,
+            }
+        }
+        None => job.run(messages, cancel).await,
+    };
+    match written {
         Ok(report) => {
             let usage = report.usage.clone();
             emit(AgentRunEvent::Compacted(report));
