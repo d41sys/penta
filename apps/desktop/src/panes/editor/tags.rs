@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use proxy::tags::{TAGS, Tag, TagError, TagKind, Why, escape, names_tag};
+use proxy::tags::{TAGS, Tag, TagError, TagKind, Why, escape};
 use ui::form;
 use weft::kit::MenuOption;
 use weft::{Act, Cx, El};
@@ -16,11 +16,10 @@ use super::{OnText, decoded, field, menu_button, write_and_select};
 use crate::App;
 
 /// The request a Tags menu is for.
-#[derive(Clone, Copy)]
-pub struct Tool<'a> {
+pub struct Tool {
     /// The key of its field.
     pub field: &'static str,
-    pub text: &'a str,
+    pub text: Arc<str>,
     /// Its tags run.
     pub on: bool,
     /// Where a body starts that is sent as other bytes than the editor shows, and so holds no
@@ -52,9 +51,9 @@ pub fn menu(
     tool: Tool,
     (apply, current): (&OnText, &decoded::Current),
 ) -> Vec<MenuOption<App>> {
-    let sel = field::selection(cx, tool.field, tool.text);
+    let sel = field::selection(cx, tool.field, &tool.text);
     let at = sel.clone().unwrap_or_else(|| {
-        let c = field::caret(cx, tool.field, tool.text);
+        let c = field::caret(cx, tool.field, &tool.text);
         c..c
     });
     let group = |label: &str, holds: fn(TagKind) -> bool| {
@@ -64,9 +63,9 @@ pub fn menu(
             .map(|tag| {
                 let range = match tag.kind {
                     TagKind::Value => Some(at.clone()),
-                    _ => sel.clone().map(|sel| (tool.round)(tool.text, sel)),
+                    _ => sel.clone().map(|sel| (tool.round)(&tool.text, sel)),
                 };
-                wrap_item(tool, range, tag, (apply, current))
+                wrap_item(&tool, range, tag, (apply, current))
             })
             .collect();
         MenuOption::new(crate::i18n::text(label)).submenu(items)
@@ -91,7 +90,7 @@ pub fn preview_item(preview: fn(&mut App)) -> MenuOption<App> {
 }
 
 fn wrap_item(
-    tool: Tool,
+    tool: &Tool,
     range: Option<Range<usize>>,
     tag: Tag,
     (apply, current): (&OnText, &decoded::Current),
@@ -100,9 +99,10 @@ fn wrap_item(
     let Some(range) = range else {
         return item.disabled(true);
     };
-    let (text, field) = (tool.text.to_string(), tool.field);
+    let text = Arc::clone(&tool.text);
     let (apply, current) = (Arc::clone(apply), Arc::clone(current));
-    let Tool {
+    let &Tool {
+        field,
         on,
         exact_from,
         switch,
@@ -209,13 +209,14 @@ fn why(error: &TagError) -> String {
         Why::Crossed(inner) => crate::i18n::format("tags.why.crossed", &[("inner", inner)]),
         Why::Unknown => t("tags.why.unknown"),
         Why::Malformed => t("tags.why.malformed"),
-        Why::NoKey => t("tags.why.no_key"),
+        Why::NoKey | Why::EmptyKey => t("tags.why.no_key"),
         Why::Key => t("tags.why.key"),
         Why::Form => t("tags.why.form"),
         Why::TooDeep => t("tags.why.too_deep"),
         Why::TooMany => t("tags.why.too_many"),
         Why::TooLarge => t("tags.why.too_large"),
         Why::Handle => t("tags.why.handle"),
+        Why::EmptyLine => t("tags.why.empty_line"),
         Why::LineBreak => t("tags.why.line_break"),
         Why::Space => t("tags.why.space"),
         Why::NotText => t("tags.why.not_text"),
@@ -226,11 +227,6 @@ fn why(error: &TagError) -> String {
 /// What a request's strip says while its tags run.
 pub fn on_note(tags: usize) -> Option<String> {
     (tags > 0).then(|| crate::i18n::plural("tags.note.on", tags as f64, &[("n", &tags)]))
-}
-
-/// What a request's strip says while it holds tags that do not run.
-pub fn off_note(text: &str) -> Option<String> {
-    names_tag(text).then(|| crate::i18n::text("tags.note.off"))
 }
 
 /// A request as it is sent, laid out for the dialog.
@@ -296,12 +292,14 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .max_height(most)
                     .build(cx),
             );
-            for (i, note) in shown.notes.iter().enumerate() {
+            let later = cx.text("tags.preview.later").to_string();
+            for (i, note) in std::iter::once(&later).chain(&shown.notes).enumerate() {
                 dialog = dialog.field(
                     ui::text::caption(t, note.clone())
                         .key(format!("tag-preview-note-{i}"))
                         .w_full()
-                        .wrap(true),
+                        .wrap(true)
+                        .max_lines(3),
                 );
             }
         }
@@ -380,9 +378,39 @@ mod tests {
     }
 
     #[test]
-    fn every_tag_has_a_name_in_the_menu() {
-        for tag in TAGS {
-            assert!(!label(tag).contains('_'), "{}", tag.name);
-        }
+    fn every_tag_has_its_name_in_the_menu() {
+        let named: Vec<(&str, String)> = TAGS.iter().map(|&t| (t.name, label(t))).collect();
+        let want = [
+            ("url_encode", "URL"),
+            ("url_encode_all", "URL, every character"),
+            ("base64_encode", "Base64"),
+            ("base64_url_encode", "Base64URL"),
+            ("hex_encode", "Hex"),
+            ("html_encode", "HTML"),
+            ("json_encode", "JSON string"),
+            ("gzip_compress", "Gzip"),
+            ("url_decode", "URL"),
+            ("base64_decode", "Base64"),
+            ("base64_url_decode", "Base64URL"),
+            ("hex_decode", "Hex"),
+            ("html_decode", "HTML"),
+            ("json_decode", "JSON string"),
+            ("gzip_decompress", "Gzip"),
+            ("md5", "MD5"),
+            ("sha1", "SHA-1"),
+            ("sha256", "SHA-256"),
+            ("sha384", "SHA-384"),
+            ("sha512", "SHA-512"),
+            ("hmac_sha1", "SHA-1"),
+            ("hmac_sha256", "SHA-256"),
+            ("hmac_sha384", "SHA-384"),
+            ("hmac_sha512", "SHA-512"),
+            ("timestamp", "Time in seconds"),
+            ("timestamp_ms", "Time in milliseconds"),
+            ("uuid", "UUID"),
+            ("random", "Random value"),
+        ]
+        .map(|(tag, label)| (tag, label.to_string()));
+        assert_eq!(named, want);
     }
 }

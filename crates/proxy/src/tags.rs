@@ -16,8 +16,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-
-use protect::extract_vault_handles;
+use std::ops::Range;
 
 use crate::decoder::{DecoderStep, MAX_DECODER_OUTPUT_BYTES, apply_step};
 use crate::decoder_crypto::HmacAlgorithm;
@@ -33,8 +32,16 @@ pub const MAX_TAG_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 const OPEN: &str = "<@";
 const CLOSE: &str = "</@";
-/// What starts a handle the vault or a login fills in as the request leaves.
-const HANDLES: [&str; 2] = ["{{vault:", "{{secret:"];
+/// How a handle the vault fills in, and a marker of a login's session, start and end. Their value
+/// is put in as the request leaves.
+const HANDLES: [(&[u8], &[u8]); 4] = [
+    (b"{{vault:", b"}}"),
+    (b"{{secret:", b"}}"),
+    (b"[SESSION:", b"]"),
+    (b"%5BSESSION:", b"%5D"),
+];
+/// How far after its start a handle can end.
+const MAX_HANDLE_BYTES: usize = 1024;
 
 /// What kind of thing a tag does, in the order a menu lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +174,8 @@ pub enum Place {
     RequestLine,
     /// A header's name or value.
     Header,
+    /// On its own, as text.
+    Text,
     /// Any bytes.
     Body,
 }
@@ -185,6 +194,8 @@ pub enum Why {
     Malformed,
     /// It needs a key that is not empty: `('key')`.
     NoKey,
+    /// The payload that is its key is empty.
+    EmptyKey,
     /// It takes no key.
     Key,
     /// It is written over text and holds none, or the other way round.
@@ -193,8 +204,10 @@ pub enum Why {
     TooMany,
     /// It, or the tags of this part together, would make too much.
     TooLarge,
-    /// A handle the vault fills in as the request leaves is in it or comes out of it.
+    /// A handle or a session marker, filled in as the request leaves, is in it or comes out of it.
     Handle,
+    /// It makes nothing and leaves an empty line, which would end the head there.
+    EmptyLine,
     /// A line break or a NUL for a header or the request line.
     LineBreak,
     /// White space for the request line.
@@ -215,25 +228,6 @@ pub struct TagError {
     pub why: Why,
 }
 
-impl TagError {
-    /// Whether it is how the tags are written, which no payload mends.
-    #[must_use]
-    pub fn is_written_wrong(&self) -> bool {
-        matches!(
-            self.why,
-            Why::Unclosed
-                | Why::Unopened
-                | Why::Crossed(_)
-                | Why::Unknown
-                | Why::Malformed
-                | Why::Key
-                | Why::Form
-                | Why::TooDeep
-                | Why::TooMany
-        )
-    }
-}
-
 impl fmt::Display for TagError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let tag = &self.tag;
@@ -244,7 +238,7 @@ impl fmt::Display for TagError {
             Why::Crossed(inner) => write!(f, "is closed before <@{inner}> inside it"),
             Why::Unknown => write!(f, "does not exist; write <@@{tag} to send the text itself"),
             Why::Malformed => write!(f, "is not written as a tag"),
-            Why::NoKey => write!(f, "needs a key: <@{tag}('key')>"),
+            Why::NoKey | Why::EmptyKey => write!(f, "needs a key: <@{tag}('key')>"),
             Why::Key => write!(f, "takes no key"),
             Why::Form => match find(tag).map(|tag| tag.kind) {
                 Some(TagKind::Value) => write!(f, "holds no text: write <@{tag}/>"),
@@ -258,8 +252,9 @@ impl fmt::Display for TagError {
             ),
             Why::Handle => write!(
                 f,
-                "holds or makes a {{{{vault:…}}}} handle, whose value is only filled in as the request leaves"
+                "holds or makes a {{{{vault:…}}}} handle or a [SESSION:…] marker, whose value is only filled in as the request leaves"
             ),
+            Why::EmptyLine => write!(f, "leaves an empty line among the headers"),
             Why::LineBreak => write!(
                 f,
                 "puts a line break or NUL in the request line or a header"
@@ -282,8 +277,8 @@ pub struct Expanded {
     pub bytes: Vec<u8>,
     /// How many tags ran.
     pub tags: usize,
-    /// Another run gives something else: a time, a UUID or a random value is in it.
-    pub varies: bool,
+    /// The first tag that makes a new value each time: a time, a UUID or a random value.
+    pub varies: Option<&'static str>,
 }
 
 /// A tag that is open: what it holds so far, with the tags in it run.
@@ -300,10 +295,14 @@ struct Keyed {
     line: usize,
     quote: char,
     key: String,
+    /// A payload is part of it.
+    filled: bool,
 }
 
 struct Run {
     place: Place,
+    /// Only whether the tags are written right: nothing is converted.
+    dry: bool,
     open: Vec<Frame>,
     out: Expanded,
     /// `out` with a NUL for what each tag made: the text a person wrote outside tags.
@@ -326,25 +325,34 @@ fn name_at(text: &str) -> &str {
     &text[..end]
 }
 
-fn holds_handle(bytes: &[u8]) -> bool {
-    bytes.windows(2).enumerate().any(|(at, two)| {
-        two == b"{{"
-            && HANDLES.iter().any(|handle| {
-                bytes[at..]
-                    .get(..handle.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(handle.as_bytes()))
+/// What follows each handle's start in `bytes`, and how that handle ends.
+fn handle_starts(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &'static [u8])> {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, b'{' | b'[' | b'%'))
+        .filter_map(|(at, _)| {
+            HANDLES.iter().find_map(|&(open, close)| {
+                let (start, rest) = bytes[at..].split_at_checked(open.len())?;
+                start.eq_ignore_ascii_case(open).then_some((rest, close))
             })
-    })
+        })
 }
 
-/// The handles in `bytes`, whole or only started.
-fn handles_in(bytes: &[u8]) -> (usize, Vec<String>) {
-    if !bytes.windows(2).any(|at| at == b"{{") {
-        return (0, Vec::new());
-    }
-    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    let starts = HANDLES.iter().map(|h| text.matches(h).count()).sum();
-    (starts, extract_vault_handles(&text))
+fn holds_handle(bytes: &[u8]) -> bool {
+    handle_starts(bytes).next().is_some()
+}
+
+/// How many handles start in `bytes`, and how many are whole with no tag in them.
+fn handles_in(bytes: &[u8]) -> (usize, usize) {
+    handle_starts(bytes).fold((0, 0), |(starts, whole), (rest, close)| {
+        let rest = &rest[..rest.len().min(MAX_HANDLE_BYTES)];
+        let end = rest
+            .windows(close.len())
+            .position(|at| at.eq_ignore_ascii_case(close));
+        let ends = end.is_some_and(|end| !rest[..end].contains(&0));
+        (starts + 1, whole + usize::from(ends))
+    })
 }
 
 impl Run {
@@ -359,6 +367,9 @@ impl Run {
     /// Text that is not a tag.
     fn text(&mut self, text: &str) {
         self.line += text.bytes().filter(|&b| b == b'\n').count();
+        if self.dry {
+            return;
+        }
         match self.open.last_mut() {
             Some(frame) => frame.held.extend_from_slice(text.as_bytes()),
             None => {
@@ -403,11 +414,17 @@ impl Run {
                 why,
             })
         };
+        if tag.kind == TagKind::Value {
+            self.out.varies.get_or_insert(tag.name);
+        }
+        if self.dry {
+            return Ok(());
+        }
         if holds_handle(&held) || holds_handle(key.as_bytes()) {
             return fail(Why::Handle);
         }
         if matches!(tag.kind, TagKind::Hmac(_)) && key.is_empty() {
-            return fail(Why::NoKey);
+            return fail(Why::EmptyKey);
         }
         let made = match tag.run(&held, key) {
             Ok(made) => made,
@@ -417,7 +434,6 @@ impl Run {
         if self.made > MAX_TAG_OUTPUT_BYTES {
             return fail(Why::TooLarge);
         }
-        self.out.varies |= tag.kind == TagKind::Value;
         if let Some(outer) = self.open.last_mut() {
             outer.held.extend_from_slice(&made);
             return Ok(());
@@ -437,17 +453,15 @@ impl Run {
 
     /// Why `made` cannot stand where the output is now.
     fn refused(&self, made: &[u8]) -> Option<Why> {
-        if self.place == Place::Body {
-            return None;
-        }
-        if made.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-            return Some(Why::LineBreak);
-        }
         let request_line = match self.place {
+            Place::Body => return None,
             Place::RequestLine => true,
             Place::Head => !self.out.bytes.contains(&b'\n'),
-            Place::Header | Place::Body => false,
+            Place::Header | Place::Text => false,
         };
+        if self.place != Place::Text && made.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Some(Why::LineBreak);
+        }
         if request_line && made.iter().any(u8::is_ascii_whitespace) {
             return Some(Why::Space);
         }
@@ -469,6 +483,20 @@ impl Run {
             .partition_point(|&(_, _, out, outside)| !made((out, outside)));
         let &(tag, line, ..) = self.outer.get(at.saturating_sub(1))?;
         Some(self.fail(tag.name, line, Why::Handle))
+    }
+
+    /// The first tag of a head that leaves an empty line there.
+    fn empty_line(&self) -> Option<TagError> {
+        if self.place != Place::Head {
+            return None;
+        }
+        let out = &self.out.bytes;
+        let &(tag, line, ..) = self.outer.iter().find(|&&(_, _, at, _)| {
+            let (before, after) = out.split_at(at);
+            before.last().is_none_or(|&b| b == b'\n')
+                && (after.is_empty() || after.starts_with(b"\n") || after.starts_with(b"\r\n"))
+        })?;
+        Some(self.fail(tag.name, line, Why::EmptyLine))
     }
 
     /// Read `text`, whose start is not inside a tag's start. A key it opens and does not close is
@@ -531,6 +559,7 @@ impl Run {
                     line,
                     quote,
                     key: String::new(),
+                    filled: false,
                 };
                 match self.read_key(keyed, &rest[1..])? {
                     Ok(rest) => text = rest,
@@ -557,6 +586,9 @@ impl Run {
                 let rest = text[at + 1..]
                     .strip_prefix(")>")
                     .ok_or_else(|| self.fail(keyed.tag.name, keyed.line, Why::Malformed))?;
+                if keyed.key.is_empty() && !keyed.filled {
+                    return Err(self.fail(keyed.tag.name, keyed.line, Why::NoKey));
+                }
                 self.start(keyed.tag, keyed.key, keyed.line)?;
                 return Ok(Ok(rest));
             }
@@ -589,8 +621,23 @@ impl Run {
 
 /// `pieces`, one after the other, with their tags run.
 pub fn expand(pieces: &[Piece<'_>], place: Place) -> Result<Expanded, TagError> {
+    let run = read(pieces, place, false)?;
+    match run.handle_made().or_else(|| run.empty_line()) {
+        Some(error) => Err(error),
+        None => Ok(run.out),
+    }
+}
+
+/// Whether the tags of `pieces` are written right, which no payload mends: nothing is converted.
+/// Gives the first tag that makes a new value each time.
+pub fn check(pieces: &[Piece<'_>]) -> Result<Option<&'static str>, TagError> {
+    Ok(read(pieces, Place::Body, true)?.out.varies)
+}
+
+fn read(pieces: &[Piece<'_>], place: Place, dry: bool) -> Result<Run, TagError> {
     let mut run = Run {
         place,
+        dry,
         open: Vec::new(),
         out: Expanded::default(),
         outside: Vec::new(),
@@ -603,6 +650,7 @@ pub fn expand(pieces: &[Piece<'_>], place: Place) -> Result<Expanded, TagError> 
         keyed = match (piece, keyed.take()) {
             (Piece::Data(data), Some(mut keyed)) => {
                 keyed.key.push_str(data);
+                keyed.filled = true;
                 Some(keyed)
             }
             (Piece::Data(data), None) => {
@@ -622,10 +670,7 @@ pub fn expand(pieces: &[Piece<'_>], place: Place) -> Result<Expanded, TagError> 
     if let Some(open) = run.open.last() {
         return Err(run.fail(open.tag.name, open.line, Why::Unclosed));
     }
-    if let Some(error) = run.handle_made() {
-        return Err(error);
-    }
-    Ok(run.out)
+    Ok(run)
 }
 
 /// `text` written so that, with tags on, it is sent as it stands.
@@ -644,47 +689,94 @@ pub fn names_tag(text: &str) -> bool {
         .any(|(at, _)| find(name_at(&text[at + OPEN.len()..])).is_some())
 }
 
+/// Where the tags of `text` that are in no other are, in order, each through its end; and where
+/// one starts that has none.
+fn spans(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
+    let mut found = Vec::new();
+    let (mut depth, mut from, mut at) = (0_usize, 0, 0);
+    while let Some(next) = text[at..].find('<') {
+        let start = at + next;
+        let close = text[start..].starts_with(CLOSE);
+        if !close && !text[start..].starts_with(OPEN) {
+            at = start + 1;
+            continue;
+        }
+        at = start + if close { CLOSE.len() } else { OPEN.len() };
+        let name = name_at(&text[at..]);
+        if name.is_empty() {
+            at += usize::from(text[at..].starts_with('@'));
+            continue;
+        }
+        at += name.len();
+        if depth == 0 {
+            from = start;
+        }
+        if close {
+            at += usize::from(text[at..].starts_with('>'));
+            if depth == 0 {
+                continue;
+            }
+            depth -= 1;
+        } else if text[at..].starts_with("/>") {
+            at += 2;
+        } else {
+            depth += 1;
+            at += key_len(&text[at..]);
+        }
+        if depth == 0 {
+            found.push(from..at);
+        }
+    }
+    (found, (depth > 0).then_some(from))
+}
+
+/// The places in `text` where `is` holds of a character that is in none of `spans`.
+fn outside<'a>(
+    text: &'a str,
+    spans: &'a [Range<usize>],
+    is: fn(char) -> bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let mut spans = spans.iter().peekable();
+    text.char_indices()
+        .filter(move |&(_, c)| is(c))
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            while spans.next_if(|span| span.end <= at).is_some() {}
+            spans.peek().is_none_or(|span| at < span.start)
+        })
+}
+
 /// The words of a request line, parted by the white space outside its tags: what a tag holds may
 /// have spaces.
 #[must_use]
 pub fn words(line: &str) -> Vec<&str> {
+    let (mut tags, open) = spans(line);
+    tags.extend(open.map(|from| from..line.len()));
     let mut words = Vec::new();
-    let mut from = None;
-    let mut depth = 0_usize;
-    let mut at = 0;
-    while let Some(c) = line[at..].chars().next() {
-        let rest = &line[at..];
-        if depth == 0 && c.is_ascii_whitespace() {
-            words.extend(from.take().map(|from| &line[from..at]));
-            at += c.len_utf8();
-            continue;
-        }
-        from.get_or_insert(at);
-        let opened = rest.strip_prefix(OPEN).map(|rest| (OPEN, rest));
-        let closed = rest.strip_prefix(CLOSE).map(|rest| (CLOSE, rest));
-        let Some((mark, rest)) = opened.or(closed) else {
-            at += c.len_utf8();
-            continue;
-        };
-        at += mark.len();
-        let name = name_at(rest);
-        if name.is_empty() {
-            at += usize::from(rest.starts_with('@'));
-            continue;
-        }
-        at += name.len();
-        let rest = &line[at..];
-        if mark == CLOSE {
-            depth = depth.saturating_sub(1);
-        } else if rest.starts_with("/>") {
-            at += 2;
-        } else {
-            depth += 1;
-            at += key_len(rest);
-        }
+    let mut from = 0;
+    for at in outside(line, &tags, |c| c.is_ascii_whitespace()) {
+        words.push(&line[from..at]);
+        from = at + 1;
     }
-    words.extend(from.map(|from| &line[from..]));
+    words.push(&line[from..]);
+    words.retain(|word| !word.is_empty());
     words
+}
+
+/// The lines of a head, each with its line break: one inside a tag is text the tag converts.
+#[must_use]
+pub fn lines(head: &str) -> Vec<&str> {
+    let (tags, _) = spans(head);
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for at in outside(head, &tags, |c| c == '\n') {
+        lines.push(&head[from..=at]);
+        from = at + 1;
+    }
+    if from < head.len() {
+        lines.push(&head[from..]);
+    }
+    lines
 }
 
 /// How long the `('key')` that starts `text` is; 0 when there is none.
@@ -730,22 +822,78 @@ mod tests {
             .map_err(|e| e.why)
     }
 
+    /// Each tag over a text, and what it makes of it. The digests are those of `abc`, the signed
+    /// ones with the key `k`.
+    const MADE: [(&str, &str, &str); 22] = [
+        ("url_encode", "a b/é", "a%20b%2F%C3%A9"),
+        ("url_encode_all", "a b", "%61%20%62"),
+        ("base64_encode", "\u{3ff}", "z78="),
+        ("base64_url_encode", "\u{3ff}", "z78"),
+        ("hex_encode", "aé", "61c3a9"),
+        ("html_encode", "<b>&", "&lt;b&gt;&amp;"),
+        ("json_encode", "a\"\n", "a\\\"\\n"),
+        ("url_decode", "a%20b", "a b"),
+        ("base64_decode", "z78=", "\u{3ff}"),
+        ("base64_url_decode", "z78", "\u{3ff}"),
+        ("hex_decode", "61c3a9", "aé"),
+        ("html_decode", "&lt;b&gt;&amp;", "<b>&"),
+        ("json_decode", "a\\\"\\n", "a\"\n"),
+        ("md5", "abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("sha1", "abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        (
+            "sha256",
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            "sha384",
+            "abc",
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7",
+        ),
+        (
+            "sha512",
+            "abc",
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ),
+        (
+            "hmac_sha1",
+            "abc",
+            "f9bef091fe00d9f5128593836dba99e193f08174",
+        ),
+        (
+            "hmac_sha256",
+            "abc",
+            "342e519ce0ad6c03a36b98eeb3f1d130db4813b9df4d1160eda488d712dc78ee",
+        ),
+        (
+            "hmac_sha384",
+            "abc",
+            "d9a50eb061a93559f2f6be2b1ad341829beae2cc8ee6984e652f0433c40864c8\
+             a2fbed044bcbbb98d4b43e4925ece2b5",
+        ),
+        (
+            "hmac_sha512",
+            "abc",
+            "bb9ec7701f7de8a362d775b9bfcb61a474bf8bf69d5dbee0689a4b284bc59a54\
+             ffd1cfdc05151759afd97ffd1a255b3849ce775ea4be799a65e6a19ac97e2ade",
+        ),
+    ];
+
     #[test]
-    fn every_tag_runs_under_its_own_name() {
-        for tag in TAGS {
-            let (open, close) = tag.written();
+    fn every_tag_makes_what_its_name_says() {
+        for (name, text, want) in MADE {
+            let (open, close) = find(name).unwrap().written();
             let open = open.replace("('')", "('k')");
-            let text = match tag.name {
-                "gzip_decompress" => "<@gzip_compress>616263</@gzip_compress>",
-                _ => "616263",
-            };
-            let text = if tag.kind == TagKind::Value { "" } else { text };
-            let made = body(&format!("{open}{text}{close}"));
-            assert!(
-                made.as_ref().is_ok_and(|m| !m.is_empty()),
-                "{tag:?}: {made:?}"
-            );
+            assert_eq!(said(&format!("{open}{text}{close}")), want, "{name}");
         }
+        let packed = body("<@gzip_compress>abc</@gzip_compress>").unwrap();
+        assert!(packed.starts_with(&[0x1f, 0x8b]), "{packed:?}");
+        let round = "<@gzip_decompress><@gzip_compress>abc</@gzip_compress></@gzip_decompress>";
+        assert_eq!(said(round), "abc");
+        // The four values are in `values_are_made_at_each_run`.
+        assert_eq!(MADE.len() + 2 + BUILTIN_VARIABLES.len(), TAGS.len());
     }
 
     #[test]
@@ -814,15 +962,16 @@ mod tests {
     fn values_are_made_at_each_run() {
         let run = || expand(&[Piece::Text("<@uuid/>-<@random/>")], Place::Head).unwrap();
         let (one, two) = (run(), run());
-        assert!(one.varies && one.tags == 2 && one.bytes != two.bytes);
+        assert!(one.tags == 2 && one.bytes != two.bytes);
+        assert_eq!(one.varies, Some("uuid"));
+        let text = said("<@uuid/>-<@random/>");
+        assert_eq!(text.as_bytes()[36], b'-', "{text}");
+        assert!(text.len() > 37, "{text}");
         let now = said("<@timestamp/>").parse::<u64>().unwrap();
         let ms = said("<@timestamp_ms/>").parse::<u64>().unwrap();
         assert!((now * 1000..now * 1000 + 3_000).contains(&ms));
-        assert!(
-            !expand(&[Piece::Text("<@md5>a</@md5>")], Place::Head)
-                .unwrap()
-                .varies
-        );
+        let fixed = expand(&[Piece::Text("<@md5>a</@md5>")], Place::Head).unwrap();
+        assert_eq!(fixed.varies, None);
     }
 
     #[test]
@@ -851,7 +1000,16 @@ mod tests {
             "<@hmac_sha1('')>a</@hmac_sha1>",
         ] {
             assert_eq!(why(keyless), at("hmac_sha1", 1, Why::NoKey), "{keyless}");
+            assert!(check(&[Piece::Text(keyless)]).is_err(), "{keyless}");
         }
+        // A key that is a payload is only known to be empty once the payload is in.
+        let key = [
+            Piece::Text("<@hmac_sha1('"),
+            Piece::Data(""),
+            Piece::Text("')>a</@hmac_sha1>"),
+        ];
+        assert_eq!(check(&key), Ok(None));
+        assert_eq!(expand(&key, Place::Body).unwrap_err().why, Why::EmptyKey);
         assert_eq!(why("<@hmac_sha1('k>a"), at("hmac_sha1", 1, Why::Malformed));
         for (tag, text) in [
             ("base64_decode", "!!"),
@@ -862,8 +1020,41 @@ mod tests {
             let error = why(&format!("<@{tag}>{text}</@{tag}>"));
             assert!(matches!(error.why, Why::Failed(_)), "{error:?}");
             assert!(error.to_string().contains(tag));
-            assert!(!error.is_written_wrong());
+            assert_eq!(
+                check(&[Piece::Text(&format!("<@{tag}>x</@{tag}>"))]),
+                Ok(None)
+            );
         }
+    }
+
+    #[test]
+    fn a_tag_that_makes_nothing_cannot_end_the_head() {
+        let text = "GET / HTTP/1.1\nA: b\n<@url_decode></@url_decode>\nAuthorization: x\n\n";
+        for text in [text.to_string(), text.replace('\n', "\r\n")] {
+            let error = expand(&[Piece::Text(&text)], Place::Head).unwrap_err();
+            assert_eq!((error.line, error.why), (3, Why::EmptyLine));
+        }
+        // With something else on the line there is no empty line.
+        assert!(head("GET / HTTP/1.1\nA:<@url_decode></@url_decode>\n\n").is_ok());
+        assert!(head("GET / HTTP/1.1\n<@url_decode></@url_decode>A: b\n\n").is_ok());
+        assert!(body("a\n<@url_decode></@url_decode>\nb").is_ok());
+    }
+
+    #[test]
+    fn a_line_break_inside_a_tag_ends_no_line() {
+        let head = "GET /<@md5>a\nb</@md5> HTTP/1.1\nX: <@uuid/>\nHost: a\n\n";
+        assert_eq!(
+            lines(head),
+            [
+                "GET /<@md5>a\nb</@md5> HTTP/1.1\n",
+                "X: <@uuid/>\n",
+                "Host: a\n",
+                "\n"
+            ]
+        );
+        assert_eq!(lines("<@@md5>a\nb"), ["<@@md5>a\n", "b"]);
+        // One that is never closed holds no line.
+        assert_eq!(lines("<@md5>a\nb"), ["<@md5>a\n", "b"]);
     }
 
     #[test]
@@ -904,11 +1095,19 @@ mod tests {
             "{{<@url_decode>vaul%74</@url_decode>:prod/key}}",
             "{{vault:prod<@url_decode>%2F</@url_decode>key}}",
             "<@base64_encode>{{<@url_decode>vaul%74</@url_decode>:prod/key}}</@base64_encode>",
+            // The one a tag completes stands beside the same handle, written out.
+            "{{vault:prod/key}}\n{{vault:<@url_decode>prod%2Fkey</@url_decode>}}",
+            "<@base64_encode>a=[SESSION:alice]</@base64_encode>",
+            "<@hmac_sha1('k')>%5bsession:alice%5d</@hmac_sha1>",
+            "<@hex_decode>5b53455353494f4e3a615d</@hex_decode>",
+            "[SESSION:al<@url_decode>%69</@url_decode>ce]",
         ] {
             assert_eq!(body(text), Err(Why::Handle), "{text}");
         }
         let apart = "{{vault:prod/key}} <@base64_encode>a</@base64_encode>";
         assert_eq!(said(apart), "{{vault:prod/key}} YQ==");
+        let apart = "[SESSION:alice] <@base64_encode>a</@base64_encode>";
+        assert_eq!(said(apart), "[SESSION:alice] YQ==");
     }
 
     #[test]

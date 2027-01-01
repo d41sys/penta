@@ -539,21 +539,19 @@ impl CompiledTemplates {
     /// The first tag of the template that is not written right, with the payloads of `planned`.
     fn tags_written_wrong(&self, cfg: &IntruderConfig, planned: &Planned) -> Option<TagError> {
         let line = [
-            (&cfg.method, &self.method_markers, Place::RequestLine),
-            (&cfg.url_template, &self.url_markers, Place::RequestLine),
+            (&cfg.method, &self.method_markers),
+            (&cfg.url_template, &self.url_markers),
         ];
         let headers = self
             .header_templates
             .iter()
-            .flat_map(|(k, ks, v, vs)| [(k, ks, Place::Header), (v, vs, Place::Header)]);
-        let body = (&cfg.body_template, &self.body_markers, Place::Body);
+            .flat_map(|(k, ks, v, vs)| [(k, ks), (v, vs)]);
+        let body = (&cfg.body_template, &self.body_markers);
         line.into_iter()
             .chain(headers)
             .chain([body])
-            .find_map(|(text, markers, place)| {
-                expand_field(text, markers, place, &mut |i| planned.value(i))
-                    .err()
-                    .filter(TagError::is_written_wrong)
+            .find_map(|(text, markers)| {
+                with_pieces(text, markers, &mut |i| planned.value(i), tags::check).err()
             })
     }
 
@@ -798,10 +796,12 @@ fn check_requests(
     planned: &[Planned],
 ) -> Result<(), String> {
     if cfg.tags {
-        let wrong = planned
-            .first()
-            .and_then(|first| compiled.tags_written_wrong(cfg, first));
-        return wrong.map_or(Ok(()), |error| Err(error.to_string()));
+        let baseline = Planned::baseline();
+        let first = planned.first().unwrap_or(&baseline);
+        return match compiled.tags_written_wrong(cfg, first) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(()),
+        };
     }
     for request in planned {
         request
@@ -1000,14 +1000,27 @@ where
     out
 }
 
-/// [`render_field`] with the tags of `text` run on what the positions then hold. A payload is
-/// what a tag round it converts, never a tag itself.
+/// [`render_field`] with the tags of `text` run on what the positions then hold.
 fn expand_field<F>(
     text: &str,
     markers: &[MarkerSpan],
     place: Place,
     pick: &mut F,
 ) -> Result<Vec<u8>, TagError>
+where
+    F: FnMut(usize) -> Option<String>,
+{
+    with_pieces(text, markers, pick, |pieces| tags::expand(pieces, place)).map(|made| made.bytes)
+}
+
+/// `read` over `text` and what its positions hold. A payload is what a tag round it converts,
+/// never a tag itself.
+fn with_pieces<F, T>(
+    text: &str,
+    markers: &[MarkerSpan],
+    pick: &mut F,
+    read: impl FnOnce(&[Piece<'_>]) -> T,
+) -> T
 where
     F: FnMut(usize) -> Option<String>,
 {
@@ -1023,7 +1036,7 @@ where
         last = span.end;
     }
     pieces.push(Piece::Text(&text[last..]));
-    tags::expand(&pieces, place).map(|expanded| expanded.bytes)
+    read(&pieces)
 }
 
 fn is_valid_http_token(token: &str) -> bool {
@@ -1133,6 +1146,32 @@ impl CompiledTemplates {
     }
 }
 
+/// How many payload positions the template `cfg` has.
+#[must_use]
+pub fn position_count(cfg: &IntruderConfig) -> usize {
+    CompiledTemplates::compile(cfg).total_markers
+}
+
+/// The value each position has in the request, which a payload can be made from: with tags on,
+/// what the tags inside the position make.
+pub fn base_values(cfg: &IntruderConfig) -> Result<Vec<String>, TagError> {
+    let defaults = CompiledTemplates::compile(cfg).defaults();
+    if !cfg.tags {
+        return Ok(defaults);
+    }
+    defaults
+        .into_iter()
+        .map(|value| {
+            let made = tags::expand(&[Piece::Text(&value)], Place::Text)?;
+            Ok(String::from_utf8_lossy(&made.bytes).into_owned())
+        })
+        .collect()
+}
+
+fn bases_of(cfg: &IntruderConfig) -> Result<Vec<String>, String> {
+    base_values(cfg).map_err(|e| format!("the value of a payload position: {e}"))
+}
+
 /// The request template with `payload_lists` generated from the attack's payload sets. Set `k`
 /// gets the default value of position `k` as its base value; in a Sniper attack over several
 /// positions whose set uses the base value, set 0 is built once per position, with that
@@ -1141,7 +1180,7 @@ fn resolve_payload_lists(attack: &IntruderAttack) -> Result<IntruderConfig, Stri
     let mut cfg = attack.request.clone();
     if !attack.payload_sets.is_empty() {
         let limit = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
-        let bases = CompiledTemplates::compile(&cfg).defaults();
+        let bases = bases_of(&cfg)?;
         cfg.payload_lists = match attack.payload_sets.first() {
             Some(set) if cfg.mode == IntruderMode::Sniper && bases.len() > 1 && uses_base(set) => {
                 bases
@@ -1261,7 +1300,7 @@ fn chain_plan(attack: &IntruderAttack, cfg: &IntruderConfig) -> Result<Option<Ch
     }
     let rule = grep.compile().map_err(|e| e.to_string())?;
     let processor = PayloadProcessor::compile(set).map_err(|e| e.to_string())?;
-    let bases = CompiledTemplates::compile(cfg).defaults();
+    let bases = bases_of(cfg)?;
     let positions = bases.len();
     if positions == 0 {
         return Err("recursive grep needs a payload position; mark one with §".into());
@@ -1516,7 +1555,7 @@ fn request_total(
     if planned < cap || cfg.mode == IntruderMode::ClusterBomb || is_recursive(attack) {
         return Ok(as_planned);
     }
-    let bases = CompiledTemplates::compile(cfg).defaults();
+    let bases = bases_of(cfg)?;
     let sets = &attack.payload_sets;
     let size = |k: usize, position: usize| -> Result<(usize, bool), String> {
         if sets.is_empty() {

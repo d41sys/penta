@@ -173,6 +173,57 @@ fn a_send_runs_the_tags_and_the_tab_keeps_them() {
     );
 }
 
+/// The Host and Content-Length a send adds stand on lines of their own: what a tag holds, line
+/// breaks and all, is the same the next time.
+#[test]
+fn a_header_a_send_adds_never_lands_in_a_tag() {
+    let (port, wire) = target();
+    let text = "POST /<@md5>a\nb</@md5> HTTP/1.1\nX-Sig: <@hmac_sha256('k')>POST\ncontent-length: 5\nhost: x</@hmac_sha256>\n\nhello <@hex_decode>21</@hex_decode>";
+    let (_temp, mut rt) = window(port, text, true);
+    send_it(&mut rt);
+    send_it(&mut rt);
+    let kept = text.replacen(
+        "HTTP/1.1\n",
+        &format!("HTTP/1.1\nHost: 127.0.0.1:{port}\n"),
+        1,
+    );
+    let kept = kept.replacen(
+        "</@hmac_sha256>\n",
+        "</@hmac_sha256>\nContent-Length: 7\n",
+        1,
+    );
+    assert_eq!(tab(&rt).text, kept);
+    let wire = wire.lock().unwrap();
+    assert_eq!(wire.len(), 2);
+    for got in wire.iter() {
+        let (head, body) = split(got);
+        // The digests of "a\nb" and of the three lines.
+        let path = "POST /8cdeb44417f3c26826595d5820cf5700 HTTP/1.1\r\n";
+        assert!(head.starts_with(path), "{head}");
+        assert!(
+            head.contains(
+                "x-sig: 0549f017559be29d4d87962526856d9669d0a2a526db4a8823fc4cbdd8c1b7e1"
+            ),
+            "{head}"
+        );
+        assert_eq!(body, b"hello !");
+    }
+}
+
+/// A Content-Length whose value a tag makes stays the tag; the request has the right one.
+#[test]
+fn a_length_a_tag_makes_is_left_in_the_editor() {
+    let (port, wire) = target();
+    let text = "POST / HTTP/1.1\nHost: a\nContent-Length: <@url_decode>9</@url_decode>\n\nhello";
+    let (_temp, mut rt) = window(port, text, true);
+    send_it(&mut rt);
+    assert_eq!(tab(&rt).text, text);
+    let wire = wire.lock().unwrap();
+    let (head, body) = split(&wire[0]);
+    assert!(head.contains("content-length: 5"), "{head}");
+    assert_eq!(body, b"hello");
+}
+
 #[test]
 fn a_verbatim_send_writes_typed_line_breaks_and_leaves_what_a_tag_made() {
     let (port, wire) = target();
@@ -260,11 +311,19 @@ fn a_tag_that_cannot_run_sends_nothing_and_is_named() {
         ),
         (
             "GET / HTTP/1.1\nHost: a\nX: <@base64_encode>{{vault:prod/key}}</@base64_encode>\n\n",
-            "a vault secret cannot go through a tag",
+            "a login session cannot go through a tag",
         ),
         (
             "GET / HTTP/1.1\nHost: a\nX: <@hmac_sha1('{{vault:prod/key}}')>a</@hmac_sha1>\n\n",
-            "a vault secret cannot go through a tag",
+            "a login session cannot go through a tag",
+        ),
+        (
+            "GET / HTTP/1.1\nHost: a\nX: <@base64_encode>[SESSION:alice]</@base64_encode>\n\n",
+            "base64_encode on line 3: a Vault secret or a login session",
+        ),
+        (
+            "GET / HTTP/1.1\n<@url_decode></@url_decode>\nAuthorization: x\nHost: a\n\n",
+            "url_decode on line 2: it makes nothing and leaves an empty line",
         ),
     ] {
         rt.update(|app, _| set_text(app, request));

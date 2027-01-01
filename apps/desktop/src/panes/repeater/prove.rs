@@ -171,12 +171,17 @@ fn open_with(app: &mut App, shows: usize, value: String) {
         return;
     };
     let id = tab.id.clone();
-    let roles = host.proof_roles(request_of(tab.draft()).ok().map(|(request, _)| request));
+    let request = tab.draft().prepare().and_then(|sent| poc(sent.request));
+    let roles = host.proof_roles(request.ok());
     app.spawn(roles, move |app, _, read| {
         let (roles, held) = read.unwrap_or_default();
         // Only where it was asked for, and never over a dialog the person already fills in.
         let r = &app.repeater;
-        if r.busy.is_none() && r.prove.is_none() && r.tab().is_some_and(|tab| tab.id == id) {
+        let free = r.prove.is_none()
+            && r.curl.is_none()
+            && app.tag_preview.is_none()
+            && app.decoded.is_none();
+        if free && r.busy.is_none() && r.tab().is_some_and(|tab| tab.id == id) {
             show(app, shows, value, roles, held);
         }
     });
@@ -285,11 +290,17 @@ fn poc(request: ReplayRequest) -> Result<PocRequest, String> {
     })
 }
 
-/// The request `draft` is sent as, and whether another send of it would differ: a tag made a
-/// time or a random value. A proof sends the one made here each time.
-fn request_of(draft: Draft) -> Result<(PocRequest, bool), String> {
+/// The request `draft` is sent as. A proof sends the same request again, so one with a tag that
+/// makes a new value each time proves nothing.
+fn request_of(draft: Draft) -> Result<PocRequest, String> {
     let prepared = draft.prepare()?;
-    Ok((poc(prepared.request)?, prepared.varies))
+    match prepared.varies {
+        Some(tag) => Err(crate::i18n::format(
+            "repeater.prove.error.varies",
+            &[("tag", &tag)],
+        )),
+        None => poc(prepared.request),
+    }
 }
 
 /// The answer `sent` got, when it is held.
@@ -329,7 +340,7 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
         .iter()
         .find(|t| t.id == form.tab)
         .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-    let (attack, _) = request_of(tab.draft())?;
+    let attack = request_of(tab.draft())?;
     let mut control_role = None;
     let mut control_seen = None;
     let control = match form.controls.get(form.control) {
@@ -338,13 +349,12 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .iter()
                 .find(|t| t.id == *id)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-            let (request, varies) = request_of(other.draft())?;
             // An earlier answer is this request's only when it was the same request.
             control_seen = other
                 .shown()
-                .filter(|sent| !varies && other.holds(sent))
+                .filter(|sent| other.holds(sent))
                 .and_then(answer);
-            request
+            request_of(other.draft())?
         }
         Some(Control::Send(at)) => {
             let sent = tab
@@ -352,14 +362,13 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .iter()
                 .find(|sent| sent.sent_at_ms == *at)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-            let (request, varies) = request_of(Draft {
+            control_seen = answer(sent);
+            request_of(Draft {
                 text: &sent.raw,
                 target: &sent.target,
                 tags: sent.tags,
                 ..tab.draft()
-            })?;
-            control_seen = answer(sent).filter(|_| !varies);
-            request
+            })?
         }
         Some(Control::NoLogin) => {
             control_role = Some(ANONYMOUS.to_string());

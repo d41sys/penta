@@ -179,6 +179,48 @@ fn prove_sends_what_the_tabs_tags_make() {
     assert_eq!(seen.load(Ordering::SeqCst), 3);
 }
 
+/// A proof sends a request again, so neither side can have a value that is new each time.
+#[test]
+fn prove_refuses_a_tag_that_makes_a_new_value_each_time() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    for at in [0, 1] {
+        rt.update(|app, _| {
+            let tab = &mut app.repeater.tabs[at];
+            tab.text = tab.text.replacen("\n\n", "\nX-N: <@uuid/>\n\n", 1);
+            tab.tags = true;
+        });
+        // The first round has it in the attack, the second in the control alone.
+        rt.update(|app, _| app.repeater.tabs[0].tags = at == 0);
+        fill(&mut rt, |_| {});
+        press(&mut rt, "repeater-prove-primary");
+        until(&mut rt, "the refusal", |app| {
+            settled(app) && form(app).error.is_some()
+        });
+        let error = form(rt.state()).error.clone().unwrap();
+        assert!(error.contains("uuid"), "{error}");
+        rt.update(|app, _| close(app));
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn prove_does_not_open_over_another_dialog() {
+    let (port, _) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        app.repeater.curl = Some(String::new());
+        open(app, "results.tpl failed");
+    });
+    for _ in 0..40 {
+        rt.run_proxied();
+        rt.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rt.state().repeater.prove.is_none());
+    assert!(rt.state().repeater.curl.is_some());
+}
+
 #[test]
 fn a_write_is_asked_before_anything_is_sent() {
     let (port, seen) = target(Duration::ZERO);

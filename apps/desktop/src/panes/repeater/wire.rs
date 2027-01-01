@@ -64,8 +64,8 @@ pub struct Prepared {
     pub text: Option<String>,
     /// How many conversion tags ran.
     pub tags: usize,
-    /// A tag made a value that is another one each time.
-    pub varies: bool,
+    /// The first tag that makes a new value each time.
+    pub varies: Option<&'static str>,
 }
 
 impl Prepared {
@@ -133,7 +133,7 @@ impl Draft<'_> {
             .map_err(|e| crate::panes::editor::tags::say(&e))?;
         let parsed = parse_request(&filled.head)?;
         let no_host = !parsed.headers.contains("host");
-        let length = filled.body.len();
+        let length = BodyLength::of(&filled);
         let built = build(
             &filled.head,
             parsed,
@@ -142,9 +142,10 @@ impl Draft<'_> {
             self.auto_length,
         )?;
         // The editor keeps its tags: only Host and Content-Length change in it.
-        let mut text = no_host.then(|| insert_host(self.text, &host_header(&built.request.url)));
+        let mut text =
+            no_host.then(|| insert_host(self.text, &host_header(&built.request.url), true));
         if self.auto_length
-            && let Some(next) = with_content_length(text.as_deref().unwrap_or(self.text), length)
+            && let Some(next) = length.set_in(text.as_deref().unwrap_or(self.text))
         {
             text = Some(next);
         }
@@ -164,7 +165,46 @@ pub struct Filled {
     pub head: String,
     pub body: Vec<u8>,
     pub tags: usize,
-    pub varies: bool,
+    pub varies: Option<&'static str>,
+}
+
+/// What the Content-Length in the editor's text is set to while its tags run.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyLength {
+    sent: usize,
+    /// The head has a Content-Length once its tags ran.
+    declared: bool,
+    chunked: bool,
+}
+
+impl BodyLength {
+    pub fn of(filled: &Filled) -> Self {
+        let mut lines = filled.head.split('\n').skip(1);
+        Self {
+            sent: filled.body.len(),
+            declared: lines.clone().any(|l| content_length_line(l).is_some()),
+            chunked: lines.any(is_chunked),
+        }
+    }
+
+    /// `raw` with this length. `None` when nothing changes, and when a tag makes the header or
+    /// its value: what is typed in a tag stays.
+    pub fn set_in(self, raw: &str) -> Option<String> {
+        let (head, ..) = split_message(raw)?;
+        let lines = tags::lines(head);
+        let typed = lines
+            .iter()
+            .skip(1)
+            .find(|l| content_length_line(l.trim_end_matches('\n')).is_some());
+        let by_tag = match typed {
+            Some(line) => line.contains("<@"),
+            None => self.declared,
+        };
+        if self.chunked || by_tag {
+            return None;
+        }
+        set_length(raw, &lines, self.sent)
+    }
 }
 
 /// Run the tags of the editor's `text`. `crlf` writes the line breaks typed in the body as
@@ -199,7 +239,7 @@ pub fn fill(text: &str, held: Option<&HeldBody>, crlf: bool) -> Result<Filled, T
         ..e
     })?;
     filled.tags += made.tags;
-    filled.varies |= made.varies;
+    filled.varies = filled.varies.or(made.varies);
     Ok(Filled {
         head: text_of(filled.bytes),
         body: made.bytes,
@@ -243,7 +283,7 @@ fn build(
     if !auto_length {
         let host = changed.then(|| host_header(&url));
         let raw = verbatim_bytes(text, host.as_deref(), &parsed, &body);
-        let text = changed.then(|| insert_host(text, &host_header(&url)));
+        let text = changed.then(|| insert_host(text, &host_header(&url), false));
         return Ok(Prepared {
             request: ReplayRequest {
                 method: parsed.method,
@@ -254,7 +294,7 @@ fn build(
             raw: Some(raw),
             text,
             tags: 0,
-            varies: false,
+            varies: None,
         });
     }
     let length = body.len().to_string();
@@ -276,7 +316,7 @@ fn build(
         raw: None,
         text,
         tags: 0,
-        varies: false,
+        varies: None,
     })
 }
 
@@ -309,11 +349,16 @@ fn host_header(url: &str) -> String {
         .to_string()
 }
 
-/// `text` with the header `Host: host` added after the request line, the rest as typed.
-fn insert_host(text: &str, host: &str) -> String {
+/// `text` with the header `Host: host` added after the request line, the rest as typed. With
+/// `tagged`, a line break inside a tag does not end that line.
+fn insert_host(text: &str, host: &str, tagged: bool) -> String {
     let text = text.trim_start_matches(['\r', '\n']);
-    match text.find('\n') {
-        Some(at) => format!("{}Host: {host}\n{}", &text[..=at], &text[at + 1..]),
+    let first = match tagged {
+        true => tags::lines(text).first().copied(),
+        false => text.split_inclusive('\n').next(),
+    };
+    match first.filter(|line| line.ends_with('\n')) {
+        Some(line) => format!("{line}Host: {host}\n{}", &text[line.len()..]),
         None => format!("{text}\nHost: {host}\n\n"),
     }
 }
@@ -402,17 +447,22 @@ fn is_chunked(line: &str) -> bool {
 /// (`syncContentLength`): added when the body is non-empty and none exists; chunked requests
 /// and text without a blank line are left as they are. `None` when nothing changes.
 pub fn sync_content_length(raw: &str) -> Option<String> {
-    let (_, _, body) = split_message(raw)?;
-    with_content_length(raw, body.len())
-}
-
-/// [`sync_content_length`] for a body that is sent as `length` bytes.
-pub fn with_content_length(raw: &str, length: usize) -> Option<String> {
-    let (head, separator, body) = split_message(raw)?;
-    let mut lines: Vec<String> = head.split('\n').map(str::to_string).collect();
-    if lines.iter().skip(1).any(|l| is_chunked(l)) {
+    let (head, _, body) = split_message(raw)?;
+    if head.split('\n').skip(1).any(is_chunked) {
         return None;
     }
+    let lines: Vec<&str> = head.split('\n').collect();
+    set_length(raw, &lines, body.len())
+}
+
+/// `raw` with its Content-Length set to `length`; `lines` are those of its head, with or without
+/// their line breaks.
+fn set_length(raw: &str, lines: &[&str], length: usize) -> Option<String> {
+    let (_, separator, body) = split_message(raw)?;
+    let mut lines: Vec<String> = lines
+        .iter()
+        .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string())
+        .collect();
     match lines
         .iter()
         .skip(1)

@@ -8844,6 +8844,7 @@
   "repeater.prove.typed_secret": "Kiểm tra lại lưu nguyên cookie hoặc token bạn gõ trong workspace. Hãy giữ kín workspace, hoặc chứng minh bằng tài khoản đã lưu.",
   "repeater.prove.confirm.title_most": "Lần chứng minh này đổi dữ liệu. Gửi tối đa {count} request?",
   "repeater.prove.confirm.body_most": "{method} {url}\nRequest này làm thay đổi dữ liệu trên đích. Lần chứng minh gửi tối đa {count} request: tấn công, đối chứng và tấn công lặp lại.",
+  "repeater.prove.error.varies": "Thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy viết một giá trị cố định thay vào.",
   "organizer.status.new": "Mới",
   "organizer.status.in_progress": "Đang xử lý",
   "organizer.status.postponed": "Hoãn",
@@ -9568,9 +9569,9 @@
   "tags.name.timestamp": "Thời gian (giây)",
   "tags.name.timestamp_ms": "Thời gian (mili giây)",
   "tags.name.random": "Giá trị ngẫu nhiên",
-  "tags.preview.request": "Request khi được gửi",
-  "tags.preview.attack": "Request đầu tiên của đợt tấn công",
-  "tags.preview.varies": "Thời gian, UUID và giá trị ngẫu nhiên được tạo lại ở mỗi lần gửi.",
+  "tags.preview.request": "Request sau khi chạy thẻ",
+  "tags.preview.attack": "Request đầu tiên có payload",
+  "tags.preview.varies": "Thời gian, UUID và giá trị ngẫu nhiên được tạo lại cho mỗi request. Lần thử lại sau lỗi mạng dùng lại giá trị cũ.",
   "tags.note.on": {"other": "{n} thẻ chạy khi gửi"},
   "tags.note.off": "Thẻ đang tắt, gửi đúng như đã gõ",
   "tags.error.on_line": "Thẻ {tag} ở dòng {line}: {why}",
@@ -9586,8 +9587,10 @@
   "tags.why.too_deep": "quá nhiều thẻ lồng nhau",
   "tags.why.too_many": "request có quá nhiều thẻ",
   "tags.why.too_large": "sẽ tạo ra quá nhiều dữ liệu",
-  "tags.why.handle": "bí mật trong Vault không thể đi qua thẻ",
+  "tags.why.handle": "bí mật trong Vault hoặc phiên đăng nhập không thể đi qua thẻ",
   "tags.why.line_break": "tạo ra ký tự xuống dòng hoặc NUL trong header",
   "tags.why.space": "tạo ra khoảng trắng trong dòng request",
-  "tags.why.not_text": "tạo ra byte không phải văn bản trong header"
+  "tags.why.not_text": "tạo ra byte không phải văn bản trong header",
+  "tags.preview.later": "Quy tắc Match and replace, phiên đăng nhập và giá trị trong Vault được thêm sau, khi gửi.",
+  "tags.why.empty_line": "không tạo ra gì và để lại một dòng trống trong header"
 }

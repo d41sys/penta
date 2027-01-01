@@ -18,11 +18,13 @@ mod toolbar;
 pub(crate) mod view;
 pub(crate) mod wire;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use domain::{AuthMacroRecord, HeaderList, SessionCookieRecord};
 use proxy::race::LastByteRaceReport;
 use proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use proxy::tags::TagError;
 use proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
 use tokio::sync::oneshot;
 use weft::Act;
@@ -37,8 +39,8 @@ use crate::panes::editor::{pair, tags};
 
 pub use view::view;
 use wire::{
-    Draft, HeldBody, Prepared, draft_from_request, fill, header_pairs, origin_of,
-    sync_content_length, target_origin, with_content_length,
+    BodyLength, Draft, Filled, HeldBody, Prepared, content_length_mismatch, draft_from_request,
+    fill, header_pairs, length_mismatch, origin_of, sync_content_length, target_origin,
 };
 
 /// Sends a tab keeps; the oldest go first (`MAX_REPEATER_HISTORY`).
@@ -170,6 +172,42 @@ pub struct Tab {
     /// The shown hop of the shown send; `None` shows the last.
     pub hop: Option<usize>,
     pub race: Option<Arc<LastByteRaceReport>>,
+    /// See [`Tab::read`].
+    read: RefCell<Option<Arc<TextRead>>>,
+}
+
+/// What a tab's text says of itself: its tags run once for each text, when it changes, and not
+/// for each time the pane is drawn.
+#[derive(Debug)]
+struct TextRead {
+    text: Arc<str>,
+    of: (bool, bool, Option<usize>),
+    /// How many tags ran; 0 while they are off.
+    ran: Result<usize, TagError>,
+    /// The Content-Length typed and the body's, when they differ and nothing keeps them in step.
+    mismatch: Option<(u64, usize)>,
+    /// It names tags that do not run.
+    idle: bool,
+}
+
+impl TextRead {
+    /// What the request's status line says.
+    fn note(&self) -> Option<String> {
+        let ran = match &self.ran {
+            Ok(ran) => *ran,
+            Err(why) => return Some(tags::say(why)),
+        };
+        if let Some((declared, actual)) = self.mismatch {
+            return Some(crate::i18n::format(
+                "repeater.length_mismatch",
+                &[("declared", &declared), ("actual", &actual)],
+            ));
+        }
+        match self.idle {
+            true => Some(crate::i18n::text("tags.note.off")),
+            false => tags::on_note(ran),
+        }
+    }
 }
 
 impl Tab {
@@ -194,6 +232,7 @@ impl Tab {
             cursor: None,
             hop: None,
             race: None,
+            read: RefCell::default(),
         }
     }
 
@@ -225,14 +264,72 @@ impl Tab {
         sent.raw == self.text && sent.target == self.target && sent.tags == self.tags
     }
 
-    /// `text` with its Content-Length set to the body it is sent with; `None` when nothing
-    /// changes, and while its tags cannot run, as the length is not known then.
-    fn with_length(&self, text: &str) -> Option<String> {
-        if !self.tags {
-            return sync_content_length(text);
+    /// Put `text` in the editor, its Content-Length set to the body it is sent with when that is
+    /// kept in step. While its tags cannot run the length is not known, and stays.
+    fn put_text(&mut self, text: String) {
+        let filled = self.run_tags(&text);
+        let fixed = match &filled {
+            _ if !self.auto_length => None,
+            None => sync_content_length(&text),
+            Some(Ok(filled)) => BodyLength::of(filled).set_in(&text),
+            Some(Err(_)) => None,
+        };
+        self.text = fixed.unwrap_or(text);
+        let read = self.read_from(filled);
+        self.read.replace(Some(Arc::new(read)));
+    }
+
+    /// [`Tab::put_text`] of the text it has, after a setting it depends on changed.
+    fn reread(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        self.put_text(text);
+    }
+
+    fn run_tags(&self, text: &str) -> Option<Result<Filled, TagError>> {
+        self.tags
+            .then(|| fill(text, self.held.as_ref(), !self.auto_length))
+    }
+
+    /// What `read` depends on besides the text.
+    fn read_with(&self) -> (bool, bool, Option<usize>) {
+        let held = self.held.as_ref().map(|held| held.bytes.len());
+        (self.tags, self.auto_length, held)
+    }
+
+    fn read_from(&self, filled: Option<Result<Filled, TagError>>) -> TextRead {
+        let typed = !self.auto_length;
+        let (ran, mismatch) = match filled {
+            None => {
+                let found = || content_length_mismatch(&self.text, self.held.as_ref());
+                (Ok(0), typed.then(found).flatten())
+            }
+            Some(Ok(filled)) => {
+                let found = || length_mismatch(&filled.head, filled.body.len());
+                (Ok(filled.tags), typed.then(found).flatten())
+            }
+            Some(Err(why)) => (Err(why), None),
+        };
+        TextRead {
+            text: self.text.as_str().into(),
+            of: self.read_with(),
+            ran,
+            mismatch,
+            idle: !self.tags && proxy::tags::names_tag(&self.text),
         }
-        let body = fill(text, self.held.as_ref(), false).ok()?.body;
-        with_content_length(text, body.len())
+    }
+
+    /// What the text says of itself, worked out when it is another one than the last time.
+    fn read(&self) -> Arc<TextRead> {
+        let mut held = self.read.borrow_mut();
+        if let Some(read) = held.as_ref()
+            && *read.text == *self.text
+            && read.of == self.read_with()
+        {
+            return Arc::clone(read);
+        }
+        let read = Arc::new(self.read_from(self.run_tags(&self.text)));
+        *held = Some(Arc::clone(&read));
+        read
     }
 
     fn shown(&self) -> Option<&Sent> {
@@ -346,8 +443,8 @@ pub struct State {
     revealed: Option<String>,
     /// The shown response laid out for the pair's views, with what it was laid out from.
     shown: std::cell::RefCell<Option<(u64, Arc<DetailView>)>>,
-    /// What the status line says of the active tab's tags, with what it was worked out from.
-    tag_note: std::cell::RefCell<Option<(u64, Option<String>)>>,
+    /// What the request's menu acts on, while it is open.
+    request_message: RefCell<Option<view::OpenMessage>>,
     race_count: String,
     snippet: usize,
     tab_menu: ContextMenuModel,
@@ -399,7 +496,7 @@ impl Default for State {
             strip: strip::Scroll::default(),
             revealed: None,
             shown: std::cell::RefCell::new(None),
-            tag_note: std::cell::RefCell::new(None),
+            request_message: RefCell::default(),
             race_count: RACE_DEFAULT.to_string(),
             snippet: 0,
             tab_menu: ContextMenuModel::default(),
@@ -614,9 +711,12 @@ pub fn load_request(app: &mut App, act: &mut Act, url: &str, request_text: Strin
     );
 }
 
-/// The tabs changed: read back the shown send if needed, and save [`SAVE_DELAY`] after the last
-/// change (the timer is in the view).
+/// The tabs changed: read the text that is now shown, read back the shown send if needed, and
+/// save [`SAVE_DELAY`] after the last change (the timer is in the view).
 fn changed(app: &mut App) {
+    if let Some(tab) = app.repeater.tab() {
+        tab.read();
+    }
     if app.repeater.load != Load::Loaded {
         return;
     }
@@ -844,11 +944,7 @@ pub(crate) fn set_text(app: &mut App, text: &str) {
     let Some(tab) = app.repeater.tab_mut() else {
         return;
     };
-    tab.text = if tab.auto_length {
-        tab.with_length(text).unwrap_or_else(|| text.to_string())
-    } else {
-        text.to_string()
-    };
+    tab.put_text(text.to_string());
     changed(app);
 }
 
@@ -856,11 +952,7 @@ pub(crate) fn set_text(app: &mut App, text: &str) {
 fn set_tags(app: &mut App, on: bool) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.tags = on;
-        if tab.auto_length
-            && let Some(text) = tab.with_length(&tab.text)
-        {
-            tab.text = text;
-        }
+        tab.reread();
     }
     changed(app);
 }
@@ -872,7 +964,7 @@ fn preview(app: &mut App) {
     };
     let shown = tab.draft().prepare().map(|p| {
         let (head, body) = p.on_wire();
-        tags::Shown::of(&head, body, p.varies)
+        tags::Shown::of(&head, body, p.varies.is_some())
     });
     app.tag_preview = Some(tags::Preview {
         title: "tags.preview.request",
@@ -936,11 +1028,7 @@ fn toggle_unpack(app: &mut App) {
 fn toggle_auto_length(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.auto_length = !tab.auto_length;
-        if tab.auto_length
-            && let Some(text) = tab.with_length(&tab.text)
-        {
-            tab.text = text;
-        }
+        tab.reread();
     }
     changed(app);
 }
@@ -981,6 +1069,7 @@ fn send(app: &mut App) {
     };
     if let Some(text) = text {
         tab.text = text;
+        tab.read();
     }
     let from = (tab.text.clone(), tab.tags);
     let replay = host::caught(host.replay(request, raw, send_settings(tab)));

@@ -8,8 +8,8 @@ use weft::kit::Tone;
 use weft::{Cx, El};
 
 use super::{
-    State, auto_markers, build_attack, clear_markers, insert_marker_in_template, recompute_preview,
-    run_tags, tag_written_wrong,
+    State, attack_and_bases, auto_markers, check_tags, clear_markers, insert_marker_in_template,
+    recompute_preview,
 };
 use crate::App;
 use crate::panes::editor::{self, tags};
@@ -26,7 +26,7 @@ pub(super) fn set_mode(app: &mut App, mode: IntruderMode) {
 /// run. Said in a toast.
 fn cuts_tag(app: &mut App, marked: &str) -> bool {
     let s = &app.intruder;
-    let cuts = s.tags && tag_written_wrong(marked).is_some() && tag_written_wrong(&s.raw).is_none();
+    let cuts = s.tags && check_tags(marked).is_err() && check_tags(&s.raw).is_ok();
     if cuts {
         app.toast(Tone::Warning, app.text("intruder.toast.cuts_tag"));
     }
@@ -95,8 +95,8 @@ fn preview(app: &mut App) {
 }
 
 fn first_shown(app: &App) -> Result<tags::Shown, String> {
-    let attack =
-        build_attack(&app.intruder).map_err(|e| e.say(|key, args| app.format(key, args)))?;
+    let (attack, _) =
+        attack_and_bases(&app.intruder).map_err(|e| e.say(|key, args| app.format(key, args)))?;
     let request = first_request(&attack).map_err(|e| match e {
         Refused::Tag(error) => tags::say_in_part(&error),
         Refused::Other(why) => why,
@@ -114,8 +114,7 @@ fn first_shown(app: &App) -> Result<tags::Shown, String> {
         sent.headers.push("Content-Length", length);
     }
     let head = wire_head(&sent);
-    let varies =
-        app.intruder.tags && run_tags(&app.intruder.raw, true).is_ok_and(|(_, varies)| varies);
+    let varies = app.intruder.tags && check_tags(&app.intruder.raw).is_ok_and(|varies| varies);
     Ok(tags::Shown::of(&head, &sent.body, varies))
 }
 
@@ -146,7 +145,7 @@ fn template_tags(app: &App, cx: &Cx, s: &State) -> El<App> {
             cx,
             tags::Tool {
                 field: FIELD,
-                text: &s.raw,
+                text: s.raw.as_str().into(),
                 on: s.tags,
                 exact_from: None,
                 round: whole_position,

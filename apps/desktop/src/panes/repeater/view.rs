@@ -11,7 +11,7 @@ use proxy::replay::{HttpVersion, RedirectStop};
 use weft::kit::{ContextMenuModel, MenuOption};
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
-use super::wire::{content_length_mismatch, fill, length_mismatch, origin_of, unedited_bytes};
+use super::wire::{origin_of, unedited_bytes};
 use super::{
     Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, preview, prove, race, send, set_tags,
     set_text, show_hop, strip,
@@ -233,11 +233,28 @@ pub(super) fn request_message(tab: &Tab) -> Result<Message, String> {
     Ok(msg)
 }
 
-/// The items of the request's message menu. With a tag that cannot run there is no request to
-/// hand on, only the dialog that says why.
+/// The request the open menu acts on, and the tab and its number of sends it was made from.
+pub struct OpenMessage {
+    tab: String,
+    sends: usize,
+    message: Result<Message, String>,
+}
+
+/// The items of the request's message menu, over a request made once for each opening. With a
+/// tag that cannot run there is no request to hand on, only the dialog that says why.
 fn request_menu(app: &App, cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
-    match request_message(tab) {
-        Ok(msg) => message::menu(app, cx, &msg, MenuKind::default()),
+    let mut held = app.repeater.request_message.borrow_mut();
+    let fits = |open: &OpenMessage| open.tab == tab.id && open.sends == tab.sends.len();
+    if !held.as_ref().is_some_and(fits) {
+        *held = None;
+    }
+    let open = held.get_or_insert_with(|| OpenMessage {
+        tab: tab.id.clone(),
+        sends: tab.sends.len(),
+        message: request_message(tab),
+    });
+    match &open.message {
+        Ok(msg) => message::menu(app, cx, msg, MenuKind::default()),
         Err(_) => vec![tags::preview_item(preview)],
     }
 }
@@ -315,7 +332,7 @@ fn tag_items(cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
         cx,
         tags::Tool {
             field: FIELD,
-            text: &tab.text,
+            text: Arc::clone(&tab.read().text),
             on: tab.tags,
             exact_from: exact.then(|| tab.text.len() - body),
             round: |_, range| range,
@@ -324,43 +341,6 @@ fn tag_items(cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
         },
         (&apply, &current),
     )
-}
-
-/// What the request's status line says of its tags and its length.
-fn request_note(app: &App, tab: &Tab) -> Option<String> {
-    let mismatch = |found: Option<(u64, usize)>| {
-        let (declared, actual) = found?;
-        Some(crate::i18n::format(
-            "repeater.length_mismatch",
-            &[("declared", &declared), ("actual", &actual)],
-        ))
-    };
-    if !tab.tags {
-        return (!tab.auto_length)
-            .then(|| content_length_mismatch(&tab.text, tab.held.as_ref()))
-            .and_then(mismatch)
-            .or_else(|| tags::off_note(&tab.text));
-    }
-    // The tags run once for each text, not for each time the pane is drawn.
-    let mut h = DefaultHasher::new();
-    let held = tab.held.as_ref().map(|held| held.bytes.len());
-    (&tab.id, &tab.text, tab.auto_length, held).hash(&mut h);
-    let rev = h.finish();
-    let mut cache = app.repeater.tag_note.borrow_mut();
-    if let Some((have, note)) = cache.as_ref()
-        && *have == rev
-    {
-        return note.clone();
-    }
-    let note = match fill(&tab.text, tab.held.as_ref(), !tab.auto_length) {
-        Err(e) => Some(tags::say(&e)),
-        Ok(filled) => (!tab.auto_length)
-            .then(|| length_mismatch(&filled.head, filled.body.len()))
-            .and_then(mismatch)
-            .or_else(|| tags::on_note(filled.tags)),
-    };
-    *cache = Some((rev, note.clone()));
-    note
 }
 
 fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab, width: f32) -> Half<'a> {
@@ -379,7 +359,7 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab, width: f32) -> Half<'a>
     .status(Status {
         code: None,
         facts: Vec::new(),
-        note: request_note(app, tab),
+        note: tab.read().note(),
     })
     .button(Some(request_edits(app, cx, tab, narrow)))
     .button((!narrow).then(|| tags::dropdown(app, cx, "repeater-req-tags", || tag_items(cx, tab))))
@@ -389,6 +369,7 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab, width: f32) -> Half<'a>
         if app.repeater.request_menu.is_open() {
             request_menu(app, cx, tab)
         } else {
+            app.repeater.request_message.replace(None);
             Vec::new()
         },
     );

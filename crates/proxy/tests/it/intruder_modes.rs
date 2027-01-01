@@ -796,6 +796,71 @@ async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forw
     Ok(())
 }
 
+/// A payload made from the value its position has in the request is made from what the tags
+/// there make, not from how they are written.
+#[tokio::test]
+async fn a_payload_is_made_from_what_the_positions_tags_make()
+-> Result<(), Box<dyn std::error::Error>> {
+    use proxy::intruder::{
+        AttackContext, AttackControl, GrepSettings, IntruderAttack, ResourcePool,
+        preview_intruder_attack, run_intruder_attack,
+    };
+    use proxy::payloads::{PayloadSet, PayloadSource, ProcessingRule};
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+    let mut attack = IntruderAttack {
+        request: IntruderConfig {
+            method: "POST".to_string(),
+            url_template: format!("http://{addr}/"),
+            headers: HeaderList::new(),
+            body_template: "a=§<@base64_encode>bob</@base64_encode>§&b=§amy§".to_string(),
+            mode: IntruderMode::Sniper,
+            payload_lists: Vec::new(),
+            max_requests: 10,
+            tags: true,
+        },
+        payload_sets: vec![PayloadSet {
+            source: PayloadSource::List {
+                items: vec!["{base}!".to_string()],
+            },
+            processing: vec![ProcessingRule::ReplaceBase {
+                placeholder: "{base}".to_string(),
+            }],
+            url_encode_chars: Some(String::new()),
+        }],
+        grep: GrepSettings::default(),
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    };
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
+    let bodies: Vec<String> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(bodies, ["a=Ym9i!&b=amy", "a=Ym9i&b=amy!"]);
+
+    // One that cannot be made refuses the attack, with the reason.
+    recorded.lock().map_err(|e| e.to_string())?.clear();
+    attack.request.body_template = "§<@hex_decode>zz</@hex_decode>§".to_string();
+    let why = preview_intruder_attack(&attack).error.unwrap_or_default();
+    assert!(why.contains("hex_decode"), "{why}");
+    let res = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
+    assert_eq!(res.total_sent, 0);
+    assert!(snapshot_recorded(&recorded).is_empty());
+    server.abort();
+    Ok(())
+}
+
 /// Tags run on each request once its payload is in it: the payload is data, even when it reads
 /// like a tag, and one a tag cannot convert costs its own row only.
 #[tokio::test]
@@ -868,11 +933,14 @@ async fn tags_run_around_each_payload_as_it_is_sent() -> Result<(), Box<dyn std:
     let why = res.rows[0].error.as_deref().unwrap_or_default();
     assert!(why.contains("scope"), "{why}");
 
-    // A tag that is not written right stops the attack; off, it is text like any other.
+    // A tag that is not written right, or has no key, stops the attack; off, it is text like any
+    // other.
     cfg.url_template = format!("http://{addr}/§a§");
-    cfg.body_template = "<@md5>x".to_string();
-    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
-    assert_eq!(res.total_sent, 0);
+    for wrong in ["<@md5>x", "<@hmac_sha1('')>x</@hmac_sha1>"] {
+        cfg.body_template = wrong.to_string();
+        let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+        assert_eq!(res.total_sent, 0, "{wrong}");
+    }
     assert!(snapshot_recorded(&recorded).is_empty());
     cfg.tags = false;
     cfg.body_template = "<@md5>x</@md5>".to_string();
