@@ -5627,52 +5627,52 @@ fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
-    // when parsing the full CLI tree and polling the top-level async dispatch future.
+/// Run `work` where commands run: on a thread and a runtime whose stacks hold the command tree.
+/// Windows gives the main thread 1 MiB and a test thread has 2 MiB, which overflow in debug
+/// builds when the full CLI is parsed and the top-level dispatch future is polled.
+fn on_cli_stack<F>(work: impl FnOnce() -> F + Send + 'static) -> Result<F::Output, String>
+where
+    F: Future + 'static,
+    F::Output: Send + 'static,
+{
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
-    host::diag::init("cli");
-    let handle = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("penta-main".to_string())
         .stack_size(CLI_STACK_BYTES)
-        .spawn(|| {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_STACK_BYTES)
                 .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("error: failed to initialize async runtime: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            rt.block_on(Box::pin(async {
-                let cli = Cli::parse();
-                match Box::pin(execute_stoppable(cli)).await {
-                    Ok(code) => code,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
-                        ExitCode::FAILURE
-                    }
-                }
-            }))
-        });
-    match handle {
-        Ok(join) => match join.join() {
-            Ok(_) if out::lost() => {
-                eprintln!("error: not all of the output could be written");
-                ExitCode::FAILURE
-            }
+                .map_err(|err| format!("failed to initialize async runtime: {err}"))?;
+            Ok(runtime.block_on(Box::pin(work())))
+        })
+        .map_err(|err| format!("failed to spawn runtime thread: {err}"))?
+        .join()
+        .map_err(|_| "penta runtime thread panicked".to_string())?
+}
+
+fn main() -> ExitCode {
+    host::diag::init("cli");
+    let ran = on_cli_stack(|| async {
+        let cli = Cli::parse();
+        match Box::pin(execute_stoppable(cli)).await {
             Ok(code) => code,
-            Err(_) => {
-                eprintln!("error: penta runtime thread panicked");
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
                 ExitCode::FAILURE
             }
-        },
+        }
+    });
+    match ran {
+        Ok(_) if out::lost() => {
+            eprintln!("error: not all of the output could be written");
+            ExitCode::FAILURE
+        }
+        Ok(code) => code,
         Err(err) => {
-            eprintln!("error: failed to spawn runtime thread: {err}");
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -5683,9 +5683,22 @@ mod tests {
     use super::*;
     use domain::init_workspace;
 
-    #[tokio::test]
-    async fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
+    /// Every test that parses or runs a [`Cli`] goes through here, for the stack it needs.
+    fn as_a_command<F>(test: fn() -> F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
+    {
+        on_cli_stack(move || async move { test().await.map_err(|err| err.to_string()) })??;
+        Ok(())
+    }
+
+    #[test]
+    fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(gate_lanes)
+    }
+
+    async fn gate_lanes() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -5737,9 +5750,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
+    #[test]
+    fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(retest_and_export)
+    }
+
+    async fn retest_and_export() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
