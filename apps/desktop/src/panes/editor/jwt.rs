@@ -561,7 +561,7 @@ mod tests {
         Pair::new("t", &app.history.pair, |s| &mut s.history.pair)
             .width(900.0)
             .request(half)
-            .build(cx)
+            .build(app, cx)
     }
 
     fn window(editable: bool, message: &str) -> (tempfile::TempDir, Runtime<App>) {

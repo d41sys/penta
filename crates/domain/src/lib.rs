@@ -266,6 +266,7 @@ pub use store::{
 };
 pub use store::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
+pub use store::{TrustStamp, trust_stamp};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,

@@ -744,6 +744,7 @@ pub fn on_changed_elsewhere(app: &mut App) {
     findings::on_lag(app);
     dashboard::on_lag(app);
     issues::on_lag(app);
+    editor::extra::hooks_changed(app);
 }
 
 /// A file panel answered; its tag starts with the key prefix of the pane that asked.

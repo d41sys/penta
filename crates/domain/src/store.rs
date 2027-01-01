@@ -52,8 +52,8 @@ pub use backup::{
     restore_backup, salvage_workspace, workspace_database,
 };
 pub use trust::{
-    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
-    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, TrustStamp, adopt_used_workspaces,
+    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem, trust_stamp,
 };
 mod elsewhere;
 mod organizer;

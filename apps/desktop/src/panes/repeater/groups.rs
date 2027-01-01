@@ -390,7 +390,7 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
                 status: h.status_code,
                 headers: Default::default(),
                 body_text: String::new(),
-                body: Vec::new(),
+                body: Arc::default(),
                 body_len: 0,
                 duration_ms: h.duration_ms,
                 version: None,

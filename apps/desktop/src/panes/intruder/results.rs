@@ -582,7 +582,7 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
         .hide(hide)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }
 
 fn set_panel(app: &mut App, panel: Panel, open: bool) {

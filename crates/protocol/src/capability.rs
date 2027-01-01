@@ -40,8 +40,6 @@ pub enum PluginCapability {
     TerminalLens,
     /// Register Command Palette commands, keybinds, context menus, or status-bar widgets.
     WindowCommands,
-    /// Register custom HTTP message inspector/decoder tabs in Repeater and HTTP History.
-    EditorInspector,
     /// Register passive or active security scan checks.
     ScanCheck,
     /// Register custom Intruder payload processors or generators.

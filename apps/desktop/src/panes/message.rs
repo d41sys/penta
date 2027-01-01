@@ -71,7 +71,7 @@ impl Message {
             url: d.url.clone(),
             host: d.record.host.clone(),
             request: d.request_text.clone(),
-            request_body: Some(d.request_body.clone()),
+            request_body: Some(d.request_body.to_vec()),
             response: (!d.response_text.is_empty()).then(|| d.response_text.clone()),
             record: Some(d.record.id),
             source: source.to_string(),

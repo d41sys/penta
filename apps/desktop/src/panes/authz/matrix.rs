@@ -863,5 +863,5 @@ fn detail(app: &App, cx: &Cx, row: &MatrixRow, width: f32) -> El<App> {
         .hide(|app, _| hide_detail(app))
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }

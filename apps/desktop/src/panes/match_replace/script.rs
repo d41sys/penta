@@ -12,7 +12,7 @@ use ui::form::Width;
 use ui::{self, Kind, Tokens, text};
 
 /// A phase as stored, the key of its words, and the script a new hook starts from.
-const PHASES: [(&str, &str, &str); 2] = [
+const PHASES: [(&str, &str, &str); 3] = [
     (
         "request",
         "match_replace.phase.request",
@@ -22,6 +22,11 @@ const PHASES: [(&str, &str, &str); 2] = [
         "response",
         "match_replace.phase.response",
         "function on_response(resp)\n  resp.headers[\"X-Example\"] = \"1\"\n  return resp\nend\n",
+    ),
+    (
+        "view",
+        "match_replace.phase.view",
+        "function on_view(msg)\n  if msg.side ~= \"response\" then return nil end\n  return \"Status \" .. msg.status .. \", \" .. #msg.body .. \" bytes\"\nend\n",
     ),
 ];
 
@@ -90,6 +95,7 @@ fn matches(hook: &LuauHookRecord, query: &str) -> bool {
 /// Take what a change left saved; the words of one that failed go in a toast.
 fn saved(app: &mut App, result: Result<Vec<LuauHookRecord>, String>, done: Option<&str>) -> bool {
     app.match_replace.script.busy = false;
+    crate::panes::editor::extra::hooks_changed(app);
     match result {
         Ok(hooks) => {
             app.match_replace.script.hooks = hooks;
@@ -333,7 +339,11 @@ fn fields(app: &App, cx: &Cx, inner: f32) -> El<App> {
                     cx,
                     "intercept-hook-phase",
                     cx.text("match_replace.field.scope"),
-                    cx.text("match_replace.script.note"),
+                    cx.text(if PHASES[f.phase].0 == "view" {
+                        "match_replace.script.view_note"
+                    } else {
+                        "match_replace.script.note"
+                    }),
                     phase,
                     None,
                 ),
@@ -400,21 +410,40 @@ fn trial(app: &App, cx: &Cx) -> Vec<El<App>> {
             .build(cx),
         )
     };
+    let made = |words: String| {
+        let version = ui::text_version(&words);
+        code_box(
+            cx,
+            "intercept-hook-result-box",
+            ui::code_view("intercept-hook-result", words, version).build(cx),
+        )
+    };
     let result = f.trial.as_ref().map(|trial| match trial {
-        Ok(made) if made.before == made.after => {
+        Ok(plugins::HookTrial::Rewrite { before, after }) if before == after => {
             text::label(t, cx.text("match_replace.script.unchanged"))
                 .key("intercept-hook-unchanged")
         }
-        Ok(made) => code_box(
-            cx,
-            "intercept-hook-result-box",
-            ui::code_view(
-                "intercept-hook-result",
-                made.after.clone(),
-                ui::text_version(&made.after),
-            )
-            .build(cx),
-        ),
+        Ok(plugins::HookTrial::Rewrite { after, .. }) => made(after.clone()),
+        Ok(plugins::HookTrial::View {
+            request: Ok(None),
+            response: Ok(None),
+        }) => {
+            text::label(t, cx.text("match_replace.script.no_view")).key("intercept-hook-unchanged")
+        }
+        Ok(plugins::HookTrial::View { request, response }) => {
+            let mut words = Vec::new();
+            for (side, view) in [("Request", request), ("Response", response)] {
+                match view {
+                    Ok(Some(view)) => words.push(format!("{side}\n{view}")),
+                    Err(why) => words.push(format!(
+                        "{side}\n{}",
+                        cx.format("editor.view.script_failed", &[("why", why)])
+                    )),
+                    Ok(None) => {}
+                }
+            }
+            made(words.join("\n\n"))
+        }
         Err(why) => ui::form::error(t, "intercept-hook-failed", why),
     });
     std::iter::once(bar).chain(result).collect()

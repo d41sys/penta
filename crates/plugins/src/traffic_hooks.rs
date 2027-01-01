@@ -11,6 +11,7 @@ use domain::{
 };
 use policy::{AssetInterceptRule, EgressPacer, NoiseProfile, StatefulLeaseRegistry};
 use proxy::encoding::{DEFAULT_MAX_DECODED_BYTES, unpack_body};
+use proxy::viewers::{Head, MAX_LINES, Plain, Unpacked, plain_body};
 use proxy::{
     HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook,
     saved_host_rules, saved_identity,
@@ -18,22 +19,32 @@ use proxy::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::luau::{run_luau_http_hook, validate_luau_http_hook};
+use crate::luau::{run_luau_http_hook, run_luau_view_hook, validate_luau_http_hook};
 use crate::luau_runtime::MAX_HOOK_BODY_BYTES;
 
-/// The phases a hook runs in, each with the function its script defines.
-pub const HOOK_PHASES: [(&str, &str); 2] = [("request", "on_request"), ("response", "on_response")];
+/// The phases a hook runs in, each with the function its script defines. A `view` hook only
+/// reads: it adds a view to a message in the window, and the proxy never runs it.
+pub const HOOK_PHASES: [(&str, &str); 3] = [
+    ("request", "on_request"),
+    ("response", "on_response"),
+    ("view", "on_view"),
+];
+
+/// The text a view hook may return.
+const MAX_VIEW_BYTES: usize = 256 * 1024;
+/// Characters of one of its lines, and of its error, at most.
+const MAX_VIEW_LINE: usize = 2_000;
 
 /// The function a `phase` hook's script has to define.
 ///
 /// # Errors
-/// `phase` is neither `request` nor `response`.
+/// `phase` is not one of [`HOOK_PHASES`].
 pub fn hook_function(phase: &str) -> Result<&'static str, String> {
     HOOK_PHASES
         .iter()
         .find(|(name, _)| *name == phase)
         .map(|(_, function)| *function)
-        .ok_or_else(|| format!("a hook's phase is request or response, not '{phase}'"))
+        .ok_or_else(|| format!("a hook's phase is request, response or view, not '{phase}'"))
 }
 
 /// Check `hook` and save it, as a new one or over the one with its id.
@@ -101,7 +112,7 @@ impl SavedHooks {
     /// The store could not be read.
     pub fn load(store: &WorkspaceStore, bus: EventBus) -> Result<Option<Self>, String> {
         let mut all = store.list_luau_hooks().map_err(|e| e.to_string())?;
-        all.retain(|h| h.enabled);
+        all.retain(|h| h.enabled && h.phase != "view");
         if all.is_empty() {
             return Ok(None);
         }
@@ -396,11 +407,116 @@ pub fn saved_pipeline(
     Ok(pipeline)
 }
 
-/// A stored message before and after a hook, as text.
+/// Run one `on_view` over a message. The script reads `msg.side` (`request` or `response`),
+/// `msg.method` and `msg.target` (a request), `msg.status` (a response), `msg.headers`,
+/// `msg.body` (the bytes, their content encoding undone) and `msg.encoded`, which is true when
+/// that could not be done and `msg.body` is still the coded bytes. It returns text, or nil when
+/// it has nothing to show, and gets no way to send, record or change anything. Text past
+/// [`MAX_LINES`] lines, [`MAX_VIEW_LINE`] characters a line or [`MAX_VIEW_BYTES`] in all is
+/// cut, and says so; an error is cut the same way.
+///
+/// # Errors
+/// The body is too large for a script, the script failed, ran over its budget or its time, or
+/// it returned something that is not text.
+pub fn run_view_hook(script: &str, head: &Head, body: &Plain) -> Result<Option<String>, String> {
+    if body.bytes.len() > MAX_HOOK_BODY_BYTES || body.unpacked == Unpacked::First {
+        return Err(format!(
+            "it was not run, the body is over {MAX_HOOK_BODY_BYTES} bytes"
+        ));
+    }
+    let message = json!({
+        "side": if head.response { "response" } else { "request" },
+        "method": head.method,
+        "target": head.target,
+        "status": head.status,
+        "headers": header_pairs(&head.headers),
+        "encoded": matches!(body.unpacked, Unpacked::Failed { .. }),
+    });
+    match run_luau_view_hook(script, &message, &body.bytes) {
+        Ok(text) => Ok(text
+            .filter(|t| !t.is_empty())
+            .map(|t| bounded(&t, MAX_VIEW_BYTES))),
+        Err(e) => Err(bounded(&e.to_string(), MAX_VIEW_LINE)),
+    }
+}
+
+/// `text` within a view's lines, line width and `max` bytes, saying when it was cut.
+fn bounded(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut cut = false;
+    'lines: for (n, line) in text.lines().enumerate() {
+        if n == MAX_LINES {
+            cut = true;
+            break;
+        }
+        if n > 0 {
+            out.push('\n');
+        }
+        for (i, c) in line.chars().enumerate() {
+            if out.len() + c.len_utf8() > max {
+                cut = true;
+                break 'lines;
+            }
+            if i == MAX_VIEW_LINE {
+                out.push('…');
+                cut = true;
+                break;
+            }
+            out.push(c);
+        }
+    }
+    if cut {
+        out.push_str("\n… (cut)");
+    }
+    out
+}
+
+/// What one saved view hook made of a message: its text, or why it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookTrial {
-    pub before: String,
-    pub after: String,
+pub struct HookView {
+    pub id: String,
+    pub name: String,
+    pub text: Result<String, String>,
+}
+
+/// The view hooks that are on, run over one message, those with nothing to show left out. A hook
+/// that came with the workspace and was not allowed here reads as off, so it never runs.
+///
+/// # Errors
+/// The store could not be read.
+pub fn view_hooks(
+    store: &WorkspaceStore,
+    head: &Head,
+    body: &Plain,
+) -> Result<Vec<HookView>, String> {
+    let mut all = store.list_luau_hooks().map_err(|e| e.to_string())?;
+    all.retain(|h| h.enabled && h.phase == "view");
+    // Listed newest first.
+    all.reverse();
+    Ok(all
+        .into_iter()
+        .filter_map(|hook| {
+            let text = run_view_hook(&hook.script, head, body).transpose()?;
+            Some(HookView {
+                id: hook.id,
+                name: hook.name,
+                text,
+            })
+        })
+        .collect())
+}
+
+/// What a hook did to a stored exchange, as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookTrial {
+    /// The message a request or response hook was given and what it made of it.
+    Rewrite { before: String, after: String },
+    /// What a view hook shows for each message of the exchange; `None` when nothing.
+    View {
+        request: Result<Option<String>, String>,
+        /// `None` also when the exchange has no response.
+        response: Result<Option<String>, String>,
+    },
 }
 
 /// Run `script` over a stored exchange, sending nothing.
@@ -420,7 +536,42 @@ pub fn try_hook(
     let headers = |json: &str| {
         serde_json::from_str::<HeaderList>(json).map_err(|e| format!("its headers: {e}"))
     };
-    if hook_function(phase)? == "on_request" {
+    let function = hook_function(phase)?;
+    if function == "on_view" {
+        let view = |response: bool| {
+            let (head, hash) = if response {
+                if record.status_code == 0 {
+                    return Ok(None);
+                }
+                (
+                    Head {
+                        response: true,
+                        status: record.status_code,
+                        headers: headers(&record.response_headers_json)?,
+                        ..Head::default()
+                    },
+                    &record.response_blob_hash,
+                )
+            } else {
+                (
+                    Head {
+                        method: record.method.clone(),
+                        target: record.path.clone(),
+                        headers: headers(&record.request_headers_json)?,
+                        ..Head::default()
+                    },
+                    &record.request_blob_hash,
+                )
+            };
+            let body = read(hash)?;
+            run_view_hook(script, &head, &plain_body(&head.headers, &body))
+        };
+        return Ok(HookTrial::View {
+            request: view(false),
+            response: view(true),
+        });
+    }
+    if function == "on_request" {
         let mut req = HookHttpRequest {
             method: record.method.clone(),
             scheme: record.scheme.as_http_str().unwrap_or("http").to_string(),
@@ -434,7 +585,7 @@ pub fn try_hook(
         };
         let before = text(&req);
         run_request_hook(script, &mut req)?;
-        return Ok(HookTrial {
+        return Ok(HookTrial::Rewrite {
             before,
             after: text(&req),
         });
@@ -457,7 +608,7 @@ pub fn try_hook(
     };
     let before = text(&resp);
     run_response_hook(script, &mut resp)?;
-    Ok(HookTrial {
+    Ok(HookTrial::Rewrite {
         before,
         after: text(&resp),
     })

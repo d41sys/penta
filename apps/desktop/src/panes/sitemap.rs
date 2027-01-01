@@ -1918,7 +1918,7 @@ fn exchange_pair(app: &App, cx: &Cx, width: f32) -> El<App> {
         .hide(hide_exchange)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }
 
 // ---- Message menu ------------------------------------------------------------------------

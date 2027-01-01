@@ -32,6 +32,7 @@
 
 pub mod convert;
 pub mod decoded;
+pub mod extra;
 pub mod field;
 pub mod headers;
 pub mod jwt;
