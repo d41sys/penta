@@ -10,7 +10,9 @@ use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
-use protect::{AccessBundle, AgentVaultBroker};
+use protect::{
+    AccessBundle, AgentVaultBroker, LeaseBroker, ProtectionAuditLog, SealedState, SecretVault,
+};
 use proxy::authz::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, AuthzVerdict, check_authorization,
 };
@@ -162,6 +164,91 @@ async fn an_undecodable_proxied_response_reaches_neither_client_nor_history() ->
     assert!(answer.contains("[REDACTED"), "{answer}");
     assert!(!answer.contains(SECRET), "{answer}");
     env.assert_withheld()
+}
+
+/// A program signs in to the proxy with its own credentials and has a secret filled in for as
+/// long as it is lent: after that its request does not leave, and neither does the handle.
+#[tokio::test]
+async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let reached = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reached);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if String::from_utf8_lossy(&buf[..n]).contains(SECRET) {
+                count.fetch_add(1, Ordering::SeqCst);
+            } else {
+                count.fetch_add(100, Ordering::SeqCst);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let env = Env::new(addr, "machine")?;
+    let mut vault = SecretVault::from_master_key([7_u8; 32]);
+    vault.put_secret(
+        "env",
+        "",
+        "key",
+        SECRET,
+        AccessBundle::for_http(vec![addr.to_string()], vec!["GET".into()], vec![]),
+    )?;
+    let leases = || {
+        LeaseBroker::open(SealedState::open(
+            &vault,
+            &env.store,
+            ProtectionAuditLog::new(),
+        ))
+    };
+    let outside = leases()?;
+    let (program, secret) = outside.register("runner")?;
+    let lease = outside.grant(&vault, &program.client_id, "env/key", 60)?;
+    let running = start_proxy_with_vault(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        env.policy.clone(),
+        env.store.clone(),
+        env.blobs.clone(),
+        EventBus::new(),
+        "machine",
+        Some(AgentVaultBroker::new(vault.clone()).with_leases(leases()?)),
+    )
+    .await?;
+    let credentials = proxy::encode_body_b64(
+        format!("{}:{}", program.client_id, secret.as_str()).as_bytes(),
+    );
+    let ask = async || -> Result<String, std::io::Error> {
+        let mut client = TcpStream::connect(running.addr).await?;
+        client
+            .write_all(
+                format!(
+                    "GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\
+                     Proxy-Authorization: Basic {credentials}\r\n\
+                     X-Key: {{{{vault:env/key}}}}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await?;
+        Ok(answer)
+    };
+
+    let lent = ask().await?;
+    assert!(lent.starts_with("HTTP/1.1 200"), "{lent}");
+    outside.revoke_lease(&lease.lease_id)?;
+    let refused = ask().await?;
+    assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    running.shutdown().await;
+    Ok(())
 }
 
 fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {

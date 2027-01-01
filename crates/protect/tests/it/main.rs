@@ -2,4 +2,3 @@
 
 mod redaction_modes;
 mod screenshots;
-mod sweeper_and_canary_correlation;

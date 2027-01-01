@@ -355,17 +355,10 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
         "vault_secrets",
         Err("sealed values, used only where a person or a gated rule names them"),
     ),
-    ("kms_keys", Err("sealed keys of this workspace's own data")),
     (
-        "pam_machine_identities",
-        Err("who may ask the broker for this workspace's own secrets"),
+        "protect_sealed",
+        Err("keys, leases and the private CA, sealed under this person's vault key"),
     ),
-    ("pam_dynamic_leases", Err("leases already issued, a record")),
-    (
-        "pam_elevations",
-        Err("a record of requests; approving one is the person's action"),
-    ),
-    ("pki_certificates", Err("issued certificates, a record")),
     ("honeytokens", Err("decoy values to watch for")),
     (
         "workflow_runs",

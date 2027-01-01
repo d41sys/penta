@@ -184,7 +184,7 @@ pub async fn start_oast_catcher(
                                         &mut headers_json,
                                         &mut body_text,
                                     ],
-                                    "oast_callback",
+                                    protect::honeytokens::CALLBACK_SURFACE,
                                 );
                                 let callback_label = match caught {
                                     Ok(labels) => labels.into_iter().next().unwrap_or_default(),
@@ -494,7 +494,7 @@ mod tests {
         drop(store);
         let reopened = WorkspaceStore::open(&path)?;
         assert_eq!(count(&reopened, &saved.id)?, Some(3));
-        let audit = reopened.list_protection_audit_rows(10)?;
+        let audit = reopened.list_protection_audit_rows()?;
         assert_eq!(audit.len(), 2);
         assert_eq!(audit[0].resource, saved.id);
         assert_eq!(audit[1].prev_hash, audit[0].entry_hash);

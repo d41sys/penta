@@ -10,13 +10,12 @@
 //!   false-positive filtering and mandatory report export redaction.
 //! - [`HoneytokenRegistry`] & [`StoredHoneytokens`]: Canary credential generator &
 //!   zero-false-positive trigger monitor.
-//! - [`LocalKms`]: Pure-Rust envelope encryption (KEK/DEK rotation) and Ed25519 signing/verification.
-//! - [`PrivatePkiCa`]: Pure-Rust internal Private Root CA, X.509 issuance, expiry alerts, and CRL.
-//! - [`PamAndLeaseBroker`]: Machine Identities (Universal Auth), TTL Dynamic Leases, and JIT PAM.
-//! - [`map_secret_blast_radius`] & [`build_infisical_sync_plan`]: Blast-radius topology & Infisical sync.
-//! - [`LeaseExpirySweeper`], [`CanaryTripwireCorrelator`], & [`CrossWorkspaceExposureAuditor`]:
-//!   Zero-Trust lease expiry sweeper, constant-time canary tripwire correlator, and symlink-safe
-//!   cross-workspace secret exposure auditor.
+//! - [`SealedState`]: Documents sealed in the workspace under the vault's key, for the next three.
+//! - [`LocalKms`]: Named keys for envelope encryption and Ed25519 signatures, with rotation.
+//! - [`PrivatePkiCa`]: A private CA: certificates, their revocation and the signed CRL.
+//! - [`LeaseBroker`]: Machine identities and the secrets lent to them for a limited time.
+//! - [`map_secret_blast_radius`] & [`fetch_from_infisical`]: Blast-radius topology & Infisical import.
+//! - [`find_exposed_secrets`]: Vault secrets that also lie in plain text in some folders.
 //! - [`analyze_privacy_lineage`]: Multi-surface Shadow-PII & Data-Flow Lineage analyzer,
 //!   deterministic LINDDUN privacy threat model, AI training-data governance auditor, and
 //!   sanitized Mermaid DFD generator.
@@ -24,6 +23,7 @@
 
 pub mod agent_vault;
 pub mod audit;
+pub mod exposure;
 pub mod honeytokens;
 pub mod keychain;
 pub mod kms;
@@ -33,9 +33,10 @@ pub mod model_visible;
 pub mod pam;
 pub mod pki;
 pub mod privacy_lineage;
+pub mod private_file;
 pub mod scanner;
 pub mod screenshot;
-pub mod sweeper;
+pub mod sealed;
 pub mod topology;
 pub mod vault;
 
@@ -45,19 +46,25 @@ pub use agent_vault::{
     is_account_handle, secret_parts,
 };
 pub use audit::{
-    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
-    verify_audit_entries_with_anchor,
+    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, StoredAudit, check_stored_audit,
+    verify_audit_entries, verify_audit_entries_with_anchor,
 };
-pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, StoredHoneytokens};
+pub use exposure::{ExposedSecret, ExposureReport, find_exposed_secrets};
+pub use honeytokens::{
+    CanarySightings, HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, SavedCanary,
+    StoredHoneytokens, canary_sightings,
+};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
-pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
+pub use kms::{
+    DetachedSignature, EnvelopeCiphertext, KeyKind, KmsError, KmsKeyMetadata, LocalKms,
+};
 pub use known::{KnownSecrets, SecretMatcher};
 pub use model_visible::{ModelVisibleScrubber, header_secrets, is_ordinary_cookie};
-pub use pam::{
-    DynamicLeaseKind, DynamicLeaseRecord, IssuedDynamicLease, MachineIdentitySummary,
-    PamAndLeaseBroker, PamDecisionStatus, PamElevationRecord, PamError, ScopedSessionToken,
+pub use pam::{Lease, LeaseBroker, LeaseError, LeaseRefusal, LeaseState, MachineIdentity};
+pub use pki::{
+    CertState, CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa,
+    RevocationReason,
 };
-pub use pki::{CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa};
 pub use privacy_lineage::{
     ConsentBasis, LinddunCategory, LinddunCategorySummary, MAX_LINEAGE_JSON_BYTES,
     MAX_SURFACE_ITEMS, PiiCategory, PiiLineageFlow, PiiMatch, PrivacyFinding, PrivacyLineageError,
@@ -69,20 +76,12 @@ pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,
 };
-pub use sweeper::{
-    AlertSeverity, CanaryCallbackSignal, CanaryChannel, CanaryCorrelationReport, CanaryIncident,
-    CanaryTripwireCorrelator, CrossWorkspaceExposureAuditor, ExposureDetector, ExposureFinding,
-    LeaseExpirySweeper, LeaseRecord, LeaseRevocationEvent, LeaseRevocationReason, LeaseStatus,
-    LeaseSweepReport, MAX_AUDIT_DIR_DEPTH, MAX_AUDIT_FILE_BYTES, MAX_AUDIT_FILES,
-    MAX_CANARY_SIGNALS, MAX_SWEEP_LEASES, MIN_SECRET_FINGERPRINT_LEN, RegisteredCanary,
-    SweeperError, VaultSecretFingerprint, WorkspaceExposureReport, audit_workspace_exposures,
-    correlate_canary_callbacks, ct_eq_bytes, fingerprint_canary_token, fingerprint_vault_secret,
-    sweep_leases,
-};
+pub use private_file::write_private_file;
+pub use sealed::{SealedError, SealedState};
 pub use topology::{
-    BlastRadiusNode, InfisicalSyncConfig, InfisicalSyncError, InfisicalSyncOutcome,
-    InfisicalSyncPlan, SecretTopologyReport, build_infisical_sync_plan, map_secret_blast_radius,
-    sync_from_infisical,
+    BlastRadiusNode, ImportChange, ImportItem, InfisicalSecrets, InfisicalSyncConfig,
+    InfisicalSyncError, SecretTopologyReport, fetch_from_infisical, infisical_policy,
+    map_secret_blast_radius,
 };
 pub use vault::{
     AccessBundle, ProtectVaultError, SealedSecretRecord, SealedSecretVersion, SealedVaultSnapshot,

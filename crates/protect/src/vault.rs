@@ -22,6 +22,7 @@ const VAULT_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const FINGERPRINT_KEY_CONTEXT: &str = "penta.vault.v1.secret-fingerprint";
 const RECORD_MAC_KEY_CONTEXT: &str = "penta.vault.v1.record-mac";
 const SNAPSHOT_MAC_KEY_CONTEXT: &str = "penta.vault.v1.snapshot-mac";
+const SEALED_STATE_KEY_CONTEXT: &str = "penta.protect.v1.sealed-state";
 
 #[derive(Debug, Error)]
 pub enum ProtectVaultError {
@@ -50,7 +51,7 @@ pub enum ProtectVaultError {
     #[error("secret '{0}' was changed elsewhere since this vault was opened; reopen the vault")]
     ChangedElsewhere(String),
     #[error(
-        "the workspace store holds {0} sealed secret(s) but no master key was found; not creating a new key that could never open them (is the key file or passphrase environment for another workspace?)"
+        "the workspace store holds {0} sealed item(s) but no master key was found; not creating a new key that could never open them (is the key file or passphrase environment for another workspace?)"
     )]
     OrphanedSecrets(usize),
 }
@@ -311,6 +312,11 @@ impl SecretVault {
         let mut key = Zeroizing::new([0_u8; 32]);
         rand::rng().fill_bytes(key.as_mut());
         Self::from_master_key(key)
+    }
+
+    /// The key of what is sealed beside the secrets ([`crate::sealed`]).
+    pub(crate) fn sealed_state_key(&self) -> Zeroizing<[u8; 32]> {
+        derive_subkey(SEALED_STATE_KEY_CONTEXT, &self.master_key)
     }
 
     /// Attach a tamper-evident [`ProtectionAuditLog`] so vault mutations emit chained audit entries.
@@ -1004,16 +1010,15 @@ impl SecretVault {
     }
 
     /// Generate a master key and seal it through the no-clobber path, refusing when the store
-    /// already holds sealed secrets (a new key could never open them).
+    /// already holds something sealed (a new key could never open it).
     fn new_sealed_key(
         workspace_id: &str,
         sealer: &dyn MasterKeySealer,
         store: &domain::WorkspaceStore,
     ) -> Result<Zeroizing<[u8; 32]>, ProtectVaultError> {
         let held = store
-            .list_vault_secret_rows()
-            .map_err(|e| ProtectVaultError::Store(e.to_string()))?
-            .len();
+            .sealed_item_count()
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
         if held > 0 {
             return Err(ProtectVaultError::OrphanedSecrets(held));
         }

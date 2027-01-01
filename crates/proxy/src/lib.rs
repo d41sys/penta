@@ -14,6 +14,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+pub mod canary_watch;
 mod client_key;
 mod xml;
 pub use ca_store::{NoSharedCa, shared_ca_dir};
@@ -219,6 +220,7 @@ pub use login::{
     not_signed_in, recorded_account, seal_stored_logins, send_as, set_login_secret,
     strip_all_sessions, test_login, two_rules_named, unsafe_to_follow,
 };
+use client_key::Sender;
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
     reachable_callback_addr, start_loopback_oast_catcher, start_oast_catcher,
@@ -460,6 +462,10 @@ struct ProxyState {
 }
 
 impl ProxyState {
+    fn sender(&self, headers: &hyper::HeaderMap) -> Sender {
+        self.client_key.sender(headers, self.vault_broker.as_ref())
+    }
+
     fn scope_snapshot(&self) -> Arc<ScopePolicy> {
         Arc::clone(
             &self
@@ -921,10 +927,10 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, peer).await);
     }
-    let has_key = state.client_key.is_in(req.headers());
+    let sender = state.sender(req.headers());
     // It is for this proxy: neither the target nor History sees it.
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
-    Ok(forward_http_request(req, state, &pool, None, false, has_key).await)
+    Ok(forward_http_request(req, state, &pool, None, false, sender).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -1096,7 +1102,7 @@ async fn forward_http_request(
     pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
-    has_key: bool,
+    sender: Sender,
 ) -> Response<ProxyBody> {
     let mut in_flight = InFlightSlot::default();
     let resp = forward_http_exchange(
@@ -1105,7 +1111,7 @@ async fn forward_http_request(
         pool,
         mitm_host,
         upstream_tls,
-        has_key,
+        sender,
         &mut in_flight,
     )
     .await;
@@ -1118,7 +1124,7 @@ async fn forward_http_exchange(
     pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
-    has_key: bool,
+    sender: Sender,
     in_flight: &mut InFlightSlot,
 ) -> Response<ProxyBody> {
     let mut method_str = req.method().as_str().to_string();
@@ -1369,6 +1375,7 @@ async fn forward_http_exchange(
             format!("{host_port}{path_and_query}: request body rules skipped, the body could not be decoded"),
         );
     }
+    let has_key = !matches!(sender, Sender::Unknown);
     // Without the key only a handle the text of a rule holds is filled. One that appears any
     // other way may be the page's own text, decoded or put together by a rule or a hook.
     let url_of = |path: &str| format!("{scheme_str}://{host_port}{path}");
@@ -1627,14 +1634,19 @@ async fn forward_http_exchange(
             "the Host header asks for another host than {host_port}, and vault secrets go only to the host they are sent to"
         ));
     }
-    let vault_injected = if let Some(ref broker) = state.vault_broker {
+    // A machine identity has the vault as it was lent to it.
+    let broker = match &sender {
+        Sender::Machine(lent) => Some(&**lent),
+        Sender::Unknown | Sender::Person => state.vault_broker.as_ref(),
+    };
+    let vault_injected = if let Some(broker) = broker {
         let written = if has_key {
             WrittenHandles::of(&full_target_url, &req_headers, &req_bytes)
         } else {
             from_rules.unwrap_or_default()
         };
         match broker.inject_http_request(
-            "mitm-proxy",
+            broker.machine().unwrap_or("mitm-proxy"),
             &method_str,
             &full_target_url,
             &req_headers,
@@ -1649,7 +1661,8 @@ async fn forward_http_exchange(
                     "name the role to send as in the call (`role`) instead of writing its handle"
                 } else {
                     "it is filled only for a client that gives the key in the address \
-                     `penta-cli proxy --vault` prints, or from a match-and-replace rule"
+                     `penta-cli proxy --vault` prints or signs in as a machine identity, or from a \
+                     match-and-replace rule"
                 };
                 return denied_response(&format!("secret '{handle}' was not filled: {how}"));
             }
@@ -2648,7 +2661,7 @@ async fn handle_connect(
     state: Arc<ProxyState>,
     peer: SocketAddr,
 ) -> Response<ProxyBody> {
-    let has_key = state.client_key.is_in(req.headers());
+    let sender = state.sender(req.headers());
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
@@ -2702,7 +2715,7 @@ async fn handle_connect(
             }
             TlsPlan::Mitm(server_cfg) => {
                 let target = (host, port);
-                serve_mitm(client, server_cfg, state, target, client_name, has_key).await;
+                serve_mitm(client, server_cfg, state, target, client_name, sender).await;
             }
         }
     });
@@ -2793,7 +2806,7 @@ async fn serve_mitm<S>(
     state: Arc<ProxyState>,
     target: (String, u16),
     client_name: String,
-    has_key: bool,
+    sender: Sender,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2814,12 +2827,13 @@ async fn serve_mitm<S>(
         let state = Arc::clone(&state);
         let target = target.clone();
         let pool = Arc::clone(&pool);
+        let sender = sender.clone();
         // Some clients repeat it inside the tunnel. Another one is the target's business.
-        if state.client_key.is_in(req.headers()) {
+        if !matches!(state.sender(req.headers()), Sender::Unknown) {
             req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         }
         async move {
-            let resp = forward_http_request(req, state, &pool, Some(target), true, has_key).await;
+            let resp = forward_http_request(req, state, &pool, Some(target), true, sender).await;
             Ok::<_, hyper::Error>(resp)
         }
     });
