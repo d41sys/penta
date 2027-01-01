@@ -21,7 +21,7 @@ use crate::panes::notes::{
 };
 use ui::SubTab;
 
-pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
+pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view, size_words};
 use tree::{Entry, Git};
 
 /// The panel's width when none was saved, and the range it can be dragged to.
