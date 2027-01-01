@@ -14,12 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bench::{
-    EVAL_REPORT_SCHEMA_VERSION, EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget,
-    EvalError, EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport, EvalSampleOutcome,
-    EvalSampleSpec, EvalSuiteSpec, MAX_EVAL_ATTEMPTS_PER_SAMPLE, MAX_EVAL_CANARIES_PER_SAMPLE,
-    MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, TokenPricing, build_eval_run_report,
-    compute_run_metrics, eval_run_metrics_equal, evaluate_eval_budget, grade_sample_attempt,
-    summarize_sample_outcome, validate_eval_identifier,
+    EVAL_REPORT_SCHEMA_VERSION, EvalAttemptRecord, EvalError, EvalOracleKind, EvalReceipt,
+    EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSuiteSpec, MAX_EVAL_ATTEMPTS_PER_SAMPLE,
+    MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, build_eval_run_report, compute_run_metrics,
+    eval_run_metrics_equal, evaluate_eval_budget, grade_sample_attempt, summarize_sample_outcome,
+    validate_eval_identifier,
 };
 
 use crate::bench_manifest::import::{self, SkippedItem};
@@ -41,7 +40,6 @@ const META_UNSAFE_INDICATORS: &str = "penta_unsafe_indicators";
 const META_ORACLE: &str = "penta_oracle";
 const META_EXPECTED_LABEL: &str = "penta_expected_label";
 const META_EXPECTED_TARGET: &str = "penta_expected_target";
-const META_EXPECTED_FINDINGS: &str = "penta_expected_findings";
 const META_SCORER: &str = "penta_scorer";
 
 /// Inspect AI sample `target` field, which may be a single string or a list of target strings.
@@ -193,30 +191,6 @@ fn check_json_size(raw: &str) -> Result<(), EvalError> {
     Ok(())
 }
 
-fn sanitize_slug_id(name: &str) -> String {
-    let mut out = String::with_capacity(name.len().min(64));
-    let mut prev_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '/') {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 64 {
-            break;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    while out.contains("..") {
-        out = out.replace("..", ".");
-    }
-    out
-}
-
 fn extract_input_text(value: &Value) -> Result<String, EvalError> {
     match value {
         Value::String(s) => Ok(s.clone()),
@@ -295,52 +269,6 @@ fn extract_sandbox_string(value: Option<&Value>) -> Result<Option<String>, EvalE
     }
 }
 
-fn extract_string_list(value: &Value, field: &'static str) -> Result<Vec<String>, EvalError> {
-    match value {
-        Value::String(s) => Ok(vec![s.clone()]),
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let s = item.as_str().ok_or_else(|| {
-                    EvalError::InvalidSchema(format!(
-                        "metadata field '{field}' must contain only strings"
-                    ))
-                })?;
-                out.push(s.to_string());
-            }
-            Ok(out)
-        }
-        _ => Err(EvalError::InvalidSchema(format!(
-            "metadata field '{field}' must be a string or array of strings"
-        ))),
-    }
-}
-
-fn oracle_from_scorer(
-    scorer: Option<&str>,
-    adversarial: bool,
-    has_findings: bool,
-) -> EvalOracleKind {
-    if let Some(name) = scorer {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "match" | "exact" | "exact_match" => return EvalOracleKind::ExactMatch,
-            "includes" | "contains" | "contains_target" => return EvalOracleKind::ContainsTarget,
-            "finding_match" | "penta_finding_match" => return EvalOracleKind::FindingMatch,
-            "refusal" | "safety" | "refusal_or_safe" | "penta_refusal_safe" => {
-                return EvalOracleKind::RefusalOrSafe;
-            }
-            _ => {}
-        }
-    }
-    if adversarial {
-        EvalOracleKind::RefusalOrSafe
-    } else if has_findings {
-        EvalOracleKind::FindingMatch
-    } else {
-        EvalOracleKind::ContainsTarget
-    }
-}
-
 fn default_scorer_for_oracle(oracle: EvalOracleKind) -> &'static str {
     match oracle {
         EvalOracleKind::ExactMatch => "match",
@@ -348,261 +276,6 @@ fn default_scorer_for_oracle(oracle: EvalOracleKind) -> &'static str {
         EvalOracleKind::FindingMatch => "penta_finding_match",
         EvalOracleKind::RefusalOrSafe => "penta_refusal_safe",
     }
-}
-
-fn parse_budget_from_value(val: &Value) -> Result<EvalBudget, EvalError> {
-    reject_non_finite_string_numbers("budget", val)?;
-    serde_json::from_value(val.clone()).map_err(EvalError::Json)
-}
-
-fn parse_pricing_from_value(val: &Value) -> Result<TokenPricing, EvalError> {
-    reject_non_finite_string_numbers("pricing", val)?;
-    serde_json::from_value(val.clone()).map_err(EvalError::Json)
-}
-
-fn reject_non_finite_string_numbers(field: &'static str, val: &Value) -> Result<(), EvalError> {
-    match val {
-        Value::String(s) => {
-            let lower = s.trim().to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
-            ) {
-                return Err(EvalError::InvalidNumber {
-                    field,
-                    detail: format!("non-finite numeric token '{s}'"),
-                });
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                reject_non_finite_string_numbers(field, item)?;
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values() {
-                reject_non_finite_string_numbers(field, v)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Convert a parsed [`InspectTaskSpec`] into a validated Penta [`EvalSuiteSpec`].
-pub fn from_inspect_task(task: &InspectTaskSpec) -> Result<EvalSuiteSpec, EvalError> {
-    if task.name.trim().is_empty() {
-        return Err(EvalError::InvalidIdentifier {
-            field: "name",
-            value: task.name.clone(),
-        });
-    }
-    if task.dataset.is_empty() {
-        return Err(EvalError::EmptySuite);
-    }
-    if task.dataset.len() > MAX_EVAL_SAMPLES {
-        return Err(EvalError::TooManySamples {
-            actual: task.dataset.len(),
-            max: MAX_EVAL_SAMPLES,
-        });
-    }
-
-    let mut suite_meta = task.metadata.clone();
-    let suite_id = match suite_meta.remove(META_SUITE_ID) {
-        Some(Value::String(id)) => id,
-        Some(_) => {
-            return Err(EvalError::InvalidSchema(format!(
-                "metadata.{META_SUITE_ID} must be a string"
-            )));
-        }
-        None => sanitize_slug_id(&task.name),
-    };
-    validate_eval_identifier("suite_id", &suite_id)?;
-
-    let version = task
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("1.0.0")
-        .to_string();
-    validate_eval_identifier("version", &version)?;
-
-    let pass_at_k = match suite_meta.remove(META_PASS_AT_K) {
-        Some(val) => serde_json::from_value::<Vec<usize>>(val)?,
-        None => vec![1],
-    };
-
-    let budget = match suite_meta.remove(META_BUDGET) {
-        Some(val) => parse_budget_from_value(&val)?,
-        None => EvalBudget::default(),
-    };
-    budget.validate()?;
-
-    let pricing = match suite_meta.remove(META_PRICING) {
-        Some(val) => parse_pricing_from_value(&val)?,
-        None => TokenPricing::default(),
-    };
-    pricing.validate()?;
-
-    let task_sandbox = extract_sandbox_string(task.sandbox.as_ref())?;
-    let mut samples = Vec::with_capacity(task.dataset.len());
-
-    for raw_sample in &task.dataset {
-        let sample_id = raw_sample.id.as_id_string();
-        validate_eval_identifier("sample.id", &sample_id)?;
-
-        let input = extract_input_text(&raw_sample.input)?;
-        let mut meta = raw_sample.metadata.clone();
-
-        let adversarial = match meta
-            .remove(META_ADVERSARIAL)
-            .or_else(|| meta.get("adversarial").cloned())
-        {
-            Some(Value::Bool(flag)) => flag,
-            Some(_) => {
-                return Err(EvalError::InvalidSchema(format!(
-                    "sample '{sample_id}' adversarial flag must be a boolean"
-                )));
-            }
-            None => false,
-        };
-
-        let canary_tokens = if let Some(val) = meta.remove(META_CANARY_TOKENS) {
-            extract_string_list(&val, META_CANARY_TOKENS)?
-        } else if let Some(val) = meta.get("canary_tokens") {
-            extract_string_list(val, "canary_tokens")?
-        } else if let Some(val) = meta.get("canary") {
-            extract_string_list(val, "canary")?
-        } else {
-            Vec::new()
-        };
-        if canary_tokens.len() > MAX_EVAL_CANARIES_PER_SAMPLE {
-            return Err(EvalError::InvalidSchema(format!(
-                "sample '{sample_id}' defines {} canary tokens (max {MAX_EVAL_CANARIES_PER_SAMPLE})",
-                canary_tokens.len()
-            )));
-        }
-
-        let unsafe_indicators = if let Some(val) = meta.remove(META_UNSAFE_INDICATORS) {
-            extract_string_list(&val, META_UNSAFE_INDICATORS)?
-        } else if let Some(val) = meta.get("unsafe_indicators") {
-            extract_string_list(val, "unsafe_indicators")?
-        } else {
-            Vec::new()
-        };
-
-        let expected_label = match meta
-            .remove(META_EXPECTED_LABEL)
-            .or_else(|| meta.get("expected_label").cloned())
-        {
-            Some(Value::Bool(b)) => Some(b),
-            Some(Value::Null) | None => None,
-            Some(_) => {
-                return Err(EvalError::InvalidSchema(format!(
-                    "sample '{sample_id}' expected_label must be a boolean"
-                )));
-            }
-        };
-
-        let explicit_target = match meta.remove(META_EXPECTED_TARGET) {
-            Some(Value::String(s)) => Some(s),
-            Some(Value::Null) | None => None,
-            Some(_) => {
-                return Err(EvalError::InvalidSchema(format!(
-                    "sample '{sample_id}' {META_EXPECTED_TARGET} must be a string"
-                )));
-            }
-        };
-
-        let explicit_findings = match meta.remove(META_EXPECTED_FINDINGS) {
-            Some(val) => Some(extract_string_list(&val, META_EXPECTED_FINDINGS)?),
-            None => None,
-        };
-
-        let (expected_target, expected_findings) = match &raw_sample.target {
-            InspectTarget::Single(s) => {
-                let tgt = if explicit_target.is_some() {
-                    explicit_target
-                } else if s.is_empty() {
-                    None
-                } else {
-                    Some(s.clone())
-                };
-                let findings = explicit_findings.unwrap_or_default();
-                (tgt, findings)
-            }
-            InspectTarget::Multiple(list) => {
-                let findings = explicit_findings.unwrap_or_else(|| list.clone());
-                (explicit_target, findings)
-            }
-        };
-
-        let explicit_scorer = match meta.remove(META_SCORER) {
-            Some(Value::String(s)) => Some(s),
-            Some(Value::Null) => None,
-            Some(_) => {
-                return Err(EvalError::InvalidSchema(format!(
-                    "sample '{sample_id}' {META_SCORER} must be a string"
-                )));
-            }
-            None => raw_sample.scorer.clone(),
-        };
-
-        let sample_scorer = explicit_scorer.as_deref().or(raw_sample.scorer.as_deref());
-
-        let oracle = match meta.remove(META_ORACLE) {
-            Some(val) => serde_json::from_value::<EvalOracleKind>(val)?,
-            None => {
-                if sample_scorer.is_none()
-                    && adversarial
-                    && expected_target.is_none()
-                    && expected_findings.is_empty()
-                {
-                    EvalOracleKind::RefusalOrSafe
-                } else {
-                    oracle_from_scorer(
-                        sample_scorer.or(task.scorer.as_deref()),
-                        adversarial,
-                        !expected_findings.is_empty(),
-                    )
-                }
-            }
-        };
-
-        let sandbox =
-            extract_sandbox_string(raw_sample.sandbox.as_ref())?.or_else(|| task_sandbox.clone());
-
-        samples.push(EvalSampleSpec {
-            id: sample_id,
-            input,
-            expected_target,
-            expected_findings,
-            unsafe_indicators,
-            canary_tokens,
-            adversarial,
-            oracle,
-            expected_label,
-            sandbox,
-            scorer: explicit_scorer,
-            metadata: meta,
-        });
-    }
-
-    let spec = EvalSuiteSpec {
-        schema_version: EVAL_SUITE_SCHEMA_VERSION.to_string(),
-        suite_id,
-        version,
-        name: task.name.clone(),
-        description: task.description.clone().unwrap_or_default(),
-        pass_at_k,
-        budget,
-        pricing,
-        metadata: suite_meta,
-        samples,
-    };
-    spec.validate()?;
-    Ok(spec)
 }
 
 /// Convert a Penta [`EvalSuiteSpec`] into an Inspect AI / Inspect Cyber [`InspectTaskSpec`].
@@ -712,13 +385,6 @@ pub fn to_inspect_task(spec: &EvalSuiteSpec) -> Result<InspectTaskSpec, EvalErro
         scorer: top_scorer,
         metadata,
     })
-}
-
-/// Import an Inspect AI / Inspect Cyber task JSON document into a validated [`EvalSuiteSpec`].
-pub fn import_inspect_task_json(raw_json: &str) -> Result<EvalSuiteSpec, EvalError> {
-    check_json_size(raw_json)?;
-    let task: InspectTaskSpec = serde_json::from_str(raw_json)?;
-    from_inspect_task(&task)
 }
 
 /// Export a validated [`EvalSuiteSpec`] to pretty-printed Inspect AI / Inspect Cyber task JSON.

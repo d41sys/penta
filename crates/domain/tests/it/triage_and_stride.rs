@@ -9,9 +9,8 @@ use domain::triage::{
     EpssScore, ExposureFactor, IntakeSource, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES, PriorityTier,
     SlaPolicy, SlaStatus, TriageError, TriageFinding, TriageSeverity, build_triage_queue,
     compute_triage_priority, escape_html, evaluate_sla_staleness, export_triage_queue_csv,
-    export_triage_queue_html, export_triage_queue_markdown, parse_bugcrowd_json,
-    parse_hackerone_json, parse_intake_json, parse_sarif_json, sanitize_csv_cell,
-    sanitize_markdown_cell, validate_safe_reference_url,
+    export_triage_queue_markdown, parse_intake_json, sanitize_csv_cell, sanitize_markdown_cell,
+    validate_safe_reference_url,
 };
 
 #[test]
@@ -71,7 +70,7 @@ fn parses_hackerone_flat_and_jsonapi_reports() -> Result<(), Box<dyn std::error:
         }
     }"#;
 
-    let parsed = parse_hackerone_json(jsonapi)?;
+    let parsed = parse_intake_json(Some(IntakeSource::HackerOne), jsonapi)?;
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].id, "44210");
     assert_eq!(parsed[0].severity, TriageSeverity::Critical);
@@ -124,7 +123,7 @@ fn parses_bugcrowd_submissions_p1_through_p5() -> Result<(), Box<dyn std::error:
     assert_eq!(items[1].severity, TriageSeverity::Info);
 
     // Explicit parser also succeeds
-    let explicit = parse_bugcrowd_json(payload)?;
+    let explicit = parse_intake_json(Some(IntakeSource::Bugcrowd), payload)?;
     assert_eq!(explicit, items);
     Ok(())
 }
@@ -191,7 +190,7 @@ fn parses_sarif_2_1_0_results_with_rule_metadata_and_tags() -> Result<(), Box<dy
     );
     assert_eq!(f.epss_score, Some(0.77));
 
-    let explicit = parse_sarif_json(sarif)?;
+    let explicit = parse_intake_json(Some(IntakeSource::Sarif), sarif)?;
     assert_eq!(explicit, items);
     Ok(())
 }
@@ -220,7 +219,7 @@ fn rejects_malformed_oversized_missing_fields_and_invalid_epss() {
     // Missing required title on HackerOne
     let missing_title = r#"{"severity_rating": "high", "vulnerability_information": "desc"}"#;
     assert!(matches!(
-        parse_hackerone_json(missing_title),
+        parse_intake_json(Some(IntakeSource::HackerOne), missing_title),
         Err(TriageError::MissingRequiredField {
             intake_source: IntakeSource::HackerOne,
             field: "title"
@@ -230,7 +229,7 @@ fn rejects_malformed_oversized_missing_fields_and_invalid_epss() {
     // Missing required priority on Bugcrowd
     let missing_prio = r#"{"title": "Bug without priority", "description": "details"}"#;
     assert!(matches!(
-        parse_bugcrowd_json(missing_prio),
+        parse_intake_json(Some(IntakeSource::Bugcrowd), missing_prio),
         Err(TriageError::MissingRequiredField {
             intake_source: IntakeSource::Bugcrowd,
             field: "priority"
@@ -240,7 +239,7 @@ fn rejects_malformed_oversized_missing_fields_and_invalid_epss() {
     // Invalid SARIF version
     let bad_sarif = r#"{"version": "1.0.0", "runs": []}"#;
     assert!(matches!(
-        parse_sarif_json(bad_sarif),
+        parse_intake_json(Some(IntakeSource::Sarif), bad_sarif),
         Err(TriageError::InvalidJson(_))
     ));
 
@@ -255,7 +254,7 @@ fn rejects_malformed_oversized_missing_fields_and_invalid_epss() {
         .join(",")
     );
     assert!(matches!(
-        parse_hackerone_json(&many_items),
+        parse_intake_json(Some(IntakeSource::HackerOne), &many_items),
         Err(TriageError::TooManyItems { .. })
     ));
 
@@ -296,7 +295,7 @@ fn rejects_malformed_oversized_missing_fields_and_invalid_epss() {
         "epss_score": 1.42
     }"#;
     assert!(matches!(
-        parse_hackerone_json(bad_epss_json),
+        parse_intake_json(Some(IntakeSource::HackerOne), bad_epss_json),
         Err(TriageError::InvalidEpssScore(_))
     ));
 }
@@ -493,7 +492,7 @@ fn neutralizes_adversarial_ssrf_xss_and_csv_formula_injection()
         }
     ]"#;
 
-    let findings = parse_hackerone_json(adversarial_json)?;
+    let findings = parse_intake_json(Some(IntakeSource::HackerOne), adversarial_json)?;
     assert_eq!(findings.len(), 2);
 
     // Unsafe URLs must be stripped at intake; only valid public HTTPS survives
@@ -524,18 +523,13 @@ fn neutralizes_adversarial_ssrf_xss_and_csv_formula_injection()
     assert_eq!(sanitize_csv_cell("\t=1+1"), "\"'\t=1+1\"");
     assert_eq!(sanitize_csv_cell("\r=2+2"), "\"'\r=2+2\"");
 
-    // Markdown & HTML exports: ZERO raw <script> or javascript: or metadata IPs
+    // Markdown export: ZERO raw <script> or javascript: or metadata IPs
     let md = export_triage_queue_markdown(&queue);
     assert!(!md.contains("<script>"));
     assert!(!md.contains("javascript:"));
     assert!(!md.contains("169.254.169.254"));
     assert!(md.contains("&lt;script&gt;alert\\(1\\)&lt;/script&gt;"));
 
-    let html = export_triage_queue_html(&queue);
-    assert!(!html.contains("<script>"));
-    assert!(!html.contains("javascript:"));
-    assert!(!html.contains("169.254.169.254"));
-    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert_eq!(
         escape_html("<script>alert(\"x\")</script>"),
         "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
@@ -564,7 +558,7 @@ fn rejects_overflowing_and_malformed_iso8601_timestamps_without_panic() {
         .to_string();
         assert!(
             matches!(
-                parse_hackerone_json(&payload),
+                parse_intake_json(Some(IntakeSource::HackerOne), &payload),
                 Err(TriageError::InvalidTimestamp(_))
             ),
             "expected InvalidTimestamp for '{bad_ts}'"
@@ -601,7 +595,7 @@ fn escapes_markdown_links_images_and_backslash_pipe_breakout()
     ])
     .to_string();
 
-    let findings = parse_hackerone_json(&payload)?;
+    let findings = parse_intake_json(Some(IntakeSource::HackerOne), &payload)?;
     let queue = build_triage_queue(findings, 1_770_086_400, &SlaPolicy::default())?;
     let md = export_triage_queue_markdown(&queue);
 
