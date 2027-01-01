@@ -8,6 +8,7 @@ mod regression;
 mod suites;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
 use policy::ActionRisk;
@@ -30,9 +31,6 @@ cipher AES-256-GCM;";
 
 /// The source a report names when none is typed.
 const PASTED: &str = "Pasted text";
-
-/// The registry source named when no registry file is found.
-const BUILTIN_SOURCE: &str = "built-in fallback";
 
 /// The path named for a tool that ships inside Penta.
 const BUILTIN_TOOL: &str = "Built-in (Tier 0)";
@@ -180,7 +178,7 @@ pub struct State {
     selected_workflow_id: Option<String>,
     dry_run: Option<DryRunPreview>,
     registry: PluginRegistry,
-    registry_source: String,
+    registry_source: RegistrySource,
     selected_suite_id: Option<String>,
     tool_availability: Vec<ToolAvailability>,
     regression: regression::State,
@@ -213,7 +211,7 @@ impl Default for State {
             selected_workflow_id,
             dry_run: None,
             registry,
-            registry_source: BUILTIN_SOURCE.to_string(),
+            registry_source: RegistrySource::BuiltIn(None),
             selected_suite_id,
             tool_availability: Vec::new(),
             regression: regression::State::default(),
@@ -271,17 +269,25 @@ pub fn build_fallback_registry() -> PluginRegistry {
     }
 }
 
+/// Where the suites come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RegistrySource {
+    File(PathBuf),
+    /// The workflows built into Penta; with why the registry was not used when there is one.
+    BuiltIn(Option<String>),
+}
+
 /// The registry the Tools pane reads and where it is, or the built-in workflows when there is
-/// none.
-pub fn load_registry_with_fallback() -> (PluginRegistry, String) {
-    plugins::resolve_registry_path()
-        .and_then(|path| {
-            Some((
-                PluginRegistry::load(&path).ok()?,
-                path.display().to_string(),
-            ))
-        })
-        .unwrap_or_else(|| (build_fallback_registry(), BUILTIN_SOURCE.to_string()))
+/// none or it is refused.
+fn load_registry_with_fallback() -> (PluginRegistry, RegistrySource) {
+    let refused = match plugins::resolve_registry_path() {
+        None => None,
+        Some(path) => match PluginRegistry::load(&path) {
+            Ok((registry, _)) => return (registry, RegistrySource::File(path)),
+            Err(e) => Some(e.to_string()),
+        },
+    };
+    (build_fallback_registry(), RegistrySource::BuiltIn(refused))
 }
 
 /// Compute a deterministic dry-run execution preview for `spec` against optional scope metadata.
@@ -440,7 +446,7 @@ fn reload_registry(app: &mut App) {
 fn apply_loaded_registry(
     app: &mut App,
     reg: PluginRegistry,
-    source: String,
+    source: RegistrySource,
     availability: Vec<ToolAvailability>,
 ) {
     let keep_selected = app

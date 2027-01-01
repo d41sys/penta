@@ -1,6 +1,7 @@
 //! Target › Scope: the workspace's scope policy as a pane. Allowed and denied hosts, the
 //! include and exclude rules, the loopback and record-out-of-scope switches, the passive-only
-//! lock, and a tester that says whether a URL is in scope and what decided it.
+//! lock, the signed scope the workspace is held to, and a tester that says whether a URL is in
+//! scope and what decided it.
 //!
 //! This module holds the one draft of the scope and its one save path: Settings › Target scope
 //! draws its rows from the same state ([`hosts_field`], [`loopback_switch`], [`record_switch`],
@@ -11,70 +12,26 @@ use std::sync::Arc;
 
 use domain::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
 use policy::{
-    BurpScope, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeProtocol,
-    ScopeRule, ScopeRuleKind, ScopeRuleSpec, parse_burp_scope,
+    BurpScope, MAX_BURP_SCOPE_BYTES, MAX_SIGNED_SCOPE_BYTES, ScopePolicy, ScopeProtocol, ScopeRule,
+    ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedScope, parse_burp_scope,
+    scope_time_text,
 };
-use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, Strings, col, row};
 
 use crate::App;
-use crate::host::Host;
+use crate::host::{
+    Host, now_ms, proxy_scope, records_out_of_scope, save_desktop_scope, with_clean_hosts,
+};
 use crate::panes::Pane;
 use crate::panes::filter_form::{Form, check, line};
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
-const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 /// The rule panel's width.
 const PANEL_W: f32 = 560.0;
 const PORT_W: f32 = 96.0;
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 // ---- Stored scope ------------------------------------------------------------------------
-
-#[derive(Default, Serialize, Deserialize)]
-struct CapturePrefs {
-    record_out_of_scope: Option<bool>,
-}
-
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
-    let raw = serde_json::to_string(&SavedScope::of(scope)).map_err(|e| e.to_string())?;
-    store
-        .set_kv(SAVED_SCOPE_KEY, &raw, now_ms())
-        .map_err(|e| e.to_string())
-}
-
-/// Whether the operator chose to record out-of-scope traffic (`desktop_capture`).
-pub(crate) fn records_out_of_scope(store: &WorkspaceStore) -> bool {
-    store
-        .get_kv(DESKTOP_CAPTURE_KV)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<CapturePrefs>(&raw).ok())
-        .and_then(|prefs| prefs.record_out_of_scope)
-        == Some(true)
-}
-
-/// The scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
-/// operator chose to record it, which opens the scope (denylist and passive lock still hold).
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
-    if records_out_of_scope(store) {
-        ScopePolicy::new(
-            Vec::new(),
-            scope.deny_hosts().to_vec(),
-            scope.allow_loopback_lab(),
-        )
-        .with_passive_only_lock(scope.passive_only_lock())
-        .for_operator()
-    } else {
-        scope.for_operator()
-    }
-}
 
 /// The host lists a save replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,46 +56,54 @@ fn compile_rules(rules: Vec<ScopeRuleSpec>) -> Result<Vec<ScopeRule>, (usize, St
         .collect()
 }
 
-/// `current` with its hosts and rules replaced by what is given; the passive-only lock stays.
+/// `current` with its hosts and rules replaced by what is given; the locks and the signed scope
+/// stay.
 fn rebuilt(current: &ScopePolicy, hosts: Option<Hosts>, rules: Vec<ScopeRule>) -> ScopePolicy {
-    let hosts = hosts.unwrap_or_else(|| Hosts {
-        allow: current.allow_hosts().to_vec(),
-        deny: current.deny_hosts().to_vec(),
-        allow_loopback_lab: current.allow_loopback_lab(),
-    });
-    let clean = |list: Vec<String>| -> Vec<String> {
-        list.into_iter()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .collect()
-    };
-    ScopePolicy::new(
-        clean(hosts.allow),
-        clean(hosts.deny),
-        hosts.allow_loopback_lab,
-    )
-    .with_passive_only_lock(current.passive_only_lock())
+    match hosts {
+        Some(h) => with_clean_hosts(current, h.allow, h.deny, h.allow_loopback_lab),
+        None => current.clone(),
+    }
     .with_rules(rules)
 }
 
-/// The rules of the Burp options file at `path`; nothing is saved.
-async fn read_burp_scope(path: std::path::PathBuf) -> Result<BurpScope, String> {
+/// What `parse` makes of the file at `path`, of at most `max` bytes; nothing is saved.
+async fn read_scope_file<T: Send + 'static>(
+    path: std::path::PathBuf,
+    max: u64,
+    parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     tokio::task::spawn_blocking(move || {
         let limits = domain::ImportLimits {
-            max_file_bytes: MAX_BURP_SCOPE_BYTES,
+            max_file_bytes: max,
             ..domain::ImportLimits::default()
         };
         let file = domain::open_import_file(&path, &limits).map_err(|e| e.to_string())?;
         let mut raw = String::new();
-        std::io::Read::read_to_string(
-            &mut std::io::Read::take(file, MAX_BURP_SCOPE_BYTES),
-            &mut raw,
-        )
-        .map_err(|e| e.to_string())?;
-        parse_burp_scope(&raw).map_err(|e| e.to_string())
+        std::io::Read::read_to_string(&mut std::io::Read::take(file, max), &mut raw)
+            .map_err(|e| e.to_string())?;
+        parse(&raw)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// A signed scope to confirm, and whether its key is one the person trusts already.
+struct SignedImport {
+    signed: SignedEngagementScope,
+    trusted: bool,
+}
+
+/// The signed scope in `raw`, unless it can never be used.
+fn parse_signed_scope(raw: &str) -> Result<SignedImport, String> {
+    let signed = SignedEngagementScope::parse(raw).map_err(|e| e.to_string())?;
+    if signed.spec.not_after_ms < now_ms()
+        && let Some(ended) = signed.outside_dates(now_ms())
+    {
+        return Err(ended);
+    }
+    let signers = policy::scope_signers().map_err(|e| e.to_string())?;
+    let trusted = signed.signer(&signers).is_some();
+    Ok(SignedImport { signed, trusted })
 }
 
 impl Host {
@@ -302,6 +267,12 @@ pub struct State {
     saving: bool,
     /// Rules read from a Burp options file, waiting for the operator to confirm them.
     import: Option<BurpScope>,
+    /// The signed scope the workspace is held to, and whether the saved hosts are still its own.
+    signed: Option<(SignedScope, bool)>,
+    /// A signed scope waiting for the operator to confirm it.
+    signed_import: Option<SignedImport>,
+    /// Removing the signed scope waits for the operator to confirm it.
+    signed_remove: bool,
     /// The tester's URL.
     test_url: String,
 }
@@ -435,6 +406,9 @@ fn reading(app: &App) -> impl FnOnce(&mut App, Loaded) + Send + 'static {
         let s = &mut app.target_scope;
         s.loading = false;
         s.passive_only_lock = policy.passive_only_lock();
+        s.signed = policy
+            .signed_scope()
+            .map(|held| (held.clone(), policy.is_as_signed()));
         s.allow_text = saved.hosts.allow.join(", ");
         s.deny_text = saved.hosts.deny.join(", ");
         s.loopback = saved.hosts.allow_loopback_lab;
@@ -535,24 +509,39 @@ pub fn saved_rule_count(app: &App) -> usize {
 /// The tag of the native open panel "Import Burp scope" asks for.
 const BURP_SCOPE_TAG: &str = "scope-burp";
 
-/// The options file the open panel chose is read, and its rules shown for confirmation.
+/// The tag of the native open panel "Import signed scope" asks for.
+const SIGNED_SCOPE_TAG: &str = "scope-signed";
+
+/// The file the open panel chose is read, and what it holds shown for confirmation.
 pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) {
-    if choice.tag != BURP_SCOPE_TAG {
-        return;
-    }
-    let Some(path) = choice.paths.first() else {
+    let Some(path) = choice.paths.first().cloned() else {
         return;
     };
-    app.spawn(
-        read_burp_scope(path.clone()),
-        |app, _, result| match result {
-            Ok(found) => app.target_scope.import = Some(found),
-            Err(e) => app.toast(
-                Tone::Danger,
-                app.format("scope.import.not_read", &[("error", &e)]),
-            ),
-        },
-    );
+    if choice.tag == BURP_SCOPE_TAG {
+        app.spawn(
+            read_scope_file(path, MAX_BURP_SCOPE_BYTES, |raw| {
+                parse_burp_scope(raw).map_err(|e| e.to_string())
+            }),
+            |app, _, result| match result {
+                Ok(found) => app.target_scope.import = Some(found),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("scope.import.not_read", &[("error", &e)]),
+                ),
+            },
+        );
+    } else if choice.tag == SIGNED_SCOPE_TAG {
+        app.spawn(
+            read_scope_file(path, MAX_SIGNED_SCOPE_BYTES, parse_signed_scope),
+            |app, _, result| match result {
+                Ok(found) => app.target_scope.signed_import = Some(found),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("scope.signed.not_read", &[("error", &e)]),
+                ),
+            },
+        );
+    }
 }
 
 /// Add the confirmed rules to the saved scope, leaving out those already there.
@@ -621,6 +610,311 @@ fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     dialog
         .on_dismiss(|s: &mut App, _| s.target_scope.import = None)
+        .build(cx)
+}
+
+// ---- The signed scope --------------------------------------------------------------------
+
+/// Trust the key of the confirmed signed scope and make it the workspace's scope.
+fn take_signed(app: &mut App) {
+    let (Some(host), Some(found)) = (app.host.clone(), app.target_scope.signed_import.take())
+    else {
+        return;
+    };
+    after_signed_change(
+        app,
+        host.take_signed_scope(found.signed),
+        "scope.signed.taken",
+    );
+}
+
+/// Keep the hosts and let the signed scope and its dates go.
+fn drop_signed(app: &mut App) {
+    app.target_scope.signed_remove = false;
+    let Some(host) = app.host.clone() else { return };
+    after_signed_change(app, host.drop_signed_scope(), "scope.signed.removed");
+}
+
+fn after_signed_change(
+    app: &mut App,
+    change: impl Future<Output = Result<(), String>> + Send + 'static,
+    done: &'static str,
+) {
+    app.spawn(change, move |app, _, result| {
+        match result {
+            Ok(()) => app.toast(Tone::Success, app.text(done)),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("scope.not_saved", &[("error", &e)]),
+            ),
+        }
+        on_lag(app);
+    });
+}
+
+/// What holds of a signed scope now, in two words, and why nothing is sent when that is so.
+fn signed_state(
+    words: &Strings,
+    held: &SignedScope,
+    now_ms: i64,
+) -> (&'static str, Tone, Option<String>) {
+    let why = |key: &str, at: i64| Some(words.format(key, &[("time", &scope_time_text(at))]));
+    match held {
+        SignedScope::Trusted(signed) if now_ms < signed.spec.not_before_ms => (
+            "scope.signed.not_started",
+            Tone::Warning,
+            why("scope.signed.not_started_why", signed.spec.not_before_ms),
+        ),
+        SignedScope::Trusted(signed) if now_ms > signed.spec.not_after_ms => (
+            "scope.signed.ended",
+            Tone::Danger,
+            why("scope.signed.ended_why", signed.spec.not_after_ms),
+        ),
+        SignedScope::Trusted(_) => ("scope.signed.in_force", Tone::Success, None),
+        SignedScope::Untrusted(_) => (
+            "scope.signed.untrusted",
+            Tone::Danger,
+            Some(words.get("scope.signed.untrusted_why").to_string()),
+        ),
+        SignedScope::Unusable(why) => (
+            "scope.signed.unusable",
+            Tone::Danger,
+            Some(words.format("scope.signed.unusable_why", &[("error", why)])),
+        ),
+    }
+}
+
+/// The Signed scope group: what the workspace is held to, or how to get one.
+fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.target_scope;
+    let panel_title = cx.text("scope.signed.panel_title").to_string();
+    let import = ui::button(
+        cx,
+        "scope-signed-import",
+        cx.text("scope.signed.import"),
+        Kind::Quiet,
+    )
+    .disabled(app.host.is_none() || s.dirty())
+    .on_press(move |_: &mut App, act: &mut Act| {
+        act.open_panel(
+            SIGNED_SCOPE_TAG,
+            weft::OpenOptions::new().title(panel_title.as_str()),
+        );
+    })
+    .build(cx)
+    .tooltip(if s.dirty() {
+        cx.text("scope.edits_first")
+    } else {
+        cx.text("scope.signed.import_about")
+    });
+    let title = cx.text("scope.signed.title");
+    let Some((held, as_signed)) = &s.signed else {
+        return form::section(
+            cx,
+            "scope-signed",
+            title,
+            None,
+            [form::row(
+                cx,
+                "scope-signed-none",
+                size,
+                cx.text("scope.signed.none"),
+                cx.text("scope.signed.about"),
+                import,
+            )],
+        );
+    };
+
+    let (state, tone, why) = signed_state(cx.strings(), held, now_ms());
+    let mut tags = vec![ui::tag(cx, cx.text(state), tone).shrink(0.0)];
+    let mut whys: Vec<String> = why.into_iter().collect();
+    if matches!(held, SignedScope::Trusted(_)) && !as_signed {
+        tags.push(ui::tag(cx, cx.text("scope.signed.changed"), Tone::Warning).shrink(0.0));
+        whys.push(cx.text("scope.signed.changed_why").to_string());
+    }
+    let (name, dates) = held.scope().map_or_else(
+        || (title.to_string(), String::new()),
+        |signed| {
+            let spec = &signed.spec;
+            (
+                cx.format(
+                    "scope.signed.by",
+                    &[
+                        ("engagement", &spec.engagement_id),
+                        ("issuer", &spec.issuer),
+                    ],
+                ),
+                signed_dates(cx, signed),
+            )
+        },
+    );
+    let mut rows = vec![form::row(
+        cx,
+        "scope-signed-state",
+        size,
+        &name,
+        dates,
+        row().gap(tk.gap).children(tags),
+    )];
+    let trust = match held {
+        SignedScope::Untrusted(signed) => Some(signed.as_ref().clone()),
+        _ => None,
+    };
+    let buttons = row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .children(trust.map(|signed| {
+            ui::button(
+                cx,
+                "scope-signed-trust",
+                cx.text("scope.signed.review_key"),
+                Kind::Quiet,
+            )
+            .disabled(s.dirty())
+            .on_press(move |app: &mut App, _| {
+                app.target_scope.signed_import = Some(SignedImport {
+                    signed: signed.clone(),
+                    trusted: false,
+                });
+            })
+            .build(cx)
+        }))
+        .child(import)
+        .child(
+            ui::button(
+                cx,
+                "scope-signed-remove",
+                cx.text("scope.signed.remove"),
+                Kind::Quiet,
+            )
+            .disabled(s.dirty())
+            .on_press(|app: &mut App, _| app.target_scope.signed_remove = true)
+            .build(cx),
+        );
+    rows.push(
+        col()
+            .key("scope-signed-why")
+            .w_full()
+            .pad_xy(0.0, tk.block)
+            .gap(tk.block)
+            .children(whys.into_iter().enumerate().map(|(i, why)| {
+                ui::text::body(t, why)
+                    .key(format!("scope-signed-why-{i}"))
+                    .w_full()
+                    .max_lines(6)
+            }))
+            .child(buttons),
+    );
+    form::section(cx, "scope-signed", title, None, rows)
+}
+
+fn signed_dates(cx: &Cx, signed: &SignedEngagementScope) -> String {
+    cx.format(
+        "scope.signed.dates",
+        &[
+            ("from", &scope_time_text(signed.spec.not_before_ms)),
+            ("until", &scope_time_text(signed.spec.not_after_ms)),
+        ],
+    )
+}
+
+/// The signed scope that was read, in full, before it becomes the workspace's scope.
+fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let t = cx.theme();
+    if app.target_scope.signed_remove {
+        return ui::dialog("scope-signed-drop", cx.text("scope.signed.remove_title"))
+            .field(ui::text::body(t, cx.text("scope.signed.remove_about")).w_full())
+            .danger(true)
+            .primary(cx.text("scope.signed.remove"), |s: &mut App, _| {
+                drop_signed(s);
+            })
+            .on_dismiss(|s: &mut App, _| s.target_scope.signed_remove = false)
+            .build(cx);
+    }
+    let Some(found) = &app.target_scope.signed_import else {
+        return Vec::new();
+    };
+    let spec = &found.signed.spec;
+    let fact = |key: &str, label: &str, text: String| {
+        form::field(
+            cx,
+            key,
+            label,
+            ui::text::body(t, text).w_full().max_lines(12),
+        )
+    };
+    let mut dialog = ui::dialog("scope-signed-take", cx.text("scope.signed.take_title"))
+        .width(560.0)
+        .scroll_fields()
+        .field(ui::text::body(t, cx.text("scope.signed.take_about")).w_full())
+        .field(fact(
+            "scope-signed-take-who",
+            cx.text("scope.signed.engagement"),
+            cx.format(
+                "scope.signed.by",
+                &[
+                    ("engagement", &spec.engagement_id),
+                    ("issuer", &spec.issuer),
+                ],
+            ),
+        ))
+        .field(fact(
+            "scope-signed-take-when",
+            cx.text("scope.signed.when"),
+            signed_dates(cx, &found.signed),
+        ))
+        .field(fact(
+            "scope-signed-take-allow",
+            cx.text(ALLOW_LABEL),
+            spec.allow_hosts.join(", "),
+        ));
+    if !spec.deny_hosts.is_empty() {
+        dialog = dialog.field(fact(
+            "scope-signed-take-deny",
+            cx.text(DENY_LABEL),
+            spec.deny_hosts.join(", "),
+        ));
+    }
+    for (on, key, label) in [
+        (
+            spec.allow_loopback_lab,
+            "scope-signed-take-lab",
+            LOOPBACK_LABEL,
+        ),
+        (spec.passive_only_lock, "scope-signed-take-lock", LOCK_LABEL),
+    ] {
+        if on {
+            dialog = dialog.field(ui::text::body(t, cx.text(label)).key(key).w_full());
+        }
+    }
+    dialog = dialog.field(form::field(
+        cx,
+        "scope-signed-take-key",
+        cx.text("scope.signed.key"),
+        ui::text::data(t, found.signed.public_key.clone())
+            .w_full()
+            .max_lines(3),
+    ));
+    let action = if found.trusted {
+        "scope.signed.take"
+    } else {
+        dialog = dialog.field(
+            ui::text::body(
+                t,
+                cx.format("scope.signed.compare_key", &[("issuer", &spec.issuer)]),
+            )
+            .key("scope-signed-take-compare")
+            .w_full()
+            .max_lines(6),
+        );
+        "scope.signed.trust_and_take"
+    };
+    dialog
+        .primary(cx.text(action), |s: &mut App, _| take_signed(s))
+        .on_dismiss(|s: &mut App, _| s.target_scope.signed_import = None)
         .build(cx)
 }
 
@@ -868,35 +1162,23 @@ fn tester_section(app: &App, cx: &Cx) -> El<App> {
                 .draft_rules()
                 .and_then(|rules| verdict(cx.strings(), &s.hosts(), &rules, url)),
         };
+        let not_now = s
+            .signed
+            .as_ref()
+            .and_then(|(held, _)| signed_state(cx.strings(), held, now_ms()).2);
         match checked {
-            Ok(v) => row()
-                .key("scope-test-result")
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::tag(
-                        cx,
-                        if v.in_scope {
-                            cx.text("scope.test.in_scope")
-                        } else {
-                            cx.text("scope.test.out_of_scope")
-                        },
-                        if v.in_scope {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        },
-                    )
-                    .shrink(0.0),
-                )
-                .child(
-                    ui::text::body(t, v.reason.clone())
-                        .key("scope-test-reason")
-                        .tooltip(v.reason)
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+            Ok(Verdict { in_scope: true, .. }) if let Some(why) = not_now => {
+                test_result(cx, cx.text("scope.test.not_now"), Tone::Warning, why)
+            }
+            Ok(v) if v.in_scope => {
+                test_result(cx, cx.text("scope.test.in_scope"), Tone::Success, v.reason)
+            }
+            Ok(v) => test_result(
+                cx,
+                cx.text("scope.test.out_of_scope"),
+                Tone::Danger,
+                v.reason,
+            ),
             Err(e) => ui::text::body(t, cx.format("scope.test.fix_rules", &[("error", &e)]))
                 .color(t.colors.danger)
                 .key("scope-test-error")
@@ -947,6 +1229,23 @@ fn hosts_group(app: &App, cx: &Cx, size: Size) -> El<App> {
         hosts_field(app, cx, "scope-deny", true),
     ));
     form::section(cx, "scope-hosts", cx.text("scope.hosts"), None, rows)
+}
+
+/// What the tester says: `tag`, then `reason`.
+fn test_result(cx: &Cx, tag: &str, tone: Tone, reason: String) -> El<App> {
+    row()
+        .key("scope-test-result")
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(ui::tag(cx, tag, tone).shrink(0.0))
+        .child(
+            ui::text::body(cx.theme(), reason.clone())
+                .key("scope-test-reason")
+                .tooltip(reason)
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 /// The Requests group: how loopback targets and out-of-scope traffic are treated.
@@ -1381,6 +1680,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         [
             tester_section(app, cx),
             hosts_group(app, cx, size),
+            signed_group(app, cx, size),
             requests_group(app, cx),
             rules_group(app, cx, column_w - 2.0 * tk.inset - 2.0),
         ],
@@ -1408,7 +1708,9 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     if let Some(panel) = s.editing.and_then(|at| rule_panel(app, cx, at)) {
         pane = pane.child(panel);
     }
-    pane = pane.children(import_dialog(app, cx));
+    pane = pane
+        .children(import_dialog(app, cx))
+        .children(signed_dialog(app, cx));
     pane
 }
 
@@ -1550,8 +1852,8 @@ mod tests {
         assert!(next.passive_only_lock());
         assert_eq!(next.allow_hosts(), ["new.example"]);
         save_desktop_scope(&store, &next).unwrap();
-        let raw = store.get_kv(SAVED_SCOPE_KEY).unwrap().unwrap();
-        let restored: SavedScope = serde_json::from_str(&raw).unwrap();
+        let raw = store.get_kv(policy::SAVED_SCOPE_KEY).unwrap().unwrap();
+        let restored: policy::SavedScope = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.hosts.unwrap().deny, vec!["ads.example"]);
         assert_eq!(restored.rules[0].spec().host, "shop.example");
         // No hosts given: the current ones stay.

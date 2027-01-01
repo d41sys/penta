@@ -24,8 +24,8 @@ use domain::{
 };
 use lab::RunningLab;
 use policy::{
-    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, StatefulLeaseRegistry,
-    WorkspaceHold,
+    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SavedScope, ScopePolicy,
+    SignedEngagementScope, StatefulLeaseRegistry, WorkspaceHold,
 };
 use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
@@ -537,7 +537,7 @@ impl Host {
         async move {
             {
                 let mut guard = scope.lock().await;
-                *guard = rebuild_scope_preserving_safety(&guard, allow, deny, allow_loopback_lab);
+                *guard = with_clean_hosts(&guard, allow, deny, allow_loopback_lab);
                 if let Some(running) = proxy.lock().await.as_ref() {
                     running.update_scope(proxy_scope(&store, &guard));
                 }
@@ -550,6 +550,57 @@ impl Host {
             );
             Ok(())
         }
+    }
+
+    /// Change the workspace's signed scope with `change`, then hold the running app and its
+    /// proxy to what is stored, also when `change` failed half way.
+    fn change_signed_scope(
+        &self,
+        change: impl FnOnce(&WorkspaceLayout, &WorkspaceStore) -> Result<(), String> + Send + 'static,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        let proxy = Arc::clone(&self.proxy);
+        let workspace_dir = self.workspace_dir.clone();
+        async move {
+            let mut guard = scope.lock().await;
+            let (stored, done) = tokio::task::spawn_blocking(move || {
+                let done = change(&WorkspaceLayout::from_root(&workspace_dir), &store);
+                let scope = load_desktop_scope(&workspace_dir, &store);
+                ((proxy_scope(&store, &scope), scope), done)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let (for_proxy, held) = stored;
+            *guard = held;
+            if let Some(running) = proxy.lock().await.as_ref() {
+                running.update_scope(for_proxy);
+            }
+            drop(guard);
+            bus.publish(
+                Actor::Operator,
+                EventKind::AssetUpdated,
+                "Updated workspace scope policy",
+            );
+            done
+        }
+    }
+
+    /// Trust the key that signed `signed` from now on and make it the workspace's scope.
+    pub fn take_signed_scope(
+        &self,
+        signed: SignedEngagementScope,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        self.change_signed_scope(move |layout, store| {
+            policy::trust_scope_signer(&signed).map_err(|e| e.to_string())?;
+            ::host::take_signed_scope(layout, store, &signed)
+        })
+    }
+
+    /// Keep the hosts of the workspace's signed scope without its dates.
+    pub fn drop_signed_scope(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        self.change_signed_scope(|_, store| ::host::drop_signed_scope(store).map(|_| ()))
     }
 
     /// The Proxy section of Settings: the saved listener address, the shared CA (created on first
@@ -946,55 +997,46 @@ fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     .with_passive_only_lock(passive_lock)
 }
 
-/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
+/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept. The
+/// workspace's signed scope, if any, holds over both.
 fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
     let base = load_startup_scope_policy(workspace_dir);
-    match store
+    let saved = store
         .get_kv(SAVED_SCOPE_KEY)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<SavedScope>(&raw).ok())
-    {
-        Some(saved) => {
-            let base = base.with_rules(saved.rules);
-            match saved.hosts {
-                Some(hosts) => rebuild_scope_preserving_safety(
-                    &base,
-                    hosts.allow,
-                    hosts.deny,
-                    hosts.allow_loopback_lab,
-                ),
-                None => base,
-            }
-        }
+        .unwrap_or_default();
+    let base = base.with_rules(saved.rules);
+    match saved.hosts {
+        Some(hosts) => with_clean_hosts(&base, hosts.allow, hosts.deny, hosts.allow_loopback_lab),
         None => base,
     }
+    .with_signed_scope(store.get_kv(SIGNED_SCOPE_KEY))
 }
 
-fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+pub(crate) fn save_desktop_scope(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+) -> Result<(), String> {
     let raw = serde_json::to_string(&SavedScope::of(scope)).map_err(|e| e.to_string())?;
     store
         .set_kv(SAVED_SCOPE_KEY, &raw, now_ms())
         .map_err(|e| e.to_string())
 }
 
-/// Replace the host lists; the passive-only lock and rules of `current` are kept.
-fn rebuild_scope_preserving_safety(
+/// [`ScopePolicy::with_hosts`] with blank entries left out.
+pub(crate) fn with_clean_hosts(
     current: &ScopePolicy,
     allow: Vec<String>,
     deny: Vec<String>,
     allow_loopback_lab: bool,
 ) -> ScopePolicy {
-    let clean = |hosts: Vec<String>| -> Vec<String> {
+    let clean = |mut hosts: Vec<String>| {
+        hosts.retain(|h| !h.trim().is_empty());
         hosts
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
     };
-    ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
-        .with_passive_only_lock(current.passive_only_lock())
-        .with_rules(current.rules().to_vec())
+    current.with_hosts(clean(allow), clean(deny), allow_loopback_lab)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1003,7 +1045,7 @@ struct CapturePrefs {
 }
 
 /// Whether the operator chose to record out-of-scope traffic (`desktop_capture`).
-fn records_out_of_scope(store: &WorkspaceStore) -> bool {
+pub(crate) fn records_out_of_scope(store: &WorkspaceStore) -> bool {
     store
         .get_kv(DESKTOP_CAPTURE_KV)
         .ok()
@@ -1014,16 +1056,11 @@ fn records_out_of_scope(store: &WorkspaceStore) -> bool {
 }
 
 /// Scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
-/// operator chose to record it, which opens the scope (denylist and passive lock still hold).
-fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
+/// operator chose to record it, which opens the scope (the denylist, the passive lock and a
+/// signed scope's dates still hold).
+pub(crate) fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
     if records_out_of_scope(store) {
-        ScopePolicy::new(
-            Vec::new(),
-            scope.deny_hosts().to_vec(),
-            scope.allow_loopback_lab(),
-        )
-        .with_passive_only_lock(scope.passive_only_lock())
-        .for_operator()
+        scope.opened()
     } else {
         scope.for_operator()
     }

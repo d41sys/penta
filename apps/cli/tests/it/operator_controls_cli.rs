@@ -812,3 +812,108 @@ fn protect_vault_does_not_create_a_key_for_a_workspace_with_sealed_secrets()
     assert!(!keyfile.exists(), "a new key file must not be created");
     Ok(())
 }
+
+/// `penta-cli scope`: a scope signed for next year stops `replay` of its own host, one for now
+/// lets it through, and a file changed after it was signed is not taken over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let lab = start_practice_lab(0).await?;
+    let dir = tempfile::tempdir()?;
+    let at = |name: &str| path_str(&dir.path().join(name));
+    let (ws, key) = (at("ws"), at("signer.key"));
+    let host = lab.addr.to_string();
+    let url = format!("http://{host}/");
+    let ok = |out: &Output| {
+        assert!(out.status.success(), "{}", stderr_str(out));
+    };
+
+    ok(&run_penta_async(&["init", &ws, "--scope", "other.example"], &[]).await?);
+    let made = run_penta_async(&["scope", "new-key", "--out", &key], &[]).await?;
+    ok(&made);
+    let seed = fs::read_to_string(&key)?;
+    assert!(!stdout_str(&made).contains(seed.trim()) && !stderr_str(&made).contains(seed.trim()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o077, 0);
+    }
+    for (file, from, until) in [
+        ("later.json", "2090-01-01T00:00:00Z", "2091-01-01T00:00:00Z"),
+        ("now.json", "2020-01-01T00:00:00Z", "2091-01-01T00:00:00Z"),
+    ] {
+        let out = at(file);
+        ok(&run_penta_async(
+            &[
+                "scope",
+                "sign",
+                "--key-file",
+                &key,
+                "--engagement",
+                "ENG-1",
+                "--issuer",
+                "Shop",
+                "--from",
+                from,
+                "--until",
+                until,
+                "--allow",
+                &host,
+                "--loopback-lab",
+                "--out",
+                &out,
+            ],
+            &[],
+        )
+        .await?);
+    }
+    let signed: Value = serde_json::from_str(&fs::read_to_string(at("now.json"))?)?;
+    let public_key = signed["public_key"].as_str().ok_or("no public key")?;
+    let changed = fs::read_to_string(at("later.json"))?.replace("ENG-1", "ENG-2");
+    fs::write(at("changed.json"), changed)?;
+
+    let import = async |file: &str, trust: bool| {
+        let file = at(file);
+        let mut args = vec!["scope", "import", &file, "--workspace", &ws];
+        if trust {
+            args.extend(["--trust-key", public_key]);
+        }
+        run_penta_async(&args, &[]).await
+    };
+    let replay = async || {
+        run_penta_async(
+            &[
+                "replay",
+                "--workspace",
+                &ws,
+                "--method",
+                "GET",
+                "--url",
+                &url,
+            ],
+            &[],
+        )
+        .await
+    };
+
+    // Nobody trusts the key yet, and a changed file is refused even with it.
+    assert!(!import("later.json", false).await?.status.success());
+    assert!(!import("changed.json", true).await?.status.success());
+    assert!(
+        !replay().await?.status.success(),
+        "other.example is still the scope"
+    );
+
+    ok(&import("later.json", true).await?);
+    let refused = replay().await?;
+    assert!(!refused.status.success());
+    assert!(
+        stderr_str(&refused).contains("2090-01-01"),
+        "{}",
+        stderr_str(&refused)
+    );
+
+    ok(&import("now.json", false).await?);
+    ok(&replay().await?);
+    Ok(())
+}

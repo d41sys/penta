@@ -59,7 +59,7 @@ impl Entry {
 }
 
 /// Ask on the terminal, so that no script or agent without one loosens the switch.
-fn ask(question: &str) -> Result<(), String> {
+pub(crate) fn ask(question: &str) -> Result<(), String> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
         return Err(

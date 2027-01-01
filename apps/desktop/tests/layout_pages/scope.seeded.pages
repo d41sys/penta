@@ -1,0 +1,28 @@
+== signed-untrusted
+tick 300
+settle
+expect scope-signed-trust w > 0
+== signed-confirm
+press scope-signed-trust
+tick 100
+settle
+expect scope-signed-take-key w > 0
+== signed-in-force
+press scope-signed-take-primary
+tick 1500
+settle
+expect-missing scope-signed-trust
+expect-missing scope-signed-why-0
+== signed-changed
+focus scope-allow:input
+type extra.example
+key Enter
+tick 100
+press scope-save
+tick 1500
+settle
+expect scope-signed-why-0 w > 0
+== signed-remove
+press scope-signed-remove
+tick 100
+settle

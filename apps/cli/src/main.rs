@@ -14,6 +14,7 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod scope_cmd;
 mod script_cmd;
 mod search_cmd;
 mod traffic_cmd;
@@ -55,13 +56,13 @@ use domain::{
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpTraffic, McpWriteContext,
-    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
-    handle_mcp_server_request_with_ctx, installer,
+    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, RegistrySignature, TrustRoots,
+    Unsigned, handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
-    parse_burp_scope,
+    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SavedScope,
+    ScopePolicy, ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold,
+    WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -126,6 +127,11 @@ enum Commands {
         workspace: PathBuf,
         #[command(subcommand)]
         action: Option<local_cmd::LocalOnlyAction>,
+    },
+    /// Scopes somebody signed, good between two dates: make a key, sign, check, import.
+    Scope {
+        #[command(subcommand)]
+        action: scope_cmd::ScopeCommands,
     },
     /// List every send of a workspace's data to a model that was attempted, and what was refused.
     ModelLog {
@@ -723,6 +729,10 @@ enum PluginCommands {
         #[arg(long)]
         key_file: PathBuf,
     },
+    /// Sign a registry file, writing `<file>.sig` beside it. For Penta's release: the 32-byte
+    /// Ed25519 seed (hex) is read from the environment variable PENTA_REGISTRY_SIGNING_KEY, and
+    /// its public key must be built into this program.
+    SignRegistry { file: PathBuf },
 }
 
 /// What a person lets an agent change for one run. Without it an agent only reads.
@@ -2838,14 +2848,13 @@ pub(crate) fn printable(text: &str) -> String {
 }
 
 /// The scope a command runs under: `penta.yaml`, narrowed by the denied hosts and exclude rules
-/// saved in the workspace (from the desktop app or `import-burp`). Nothing saved widens it.
+/// saved in the workspace (from the desktop app or `import-burp`), and held to its signed scope.
+/// Nothing saved widens it.
 fn scope_policy(
     manifest: &WorkspaceManifest,
     store: &WorkspaceStore,
 ) -> Result<ScopePolicy, String> {
-    let Some(saved) = saved_scope(store)? else {
-        return Ok(scope_policy_from_manifest(manifest));
-    };
+    let saved = saved_scope(store)?.unwrap_or_default();
     let mut narrowed = manifest.clone();
     narrowed
         .scope
@@ -2856,7 +2865,9 @@ fn scope_policy(
         .into_iter()
         .filter(|r| r.spec().kind == ScopeRuleKind::Exclude)
         .collect();
-    Ok(scope_policy_from_manifest(&narrowed).with_rules(excludes))
+    Ok(scope_policy_from_manifest(&narrowed)
+        .with_rules(excludes)
+        .with_signed_scope(store.get_kv(SIGNED_SCOPE_KEY)))
 }
 
 fn execute_ingest_cmd(
@@ -3340,6 +3351,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         } => Some(Existing(workspace)),
         Commands::Hook { action } => action.writes().map(Existing),
         Commands::Script { action } => Some(Existing(action.workspace())),
+        Commands::Scope { action } => action.writes().map(Existing),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3426,10 +3438,10 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
     }
 }
 
-/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
-/// into `plugins/<id>` and copy its skill folder.
 /// The registry in `file`, or the one Penta came with.
-fn load_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
+fn load_plugin_registry(
+    file: Option<PathBuf>,
+) -> Result<(PluginRegistry, RegistrySignature), String> {
     let file = file.or_else(plugins::resolve_registry_path).ok_or(
         "the plugin registry that comes with Penta is not beside this program; keep the \
          `resources` folder of the download with it, or name a file with --registry",
@@ -3437,6 +3449,8 @@ fn load_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String>
     PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
+/// into `plugins/<id>` and copy its skill folder.
 async fn install_plugin_bundle(
     bundle: &Path,
     workspace: &Path,
@@ -3573,6 +3587,19 @@ fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<()
         manifest.version,
         key.public_key_hex()
     );
+    Ok(())
+}
+
+/// `penta-cli plugin sign-registry`, run by the release workflow.
+fn sign_registry_file(file: &Path) -> Result<(), String> {
+    const KEY_VAR: &str = "PENTA_REGISTRY_SIGNING_KEY";
+    let seed = Zeroizing::new(
+        std::env::var(KEY_VAR).map_err(|_| format!("{KEY_VAR} holds no signing key"))?,
+    );
+    let key = SigningKeyPair::from_seed_hex(&seed)
+        .map_err(|e| format!("{KEY_VAR} is not a 32-byte hex seed: {e}"))?;
+    let key_id = plugins::sign_registry(file, &key).map_err(|e| e.to_string())?;
+    println!("Signed {} as '{key_id}'", file.display());
     Ok(())
 }
 
@@ -3761,6 +3788,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Script { action } => script_cmd::run(action).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
+        Commands::Scope { action } => scope_cmd::run(action),
         Commands::ModelLog {
             workspace,
             limit,
@@ -3906,7 +3934,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let (reg, signature) = load_plugin_registry(registry)?;
                 println!("Available zero-bloat plugins ({}):", reg.plugins.len());
                 for p in &reg.plugins {
                     println!(
@@ -3914,13 +3942,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         p.id, p.tier, p.risk, p.version, p.summary
                     );
                 }
+                match signature {
+                    RegistrySignature::Signed { key_id } => {
+                        println!("Registry: signed by '{key_id}'.");
+                    }
+                    RegistrySignature::Unsigned | RegistrySignature::NoKey => {
+                        println!("Registry: not signed.");
+                    }
+                }
                 Ok(())
             }
             PluginCommands::Search {
                 capability,
                 registry,
             } => {
-                let reg = load_plugin_registry(registry)?;
+                let (reg, _) = load_plugin_registry(registry)?;
                 let hits = reg.suggest_by_capability(&capability);
                 if hits.is_empty() {
                     println!("No plugins matched capability '{capability}'.");
@@ -3935,7 +3971,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             PluginCommands::Types { out } => {
-                let defs = plugins::luau_runtime::generate_luau_type_defs();
+                let defs = plugins::luau_types::generate_luau_type_defs();
                 if let Some(path) = out {
                     std::fs::write(&path, defs.as_bytes()).map_err(|e| e.to_string())?;
                     println!("Wrote Luau type definitions to {}", path.display());
@@ -3950,6 +3986,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 allow_unsigned_local,
                 replace,
             } => install_plugin_bundle(&bundle, &workspace, allow_unsigned_local, replace).await,
+            PluginCommands::SignRegistry { file } => sign_registry_file(&file),
             PluginCommands::Sign {
                 bundle,
                 key_id,
@@ -4629,7 +4666,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Suite { action } => match action {
             SuiteCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let (reg, _) = load_plugin_registry(registry)?;
                 println!(
                     "Penta Domain Suites (registry v{}, {} suites, {} JIT plugins, {} Layer-0 data packs):",
                     reg.registry_version,
