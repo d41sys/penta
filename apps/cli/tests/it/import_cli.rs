@@ -149,8 +149,9 @@ fn an_alert_channel_hears_of_an_ingested_finding_once_and_is_shown_masked() -> T
                     _ => break,
                 }
             }
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            // Before the answer: the command may end as soon as it has that.
             let _ = send.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
     });
     let added = crate::cli()
@@ -181,6 +182,28 @@ fn an_alert_channel_hears_of_an_ingested_finding_once_and_is_shown_masked() -> T
     let heard: Vec<String> = got.try_iter().collect();
     assert_eq!(heard.len(), 1, "{heard:?}");
     assert!(heard[0].contains("Open admin"), "{}", heard[0]);
+
+    // More than one pass takes: all of them are told of before the command ends.
+    let many: String = (0..501)
+        .map(|i| {
+            format!(
+                r#"{{"template-id":"t{i}","info":{{"name":"Issue {i}","severity":"high"}},"host":"a.test","matched-at":"https://a.test/{i}"}}"#
+            ) + "\n"
+        })
+        .collect();
+    let many = work.file("many.jsonl", &many)?;
+    let out = run(&[
+        "ingest",
+        "--workspace",
+        &work.ws,
+        "--format",
+        "nuclei",
+        "--input",
+        &many,
+    ])?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!work.store()?.finding_alerts_waiting()?);
+    assert!(got.try_iter().count() >= 2);
 
     let list = run(&["alerts", "list", "--workspace", &work.ws, "--json"])?;
     let shown: Value = serde_json::from_slice(&list.stdout)?;

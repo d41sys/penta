@@ -341,8 +341,8 @@ impl Sending {
         }
     }
 
-    /// Send what the command left waiting. After a stop that stays queued, and goes out with
-    /// the next command or in the desktop app.
+    /// Send what the command left waiting. After a stop, or when the time is over, the rest stays
+    /// queued, and goes out with the next command or in the desktop app.
     pub async fn finish(mut self) {
         drop(self.ended);
         // It only ends early by a panic, which has been reported.
@@ -367,11 +367,14 @@ async fn send_until(workspace: PathBuf, end: oneshot::Receiver<()>) {
     let mut store = None;
     // Said once while it lasts.
     let mut failing = false;
+    let mut last = false;
     loop {
-        let last = tokio::select! {
-            _ = &mut end => true,
-            () = tokio::time::sleep(alerts::ALERT_POLL) => false,
-        };
+        if !last {
+            last = tokio::select! {
+                _ = &mut end => true,
+                () = tokio::time::sleep(alerts::ALERT_POLL) => false,
+            };
+        }
         if crate::STARTED.is_stopped() {
             return;
         }
@@ -391,7 +394,11 @@ async fn send_until(workspace: PathBuf, end: oneshot::Receiver<()>) {
             }
             failing = sent.is_err();
         }
-        if last {
+        // One pass takes only so many; the last ones go on until nothing waits.
+        let more = store
+            .as_ref()
+            .is_some_and(|store| store.finding_alerts_waiting().unwrap_or(false));
+        if last && (failing || !more) {
             return;
         }
     }

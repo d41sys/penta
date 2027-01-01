@@ -58,6 +58,9 @@ const ALERTS_KV: &str = "alert_channels";
 /// How many deliveries are kept.
 const DELIVERIES_KEPT: i64 = 200;
 
+/// How many findings are taken at once: the database is locked while their alerts are planned.
+const TAKEN_AT_ONCE: i64 = 500;
+
 /// Longer than any send takes. One still under way after that was left by a Penta that ended.
 const SENDING_AT_MOST_MS: i64 = 5 * 60 * 1000;
 const LEFT_UNSENT: &str = "sending was cut off, so it may not have arrived";
@@ -220,10 +223,10 @@ impl WorkspaceStore {
         )?)
     }
 
-    /// Take the findings that wait for their alert: another process at the same queue gets none
-    /// of them. `plan` gets those not deleted meanwhile and writes who is told of them, in the
-    /// same transaction: when anything fails, all of them keep waiting. It must not use the
-    /// store itself, which is locked meanwhile.
+    /// Take the findings that wait for their alert, the first 500 of them: another process at the
+    /// same queue gets none of those. `plan` gets the ones not deleted meanwhile and writes who is
+    /// told of them, in the same transaction: when anything fails, all of them keep waiting. It
+    /// must not use the store itself, which is locked meanwhile.
     ///
     /// # Errors
     /// The database cannot be read or written, or `plan` fails.
@@ -238,10 +241,12 @@ impl WorkspaceStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids: Vec<String> = tx
             .prepare(
-                "UPDATE finding_alerts SET taken_at_ms = ?1 WHERE taken_at_ms IS NULL
+                "UPDATE finding_alerts SET taken_at_ms = ?1 WHERE finding_id IN (
+                     SELECT finding_id FROM finding_alerts WHERE taken_at_ms IS NULL
+                     ORDER BY queued_at_ms LIMIT ?2)
                  RETURNING finding_id",
             )?
-            .query_map([unix_ms()], |row| row.get(0))?
+            .query_map([unix_ms(), TAKEN_AT_ONCE], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut waiting = Vec::with_capacity(ids.len());
         {

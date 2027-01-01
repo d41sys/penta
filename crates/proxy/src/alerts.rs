@@ -547,8 +547,8 @@ impl AlertRetryPolicy {
     }
 }
 
-/// Send the findings that wait to the channels that ask for them, and keep what became of each
-/// message. Returns those. The findings are taken off the queue, and each message recorded, in
+/// Send the findings that wait, 500 at most, to the channels that ask for them, and keep what
+/// became of each message. Returns those. The findings are taken off the queue, and each message recorded, in
 /// one step before the first is sent: a channel is told once at most, and a message that was
 /// cut off is still listed.
 ///
@@ -564,11 +564,20 @@ pub async fn deliver_new_findings(
         return Ok(Vec::new());
     }
     let channels = alert_channels(store)?;
+    let lowest = channels
+        .iter()
+        .filter(|channel| channel.enabled)
+        .map(|channel| severity_rank(&channel.min_severity))
+        .min();
     let planned = store
         .take_finding_alerts(|waiting, plan| {
             let alerts: Vec<(&str, AlertSnapshot)> = waiting
                 .iter()
                 .filter(|waits| !finding_is_resolved(&waits.finding.status, ""))
+                // Looking for secrets is the slow part: not in what no channel asks for.
+                .filter(|waits| {
+                    lowest.is_some_and(|lowest| severity_rank(&waits.finding.severity) >= lowest)
+                })
                 .map(|waits| {
                     let alert = snapshot(&waits.finding, waits.exchange_host.as_deref());
                     (waits.finding.id.as_str(), alert)
