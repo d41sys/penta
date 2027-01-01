@@ -81,7 +81,12 @@ fn accept(app: &mut App, digest: &str) {
     match host.store.accept_grant(digest) {
         Ok(found) => {
             if found {
-                if let Err(e) = proxy::seal_stored_logins(&host.store) {
+                // What waited to be allowed before its secrets could leave the workspace.
+                let moved = [
+                    proxy::seal_stored_logins(&host.store).map(drop),
+                    proxy::move_mcp_headers(&host.store),
+                ];
+                for e in moved.into_iter().filter_map(Result::err) {
                     app.toast(Tone::Danger, e);
                 }
                 app.toast(Tone::Success, app.text("settings.trust.allowed"));

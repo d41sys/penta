@@ -1954,7 +1954,16 @@ fn open_guest_store(db: &Path) -> Result<WorkspaceStore, String> {
 fn open_store(db: &Path) -> Result<WorkspaceStore, String> {
     let store = WorkspaceStore::open(db).map_err(|e| e.to_string())?;
     move_secrets_out(&store);
+    move_mcp_headers_out(&store);
     Ok(store)
+}
+
+/// Move the MCP headers an older version kept in the database out of it. Not for a guest or a
+/// reader, who must not write the list.
+fn move_mcp_headers_out(store: &WorkspaceStore) {
+    if let Err(e) = proxy::move_mcp_headers(store) {
+        eprintln!("warning: MCP headers not moved out of the workspace: {e}");
+    }
 }
 
 /// Move old secret files out of the workspace of `store`. What stays, and why, goes to stderr:
@@ -5191,7 +5200,8 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
         }
         println!("Allowed {token}");
     }
-    // A client certificate waits for its setting to be allowed before it can move.
+    // A client certificate waits for its setting to be allowed before it can move. The headers of
+    // a list of MCP servers do too, until the next command that opens the database to write.
     move_secrets_out(&store);
     proxy::seal_stored_logins(&store)?;
     Ok(())
