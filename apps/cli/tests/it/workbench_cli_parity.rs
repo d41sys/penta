@@ -348,6 +348,71 @@ fn repack_archive_with_tampered_entry(
 }
 
 #[test]
+fn a_signed_receipt_tells_a_changed_or_swapped_archive() -> Result<(), Box<dyn std::error::Error>> {
+    let base = unique_temp_dir("archive-receipt");
+    let layout = init_test_workspace(&base.join("workspace"))?;
+    let ws = path_str(&base.join("workspace"));
+    let key_file = base.join("signing.key");
+    fs::write(&key_file, "11".repeat(32))?;
+    let export =
+        |notes: &str, name: &str| -> Result<(PathBuf, Value), Box<dyn std::error::Error>> {
+            fs::write(&layout.notes_file, notes)?;
+            let (out, key) = (base.join(name), path_str(&key_file));
+            let said = run_penta(&[
+                "archive",
+                "export",
+                "--workspace",
+                &ws,
+                "--out",
+                &path_str(&out),
+                "--sign-key-file",
+                &key,
+                "--json",
+            ])?;
+            assert!(said.status.success(), "{}", stderr_str(&said));
+            assert!(!stdout_str(&said).contains(&"11".repeat(32)));
+            Ok((out, serde_json::from_str(&stdout_str(&said))?))
+        };
+    let (archive, exported) = export("as handed over\n", "one.tar.gz")?;
+    let (other, _) = export("changed afterwards\n", "two.tar.gz")?;
+    let key = exported["public_key"].as_str().ok_or("no public key")?;
+    let receipt = PathBuf::from(exported["receipt_path"].as_str().ok_or("no receipt")?);
+    let verify = |archive: &Path, receipt: &Path, key: &str| {
+        run_penta(&[
+            "archive",
+            "verify",
+            "--archive",
+            &path_str(archive),
+            "--receipt",
+            &path_str(receipt),
+            "--key",
+            key,
+            "--json",
+        ])
+    };
+
+    let good = verify(&archive, &receipt, key)?;
+    assert!(good.status.success(), "{}", stderr_str(&good));
+    let good: Value = serde_json::from_str(&stdout_str(&good))?;
+    assert_eq!(good["signature_verified"], true);
+
+    // Sound by its own checksums, but not the archive that was signed for.
+    assert!(!verify(&other, &receipt, key)?.status.success());
+    // A receipt written to fit, without the key.
+    let mut forged: Value = serde_json::from_str(&fs::read_to_string(&receipt)?)?;
+    forged["receipt"]["signed_at_ms"] = 1.into();
+    let forged_path = base.join("forged.json");
+    fs::write(&forged_path, forged.to_string())?;
+    assert!(!verify(&archive, &forged_path, key)?.status.success());
+    // Somebody else's key.
+    let stranger = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    assert!(!verify(&archive, &receipt, stranger)?.status.success());
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[test]
 fn archive_export_verify_restore_tamper_and_symlink_guards()
 -> Result<(), Box<dyn std::error::Error>> {
     let base_dir = unique_temp_dir("archive-e2e");

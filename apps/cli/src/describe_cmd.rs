@@ -561,10 +561,17 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "archive",
-            "Export, verify, and restore BLAKE3-verified workspace .tar.gz archives.",
+            "Export, verify, and restore BLAKE3-verified workspace .tar.gz archives, with a receipt signed by your own key when asked (--sign-key-file, checked by verify --key).",
             true,
             true,
             false,
+        ),
+        cmd(
+            "alerts",
+            "Tell Slack, Discord, Telegram, DingTalk, Feishu, WeCom or your own webhook of new findings: list, add, test, on, off, remove.",
+            true,
+            true,
+            true,
         ),
         cmd(
             "ingest",

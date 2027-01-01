@@ -1,4 +1,5 @@
-//! The General section: the testing browser, and what the window does at start-up.
+//! The General section: the testing browser, what the window does at start-up, and the alerts for
+//! new findings.
 
 use settings::profile::WorkspaceProfile;
 use weft::kit::Tone;
@@ -20,6 +21,7 @@ pub(super) fn load(app: &mut App) {
     }
     // Opening a browser elsewhere makes one, so they are read each time.
     load_profiles(app);
+    super::alerts::load(app);
 }
 
 fn load_profiles(app: &mut App) {
@@ -142,6 +144,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 |s: &mut App, act, on| change(s, act, |ap| ap.restore_tabs = on),
             )],
         ),
+        super::alerts::group(app, cx),
     ]
 }
 

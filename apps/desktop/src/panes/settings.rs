@@ -17,6 +17,7 @@ mod add_form;
 mod advanced;
 mod agent_page;
 mod agents;
+mod alerts;
 mod appearance;
 mod assistant;
 mod backups;
@@ -470,6 +471,7 @@ pub struct State {
     browsers: Option<BrowserView>,
     account_profiles: Vec<AccountProfile>,
     delete_profile: Option<AccountProfile>,
+    alerts: alerts::State,
     browser_open: bool,
     profile_open: bool,
     language_open: bool,

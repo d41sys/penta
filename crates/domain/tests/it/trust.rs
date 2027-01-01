@@ -381,6 +381,10 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
     ),
     ("organizer_collections", Err("names")),
     ("alert_deliveries", Err("a log")),
+    (
+        "finding_alerts",
+        Err("which findings wait; sent only to channels kept outside the workspace"),
+    ),
     ("approval_history", Err("a log")),
     ("command_audit_log", Err("a log")),
     ("protection_audit_log", Err("a log")),
@@ -485,6 +489,10 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     (
         "agent_staged_lessons_v1",
         Err("suggestions the person approves"),
+    ),
+    (
+        "alert_channels",
+        Err("whether findings are queued; the channels are kept outside the workspace"),
     ),
     ("app_log_prefs_v1", Err("logging")),
     ("assessment_identity_json", Err("names printed in reports")),

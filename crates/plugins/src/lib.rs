@@ -84,7 +84,7 @@ pub use provenance::{
 };
 pub use registry::{
     DataPackEntry, DomainSuiteMeta, PluginRegistry, REGISTRY_SIGNING_DOMAIN, RegistryEntry,
-    RegistryError, resolve_registry_path, sha256_hex, validate_oci_image_digest,
+    RegistryError, names_tech, resolve_registry_path, sha256_hex, validate_oci_image_digest,
     validate_registry_digests, validate_sha256_digest_strict, verify_sha256,
 };
 pub use runner::{

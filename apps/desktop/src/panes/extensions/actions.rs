@@ -57,9 +57,16 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                 let (_, store_plugins) = crate::panes::tools::load_registry_plugins(
                     ::plugins::resolve_registry_path().as_deref(),
                 );
+                let assets = store.load_asset_graph().map_err(|e| e.to_string());
+                let assets = or_report(
+                    &mut errors,
+                    "extensions.load.technologies",
+                    assets.map(|assets| assets.export_snapshot().nodes),
+                );
+                let seen = super::suggest::technologies(&assets);
                 let registry: Vec<super::catalog::Available> = store_plugins
                     .into_iter()
-                    .map(super::catalog::Available::load)
+                    .map(|plugin| super::catalog::Available::load(plugin, &seen))
                     .collect();
                 (
                     scripts,

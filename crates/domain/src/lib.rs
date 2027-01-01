@@ -222,24 +222,25 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
-    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader,
-    CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck,
-    CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord,
-    FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord,
-    FindingTriageRecord, HiddenTurns, HoneytokenRow, HypothesisRecord, Imported, IntegrityReport,
-    KEV_CATALOG, KmsKeyRow, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
-    MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
-    MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
-    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
-    ProtectionAuditRow, ProvenFinding, ProvenWrite, ProviderTelemetrySummary,
-    RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW, RetestTransitionOutcome, RetestVerdict,
-    RsiLessonRecord, RunHistoryHit, RunHistoryKind, SearchProbe, SessionCookieRecord,
-    SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem,
-    TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState,
-    TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore,
-    WsConnectionRecord, finding_is_open, finding_is_resolved, given_by_words, triage_label,
+    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, AlertOutcome, ApprovalHistoryRecord,
+    ApprovalRuleRecord, AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord,
+    AuthMacroRecord, BodyReader, CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus,
+    CommandAuditRecord, ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG,
+    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
+    FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HiddenTurns, HoneytokenRow,
+    HypothesisRecord, Imported, IntegrityReport, KEV_CATALOG, KmsKeyRow, LOW_DISK_BYTES,
+    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
+    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
+    PkiCertificateRow, PocReplayRecord, ProofManifest, ProtectionAuditRow, ProvenFinding,
+    ProvenWrite, ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW,
+    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, RunHistoryHit, RunHistoryKind,
+    SearchProbe, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
+    TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord,
+    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+    given_by_words, triage_label,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
@@ -316,9 +317,10 @@ mod tests {
         assert!(manifest.scope.allow_loopback_lab);
 
         let store = WorkspaceStore::open(&layout.db_file)?;
+        // Those added later go behind these.
         assert_eq!(
-            store.applied_migrations()?,
-            vec![
+            store.applied_migrations()?[..39],
+            [
                 "0001_initial_schema",
                 "0002_production_fts_and_ledgers",
                 "0003_artex_parity_ledgers",

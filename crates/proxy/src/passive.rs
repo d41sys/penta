@@ -23,7 +23,7 @@ fn jwt_regex() -> Option<&'static Regex> {
         .as_ref()
 }
 
-fn secret_scanner() -> &'static protect::SecretScanner {
+pub(crate) fn secret_scanner() -> &'static protect::SecretScanner {
     SECRET_SCANNER.get_or_init(protect::SecretScanner::new)
 }
 

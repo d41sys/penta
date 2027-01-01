@@ -1,19 +1,29 @@
-//! SSRF-guarded async Outbound Alert Delivery Engine (ARTEX `notify/` parity).
+//! Alerts for new findings: where a workspace's channels are kept, and their delivery to Slack,
+//! Discord, Telegram, DingTalk, Feishu/Lark, WeCom and webhooks of one's own (ARTEX `notify/`).
 //!
-//! Dispatches severity-filtered payloads to Slack, Discord, Telegram, DingTalk, Feishu/Lark,
-//! WeCom, and custom webhooks while enforcing `PinnedResolver` SSRF protection and recording
-//! delivery status/latency/errors in SQLite `alert_deliveries`.
+//! A channel's address lets anyone who has it post there, so the channels are kept with the
+//! other secrets, outside the workspace (see [`crate::secret_file`]). The store queues each new
+//! finding while a channel is on; [`deliver_new_findings`] empties the queue. What may leave is
+//! an [`AlertSnapshot`] and nothing else. An address is resolved once and pinned for each try,
+//! private, link-local and metadata addresses are refused, and a redirect is not followed.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use domain::{
-    AlertChannelConfig, AlertDeliveryRecord, AlertSnapshot, WorkspaceStore, mask_alert_endpoint,
-    render_alert_payload, should_dispatch_alert,
+    AlertChannelConfig, AlertChannelKind, AlertDeliveryRecord, AlertOutcome, AlertSnapshot,
+    FindingRecord, WorkspaceStore, finding_is_resolved, mask_alert_endpoint, render_alert_payload,
+    severity_rank, should_dispatch_alert,
 };
-use policy::{ActionRisk, PinnedResolver, ScopePolicy};
-use serde::{Deserialize, Serialize};
+use policy::stop::{self, Ticket, WorkKind};
+use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy};
+use serde_json::Value;
 use url::Url;
+use zeroize::Zeroizing;
+
+use crate::passive::secret_scanner;
+use crate::secret_file::{ALERT_CHANNELS, Secrets};
 
 const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,9 +32,359 @@ const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_ALERT_RETRY_ATTEMPTS: usize = 4;
 /// Maximum backoff delay in milliseconds permitted by `AlertRetryPolicy`.
 pub const MAX_ALERT_RETRY_BACKOFF_MS: u64 = 5_000;
+/// How often whoever delivers looks for new findings.
+pub const ALERT_POLL: Duration = Duration::from_secs(2);
+/// The severities a channel can start at, the worst first.
+pub const ALERT_SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "info"];
+
+/// More findings than this at once, as an import brings, go to a channel as one message.
+const TOLD_ONE_BY_ONE: usize = 3;
+/// The classes and hosts such a message names.
+const NAMES_LISTED: usize = 5;
+const MAX_TITLE_CHARS: usize = 300;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_CHANNELS: usize = 20;
+/// How much of an answer is read for the error some services put in a 200.
+const MAX_ANSWER_BYTES: usize = 16 * 1024;
+const LOCAL_ONLY: &str = "this workspace keeps its data local, so nothing was sent";
+
+// ---- The channels -------------------------------------------------------------------------
+
+/// A channel to add.
+pub struct NewAlertChannel {
+    pub name: String,
+    pub kind: AlertChannelKind,
+    pub address: Zeroizing<String>,
+    /// One of [`ALERT_SEVERITIES`].
+    pub min_severity: String,
+    /// Words a finding's class must hold one of; empty for every class.
+    pub only: Vec<String>,
+    /// Words it must hold none of.
+    pub except: Vec<String>,
+}
+
+/// Without the address.
+impl std::fmt::Debug for NewAlertChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAlertChannel")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The alert channels of `store`, each with its address: show [`AlertChannelConfig::masked_target`].
+///
+/// # Errors
+/// They cannot be read.
+pub fn alert_channels(store: &WorkspaceStore) -> Result<Vec<AlertChannelConfig>, String> {
+    Secrets::of(store)?.map_or_else(|| Ok(Vec::new()), |secrets| read(&secrets))
+}
+
+/// Whether the workspace had channels that are not on this computer: it was moved, copied or
+/// restored, and nobody is told of its findings.
+#[must_use]
+pub fn alert_channels_left_behind(store: &WorkspaceStore, here: &[AlertChannelConfig]) -> bool {
+    here.is_empty() && store.alerts_on().unwrap_or(false)
+}
+
+/// Queue new findings exactly when a channel here is on. For when a workspace is opened: its
+/// database may be older than its channels.
+///
+/// # Errors
+/// The channels cannot be read, or the database not written.
+pub fn sync_alert_channels(store: &WorkspaceStore) -> Result<(), String> {
+    let channels = alert_channels(store)?;
+    if channels.is_empty() {
+        return Ok(());
+    }
+    queue_for(store, &channels)
+}
+
+/// Add a channel, on from now. One of the same name is replaced.
+///
+/// # Errors
+/// The channel is not valid, its address may not be sent to, or it cannot be saved outside the
+/// workspace.
+pub fn add_alert_channel(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    new: NewAlertChannel,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let name = new.name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err("give the channel a name".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name holds a character that cannot be shown".to_string());
+    }
+    check_severity(&new.min_severity)?;
+    let address = check_address(new.kind, &new.address, scope)?;
+    let words = |words: Vec<String>| {
+        let words = words.into_iter().map(|w| w.trim().to_string());
+        words.filter(|w| !w.is_empty()).collect::<Vec<_>>()
+    };
+    let channel = AlertChannelConfig {
+        id: String::new(),
+        name: name.to_string(),
+        kind: new.kind,
+        endpoint_url: address.to_string(),
+        min_severity: new.min_severity,
+        enabled: true,
+        vulnclass_include: words(new.only),
+        vulnclass_exclude: words(new.except),
+    };
+    edit(store, move |channels| {
+        if let Some(held) = channels.iter_mut().find(|c| c.name == channel.name) {
+            let id = std::mem::take(&mut held.id);
+            *held = AlertChannelConfig { id, ..channel };
+            return Ok(());
+        }
+        if channels.len() >= MAX_CHANNELS {
+            return Err(format!("a workspace has at most {MAX_CHANNELS} channels"));
+        }
+        let mut number = crate::now_ms();
+        while channels.iter().any(|c| c.id == format!("alert-{number}")) {
+            number += 1;
+        }
+        channels.push(AlertChannelConfig {
+            id: format!("alert-{number}"),
+            ..channel
+        });
+        Ok(())
+    })
+}
+
+/// Switch the channel `id` on or off.
+///
+/// # Errors
+/// There is no such channel, or it cannot be saved.
+pub fn switch_alert_channel(
+    store: &WorkspaceStore,
+    id: &str,
+    on: bool,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    edit(store, |channels| {
+        held(channels, id)?.enabled = on;
+        Ok(())
+    })
+}
+
+/// Have the channel `id` told of findings of `severity` and worse.
+///
+/// # Errors
+/// There is no such channel or severity, or it cannot be saved.
+pub fn set_alert_severity(
+    store: &WorkspaceStore,
+    id: &str,
+    severity: &str,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    check_severity(severity)?;
+    edit(store, |channels| {
+        held(channels, id)?.min_severity = severity.to_string();
+        Ok(())
+    })
+}
+
+/// Remove the channel `id` with its address.
+///
+/// # Errors
+/// There is no such channel, or the rest cannot be saved.
+pub fn remove_alert_channel(
+    store: &WorkspaceStore,
+    id: &str,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    edit(store, |channels| {
+        held(channels, id)?;
+        channels.retain(|c| c.id != id);
+        Ok(())
+    })
+}
+
+fn held<'a>(
+    channels: &'a mut [AlertChannelConfig],
+    id: &str,
+) -> Result<&'a mut AlertChannelConfig, String> {
+    let found = channels.iter_mut().find(|c| c.id == id);
+    found.ok_or_else(|| "this channel is gone".to_string())
+}
+
+fn read(secrets: &Secrets) -> Result<Vec<AlertChannelConfig>, String> {
+    match secrets.read(ALERT_CHANNELS)? {
+        // Serde's message may quote what it read.
+        Some(text) => serde_json::from_slice(&text)
+            .map_err(|e| format!("{ALERT_CHANNELS} is not valid (line {})", e.line())),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn queue_for(store: &WorkspaceStore, channels: &[AlertChannelConfig]) -> Result<(), String> {
+    store
+        .set_alerts_on(channels.iter().any(|c| c.enabled))
+        .map_err(|e| e.to_string())
+}
+
+fn edit(
+    store: &WorkspaceStore,
+    change: impl FnOnce(&mut Vec<AlertChannelConfig>) -> Result<(), String>,
+) -> Result<Vec<AlertChannelConfig>, String> {
+    let secrets = Secrets::of(store)?.ok_or("this workspace has no folder to keep channels for")?;
+    if !secrets.are_ours() {
+        return Err(
+            "the workspace or Penta's folder belongs to another user; run Penta as that user"
+                .to_string(),
+        );
+    }
+    secrets.can_save()?;
+    let _lock = secrets.lock(ALERT_CHANNELS)?;
+    let mut channels = read(&secrets)?;
+    if channels.is_empty() {
+        // What a workspace from elsewhere queued was not for the channel added now.
+        store.set_alerts_on(false).map_err(|e| e.to_string())?;
+    }
+    change(&mut channels)?;
+    if channels.is_empty() {
+        secrets.remove(ALERT_CHANNELS)?;
+    } else {
+        let text = Zeroizing::new(serde_json::to_vec(&channels).map_err(|e| e.to_string())?);
+        secrets.write(ALERT_CHANNELS, &text)?;
+    }
+    queue_for(store, &channels)?;
+    Ok(channels)
+}
+
+fn check_severity(severity: &str) -> Result<(), String> {
+    if ALERT_SEVERITIES.contains(&severity) {
+        return Ok(());
+    }
+    Err(format!(
+        "severity is one of {}",
+        ALERT_SEVERITIES.join(", ")
+    ))
+}
+
+/// What can be told of an address without asking DNS, so that a wrong one is refused while the
+/// person types it and not at the first finding.
+fn check_address<'a>(
+    kind: AlertChannelKind,
+    address: &'a str,
+    scope: &ScopePolicy,
+) -> Result<&'a str, String> {
+    let address = address.trim();
+    // The parser's own message may quote the address.
+    let parsed = Url::parse(address)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or("the address is not an http or https URL")?;
+    let host = parsed.host_str().ok_or("the address names no host")?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+        && !egress(scope, String::new()).is_dial_ip_allowed(ip)
+    {
+        return Err(refused_address(ip));
+    }
+    if kind == AlertChannelKind::Telegram && !parsed.query_pairs().any(|(k, _)| k == "chat_id") {
+        return Err(format!(
+            "a Telegram address ends in the chat to post to: {}",
+            kind.address_example()
+        ));
+    }
+    Ok(address)
+}
+
+fn refused_address(ip: IpAddr) -> String {
+    format!("{ip} is a private, local or metadata address, and alerts go only to public ones")
+}
+
+// ---- What an alert says -------------------------------------------------------------------
+
+/// `text` with the secrets in it masked, on one line, `max` characters at most.
+fn safe(text: &str, max: usize) -> String {
+    let (masked, _) = secret_scanner().redact_safe(text);
+    let mut out: String = masked
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect();
+    if masked.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// The host a finding is about: of its exchange, else of its asset. Empty for what names no
+/// host, such as a bare path.
+fn host_of(store: &WorkspaceStore, finding: &FindingRecord) -> String {
+    let exchange = finding
+        .traffic_id
+        .and_then(|id| store.get_traffic_by_id(id).ok().flatten());
+    if let Some(exchange) = exchange {
+        return exchange.host;
+    }
+    let asset = finding.asset_id.as_deref().unwrap_or_default();
+    if let Some((_, rest)) = asset.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return authority.rsplit('@').next().unwrap_or_default().to_string();
+    }
+    // `origin:shop.test`, but not the port of `shop.test:443`.
+    let named = match asset.split_once(':') {
+        Some((_, rest)) if rest.parse::<u16>().is_err() => rest,
+        _ => asset,
+    };
+    if named.contains(['/', '?', '#', '@']) {
+        return String::new();
+    }
+    named.to_string()
+}
+
+fn snapshot(store: &WorkspaceStore, finding: &FindingRecord) -> AlertSnapshot {
+    AlertSnapshot {
+        title: safe(&finding.title, MAX_TITLE_CHARS),
+        severity: safe(&finding.severity, MAX_NAME_CHARS),
+        vuln_class: safe(&finding.vuln_class, MAX_NAME_CHARS),
+        asset: safe(&host_of(store, finding), MAX_NAME_CHARS),
+    }
+}
+
+/// The first few different `names`, and how many more there are.
+fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: BTreeSet<&str> = names.filter(|n| !n.is_empty()).collect();
+    let more = names.len().saturating_sub(NAMES_LISTED);
+    let mut text = names
+        .into_iter()
+        .take(NAMES_LISTED)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
+}
+
+/// What `channel` is sent of `alerts`: those it asks for, or one message counting them.
+fn messages(channel: &AlertChannelConfig, alerts: &[AlertSnapshot]) -> Vec<AlertSnapshot> {
+    let wanted: Vec<&AlertSnapshot> = alerts
+        .iter()
+        .filter(|alert| should_dispatch_alert(channel, alert))
+        .collect();
+    if wanted.len() <= TOLD_ONE_BY_ONE {
+        return wanted.into_iter().cloned().collect();
+    }
+    let worst = wanted
+        .iter()
+        .max_by_key(|alert| severity_rank(&alert.severity))
+        .map_or_else(String::new, |alert| alert.severity.clone());
+    vec![AlertSnapshot {
+        title: format!("{} new findings", wanted.len()),
+        severity: worst,
+        vuln_class: listed(wanted.iter().map(|alert| alert.vuln_class.as_str())),
+        asset: listed(wanted.iter().map(|alert| alert.asset.as_str())),
+    }]
+}
+
+// ---- Delivery -----------------------------------------------------------------------------
 
 /// Bounded exponential backoff retry policy for outbound alert webhook deliveries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlertRetryPolicy {
     pub max_attempts: usize,
     pub initial_backoff_ms: u64,
@@ -35,13 +395,20 @@ impl Default for AlertRetryPolicy {
     fn default() -> Self {
         Self {
             max_attempts: 3,
-            initial_backoff_ms: 100,
+            initial_backoff_ms: 500,
             max_backoff_ms: 2_000,
         }
     }
 }
 
 impl AlertRetryPolicy {
+    /// One try, for a person who waits for the answer.
+    const ONCE: Self = Self {
+        max_attempts: 1,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+    };
+
     /// Clamp retry attempts to `1..=4` and backoff bounds to `<= 5_000` ms so callers cannot hang.
     #[must_use]
     pub fn clamped(self) -> Self {
@@ -69,285 +436,233 @@ impl AlertRetryPolicy {
     }
 }
 
-/// Summary report returned after attempting alert delivery with retries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlertDeliveryAttemptReport {
-    pub delivered: bool,
-    pub attempts: usize,
-    pub final_status: Option<u16>,
-    pub last_error: Option<String>,
-}
-
-enum WebhookAttemptError {
-    Permanent(String),
-    Transient(String),
-}
-
-impl WebhookAttemptError {
-    fn into_message(self) -> String {
-        match self {
-            Self::Permanent(msg) | Self::Transient(msg) => msg,
-        }
-    }
-
-    const fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient(_))
-    }
-}
-
-const fn is_transient_http_status(status: u16) -> bool {
-    matches!(status, 429 | 500..=599)
-}
-
-/// Retry delivery of a JSON webhook payload using bounded exponential backoff for transient
-/// failures only (HTTP 429, 5xx, or transport/timeout errors).
+/// Send the findings that wait to the channels that ask for them, and keep what became of each
+/// message. Returns those. A finding is taken off the queue before it is sent: one is told of
+/// once at most, whoever else delivers.
 ///
-/// Never retries SSRF rejections, scope blocks, invalid URLs, redirects, or non-429 4xx errors.
-/// Enforces dial-time SSRF / `PinnedResolver` / `allow_local_webhook` checks on every attempt.
-pub async fn retry_alert_delivery(
-    endpoint_url: &str,
-    payload: &serde_json::Value,
-    allow_local_webhook: bool,
-    retry_policy: &AlertRetryPolicy,
-) -> AlertDeliveryAttemptReport {
-    let policy = retry_policy.clamped();
-    let mut attempts = 0_usize;
-    let mut final_status = None;
-    let mut last_error = None;
-
-    for attempt_idx in 0..policy.max_attempts {
-        attempts = attempt_idx + 1;
-        match send_pinned_webhook(endpoint_url, payload, allow_local_webhook).await {
-            Ok(status) if (200..300).contains(&status) => {
-                return AlertDeliveryAttemptReport {
-                    delivered: true,
-                    attempts,
-                    final_status: Some(status),
-                    last_error: None,
-                };
-            }
-            Ok(status) => {
-                final_status = Some(status);
-                last_error = Some(format!("Webhook returned HTTP {status}"));
-                if !is_transient_http_status(status) {
-                    break;
-                }
-            }
-            Err(err) => {
-                let transient = err.is_transient();
-                final_status = None;
-                last_error = Some(err.into_message());
-                if !transient {
-                    break;
-                }
-            }
-        }
-
-        if attempt_idx + 1 < policy.max_attempts {
-            let delay = policy.backoff_duration(attempt_idx);
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-        }
-    }
-
-    AlertDeliveryAttemptReport {
-        delivered: false,
-        attempts,
-        final_status,
-        last_error,
-    }
-}
-
-/// Deliver an `AlertSnapshot` to a single configured `AlertChannelConfig` with bounded retries
-/// for transient failures, enforcing SSRF checks on every attempt and optionally recording the
-/// final delivery outcome in `WorkspaceStore`.
-pub async fn deliver_alert_with_retry(
-    channel: &AlertChannelConfig,
-    alert: &AlertSnapshot,
-    allow_local_webhook: bool,
-    retry_policy: &AlertRetryPolicy,
-    store: Option<&WorkspaceStore>,
-) -> AlertDeliveryAttemptReport {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
-    let payload = render_alert_payload(channel.kind, alert);
-    let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    let started = Instant::now();
-
-    let report = retry_alert_delivery(
-        &channel.endpoint_url,
-        &payload,
-        allow_local_webhook,
-        retry_policy,
-    )
-    .await;
-
-    if let Some(st) = store {
-        let latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-        let record = AlertDeliveryRecord {
-            id: 0,
-            channel_id: channel.id.clone(),
-            channel_name: channel.name.clone(),
-            timestamp_ms: ts,
-            status: if report.delivered {
-                "sent".to_string()
-            } else {
-                "failed".to_string()
-            },
-            http_status: report.final_status,
-            latency_ms,
-            error_text: report.last_error.clone().unwrap_or_default(),
-            payload_json,
-        };
-        let _ = st.record_alert_delivery(&record);
-    }
-
-    report
-}
-
-/// Dispatch an `AlertSnapshot` to a single configured `AlertChannelConfig`, enforcing
-/// dial-time SSRF protection and recording the delivery outcome in `WorkspaceStore`.
-pub async fn dispatch_alert_channel(
-    channel: &AlertChannelConfig,
-    alert: &AlertSnapshot,
-    allow_local_webhook: bool,
+/// # Errors
+/// The queue or the channels cannot be read; what waits keeps waiting.
+pub async fn deliver_new_findings(
     store: &WorkspaceStore,
-) -> AlertDeliveryRecord {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
-    let payload = render_alert_payload(channel.kind, alert);
-    let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    let started = Instant::now();
-
-    let result = send_pinned_webhook(&channel.endpoint_url, &payload, allow_local_webhook).await;
-    let latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-
-    let mut record = match result {
-        Ok(status) if (200..300).contains(&status) => AlertDeliveryRecord {
-            id: 0,
-            channel_id: channel.id.clone(),
-            channel_name: channel.name.clone(),
-            timestamp_ms: ts,
-            status: "sent".to_string(),
-            http_status: Some(status),
-            latency_ms,
-            error_text: String::new(),
-            payload_json,
-        },
-        Ok(status) => AlertDeliveryRecord {
-            id: 0,
-            channel_id: channel.id.clone(),
-            channel_name: channel.name.clone(),
-            timestamp_ms: ts,
-            status: "failed".to_string(),
-            http_status: Some(status),
-            latency_ms,
-            error_text: format!("Webhook returned HTTP {status}"),
-            payload_json,
-        },
-        Err(err) => AlertDeliveryRecord {
-            id: 0,
-            channel_id: channel.id.clone(),
-            channel_name: channel.name.clone(),
-            timestamp_ms: ts,
-            status: "failed".to_string(),
-            http_status: None,
-            latency_ms,
-            error_text: err.into_message(),
-            payload_json,
-        },
-    };
-
-    if let Ok(id) = store.record_alert_delivery(&record) {
-        record.id = id;
+    scope: &ScopePolicy,
+    retry: &AlertRetryPolicy,
+) -> Result<Vec<AlertDeliveryRecord>, String> {
+    let ticket = Ticket::now();
+    if !store.finding_alerts_waiting().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
     }
+    let channels = alert_channels(store)?;
+    let alerts: Vec<AlertSnapshot> = store
+        .take_finding_alerts()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|finding| !finding_is_resolved(&finding.status, ""))
+        .map(|finding| snapshot(store, finding))
+        .collect();
+    // Beside one another: a channel that does not answer holds up no other.
+    let sends = channels.iter().map(|channel| {
+        let messages = messages(channel, &alerts);
+        async move {
+            let mut records = Vec::with_capacity(messages.len());
+            for message in &messages {
+                records.push(deliver(store, scope, channel, message, retry, ticket).await);
+            }
+            records
+        }
+    });
+    Ok(futures_util::future::join_all(sends)
+        .await
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Send the channel `id` a message that says it is a test, whatever its severity or switch.
+///
+/// # Errors
+/// There is no such channel, or the channels cannot be read.
+pub async fn send_test_alert(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    id: &str,
+) -> Result<AlertDeliveryRecord, String> {
+    let mut channels = alert_channels(store)?;
+    let channel = held(&mut channels, id)?;
+    let message = AlertSnapshot {
+        title: "Test message from Penta".to_string(),
+        severity: channel.min_severity.clone(),
+        vuln_class: String::new(),
+        asset: String::new(),
+    };
+    let once = AlertRetryPolicy::ONCE;
+    Ok(deliver(store, scope, channel, &message, &once, Ticket::now()).await)
+}
+
+/// How one message ended.
+struct End {
+    outcome: AlertOutcome,
+    http_status: Option<u16>,
+    error: String,
+}
+
+impl End {
+    fn without_answer(outcome: AlertOutcome, error: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            http_status: None,
+            error: error.into(),
+        }
+    }
+}
+
+async fn deliver(
+    store: &WorkspaceStore,
+    scope: &ScopePolicy,
+    channel: &AlertChannelConfig,
+    message: &AlertSnapshot,
+    retry: &AlertRetryPolicy,
+    ticket: Ticket,
+) -> AlertDeliveryRecord {
+    let timestamp_ms = crate::now_ms();
+    let started = Instant::now();
+    let payload = render_alert_payload(channel.kind, message);
+    // A stop ends the message under way, its retries and those behind it.
+    let end = if ticket.is_stopped() {
+        End::without_answer(AlertOutcome::Stopped, stop::Stopped.to_string())
+    } else {
+        let sending = send_with_retry(store, scope, channel, &payload, retry);
+        stop::run(WorkKind::Request, sending)
+            .await
+            .unwrap_or_else(|stopped| {
+                End::without_answer(AlertOutcome::Stopped, stopped.to_string())
+            })
+    };
+    let mut record = AlertDeliveryRecord {
+        id: 0,
+        channel_id: channel.id.clone(),
+        channel_name: channel.name.clone(),
+        timestamp_ms,
+        status: end.outcome,
+        http_status: end.http_status,
+        latency_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        error_text: end.error,
+        payload_json: payload.to_string(),
+    };
+    // A database that cannot be written loses the record; the message is gone all the same.
+    record.id = store.record_alert_delivery(&record).unwrap_or_default();
     record
 }
 
-/// Dispatch an alert to every enabled channel whose `min_severity` threshold is satisfied.
-pub async fn dispatch_matching_alerts(
-    channels: &[AlertChannelConfig],
-    alert: &AlertSnapshot,
-    allow_local_webhook: bool,
+/// Try until the channel takes the message, backing off after what may pass: HTTP 429 and 5xx,
+/// a failed lookup or connection. A refused address, a redirect or another 4xx is final.
+async fn send_with_retry(
     store: &WorkspaceStore,
-) -> Vec<AlertDeliveryRecord> {
-    let mut records = Vec::new();
-    for ch in channels {
-        if should_dispatch_alert(ch, alert) {
-            records.push(dispatch_alert_channel(ch, alert, allow_local_webhook, store).await);
+    scope: &ScopePolicy,
+    channel: &AlertChannelConfig,
+    payload: &Value,
+    retry: &AlertRetryPolicy,
+) -> End {
+    let retry = retry.clamped();
+    let mut attempt = 0;
+    loop {
+        // Asked before each try: it may be switched on while one waits.
+        if store.local_only().on {
+            return End::without_answer(AlertOutcome::Held, LOCAL_ONLY);
         }
+        let failure = match post(channel, payload, scope).await {
+            Ok(status) => {
+                return End {
+                    outcome: AlertOutcome::Sent,
+                    http_status: Some(status),
+                    error: String::new(),
+                };
+            }
+            Err(failure) => failure,
+        };
+        attempt += 1;
+        if !failure.may_pass || attempt >= retry.max_attempts {
+            return End {
+                outcome: AlertOutcome::Failed,
+                http_status: failure.http_status,
+                error: failure.why,
+            };
+        }
+        tokio::time::sleep(retry.backoff_duration(attempt - 1)).await;
     }
-    records
 }
 
-fn mask_webhook_endpoint(endpoint_url: &str) -> String {
-    let trimmed = endpoint_url.trim();
-    if let Ok(mut parsed) = Url::parse(trimmed) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-        }
-        return mask_alert_endpoint(parsed.as_str());
-    }
-    mask_alert_endpoint(trimmed)
+struct Failure {
+    http_status: Option<u16>,
+    why: String,
+    /// Whether another try may do better.
+    may_pass: bool,
 }
 
-async fn send_pinned_webhook(
-    endpoint_url: &str,
-    payload: &serde_json::Value,
-    allow_local: bool,
-) -> Result<u16, WebhookAttemptError> {
-    let masked_endpoint = mask_webhook_endpoint(endpoint_url);
-    let parsed = Url::parse(endpoint_url.trim()).map_err(|e| {
-        WebhookAttemptError::Permanent(format!("Invalid webhook URL ({masked_endpoint}): {e}"))
-    })?;
+impl Failure {
+    fn last(why: impl Into<String>) -> Self {
+        Self {
+            http_status: None,
+            why: why.into(),
+            may_pass: false,
+        }
+    }
+
+    fn passing(why: String) -> Self {
+        Self {
+            may_pass: true,
+            ..Self::last(why)
+        }
+    }
+}
+
+/// The policy an alert is sent under: only the channel's own host, never one the workspace
+/// denies, and a loopback address only where the workspace has the loopback lab on.
+fn egress(scope: &ScopePolicy, host: String) -> ScopePolicy {
+    ScopePolicy::new(
+        vec![host],
+        scope.deny_hosts().to_vec(),
+        scope.allow_loopback_lab(),
+    )
+}
+
+/// Post `payload` once. Returns the status of an answer that took it.
+async fn post(
+    channel: &AlertChannelConfig,
+    payload: &Value,
+    scope: &ScopePolicy,
+) -> Result<u16, Failure> {
+    // All that any message below may say of the address.
+    let masked = mask_alert_endpoint(&channel.endpoint_url);
+    let parsed = Url::parse(channel.endpoint_url.trim())
+        .map_err(|e| Failure::last(format!("the address of this channel does not read: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(WebhookAttemptError::Permanent(
-            "Only http/https alert webhooks are permitted".to_string(),
-        ));
+        return Err(Failure::last("the address is not an http or https URL"));
     }
-    let raw_host = parsed
+    let host = parsed
         .host_str()
-        .ok_or_else(|| WebhookAttemptError::Permanent("Missing host in webhook URL".to_string()))?;
-    let bare_host = raw_host.trim_matches(['[', ']']);
-    let is_ipv6 = bare_host.contains(':');
+        .ok_or_else(|| Failure::last("the address names no host"))?;
+    let bare_host = host.trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().unwrap_or(443);
-
-    let resolve_host = if is_ipv6 {
-        format!("[{bare_host}]")
-    } else {
-        bare_host.to_string()
-    };
-    let scope_entry = if is_ipv6 {
-        format!("[{bare_host}]:{port}")
-    } else {
-        match parsed.port() {
-            Some(p) => format!("{bare_host}:{p}"),
-            None => bare_host.to_string(),
-        }
+    let named = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
     };
 
-    let policy = ScopePolicy::new(vec![scope_entry], vec![], allow_local);
     let resolver = PinnedResolver::from_system()
-        .map_err(|e| WebhookAttemptError::Permanent(format!("DNS resolver init failed: {e}")))?;
-    let pinned = resolver
-        .resolve_and_pin(&policy, &resolve_host, port, ActionRisk::Passive)
+        .map_err(|e| Failure::last(format!("cannot look up {masked}: {e}")))?;
+    let addr = resolver
+        .resolve_and_pin(&egress(scope, named), host, port, ActionRisk::Passive)
         .await
-        .map_err(|e| {
-            WebhookAttemptError::Permanent(format!(
-                "SSRF guard blocked webhook host ({masked_endpoint}): {e}"
-            ))
-        })?;
-    let addr = pinned.first().copied().ok_or_else(|| {
-        WebhookAttemptError::Permanent(format!(
-            "SSRF guard returned no addresses for {masked_endpoint}"
-        ))
-    })?;
+        .map_err(|e| match e {
+            DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. } => {
+                Failure::passing(format!("cannot look up {masked}: {e}"))
+            }
+            DnsPinError::ForbiddenIp { ip, .. } => Failure::last(refused_address(ip)),
+            e => Failure::last(format!("{masked} was refused: {e}")),
+        })?
+        .first()
+        .copied()
+        .ok_or_else(|| Failure::passing(format!("{masked} has no address")))?;
 
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -357,211 +672,106 @@ async fn send_pinned_webhook(
     if bare_host.parse::<IpAddr>().is_err() {
         builder = builder.resolve(bare_host, addr);
     }
-    let client = builder.build().map_err(|e| {
-        WebhookAttemptError::Permanent(format!("HTTP client build failed: {}", e.without_url()))
-    })?;
-    let resp = client
-        .post(parsed.as_str())
+    let client = builder
+        .build()
+        .map_err(|e| Failure::last(format!("cannot send: {}", e.without_url())))?;
+    let mut answer = client
+        .post(parsed)
         .json(payload)
         .send()
         .await
-        .map_err(|e| {
-            WebhookAttemptError::Transient(format!(
-                "Webhook delivery to {masked_endpoint} failed: {}",
-                e.without_url()
-            ))
-        })?;
-    Ok(resp.status().as_u16())
+        .map_err(|e| Failure::passing(format!("{masked} did not answer: {}", e.without_url())))?;
+    let status = answer.status().as_u16();
+    if !answer.status().is_success() {
+        return Err(Failure {
+            http_status: Some(status),
+            why: format!("{masked} answered HTTP {status}"),
+            may_pass: matches!(status, 429 | 500..=599),
+        });
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = answer.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_ANSWER_BYTES {
+            break;
+        }
+    }
+    match refusal_in(channel.kind, &body) {
+        Some(why) => Err(Failure {
+            http_status: Some(status),
+            why: format!("{masked} refused the message: {why}"),
+            may_pass: false,
+        }),
+        None => Ok(status),
+    }
+}
+
+/// Why the service did not take the message though it answered 200: DingTalk, WeCom and Feishu
+/// say so in the body.
+fn refusal_in(kind: AlertChannelKind, body: &[u8]) -> Option<String> {
+    let (code, words) = match kind {
+        AlertChannelKind::DingTalk | AlertChannelKind::WeCom => ("errcode", "errmsg"),
+        AlertChannelKind::Feishu => ("code", "msg"),
+        _ => return None,
+    };
+    let answer: Value = serde_json::from_slice(body).ok()?;
+    let number = answer[code].as_i64().filter(|number| *number != 0)?;
+    let words = safe(answer[words].as_str().unwrap_or_default(), MAX_NAME_CHARS);
+    Some(format!("{words} ({number})"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::AlertChannelKind;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    fn sample_alert() -> AlertSnapshot {
-        AlertSnapshot {
-            title: "Verified IDOR".to_string(),
+    #[test]
+    fn a_message_names_the_host_and_never_a_path_a_query_or_a_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let token = format!("ghp_{}", "a8Kd03Lm56Qr9sTu2VwX4yZ7bC1eF0gHiJ5k");
+        let about = |asset: &str| FindingRecord {
+            id: "f".to_string(),
+            title: format!("Token {token} in a page"),
             severity: "high".to_string(),
-            vuln_class: "CWE-639".to_string(),
-            asset: "lab.local".to_string(),
-            summary: "Confirmed cross-tenant read.".to_string(),
-        }
-    }
-
-    #[tokio::test]
-    async fn blocks_ssrf_and_delivers_and_logs_local_webhook()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let alert = sample_alert();
-
-        // 1. Metadata SSRF blocked and logged
-        let bad = AlertChannelConfig {
-            id: "bad".to_string(),
-            name: "Bad".to_string(),
-            kind: AlertChannelKind::Webhook,
-            endpoint_url: "http://169.254.169.254/hook".to_string(),
-            min_severity: "low".to_string(),
-            enabled: true,
-            vulnclass_include: Vec::new(),
-            vulnclass_exclude: Vec::new(),
+            vuln_class: "CWE-200".to_string(),
+            status: "candidate".to_string(),
+            asset_id: Some(asset.to_string()),
+            traffic_id: None,
+            summary: "the body said: hunter2".to_string(),
+            poc_script: Some("curl hunter2".to_string()),
+            created_at_ms: 1,
         };
-        let blocked = dispatch_alert_channel(&bad, &alert, false, &store).await;
-        assert_eq!(blocked.status, "failed");
-        assert!(blocked.error_text.contains("SSRF"));
-
-        // 2. Local test webhook succeeds and logs HTTP 200
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-            }
-        });
-        let good = AlertChannelConfig {
-            id: "feishu-1".to_string(),
-            name: "SecOps Feishu".to_string(),
-            kind: AlertChannelKind::Feishu,
-            endpoint_url: format!("http://{addr}/hook"),
-            min_severity: "high".to_string(),
-            enabled: true,
-            vulnclass_include: Vec::new(),
-            vulnclass_exclude: Vec::new(),
-        };
-        let sent = dispatch_alert_channel(&good, &alert, true, &store).await;
-        assert_eq!(sent.status, "sent");
-        assert_eq!(sent.http_status, Some(200));
-        assert_eq!(store.list_alert_deliveries(10)?.len(), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn strips_secret_webhook_tokens_from_persisted_errors_and_rejects_redirects_and_schemes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let alert = sample_alert();
-
-        // 1. Disallowed scheme rejected
-        let file_chan = AlertChannelConfig {
-            id: "file-1".to_string(),
-            name: "Bad Scheme".to_string(),
-            kind: AlertChannelKind::Webhook,
-            endpoint_url: "file:///etc/passwd".to_string(),
-            min_severity: "low".to_string(),
-            enabled: true,
-            vulnclass_include: Vec::new(),
-            vulnclass_exclude: Vec::new(),
-        };
-        let scheme_res = dispatch_alert_channel(&file_chan, &alert, true, &store).await;
-        assert_eq!(scheme_res.status, "failed");
-        assert!(scheme_res.error_text.contains("http/https"));
-
-        // 2. HTTP 302 redirect is NOT followed
-        let redir_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let redir_addr = redir_listener.local_addr()?;
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = redir_listener.accept().await {
-                let mut buf = vec![0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-            }
-        });
-        let redir_chan = AlertChannelConfig {
-            id: "redir-1".to_string(),
-            name: "Redirect Hook".to_string(),
-            kind: AlertChannelKind::Webhook,
-            endpoint_url: format!("http://{redir_addr}/services/T00/B00/SECRET_REDIR_TOK"),
-            min_severity: "low".to_string(),
-            enabled: true,
-            vulnclass_include: Vec::new(),
-            vulnclass_exclude: Vec::new(),
-        };
-        let redir_res = dispatch_alert_channel(&redir_chan, &alert, true, &store).await;
-        assert_eq!(redir_res.status, "failed");
-        assert_eq!(redir_res.http_status, Some(302));
-        assert!(!redir_res.error_text.contains("SECRET_REDIR_TOK"));
-
-        // 3. Connection error to closed port must NOT leak secret path/query/userinfo
-        let closed_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let closed_addr = closed_listener.local_addr()?;
-        drop(closed_listener);
-
-        let secret_chan = AlertChannelConfig {
-            id: "secret-1".to_string(),
-            name: "Secret Hook".to_string(),
-            kind: AlertChannelKind::Slack,
-            endpoint_url: format!(
-                "http://botuser:botpass@{closed_addr}/services/T11/B22/SUPER_SECRET_SLACK_TOKEN?token=QUERY_SECRET"
+        for (asset, host) in [
+            ("origin:127.0.0.1:3000", "127.0.0.1:3000"),
+            (
+                "endpoint:https://u:p@shop.test:8443/a?key=1",
+                "shop.test:8443",
             ),
-            min_severity: "low".to_string(),
-            enabled: true,
-            vulnclass_include: Vec::new(),
-            vulnclass_exclude: Vec::new(),
-        };
-        let fail_res = dispatch_alert_channel(&secret_chan, &alert, true, &store).await;
-        assert_eq!(fail_res.status, "failed");
-        assert!(fail_res.error_text.contains("•••"));
-        for leaked in ["SUPER_SECRET_SLACK_TOKEN", "QUERY_SECRET", "botpass"] {
+            ("shop.test:443", "shop.test:443"),
+            ("endpoint:/api/invoices/101", ""),
+        ] {
+            assert_eq!(snapshot(&store, &about(asset)).asset, host, "{asset}");
+        }
+        for kind in AlertChannelKind::ALL {
+            let said = render_alert_payload(kind, &snapshot(&store, &about("origin:a.test")));
+            let said = said.to_string();
             assert!(
-                !fail_res.error_text.contains(leaked),
-                "webhook secret '{leaked}' leaked in error_text: {}",
-                fail_res.error_text
+                !said.contains(&token) && !said.contains("hunter2"),
+                "{said}"
             );
+            assert!(said.contains("a.test"), "{said}");
         }
-        let persisted = store.list_alert_deliveries(10)?;
-        assert!(
-            persisted
-                .iter()
-                .all(|d| !d.error_text.contains("SUPER_SECRET_SLACK_TOKEN")
-                    && !d.error_text.contains("QUERY_SECRET")
-                    && !d.error_text.contains("botpass"))
-        );
-
-        // 4. IPv6 loopback webhook formatting & delivery
-        if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
-            let v6_addr = v6_listener.local_addr()?;
-            tokio::spawn(async move {
-                if let Ok((mut sock, _)) = v6_listener.accept().await {
-                    let mut buf = vec![0_u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                }
-            });
-            let v6_chan = AlertChannelConfig {
-                id: "v6-1".to_string(),
-                name: "IPv6 Hook".to_string(),
-                kind: AlertChannelKind::Webhook,
-                endpoint_url: format!("http://{v6_addr}/hook"),
-                min_severity: "low".to_string(),
-                enabled: true,
-                vulnclass_include: Vec::new(),
-                vulnclass_exclude: Vec::new(),
-            };
-            let v6_blocked = dispatch_alert_channel(&v6_chan, &alert, false, &store).await;
-            assert_eq!(v6_blocked.status, "failed");
-            assert!(v6_blocked.error_text.contains("SSRF"));
-
-            let v6_sent = dispatch_alert_channel(&v6_chan, &alert, true, &store).await;
-            assert_eq!(v6_sent.status, "sent");
-            assert_eq!(v6_sent.http_status, Some(200));
-        }
-
         Ok(())
+    }
+
+    #[test]
+    fn a_service_that_refuses_inside_a_200_did_not_take_the_message() {
+        let refused = br#"{"errcode":310000,"errmsg":"keywords not in content"}"#;
+        let why = refusal_in(AlertChannelKind::DingTalk, refused);
+        assert!(why.is_some_and(|why| why.contains("keywords not in content")));
+        let taken = br#"{"errcode":0,"errmsg":"ok"}"#;
+        assert_eq!(refusal_in(AlertChannelKind::WeCom, taken), None);
+        let refused = br#"{"code":19001,"msg":"param invalid"}"#;
+        assert!(refusal_in(AlertChannelKind::Feishu, refused).is_some());
     }
 }
