@@ -202,3 +202,40 @@ async fn a_finding_is_named_by_the_checks_path_not_by_its_random_value() -> Test
     assert!(sent[0].path.starts_with("/backup/x"), "{}", sent[0].path);
     Ok(())
 }
+
+/// The request as it was says something beside a check of its own page, not of another one.
+#[tokio::test]
+async fn a_request_check_keeps_the_plain_request_only_for_the_same_page() -> TestResult {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let requests = [get(format!("http://{addr}/page"))];
+    for (path, same_page) in [("'{{path}}?name=[core]'", true), ("/.git/config", false)] {
+        let store = WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let check = format!(
+            "id: core\nname: Core\nseverity: low\nactive:\n  scope: request\n  requests:\n    - path: {path}\nmatchers:\n  - type: word\n    words: [\"[core]\"]\n"
+        );
+        let cfg = ActiveAuditConfig {
+            checks: vec![CheckId::Custom],
+            test_headers: Vec::new(),
+            custom_checks: vec![parse_yaml_template(&check)?],
+            ..ActiveAuditConfig::default()
+        };
+        let report =
+            run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
+        let [issue] = report.issues.as_slice() else {
+            return Err(format!("{path}: {:?}", report.issues).into());
+        };
+        let roles: Vec<&str> = issue.exchanges.iter().map(|one| one.role.label()).collect();
+        assert_eq!(roles.contains(&"baseline"), same_page, "{path}: {roles:?}");
+    }
+    Ok(())
+}
