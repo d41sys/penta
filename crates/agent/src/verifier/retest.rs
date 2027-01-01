@@ -176,8 +176,12 @@ impl RetestCheck {
             }
             granted.extend(request.put_role(role.headers));
         }
+        // A credential given as it is needs no role to be had again.
         if let Some(victim) = &mut proof.victim
-            && !victim.headers.is_empty()
+            && victim
+                .headers
+                .values()
+                .any(|value| !extract_vault_handles(value).is_empty())
         {
             let role = apply(&victim.role, &proof.attack.url)?;
             granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
