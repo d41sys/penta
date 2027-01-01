@@ -8,7 +8,8 @@ use weft::Runtime;
 
 /// Keeps each setting of each service in a file beside it, and answers as `networksetup` does.
 /// A line of `refuse` names a command that is refused. `places` has a line for each service:
-/// its id, its network location and its name; `location` is the current one.
+/// its id, its network location, its device, its name for `networksetup` and its name in the
+/// preferences; `location` is the current one.
 const STAND_IN: &str = r#"#!/bin/sh
 d=$(dirname "$0")/services
 if grep -qx -e "$1 $2" "$d/../refuse"; then
@@ -23,14 +24,25 @@ case "$1" in
       CurrentSet) printf '/Sets/%s' "$here" ;;
       Sets.$here.Network.Service) sed -n "s/|$here|.*//p" "$p" ;;
       NetworkServices) cut -d'|' -f1 "$p" ;;
-      NetworkServices.*.UserDefinedName)
-        id=${2#NetworkServices.}; sed -n "s/^${id%.UserDefinedName}|[^|]*|//p" "$p" ;;
+      NetworkServices.*)
+        id=${2#NetworkServices.}; key=${id#*.}; id=${id%%.*}
+        [ "$key" = UserDefinedName ] && n=5 || n=3
+        said=$(grep "^$id|" "$p" | cut -d'|' -f$n)
+        if [ -z "$said" ]; then
+          echo "$6: Could not extract value, error: No value at that key path or invalid key path: $2" >&2
+          exit 1
+        fi
+        printf '%s' "$said" ;;
       *) exit 1 ;;
     esac ;;
-  -listallnetworkservices)
+  -listnetworkserviceorder)
     echo "An asterisk (*) denotes that a network service is disabled."
     here=$(cat "$d/../location")
-    sed -n "s/^[^|]*|$here|//p" "$p" ;;
+    grep "^[^|]*|$here|" "$p" | while IFS='|' read -r id at device name kept; do
+      case "$name" in "*"*) order="*" ;; *) order=1 ;; esac
+      printf '(%s) %s\n(Hardware Port: %s, Device: %s)\n\n' \
+        "$order" "${name#"*"}" "$name" "$device"
+    done ;;
   -getinfo) cat "$d/$2/info" ;;
   -getwebproxy|-getsecurewebproxy)
     IFS='|' read -r on server port auth < "$d/$2/${1#-get}"
@@ -76,7 +88,8 @@ impl Mac {
         mac.service("*VPN", "10.9.0.2", "No||0|0", "No||0|0", "No", "Off");
         mac.write(
             "places",
-            "A1|home|Wi-Fi\nA2|home|USB Dock\nA3|home|Cable\nA4|home|*VPN\nB1|work|Office\n",
+            "A1|home|en0|Wi-Fi|Wi-Fi\nA2|home|en10|USB Dock|Dock\nA3|home|en8|Cable|Cable\n\
+             A4|home||*VPN|VPN\nB1|work|en9|Office|Office\n",
         );
         mac.write("location", "home");
         mac
@@ -166,17 +179,58 @@ fn off_leaves_every_setting_as_it_was() {
 }
 
 #[test]
-fn a_service_with_a_new_name_is_put_back_and_a_removed_one_is_forgotten() {
+fn a_service_with_a_new_name_is_put_back() {
     let mac = Mac::new();
     let penta = mac.penta();
     on(&penta).unwrap();
     let services = mac.0.path().join("services");
+    // The dock has another name in the preferences, as an iPhone does.
+    std::fs::rename(services.join("USB Dock"), services.join("My dock")).unwrap();
     std::fs::rename(services.join("Wi-Fi"), services.join("Home net")).unwrap();
-    mac.write("places", "A1|home|Home net\n");
+    mac.write(
+        "places",
+        "A1|home|en0|Home net|Home net\nA2|home|en10|My dock|My dock\n",
+    );
     assert_eq!(penta.turn_off(), Ok(Back::All));
+    assert_eq!(mac.setting("My dock", "webproxy"), "Yes|proxy.corp|3128|0");
     assert_eq!(mac.setting("Home net", "webproxy"), "No||0|0");
     assert_eq!(mac.setting("Home net", "securewebproxy"), "No||0|0");
     assert!(!mac.saved().exists());
+}
+
+#[test]
+fn a_removed_service_is_forgotten() {
+    let mac = Mac::new();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    mac.write("places", "A1|home|en0|Wi-Fi|Wi-Fi\n");
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    assert_eq!(mac.setting("Wi-Fi", "webproxy"), "No||0|0");
+    assert!(!mac.saved().exists());
+}
+
+#[test]
+fn a_service_that_could_not_be_found_again_is_not_changed() {
+    let mac = Mac::new();
+    let before = mac.all();
+    mac.write(
+        "places",
+        "A1|home|en0|Wi-Fi|Wi-Fi\nA2|home||USB Dock|Dock\n",
+    );
+    assert!(matches!(on(&mac.penta()), Err(Fault::Refused(_))));
+    assert_eq!(mac.all(), before);
+}
+
+#[test]
+fn preferences_that_cannot_be_read_are_a_failure_not_another_location() {
+    let mac = Mac::new();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    mac.refuse("-extract NetworkServices.A1.UserDefinedName");
+    assert!(matches!(penta.turn_off(), Err(Fault::NotBack(_))));
+    assert!(penta.is_on());
+    mac.refuse("");
+    assert_eq!(penta.turn_off(), Ok(Back::All));
 }
 
 #[test]
@@ -370,6 +424,20 @@ fn the_switch_starts_the_proxy_and_stopping_it_or_leaving_puts_the_mac_back() {
     assert!(rt.state().mac_proxy.is_on());
     rt.update(|app, _| assert!(app.mac_proxy_lets_go()));
     mac.refuse("");
+    settled(&mut rt, App::toggle_mac_proxy);
+    assert_eq!(mac.all(), before);
+
+    // Once it was off, the next failure is told again.
+    settled(&mut rt, App::toggle_mac_proxy);
+    mac.refuse("-setwebproxystate Wi-Fi");
+    rt.update(|app, _| assert!(!app.mac_proxy_lets_go()));
+    mac.refuse("");
+    // And so is another location that stays on Penta.
+    mac.write("location", "work");
+    rt.update(|app, _| assert!(!app.mac_proxy_lets_go()));
+    rt.update(|app, _| assert!(app.mac_proxy_lets_go()));
+    mac.write("location", "home");
+    assert_eq!(rt.state().mac_proxy.recover(), Ok(Back::All));
     rt.update(|app, _| app.shutdown_for_exit());
     assert_eq!(mac.all(), before);
 }
