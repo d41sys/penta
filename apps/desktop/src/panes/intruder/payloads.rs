@@ -382,6 +382,19 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .key("intruder-summary")
                 .label(summary),
         )
+        // What the template's buttons and tags have to say: beside them a narrow strip has no
+        // room. The reason below already names a tag that stops the attack.
+        .children(
+            s.marker_note
+                .iter()
+                .chain(s.tag_note.iter().filter(|_| refused.is_none()))
+                .map(|note| {
+                    ui::text::caption(t, note.clone())
+                        .w_full()
+                        .wrap(true)
+                        .max_lines(3)
+                }),
+        )
         .children(refused.map(|why| form::error(t, "intruder-refused", &why).w_full()));
 
     let rows = tree_rows(s, cx);
