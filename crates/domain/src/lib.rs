@@ -67,7 +67,7 @@ pub use binary_diff::{
     MAX_DIFF_SECTIONS, MAX_FAMILY_YARA_INDICATORS, MAX_INDICATORS_PER_SAMPLE, MitigationDelta,
     SectionDiff, diff_binary_reports,
 };
-pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use blobs::{BlobError, BlobGcReport, BlobStore, BlobUsage};
 pub use code_review::{
     CodeReviewAnnotationInput, CodeReviewAnnotationRecord, CodeReviewCoverageSummary,
     CodeReviewDiff, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus, ConfinedRepo,
@@ -362,6 +362,7 @@ mod tests {
                 "0041_traffic_account",
                 "0042_traffic_device",
                 "0044_finding_evidence_index",
+                "0045_compressed_blobs",
                 "0046_oast_payloads",
             ]
         );

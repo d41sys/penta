@@ -766,6 +766,10 @@ const MIGRATION_0044_NAME: &str = "0044_finding_evidence_index";
 const MIGRATION_0044_SQL: &str =
     "CREATE INDEX idx_finding_evidence_finding ON finding_evidence(finding_id);";
 
+/// Bodies may be stored compressed, which an older Penta would call damaged.
+const MIGRATION_0045_NAME: &str = "0045_compressed_blobs";
+const MIGRATION_0045_SQL: &str = "-- written by blobs::pack\n";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -848,6 +852,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
     (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
     (MIGRATION_0044_NAME, MIGRATION_0044_SQL),
+    (MIGRATION_0045_NAME, MIGRATION_0045_SQL),
     (oast::MIGRATION_0046_NAME, oast::MIGRATION_0046_SQL),
 ];
 

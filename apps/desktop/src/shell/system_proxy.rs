@@ -135,8 +135,8 @@ struct Service {
 /// What is to be put back in one service.
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
-    /// Its id, which a new name does not change; `None` if macOS did not tell it.
-    id: Option<String>,
+    /// Its id, which a new name does not change.
+    id: String,
     penta: Setting,
     /// Putting back has begun: a setting that has its old address again may still have to be
     /// turned off.
@@ -151,8 +151,13 @@ struct Saved {
 
 /// The network services as macOS keeps them.
 struct Network {
-    /// Those of the current network location: id and name.
-    here: Vec<(String, String)>,
+    /// Those of the current network location that `networksetup` can change.
+    here: Vec<Listed>,
+    /// The names of more of those, which no id was found for: with a new name they could not
+    /// be found again.
+    without_id: Vec<String>,
+    /// The ids of the current location's, those macOS hides among them.
+    location: HashSet<String>,
     /// The ids of every location's.
     exist: HashSet<String>,
 }
@@ -172,6 +177,13 @@ fn each<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
             })
             .collect()
     })
+}
+
+struct Listed {
+    id: String,
+    /// What `networksetup` calls it, which is not always what the preferences do.
+    name: String,
+    enabled: bool,
 }
 
 /// The programs that read and change the settings, or what stands in for them in a test.
@@ -203,29 +215,60 @@ impl Tool<'_> {
     }
 
     /// The text at `key` of the network preferences, or the keys there, one on each line.
-    fn preference(&self, key: &str) -> Result<String, String> {
+    /// `None` when there is no such key.
+    fn preference(&self, key: &str) -> Result<Option<String>, String> {
         let file = self.programs.preferences.display().to_string();
         let said = self.ask(
             &self.programs.plutil,
             &["-extract", key, "raw", "-o", "-", &file],
-        )?;
-        Ok(said.trim_end_matches('\n').to_string())
+        );
+        match said {
+            Ok(said) => Ok(Some(said.trim_end_matches('\n').to_string())),
+            Err(e) if e.contains("No value at that key path") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn network(&self) -> Result<Network, String> {
-        let set = self.preference("CurrentSet")?;
+        let needed = |key: &str| {
+            self.preference(key)?
+                .ok_or_else(|| format!("the network preferences have no {key}"))
+        };
+        let set = needed("CurrentSet")?;
         let set = set.trim_start_matches("/Sets/");
-        let ids = self.preference(&format!("Sets.{set}.Network.Service"))?;
+        let ids = needed(&format!("Sets.{set}.Network.Service"))?;
         let ids: Vec<&str> = ids.lines().collect();
-        let names = each(&ids, |id| {
-            self.preference(&format!("NetworkServices.{id}.UserDefinedName"))
+        let kept = each(&ids, |id| {
+            let name = self.preference(&format!("NetworkServices.{id}.UserDefinedName"))?;
+            let device = self.preference(&format!("NetworkServices.{id}.Interface.DeviceName"))?;
+            Ok::<_, String>((name, device))
         });
-        let here = ids.iter().zip(names);
-        let exist = self.preference("NetworkServices")?;
+        let kept: Vec<_> = kept.into_iter().collect::<Result<_, _>>()?;
+        // The preferences say "iPhone" where `networksetup` says "iPhone USB": what no name
+        // matches is found by its device, unless two services share that.
+        let id_of = |name: &str, device: &str| {
+            let named = |(kept, _): &(Option<String>, _)| kept.as_deref() == Some(name);
+            let at = kept.iter().position(named).or_else(|| {
+                let on_device = |at: &usize| kept[*at].1.as_deref() == Some(device);
+                let mut same = (0..kept.len()).filter(on_device);
+                same.next().filter(|_| same.next().is_none())
+            })?;
+            Some(ids[at].to_string())
+        };
+        let mut here = Vec::new();
+        let mut without_id = Vec::new();
+        for (name, device, enabled) in self.listed()? {
+            match id_of(&name, &device) {
+                Some(id) => here.push(Listed { id, name, enabled }),
+                None if enabled => without_id.push(name),
+                None => {}
+            }
+        }
+        let exist = needed("NetworkServices")?;
         Ok(Network {
-            here: here
-                .filter_map(|(id, name)| Some(((*id).to_string(), name.ok()?)))
-                .collect(),
+            here,
+            without_id,
+            location: ids.iter().map(ToString::to_string).collect(),
             exist: exist.lines().map(str::to_string).collect(),
         })
     }
@@ -269,17 +312,26 @@ impl Tool<'_> {
         ))
     }
 
-    /// The network services by name, with whether each is enabled.
-    fn services(&self) -> Result<Vec<(String, bool)>, String> {
-        let said = self.run(&["-listallnetworkservices"])?;
-        // The first line explains the asterisk.
-        let names = said.lines().skip(1).filter(|line| !line.is_empty());
-        Ok(names
-            .map(|line| match line.strip_prefix('*') {
-                Some(name) => (name.to_string(), false),
-                None => (line.to_string(), true),
-            })
-            .collect())
+    /// The network services `networksetup` can change: name, device, whether it is enabled.
+    fn listed(&self) -> Result<Vec<(String, String, bool)>, String> {
+        let said = self.run(&["-listnetworkserviceorder"])?;
+        let mut lines = said.lines();
+        let mut listed = Vec::new();
+        // "(1) Wi-Fi", or "(*) Wi-Fi" when disabled, then "(Hardware Port: Wi-Fi, Device: en0)".
+        while let Some(line) = lines.next() {
+            let Some((order, name)) = line
+                .strip_prefix('(')
+                .and_then(|line| line.split_once(") "))
+            else {
+                continue;
+            };
+            let device = lines
+                .next()
+                .and_then(|line| line.rsplit_once("Device: "))
+                .map_or("", |(_, device)| device.trim_end_matches(')'));
+            listed.push((name.to_string(), device.to_string(), order != "*"));
+        }
+        Ok(listed)
     }
 
     /// Whether the service has an address, so that apps may be using it.
@@ -411,21 +463,16 @@ impl Tool<'_> {
         // A full disk must not keep the Mac on a proxy that is going away.
         let _ = save(root, &saved);
         let network = self.network()?;
-        let known = self.services()?;
         let mut failed = None;
         saved.services.retain(|entry| {
-            let name = match &entry.id {
-                Some(id) => match network.here.iter().find(|(here, _)| here == id) {
-                    Some((_, name)) => name,
-                    // Of another location, or removed since: then nothing is to be put back.
-                    None => return network.exist.contains(id),
-                },
-                None => &entry.old.name,
-            };
-            let back = if known.iter().any(|(known, _)| known == name) {
-                self.put_back(name, entry)
-            } else {
-                Err(format!("macOS no longer lists {name}"))
+            let back = match network.here.iter().find(|here| here.id == entry.id) {
+                Some(here) => self.put_back(&here.name, entry),
+                None if network.location.contains(&entry.id) => Err(format!(
+                    "macOS does not tell the name of {}",
+                    entry.old.name
+                )),
+                // Of another location, or removed since: then nothing is to be put back.
+                None => return network.exist.contains(&entry.id),
             };
             back.map_err(|e| failed.get_or_insert(e)).is_err()
         });
@@ -593,21 +640,24 @@ impl SystemProxy {
             port: penta.port(),
         };
         let network = tool.network().map_err(Fault::Refused)?;
-        let mut names = tool.services().map_err(Fault::Refused)?;
-        names.retain(|(_, enabled)| *enabled);
-        let read = each(&names, |(name, _)| {
-            tool.in_use(name).then(|| tool.read(name))
+        if let Some(name) = network.without_id.iter().find(|name| tool.in_use(name)) {
+            return Err(Fault::Refused(format!(
+                "macOS does not tell the id of {name}"
+            )));
+        }
+        let read = each(&network.here, |service| {
+            (service.enabled && tool.in_use(&service.name)).then(|| tool.read(&service.name))
         });
-        for one in read.into_iter().flatten() {
+        for (service, one) in network.here.iter().zip(read) {
+            let Some(one) = one else { continue };
             let (mut old, signs_in) = one.map_err(Fault::Refused)?;
             if signs_in {
                 return Err(Fault::SignIn(old.name));
             }
             old.web = old.web.unless(&penta);
             old.secure = old.secure.unless(&penta);
-            let here = network.here.iter().find(|(_, name)| *name == old.name);
             services.push(Entry {
-                id: here.map(|(id, _)| id.clone()),
+                id: service.id.clone(),
                 penta: penta.clone(),
                 restoring: false,
                 old,
@@ -761,6 +811,7 @@ impl App {
             app.proxy_busy = false;
             match result {
                 Ok(had_proxy) => {
+                    app.mac_proxy_warned = false;
                     app.toast(Tone::Success, app.text("shell.mac_proxy.on"));
                     if had_proxy {
                         app.toast(Tone::Warning, app.text("shell.mac_proxy.old_proxy"));
@@ -774,20 +825,27 @@ impl App {
     /// Whether Penta may quit: the Mac's old settings are back, or the person was told that
     /// they are not and quits again.
     pub(crate) fn mac_proxy_lets_go(&mut self) -> bool {
-        if self.mac_proxy_warned {
-            return true;
-        }
-        let Err(e) = self.mac_proxy.leave() else {
-            return true;
+        let words = match self.mac_proxy.leave() {
+            // The next time nothing is Penta's to put back.
+            Ok(back @ Back::ButFor(_)) => {
+                self.mac_proxy_left(&back);
+                "shell.mac_proxy.quit_elsewhere"
+            }
+            Ok(_) => return true,
+            Err(_) if self.mac_proxy_warned => return true,
+            Err(e) => {
+                self.mac_proxy_warned = true;
+                self.mac_proxy_failed(&e);
+                "shell.mac_proxy.quit_again"
+            }
         };
-        self.mac_proxy_warned = true;
-        self.mac_proxy_failed(&e);
-        self.toast(Tone::Warning, self.text("shell.mac_proxy.quit_again"));
+        self.toast(Tone::Warning, self.text(words));
         false
     }
 
-    /// Say what still points to Penta though the switch is off.
+    /// The switch is off: say what still points to Penta.
     pub(crate) fn mac_proxy_left(&mut self, back: &Back) {
+        self.mac_proxy_warned = false;
         if let Back::ButFor(names) = back {
             let words = self.format("shell.mac_proxy.elsewhere", &[("names", names)]);
             self.toast(Tone::Warning, words);
