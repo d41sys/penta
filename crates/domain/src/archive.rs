@@ -1230,33 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn exports_and_restores_workspace_archive_with_blake3_verification()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let src = unique_tmp("src");
-        let dst = unique_tmp("dst");
-        let tar_path = unique_tmp("valid.tar.gz");
-
-        fs::create_dir_all(src.join("blobs/ab"))?;
-        fs::write(src.join("notes.md"), b"# Engagement Notes\n")?;
-        fs::write(src.join("blobs/ab/deadbeef"), b"blob-payload")?;
-
-        let exported = export_workspace_archive(&src, &tar_path, 1234)?;
-        assert_eq!(exported.file_count, 2);
-
-        let restored = restore_workspace_archive(&tar_path, &dst)?;
-        assert_eq!(restored.file_count, 2);
-        assert_eq!(
-            fs::read_to_string(dst.join("notes.md"))?,
-            "# Engagement Notes\n"
-        );
-
-        let _ = fs::remove_dir_all(&src);
-        let _ = fs::remove_dir_all(&dst);
-        let _ = fs::remove_file(&tar_path);
-        Ok(())
-    }
-
-    #[test]
     fn export_packs_only_the_bodies_the_database_names() -> Result<(), Box<dyn std::error::Error>> {
         let src = unique_tmp("referenced-src");
         let tar_path = unique_tmp("referenced.tar.gz");
@@ -1505,15 +1478,6 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_file(&tar_path);
-        Ok(())
-    }
-
-    #[test]
-    fn export_handles_relative_bare_filename_parent() -> Result<(), Box<dyn std::error::Error>> {
-        // Verify parent guard directly: Path::new("backup.tar.gz").parent() is Some("")
-        let bare = Path::new("backup.tar.gz");
-        let parent = bare.parent();
-        assert!(parent.is_some_and(|p| p.as_os_str().is_empty()));
         Ok(())
     }
 

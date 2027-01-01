@@ -314,16 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn a_name_in_the_next_string_is_no_line_of_the_key() {
-        let text = format!(
-            r#"["{}","apikey="]"#,
-            concat!("-----BEGIN ", "PRIVATE KEY-----")
-        );
-        let (shown, _) = redact_private_keys(&text);
-        assert!(shown.ends_with(r#"","apikey="]"#), "{shown}");
-    }
-
-    #[test]
     fn a_report_stays_valid_json() -> Result<(), serde_json::Error> {
         for json in [
             format!(

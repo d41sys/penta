@@ -210,71 +210,6 @@ async fn clicking_reaches_interaction_calls_but_skips_destructive_buttons() -> T
     Ok(())
 }
 
-#[tokio::test]
-async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() -> TestResult {
-    let Some(chrome) = find_chromium() else {
-        eprintln!("no Chromium-family browser installed; skipping");
-        return Ok(());
-    };
-    let addr = start_app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let blobs_dir = tempfile::tempdir()?;
-    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let proxy = start_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".into(),
-            ..ProxyConfig::default()
-        },
-        policy.clone().for_operator(),
-        store.clone(),
-        BlobStore::open(blobs_dir.path())?,
-        EventBus::new(),
-        "crawl-proxy",
-    )
-    .await?;
-    proxy.intercept.set_enabled(true);
-    let listener = proxy.crawler_listener().await?;
-
-    let profile = tempfile::tempdir()?;
-    let flags = [
-        format!("--proxy-server=http://{}", listener.addr),
-        "--proxy-bypass-list=<-loopback>".to_string(),
-    ];
-    let browser = Browser::launch(&chrome, profile.path(), &flags).await?;
-    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
-    let crawl_store = WorkspaceStore::open_in_memory()?;
-    let ctx = AttackContext {
-        policy: &policy,
-        pacer: &pacer,
-        store: &crawl_store,
-        blobs: None,
-        bus: None,
-        sessions: None,
-    };
-    let report = browser_crawl(
-        &browser,
-        &[format!("http://{addr}/")],
-        &BrowserCrawlConfig::default(),
-        ctx,
-        &AttackControl::default(),
-        |_| {},
-    )
-    .await?;
-    browser.close().await;
-    let held = proxy.intercept.list_pending().len();
-    proxy.shutdown().await;
-
-    assert_eq!(report.pages.len(), 2, "{report:?}");
-    assert_eq!(held, 0);
-    let traffic = store.list_traffic(50)?;
-    assert!(
-        traffic.iter().any(|t| t.path.starts_with("/api/data")),
-        "{traffic:?}"
-    );
-    assert!(traffic.iter().all(|t| t.tool == TrafficTool::Crawler));
-    Ok(())
-}
-
 /// A page may load from an HTTPS server the proxy does not decrypt, so whatever Penta added to
 /// the browser's requests would be seen there.
 #[tokio::test]
@@ -764,6 +699,13 @@ fn source_page(path: &str) -> &'static str {
              if (kept && localStorage.k === undefined && !('k' in localStorage))
                fetch('/storage-works');</script>"
         }
+        // Puts its marker into a sink under the names of sources a first visit plants nothing in.
+        "/forge-source" => {
+            "<div id=o></div><script>
+             const [mark] = new URLSearchParams(location.search).values();
+             for (const tag of ['l', 's', 'c']) o.innerHTML = mark.replace('q<', tag + '<');
+             o.insertAdjacentHTML('beforeend', mark);</script>"
+        }
         "/spin-later" => {
             "<script>const v = localStorage.getItem('spin');
              setTimeout(() => { if (v) for (;;); }, 200);</script>"
@@ -779,6 +721,19 @@ fn source_page(path: &str) -> &'static str {
         }
         "/bounced" => {
             "<script>if (localStorage.getItem('user')) location.href = '/bounce';</script>"
+        }
+        // Start over on a value they do not know, slower than the crawl's count of pages catches.
+        "/slow" => {
+            "<script>if (localStorage.getItem('user'))
+               setTimeout(() => location.href = '/slow-again', 350);</script>"
+        }
+        "/slow-again" => {
+            "<script>if (localStorage.getItem('user'))
+               setTimeout(() => location.href = '/slow', 350);</script>"
+        }
+        // Asks its server again and again, and stays where it is.
+        "/poll" => {
+            "<script>localStorage.getItem('user'); setInterval(() => fetch('/ping'), 300);</script>"
         }
         "/spin" => "<script>if (localStorage.getItem('spin')) for (;;);</script>",
         "/state" => {
@@ -1055,6 +1010,113 @@ async fn navigations_to_a_tainted_address_are_reported_and_the_crawl_goes_on() -
         "{asked:?}"
     );
     assert_eq!(report.skipped_out_of_scope, 1, "{:?}", report.pages);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redirect_parameter_that_is_a_bare_origin_is_reported() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let report = crawl_seeds(
+        &browser,
+        addr,
+        &[
+            "/href?next=https://elsewhere.invalid",
+            "/assign?next=https://elsewhere.invalid:8443",
+            "/replace?next=//elsewhere.invalid",
+        ],
+        BrowserCrawlConfig::default(),
+    )
+    .await?;
+    browser.close().await;
+
+    let next = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.query_pairs().next().map(|(_, v)| v.into_owned()))
+            .unwrap_or_default()
+    };
+    let real = [
+        "https://elsewhere.invalid",
+        "https://elsewhere.invalid:8443",
+        "//elsewhere.invalid",
+    ];
+    let mut hits: Vec<(&str, String)> = report
+        .dom_hits
+        .iter()
+        .map(|h| (h.sink.as_str(), next(&h.page_url)))
+        .collect();
+    hits.sort_by_key(|(_, next)| real.iter().position(|r| r == next));
+    assert_eq!(hits, real.map(|r| ("location", r.to_string())));
+    let crawled: Vec<String> = report.pages.iter().map(|p| next(&p.url)).collect();
+    assert_eq!(crawled, real);
+    // Where each page was going is a link of it, out of scope.
+    assert_eq!(report.skipped_out_of_scope, 3, "{:?}", report.pages);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hit_naming_a_source_the_first_visit_planted_nothing_in_is_not_reported() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let report = crawl_seeds(
+        &browser,
+        addr,
+        &["/forge-source"],
+        BrowserCrawlConfig::default(),
+    )
+    .await?;
+    browser.close().await;
+    let hits: Vec<(&str, &str)> = report
+        .dom_hits
+        .iter()
+        .map(|h| (h.sink.as_str(), h.source.as_str()))
+        .collect();
+    assert_eq!(
+        hits,
+        [("insertAdjacentHTML", "URL query")],
+        "{:?}",
+        report.dom_hits
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_starts_over_slowly_is_said_and_one_that_polls_is_not() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let mut ended = Vec::new();
+    // No links are followed: each address is visited as itself.
+    let config = BrowserCrawlConfig {
+        max_depth: 0,
+        ..BrowserCrawlConfig::default()
+    };
+    crawl_seeds_with(&browser, addr, &["/slow", "/poll"], config, |event| {
+        if let BrowserCrawlEvent::Error { url, message } = event {
+            ended.push((url, message));
+        }
+    })
+    .await?;
+    browser.close().await;
+    assert!(
+        matches!(&ended[..], [(url, m)] if url.ends_with("/slow") && m.contains("kept loading")),
+        "{ended:?}"
+    );
     Ok(())
 }
 

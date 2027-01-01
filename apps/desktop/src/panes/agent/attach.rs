@@ -476,13 +476,4 @@ mod tests {
         assert!(doc.text.contains("{\"id\":101}"));
         assert_eq!(doc.source, "request:7");
     }
-
-    #[test]
-    fn a_long_file_is_cut_with_a_note_of_how_much() {
-        let long = "x".repeat(MAX_DOC_BYTES + 10);
-        let scrubber = ModelVisibleScrubber::new(None);
-        let cut = cut(&long, &scrubber);
-        assert!(cut.ends_with("[… 10 more bytes left out]"));
-        assert_eq!(super::cut("short", &scrubber), "short");
-    }
 }

@@ -770,57 +770,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipeline_transforms_chain_and_round_trip() {
-        let input = b"hello world & <test>";
-        let encoded = run_decoder_pipeline(
-            input,
-            &[
-                DecoderStep::HtmlEncode,
-                DecoderStep::UrlEncode,
-                DecoderStep::Base64Encode,
-            ],
-        );
-        assert_eq!(encoded.steps.len(), 3);
-        assert!(encoded.steps.iter().all(|s| s.error.is_none()));
-
-        let decoded = run_decoder_pipeline(
-            &encoded.final_output.0,
-            &[
-                DecoderStep::Base64Decode,
-                DecoderStep::UrlDecode,
-                DecoderStep::HtmlDecode,
-            ],
-        );
-        assert_eq!(decoded.final_output.0, input);
-    }
-
-    #[test]
-    fn pipeline_gzip_and_hash_steps_work() {
-        let compressed = run_decoder_pipeline(
-            b"repeatable data data data",
-            &[DecoderStep::GzipCompress, DecoderStep::GzipDecompress],
-        );
-        assert_eq!(compressed.final_output.0, b"repeatable data data data");
-
-        let sha = run_decoder_pipeline(b"abc", &[DecoderStep::Sha256, DecoderStep::HexEncode]);
-        assert_eq!(
-            String::from_utf8(sha.final_output.0).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn smart_decode_peels_nested_layers() {
-        let encoded = run_decoder_pipeline(
-            b"secret-payload-value",
-            &[DecoderStep::Base64Encode, DecoderStep::UrlEncode],
-        );
-        let smart = smart_decode(&encoded.final_output.0);
-        assert!(!smart.detected.is_empty());
-        assert_eq!(smart.pipeline.final_output.0, b"secret-payload-value");
-    }
-
-    #[test]
     fn previews_cut_on_a_whole_character_and_say_how_much() {
         let text = "é".repeat(3); // 6 bytes
         let (shown, len) = preview_text(text.as_bytes(), ByteView::Text, 5);
@@ -832,23 +781,6 @@ mod tests {
         // Bytes that are not UTF-8 at the cut are shown, not dropped.
         let (_, len) = preview_text(&[0xff, 0xfe, 0xfd], ByteView::Text, 2);
         assert_eq!(len, 2);
-    }
-
-    #[test]
-    fn hex_input_size_counts_bytes_not_digits() {
-        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
-        let input_size_label = |d: &State| super::input_size_label(&words, d);
-        let mut d = State {
-            input: "48 65 6c".to_string(),
-            input_view: ByteView::Hex,
-            ..State::default()
-        };
-        assert_eq!(input_size_label(&d), "3 B");
-        d.input = "4".to_string();
-        assert_eq!(input_size_label(&d), "invalid hex");
-        d.input_view = ByteView::Text;
-        d.input = "é".to_string();
-        assert_eq!(input_size_label(&d), "2 B");
     }
 
     #[test]

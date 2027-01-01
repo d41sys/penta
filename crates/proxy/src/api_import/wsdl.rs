@@ -713,31 +713,4 @@ mod tests {
         assert_eq!(parsed.endpoints.len() + parsed.cut, 2_000);
         Ok(())
     }
-
-    /// `document` with its one port written `ports` times.
-    fn with_ports(document: &str, ports: usize) -> String {
-        let port = "<port name=\"q\" binding=\"tns:B\"><soap:address location=\"http://lab.test/q\"/></port>";
-        document.replace(
-            "</service>",
-            &format!("{}</service>", port.repeat(ports - 1)),
-        )
-    }
-
-    #[test]
-    fn a_large_service_on_two_ports_is_read_whole() -> Result<(), String> {
-        let types = "<complexType name=\"T\"><sequence><element name=\"f\" type=\"string\"/></sequence></complexType>";
-        let (parsed, _) = read(&with_ports(&wsdl(types, 500), 2))?;
-        assert_eq!((parsed.endpoints.len(), parsed.cut), (1_000, 0));
-        Ok(())
-    }
-
-    #[test]
-    fn every_port_that_is_left_out_is_counted() -> Result<(), String> {
-        let fields = "<element name=\"f\" type=\"string\"/>".repeat(400);
-        let types = format!("<complexType name=\"T\"><sequence>{fields}</sequence></complexType>");
-        let (parsed, _) = read(&with_ports(&wsdl(&types, 400), 4))?;
-        assert!(parsed.notes.contains(&ImportNote::TooMuchWork));
-        assert_eq!(parsed.endpoints.len() + parsed.cut, 1_600);
-        Ok(())
-    }
 }

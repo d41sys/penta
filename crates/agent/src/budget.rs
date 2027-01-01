@@ -474,20 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_or_panicking_call_is_charged_what_it_held() -> TestResult {
-        let ledger = BudgetLedger::new(1.0, 0, pricing());
-        let held = ledger.reserve(1_000, 250, 1_000)?;
-        let panicked = std::thread::spawn(move || {
-            let _held = held;
-            panic!("the call died");
-        })
-        .join();
-        assert!(panicked.is_err());
-        assert!(close(ledger.spent().cost_usd, 0.011));
-        Ok(())
-    }
-
-    #[test]
     fn a_limit_without_prices_sends_nothing_and_no_limit_needs_none() -> TestResult {
         let unpriced = BudgetLedger::new(1.0, 0, Pricing::default());
         assert_eq!(

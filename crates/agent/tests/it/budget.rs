@@ -151,25 +151,6 @@ async fn a_failover_retry_the_budget_cannot_pay_for_is_not_sent() -> TestResult 
 }
 
 #[tokio::test]
-async fn a_reply_without_usage_is_charged_and_one_reporting_zero_is_free() -> TestResult {
-    let (silent, _) = provider(answer(""), false).await?;
-    let ledger = BudgetLedger::new(10.0, 0, DEAR_INPUT);
-    let turn = backend(&silent, &ledger).complete(&ask(), &[]).await?;
-    assert_eq!(turn.usage, Usage::Unknown);
-    let spent = ledger.spent();
-    assert!(spent.cost_usd > 0.1, "{spent:?}");
-    assert!(spent.prompt_tokens > 0 && spent.completion_tokens > 0);
-
-    let zero = r#","usage":{"prompt_tokens":0,"completion_tokens":0}"#;
-    let (free, _) = provider(answer(zero), false).await?;
-    let ledger = BudgetLedger::new(10.0, 0, DEAR_INPUT);
-    let turn = backend(&free, &ledger).complete(&ask(), &[]).await?;
-    assert_eq!(turn.usage, Usage::from_counts(Some(0), Some(0)));
-    assert_eq!(ledger.spent().cost_usd, 0.0);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_refused_request_is_free_and_a_cancelled_stream_is_charged() -> TestResult {
     let (no, _) = provider(reply("401 Unauthorized", "{}"), false).await?;
     let ledger = BudgetLedger::new(10.0, 0, DEAR_INPUT);

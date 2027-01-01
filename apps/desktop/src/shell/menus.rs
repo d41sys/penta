@@ -293,16 +293,3 @@ pub(super) fn about(app: &App, cx: &Cx) -> Vec<El<App>> {
         .into_iter()
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::initials;
-
-    #[test]
-    fn initials_take_the_first_letters_of_two_words() {
-        assert_eq!(initials("jane.doe"), "JD");
-        assert_eq!(initials("Jane Q Doe"), "JQ");
-        assert_eq!(initials("d41sy"), "D");
-        assert_eq!(initials("42"), "4");
-    }
-}

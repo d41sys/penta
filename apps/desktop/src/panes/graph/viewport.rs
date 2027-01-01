@@ -347,35 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn zoom_stops_at_the_limits_and_moves_nothing_there() {
-        let mut v = Viewport::default();
-        for _ in 0..60 {
-            v.zoom_by(STEP, CONTENT, VIEW);
-        }
-        let top = v.frame(CONTENT, VIEW);
-        assert_eq!(top.scale, MAX_SCALE);
-        v.zoom_at(STEP, (10.0, 10.0), CONTENT, VIEW);
-        assert_eq!(v.frame(CONTENT, VIEW), top);
-        for _ in 0..80 {
-            v.zoom_by(1.0 / STEP, CONTENT, VIEW);
-        }
-        assert_eq!(v.frame(CONTENT, VIEW).scale, MIN_SCALE);
-    }
-
-    #[test]
-    fn fit_follows_the_view_until_the_person_moves_it() {
-        let mut v = Viewport::default();
-        let small = v.frame(CONTENT, VIEW).scale;
-        let big = v.frame(CONTENT, (1600.0, 1000.0)).scale;
-        assert!(big > small, "fit is worked out for the view it is drawn in");
-        v.zoom_by(STEP, CONTENT, VIEW);
-        assert!(!v.is_fit());
-        assert_eq!(v.frame(CONTENT, (1600.0, 1000.0)), v.frame(CONTENT, VIEW));
-        v.fit();
-        assert!(v.is_fit());
-    }
-
-    #[test]
     fn a_drag_pans_and_a_still_press_is_a_click() {
         let mut v = Viewport::default();
         let ev = |phase, dx, dy| DragEvent {

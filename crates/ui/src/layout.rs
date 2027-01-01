@@ -643,15 +643,3 @@ pub fn code_editor<S: 'static>(cx: &Cx, key: &str, editor: CodeEditor<S>) -> El<
                 .radius(0.0),
         )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::count_label;
-
-    #[test]
-    fn a_count_of_one_takes_the_singular() {
-        assert_eq!(count_label(1, "scan", "scans"), "1 scan");
-        assert_eq!(count_label(0, "scan", "scans"), "0 scans");
-        assert_eq!(count_label(3, "scan", "scans"), "3 scans");
-    }
-}

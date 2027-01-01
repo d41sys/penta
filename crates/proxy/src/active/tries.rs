@@ -57,7 +57,10 @@ const fn reason_of(reason: UntestedReason) -> TryReason {
         | UntestedReason::Refused
         | UntestedReason::FormDestroys
         | UntestedReason::RequestDestroys
-        | UntestedReason::Unreadable => TryReason::Blocked,
+        | UntestedReason::Unreadable
+        | UntestedReason::Gone
+        | UntestedReason::NotRead => TryReason::Blocked,
+        UntestedReason::Unstable | UntestedReason::Untimed => TryReason::UnstableResponse,
         UntestedReason::OverRequestLimit => TryReason::OverRequestLimit,
         UntestedReason::Repeated => TryReason::Repeated,
         UntestedReason::RarelyUseful => TryReason::RarelyUseful,
@@ -154,6 +157,7 @@ impl RequestTries {
                 super::ExchangeRole::Attack => EvidenceRole::Attack,
                 super::ExchangeRole::Control => EvidenceRole::Control,
                 super::ExchangeRole::Repeat => EvidenceRole::Repeat,
+                super::ExchangeRole::Base => EvidenceRole::Base,
             };
             (role, exchange.traffic_id)
         });

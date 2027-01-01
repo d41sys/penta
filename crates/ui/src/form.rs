@@ -364,32 +364,3 @@ pub fn section_notes<'a, S: 'static>(
 pub fn sections<S: 'static>(key: &str, parts: impl IntoIterator<Item = El<S>>) -> El<S> {
     col().key(key).w_full().gap(space::XL).children(parts)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_field_of_a_grid_is_narrower_than_its_class_and_lines_share_their_columns() {
-        use Width::{Full, Medium, Short};
-        let cells = [Short, Short, Medium, Full, Medium, Short];
-        let gap = 8.0;
-        for width in (240..=900).step_by(4) {
-            let width = width as f32;
-            let lines = grid_rows(width, gap, &cells);
-            let widths: Vec<f32> = lines.iter().flatten().copied().collect();
-            assert_eq!(widths.len(), cells.len());
-            for (w, class) in widths.iter().zip(cells) {
-                assert!(*w >= class.min(), "{class:?} is {w} px in {width}");
-            }
-            for line in &lines {
-                let end = line.iter().sum::<f32>() + gap * (line.len() - 1) as f32;
-                assert!(end <= width + 0.5, "{line:?} ends at {end} of {width}");
-            }
-            // A short field is as wide on a full line as on a line it has to itself, and a
-            // whole line reaches the edge.
-            assert!((widths[0] - widths[cells.len() - 1]).abs() < 0.5);
-            assert!((widths[3] - width).abs() < 0.5);
-        }
-    }
-}

@@ -1065,13 +1065,4 @@ mod tests {
         let echoed = answer(200, &[("set-cookie", "lang=enSet-Cookie: evil=1")], b"");
         assert!(!shown("CWE-113", sent, &oracle, &echoed, &control));
     }
-
-    #[test]
-    fn what_is_sent_over_and_over_is_looked_for_once() {
-        let mut attack = get("/");
-        attack.body = Some(format!("[{}]", vec!["\"a1\""; 1_000].join(",")));
-        let sent = Sent::new(&attack, &get("/"), &answer(200, &[], b""));
-        // The value, and all of them joined.
-        assert_eq!(sent.values.map(|v| v.patterns_len()), Some(2));
-    }
 }

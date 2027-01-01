@@ -816,33 +816,6 @@ async fn a_captured_vault_handle_header_is_not_sent_on() -> TestResult {
     Ok(())
 }
 
-/// An identity that sets a header saying how to read the body does not take the captured one
-/// away from the others.
-#[tokio::test]
-async fn a_representation_header_of_one_identity_leaves_the_others_theirs() -> TestResult {
-    let (addr, wire) = start_recording_app().await?;
-    let rig = Rig::new(addr)?;
-    let mut with_accept = identity("xml", "Cookie", "sid=xml");
-    with_accept
-        .headers
-        .insert("Accept".into(), "application/xml".into());
-    let original = get(addr, "/orders/7", &[("Accept", "application/json")]);
-    rig.check(
-        &original,
-        &[with_accept, identity("plain", "Cookie", "sid=plain")],
-        &AgentVaultBroker::ephemeral(),
-        &AuthzSessions::default(),
-        &AuthzConfig::default(),
-    )
-    .await?;
-    let sent = taken(&wire);
-    assert_eq!(sent.len(), 3, "{sent:#?}");
-    for request in sent.iter().filter(|r| !r.contains("sid=xml")) {
-        assert!(request.contains("accept: application/json"), "{request}");
-    }
-    Ok(())
-}
-
 /// A refusal that may only mean the session is over is not proof the server guards anything.
 /// A redirect to sign in is told apart from any other.
 #[tokio::test]

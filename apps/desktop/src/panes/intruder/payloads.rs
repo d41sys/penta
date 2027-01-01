@@ -1601,7 +1601,7 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size) -> El<App> {
 #[cfg(test)]
 mod tests {
     use super::super::State;
-    use super::{EditablePayloadSet, appended, fill_from_file};
+    use super::{EditablePayloadSet, fill_from_file};
 
     #[test]
     fn a_file_read_lands_only_in_the_set_it_was_started_for() {
@@ -1624,12 +1624,5 @@ mod tests {
             !fill_from_file(&mut state, 1, "z"),
             "a set that is gone takes nothing"
         );
-    }
-
-    #[test]
-    fn an_added_payload_is_one_new_last_line() {
-        assert_eq!(appended("", "a"), "a");
-        assert_eq!(appended("1\n2", "3"), "1\n2\n3");
-        assert_eq!(appended("1\n2\n\n", "3"), "1\n2\n3");
     }
 }

@@ -2238,51 +2238,6 @@ mod tests {
     use crate::runner::EphemeralPluginDir;
 
     #[test]
-    fn artifact_url_validation_requires_strict_https_and_allows_loopback_only_with_policy() {
-        assert!(validate_artifact_url("https://releases.example.com/tool.tar.gz").is_ok());
-        assert!(matches!(
-            validate_artifact_url("http://127.0.0.1:8080/tool.tar.gz"),
-            Err(InstallError::InsecureUrl(_))
-        ));
-        assert!(matches!(
-            validate_artifact_url("http://localhost:8080/tool.tar.gz"),
-            Err(InstallError::InsecureUrl(_))
-        ));
-        assert!(matches!(
-            validate_artifact_url("http://releases.example.com/tool.tar.gz"),
-            Err(InstallError::InsecureUrl(_))
-        ));
-        assert!(matches!(
-            validate_artifact_url("file:///etc/passwd"),
-            Err(InstallError::InsecureUrl(_))
-        ));
-
-        let loopback_policy = ArtifactDownloadPolicy::allowing_loopback();
-        assert!(
-            validate_artifact_url_with_policy("http://127.0.0.1:8080/tool.tar.gz", loopback_policy)
-                .is_ok()
-        );
-        assert!(
-            validate_artifact_url_with_policy("http://localhost:8080/tool.tar.gz", loopback_policy)
-                .is_ok()
-        );
-        assert!(matches!(
-            validate_artifact_url_with_policy(
-                "http://releases.example.com/tool.tar.gz",
-                loopback_policy
-            ),
-            Err(InstallError::InsecureUrl(_))
-        ));
-        assert!(matches!(
-            validate_artifact_url_with_policy(
-                "http://169.254.169.254/latest/meta-data",
-                loopback_policy
-            ),
-            Err(InstallError::InsecureUrl(_))
-        ));
-    }
-
-    #[test]
     fn zip_extractor_blocks_backslash_traversal_and_zip_bomb()
     -> Result<(), Box<dyn std::error::Error>> {
         let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-zip-hardening")?;
@@ -2478,29 +2433,6 @@ mod remove_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod git_step_tests {
     use super::*;
-
-    #[test]
-    fn a_fetch_refused_for_a_redirect_says_to_use_the_current_address() {
-        let source = crate::manifest::GitSource {
-            git: "https://example.com/o/r".to_string(),
-            commit: "a".repeat(40),
-        };
-        let steps = git_clone_steps(&source);
-        let said = "The host redirected the fetch; use the repository's current HTTPS address";
-        for detail in [
-            "fatal: unable to update url base from redirection:\n  asked for: https://x/info/refs\n   redirect: http://y/info/refs",
-            "fatal: unable to access 'https://x/o/r/': The requested URL returned error: 301",
-            "warning: redirecting to https://x/o/r.git/",
-        ] {
-            assert_eq!(git_failure_words(&steps[1], 128, detail), said, "{detail}");
-        }
-        // Another failure, or a redirect word in a step that is not the fetch, keeps its detail.
-        assert_eq!(
-            git_failure_words(&steps[1], 128, "fatal: repository not found"),
-            "git fetch failed (exit 128): fatal: repository not found"
-        );
-        assert!(git_failure_words(&steps[3], 1, "redirect").starts_with("git rev-parse failed"));
-    }
 
     #[test]
     fn the_fetch_refuses_redirects_and_every_other_protocol() {

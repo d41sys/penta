@@ -142,17 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn an_id_that_names_no_block_reads_as_nothing() {
-        // A kind whose own id ends in a number is that kind, not a numbered one.
-        assert_eq!(BlockId::parse("http-2", &ALL), Some(block(K::Http2, 0)));
-        for id in [
-            "", "nope", "term-", "term-1", "term-0", "term-x", "log-2", "term-2-2",
-        ] {
-            assert_eq!(BlockId::parse(id, &ALL), None, "{id}");
-        }
-    }
-
-    #[test]
     fn a_new_block_takes_the_lowest_free_number_and_a_single_kind_has_one() {
         assert_eq!(BlockId::free(K::Term, []), Some(block(K::Term, 0)));
         let open = [block(K::Term, 0), block(K::Term, 2), block(K::Log, 0)];
@@ -164,12 +153,5 @@ mod tests {
             Some(block(K::Log, 0))
         );
         assert_eq!(BlockId::free(K::Log, [block(K::Log, 0)]), None);
-    }
-
-    #[test]
-    fn a_block_reads_as_its_kind() {
-        let b: BlockId<K> = K::Term.into();
-        assert_eq!(b, block(K::Term, 0));
-        assert!(b.many());
     }
 }

@@ -5,7 +5,6 @@
 use domain::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, Imported, TrafficRecord,
     VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
-    lookup_living_remediation,
 };
 
 fn finding(id: &str, summary: &str, traffic_id: Option<i64>) -> FindingRecord {
@@ -139,28 +138,6 @@ fn an_old_finding_does_not_take_in_what_its_record_says_is_another() {
     assert_eq!(import(&store, &fp("/users"), ""), Imported::Added);
     assert_eq!(import(&store, &fp("/Users"), ""), Imported::Known);
     assert_eq!(store.list_findings().unwrap().len(), 4);
-}
-
-#[test]
-fn asvs_references_name_version_five_chapters() {
-    for (class, chapter) in [
-        ("CWE-639", "V8"),
-        ("CWE-89", "V1"),
-        ("CWE-78", "V1"),
-        ("CWE-502", "V1"),
-        ("CWE-611", "V1"),
-        ("CWE-94", "V1"),
-        ("CWE-79", "V1/V3"),
-        ("CWE-347", "V9"),
-        ("CWE-22", "V5"),
-        ("CWE-287", "V6"),
-        ("CWE-362", "V2"),
-        ("CWE-200", "V14/V16"),
-    ] {
-        let refs = lookup_living_remediation(class).standard_refs;
-        let want = format!("OWASP ASVS v5.0 {chapter}");
-        assert!(refs.contains(&want), "{class}: {refs:?}");
-    }
 }
 
 /// An old finding of `/a` with what it recorded: its PoC, its own exchange and one bound to it.

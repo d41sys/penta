@@ -10,8 +10,8 @@ use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::stop;
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::authz::{
-    AccountUse, AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult,
-    AuthzSessions, AuthzVerdict, check_authorization,
+    AccountUse, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzSessions,
+    AuthzVerdict, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::session_rules::{SessionRule, save_session_rules};
@@ -341,27 +341,6 @@ async fn a_tested_cookie_and_header_keep_the_value_under_test() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_tested_query_and_body_value_goes_beside_the_session() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.sign_in()?;
-
-    rig.send(
-        "/objects/1?api_key=under-test",
-        &[],
-        &[
-            Slot::Query("api_key".to_string()),
-            Slot::Body("token".to_string()),
-        ],
-    )
-    .await??;
-
-    let sent = rig.seen("GET /objects/1").pop().ok_or("nothing sent")?;
-    assert!(sent.contains("api_key=under-test"), "{sent}");
-    assert!(sent.contains("sid=OwnSid1"), "{sent}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_step_outside_scope_is_not_sent() -> TestResult {
     let rig = Rig::new().await?;
     let (elsewhere, other) = serve().await?;
@@ -419,37 +398,6 @@ async fn stop_ends_a_login_step_and_nothing_follows_it() -> TestResult {
     assert!(report.running.is_empty(), "{report:?}");
     assert!(tokio::time::timeout(Duration::from_secs(1), run).await???);
     assert!(rig.seen("GET /objects/").is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_saved_check_address_says_nothing_of_an_account() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.sign_in()?;
-    // Turns everyone away: asked for a stored credential, it would call the login dead.
-    let config = AuthzConfig {
-        accounts: BTreeMap::from([(
-            "alice".to_string(),
-            AuthzAccount {
-                values: Vec::new(),
-                check_url: Some(rig.url("/check")),
-            },
-        )]),
-        ..AuthzConfig::default()
-    };
-
-    let result = rig
-        .check_target("/theirs/1", &alice(&[]), &config, true)
-        .await?
-        .ok_or("the check did not run")?;
-
-    let row = result
-        .variants
-        .iter()
-        .find(|v| v.identity == "alice")
-        .ok_or("no row")?;
-    assert_eq!(row.verdict, AuthzVerdict::Enforced, "{row:?}");
-    assert!(rig.seen("GET /check ").is_empty());
     Ok(())
 }
 

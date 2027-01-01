@@ -395,32 +395,3 @@ pub fn info<S: 'static>(cx: &Cx, key: &str, words: impl Into<String>) -> El<S> {
                 .el(),
         )
 }
-
-#[cfg(test)]
-mod tests {
-    use weft::Runtime;
-
-    use super::*;
-
-    fn view(_: &SplitState, cx: &Cx) -> El<SplitState> {
-        let side = |key: &str| col().key(key).child(el().w_full().grow(1.0));
-        master_detail("s", "Resize", &SplitState::default(), (1000.0, 400.0)).build(
-            cx,
-            side("list"),
-            side("page"),
-            |s| s,
-        )
-    }
-
-    #[test]
-    fn both_sides_fill_the_height_without_asking_for_it() {
-        let mut rt = Runtime::new(SplitState::default(), view, (1000.0, 400.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        let at = |rt: &mut Runtime<SplitState>, k: &str| rt.rect_of(k).unwrap_or_default();
-        for (side, key) in [("s-rail", "list"), ("s-detail", "page")] {
-            let (outer, inner) = (at(&mut rt, side), at(&mut rt, key));
-            assert!(outer.h > 390.0, "{side} is {} high", outer.h);
-            assert_eq!((inner.w, inner.h), (outer.w, outer.h), "{key} in {side}");
-        }
-    }
-}

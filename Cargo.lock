@@ -7000,7 +7000,6 @@ version = "0.1.1"
 dependencies = [
  "protocol",
  "serde",
- "serde_json",
  "settings",
  "weft",
  "weft-text",

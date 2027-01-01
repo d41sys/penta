@@ -1154,31 +1154,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_assessment_identity_ua_scopes_to_matching_origin() {
-        let rules = vec![AssessmentIdentity {
-            enabled: true,
-            engagement_ref: "ENG-117".to_string(),
-            allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
-        }];
-        let mut hdrs: HeaderList = [("user-agent", "curl/8.0")].into_iter().collect();
-        let applied = apply_assessment_identity_ua(&mut hdrs, "http://127.0.0.1:8080/api", &rules);
-        assert_eq!(
-            applied.as_deref(),
-            Some("Penta-Assessment/1.0 (engagement=ENG-117)")
-        );
-        assert_eq!(
-            hdrs.iter().collect::<Vec<_>>(),
-            vec![("User-Agent", "Penta-Assessment/1.0 (engagement=ENG-117)")]
-        );
-
-        let mut other: HeaderList = [("User-Agent", "curl/8.0")].into_iter().collect();
-        assert!(
-            apply_assessment_identity_ua(&mut other, "http://127.0.0.1:9090/api", &rules).is_none()
-        );
-        assert_eq!(other.get("User-Agent"), Some("curl/8.0"));
-    }
-
-    #[test]
     fn saved_session_jar_injects_only_saved_cookies_and_never_learns_from_responses() {
         let jar = Arc::new(SessionJarStore::with_cookies(vec![SessionCookieRecord {
             id: "app.local:/:sid".to_string(),

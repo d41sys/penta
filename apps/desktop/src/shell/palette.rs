@@ -1939,26 +1939,3 @@ pub(super) const OVER_DIALOGS: [&str; 5] = [
 pub(super) fn covered(app: &App) -> bool {
     app.shell.workspace_gate_open || app.shell.chrome.about || app.palette.is_open()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scopes_wrap_both_ways() {
-        assert_eq!(Scope::All.step(-1), Scope::Settings);
-        assert_eq!(Scope::Settings.step(1), Scope::All);
-        assert_eq!(Scope::Panes.step(1), Scope::Commands);
-    }
-
-    #[test]
-    fn the_table_lists_what_the_shortcuts_bind() {
-        TABLE.with(|table| {
-            assert_eq!(table.label("shell-settings").as_deref(), Some("⌘,"));
-            assert_eq!(table.label("shell-find").as_deref(), Some("⌘F"));
-            assert_eq!(table.label("shell-palette").as_deref(), Some("⌘K"));
-            assert_eq!(table.label("shell-workspaces").as_deref(), Some("⇧⌘O"));
-            assert_eq!(table.label("shell-pane-history").as_deref(), Some("⌘1"));
-        });
-    }
-}

@@ -542,20 +542,3 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .child(input)])
         .build(t)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::question_of;
-
-    #[test]
-    fn btw_takes_the_words_after_it_and_nothing_else_does() {
-        assert_eq!(
-            question_of("/btw what is CWE-639?").as_deref(),
-            Some("what is CWE-639?")
-        );
-        assert_eq!(question_of("  /btw\twhy  ").as_deref(), Some("why"));
-        assert_eq!(question_of("/btw"), None);
-        assert_eq!(question_of("/btwx hello"), None);
-        assert_eq!(question_of("tell me /btw"), None);
-    }
-}

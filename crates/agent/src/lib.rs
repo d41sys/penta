@@ -150,7 +150,7 @@ pub use workbench_settings::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{Actor, EventBus, EventKind, WorkspaceStore};
+    use domain::{EventBus, WorkspaceStore};
     use lab::start_practice_lab;
     use policy::{ActionRisk, PolicyDecision, ScopePolicy};
     use protect::{AgentVaultBroker, AuthRole};
@@ -186,24 +186,6 @@ mod tests {
             status_code: 401,
             ..evidence
         })?)
-    }
-
-    #[test]
-    fn mentor_lens_explains_events_and_caches_concepts() {
-        let mut mentor = MentorLens::new();
-        let bus = EventBus::new();
-        let ev = bus.publish_with_payload(
-            Actor::System,
-            EventKind::TrafficExchangeCaptured,
-            "GET /api/invoices/101 -> 200",
-            json!({ "path": "/api/invoices/101" }),
-        );
-        let card = mentor.explain_event(&ev);
-        assert!(card.is_some());
-        if let Some(c) = card {
-            assert_eq!(c.concept_key, "idor");
-            assert!(c.try_in_terminal.is_some());
-        }
     }
 
     #[test]

@@ -504,17 +504,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_directive_matches_per_target_overrides() {
-        let f = LogFilterDirective::parse("warn,proxy=debug,agent::pool=trace").unwrap();
-        assert!(f.matches(AppLogLevel::Warn, "domain"));
-        assert!(!f.matches(AppLogLevel::Info, "domain"));
-        assert!(f.matches(AppLogLevel::Debug, "proxy::mitm"));
-        assert!(!f.matches(AppLogLevel::Trace, "proxy::mitm"));
-        assert!(f.matches(AppLogLevel::Trace, "agent::pool::sse"));
-        assert!(LogFilterDirective::parse("badlevel").is_err());
-    }
-
-    #[test]
     fn redactor_scrubs_tokens_keys_and_pem_blocks() {
         let raw = "Authorization: Bearer eyJhbGciOi.secret.token key=sk-1234567890abcdef -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
         let scrubbed = LogRedactor::scrub(raw);

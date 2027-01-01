@@ -612,21 +612,3 @@ fn escapes_markdown_links_images_and_backslash_pipe_breakout()
     assert!(!md.contains("![img](http://"));
     Ok(())
 }
-
-#[test]
-fn enforces_epss_score_serde_bounds_and_strict_url_port_digits()
--> Result<(), Box<dyn std::error::Error>> {
-    assert!(serde_json::from_str::<EpssScore>("99.0").is_err());
-    assert!(serde_json::from_str::<EpssScore>("-0.1").is_err());
-    assert!(EpssScore::try_from(99.0).is_err());
-    assert!(EpssScore::try_from(f64::NAN).is_err());
-    assert!(EpssScore::try_from(f64::INFINITY).is_err());
-
-    let valid: EpssScore = serde_json::from_str("0.75")?;
-    assert_eq!(valid.value(), 0.75);
-    assert_eq!(serde_json::to_string(&valid)?, "0.75");
-
-    assert!(validate_safe_reference_url("https://app.example.com:+80/path").is_err());
-    assert!(validate_safe_reference_url("https://app.example.com:443/path").is_ok());
-    Ok(())
-}

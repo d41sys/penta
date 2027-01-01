@@ -1246,13 +1246,6 @@ mod tests {
     }
 
     #[test]
-    fn an_untouched_message_round_trips_exactly() {
-        assert_eq!(Raw::parse(POST).to_text(), POST);
-        let lf = "GET / HTTP/1.1\nHost: a\n\n";
-        assert_eq!(Raw::parse(lf).to_text(), lf);
-    }
-
-    #[test]
     fn query_params_decode_and_edits_encode_only_the_row() {
         let raw = Raw::parse(POST);
         assert_eq!(

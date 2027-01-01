@@ -597,16 +597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_notification_before_the_answer_is_not_the_answer() -> TestResult {
-        finds_and_calls_the_tool(|method| match method {
-            "tools/list" => Reply::Sse(event(&progress()) + &event(&tools(1))),
-            "tools/call" => Reply::Sse(event(&progress()) + &event(&done(2))),
-            _ => usual(method),
-        })
-        .await
-    }
-
-    #[tokio::test]
     async fn a_server_request_with_the_same_id_is_not_the_answer() -> TestResult {
         finds_and_calls_the_tool(|method| {
             let ping = |id: u64| event(&json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));

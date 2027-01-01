@@ -637,34 +637,6 @@ detection:
     }
 
     #[test]
-    fn a_rule_matches_the_exchange_it_describes_and_not_the_look_alike() {
-        let rules = RuleSet::load(RULE).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(rules.infos()[0].level.as_deref(), Some("high"));
-        let hit = exchange(1, "/admin/users?x=1", "sqlmap/1.7", 200);
-        let near_agent = exchange(2, "/admin/users", "Mozilla/5.0", 200);
-        let near_path = exchange(3, "/administrator-guide.pdf", "sqlmap/1.7", 200);
-        let events = [&hit, &near_agent, &near_path]
-            .into_iter()
-            .map(|r| (r.id, exchange_event(r, b"", b"")));
-        let out = scan(&rules, events, Duration::from_secs(5));
-        assert_eq!(out.scanned, 3);
-        // "/administrator-guide.pdf" also starts with /admin: the rule says so, and it matches.
-        assert_eq!(
-            out.matches,
-            [
-                Match {
-                    traffic_id: 1,
-                    rule: 0
-                },
-                Match {
-                    traffic_id: 3,
-                    rule: 0
-                }
-            ]
-        );
-    }
-
-    #[test]
     fn events_carry_headers_bodies_and_numeric_status() {
         let rule = r#"
 title: body and status

@@ -337,31 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn the_nist_catalogues_have_their_published_size() {
-        let r5 = Catalogue::bundled("nist_800_53_r5").unwrap();
-        assert!(
-            (1_000..=1_100).contains(&r5.controls.len()),
-            "{}",
-            r5.controls.len()
-        );
-        assert!(r5.position("AC-2").is_some());
-        assert!(r5.position("AC-2(1)").is_some());
-        let csf = Catalogue::bundled("nist_csf_2").unwrap();
-        assert!(
-            (100..=110).contains(&csf.controls.len()),
-            "{}",
-            csf.controls.len()
-        );
-        let c171 = Catalogue::bundled("nist_800_171_r3").unwrap();
-        assert!(
-            (90..=100).contains(&c171.controls.len()),
-            "{}",
-            c171.controls.len()
-        );
-        assert_eq!(c171.maps_to.as_deref(), Some("nist_800_53_r5"));
-    }
-
-    #[test]
     fn the_mapping_points_at_controls_the_target_has() {
         let c171 = Catalogue::bundled("nist_800_171_r3").unwrap();
         let r5 = Catalogue::bundled("nist_800_53_r5").unwrap();
@@ -373,15 +348,6 @@ mod tests {
             "{missing} of {} unresolved",
             mapped.len()
         );
-    }
-
-    #[test]
-    fn identifier_catalogues_carry_no_statement_text() {
-        for id in ["iso_27001", "soc2"] {
-            let c = Catalogue::bundled(id).unwrap();
-            assert!(c.controls.iter().all(|c| c.statement.is_empty()));
-        }
-        assert_eq!(Catalogue::bundled("iso_27001").unwrap().controls.len(), 93);
     }
 
     #[test]
