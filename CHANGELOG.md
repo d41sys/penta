@@ -7,6 +7,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Added
 
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
+- **Your phone over Wi-Fi, no cable.** Settings › Proxy and TLS opens a port on one private network address, when you press it. A phone scans a code, waits until you allow it, gets the certificate and its steps, and signs in with its own password; what History records of it (in scope, or all when you record out-of-scope traffic) carries the name you gave it. It reaches what your computer reaches on its networks, VPN included, but no service on your computer and none of your saved sessions, client certificates or secrets unless you let it; the port closes with the proxy, the workspace, sleep, a changed address or 30 minutes without use. The password and the certificate cross Wi-Fi unencrypted: use a network you trust, compare the fingerprint the phone shows with Penta's before you trust the certificate, and remove it when done
 
 ## 0.1.1 - 2027-01-01
 

@@ -24,6 +24,8 @@ pub(super) fn load(app: &mut App) {
         load_proxy(app);
     }
     workspace_page::load(app);
+    crate::shell::phone::read_addresses(app);
+    crate::shell::phone::refresh(app);
 }
 
 pub(super) fn load_proxy(app: &mut App) {
@@ -310,7 +312,7 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
 }
 
 /// A colon-separated fingerprint on two lines of equal length.
-fn two_lines(print: &str) -> String {
+pub(super) fn two_lines(print: &str) -> String {
     let pairs: Vec<&str> = print.split(':').collect();
     let (first, rest) = pairs.split_at(pairs.len().div_ceil(2));
     match rest {
@@ -532,6 +534,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 trust_rows(cx, page),
             ),
         );
+        groups.insert(2, super::phone::group(app, cx, page));
     }
     // After the listener and its certificate, before SOCKS5.
     let at = groups.len() - 2;

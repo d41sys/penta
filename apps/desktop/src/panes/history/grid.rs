@@ -65,7 +65,7 @@ const fn c(
     }
 }
 
-pub const COLS: [Col; 22] = [
+pub const COLS: [Col; 23] = [
     c(
         "id",
         "history.col.id",
@@ -87,6 +87,14 @@ pub const COLS: [Col; 22] = [
         "history.col.account",
         112.0,
         TrafficSortColumn::Account,
+        true,
+        6,
+    ),
+    c(
+        "device",
+        "history.col.device",
+        112.0,
+        TrafficSortColumn::Device,
         true,
         6,
     ),
@@ -237,10 +245,12 @@ pub fn set_cookie_names(response_headers_json: &str) -> String {
         .join(", ")
 }
 
-pub const NOTE: usize = 17;
-const URL: usize = 5;
+pub const NOTE: usize = 18;
+const URL: usize = 6;
 /// The column of the account whose browser sent the exchange; only drawn once one has.
 pub const ACCOUNT: usize = 2;
+/// The paired device's column: like the account's, left out while there is nothing in it.
+const DEVICE: usize = 3;
 /// The narrowest the URL column gets before a column leaves.
 const URL_MIN: f32 = 160.0;
 
@@ -407,6 +417,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize, words: &CellWords) -> C
         "id" => Content::Figure(format!("#{}", r.id), muted),
         "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
         "account" => plain(row.account.clone()),
+        "device" => plain(row.device.clone()),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
         "url" => plain(record_url(r)),
@@ -884,6 +895,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let keep = h.note_edit.as_ref().map(|_| NOTE);
     let mut shown = h.shown;
     shown[ACCOUNT] &= !h.accounts.is_empty();
+    shown[DEVICE] &= !h.devices.is_empty();
     let fit = Rc::new(fit(&shown, app.pane_width(cx, log.pane()), keep));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;

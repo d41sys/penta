@@ -103,6 +103,7 @@ pub struct App {
     pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
+    pub phone: shell::phone::State,
     pub code_review: code_review::State,
     pub bench: bench::State,
     pub dynamic_re: dynamic_re::State,
@@ -202,6 +203,7 @@ impl App {
             note: note::State::default(),
             terminal: terminal::State::default(),
             scope: settings::State::default(),
+            phone: shell::phone::State::default(),
             code_review: code_review::State::default(),
             bench: bench::State::default(),
             dynamic_re: dynamic_re::State::default(),
@@ -726,6 +728,7 @@ impl App {
     fn reset_pane_states(&mut self) {
         self.history = history::State::default();
         self.intercept = intercept::State::default();
+        self.phone = shell::phone::State::default();
         self.repeater = repeater::State::default();
         self.sitemap = sitemap::State::default();
         self.websockets = websockets::State::default();
@@ -816,6 +819,7 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
 /// before dropping it on the calling (non-Tokio) thread.
 fn shutdown_host_services(old_host: Arc<Host>) {
     old_host.runtime().block_on(async {
+        old_host.close_phone();
         // Before the proxy goes, so that what they send last is still recorded.
         old_host.account_browsers.end().await;
         if let Some(proxy) = old_host.proxy.lock().await.take() {
@@ -1357,6 +1361,8 @@ fn main() -> Result<(), String> {
     let args = Args::from_env()?;
     let headless = args.headless();
     end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
+    // A phone's port holds many connections, and the Finder allows 256 open descriptors.
+    proxy::raise_open_file_limit();
     let app = App::new(&host::workspace_folder(), headless);
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)

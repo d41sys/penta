@@ -86,7 +86,8 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
     t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]'),
-    t.edited, t.remote_ip, t.listener_port, t.param_count, t.request_body_missing, t.account";
+    t.edited, t.remote_ip, t.listener_port, t.param_count, t.request_body_missing, t.account,
+    t.device";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -219,6 +220,8 @@ pub struct TrafficQueryFilter {
     pub tools: Vec<TrafficTool>,
     /// Keep only what these accounts' testing browsers sent.
     pub accounts: Vec<String>,
+    /// Keep only what these paired devices sent.
+    pub devices: Vec<String>,
     /// HTTP methods to keep, case-insensitive.
     pub methods: Vec<String>,
     /// Annotation colors to keep.
@@ -254,6 +257,7 @@ pub enum TrafficSortColumn {
     ListenerPort,
     ParamCount,
     Account,
+    Device,
     /// The response's `Set-Cookie` values, so by the cookies' names.
     Cookies,
     /// The query string of the path.
@@ -285,6 +289,7 @@ impl TrafficSortColumn {
             Self::ListenerPort => "COALESCE(t.listener_port, -1)",
             Self::ParamCount => "COALESCE(t.param_count, -1)",
             Self::Account => "t.account",
+            Self::Device => "t.device",
             Self::Cookies => {
                 "COALESCE((SELECT group_concat(json_extract(h.value, '$[1]'), ', ') \
                  FROM json_each(CASE WHEN json_valid(t.response_headers_json) \
@@ -355,6 +360,8 @@ pub struct TrafficQueryRow {
     pub param_count: Option<u32>,
     /// The account whose testing browser sent it; empty for every other exchange.
     pub account: String,
+    /// The paired device that sent it; empty for every other exchange.
+    pub device: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,13 +419,24 @@ impl WorkspaceStore {
 
     /// The accounts History holds exchanges of, in name order.
     pub fn list_traffic_accounts(&self) -> Result<Vec<String>, StoreError> {
+        self.named_in_traffic(
+            "SELECT DISTINCT account FROM traffic_exchanges WHERE account <> '' ORDER BY account",
+        )
+    }
+
+    /// The paired devices History holds exchanges of, in name order.
+    pub fn list_traffic_devices(&self) -> Result<Vec<String>, StoreError> {
+        self.named_in_traffic(
+            "SELECT DISTINCT device FROM traffic_exchanges WHERE device <> '' ORDER BY device",
+        )
+    }
+
+    fn named_in_traffic(&self, sql: &str) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT account FROM traffic_exchanges WHERE account <> '' ORDER BY account",
-        )?;
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<String>, _>>()?)
     }
@@ -989,6 +1007,7 @@ fn map_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficQueryRow> {
             .get::<_, Option<i64>>(28)?
             .and_then(|n| u32::try_from(n).ok()),
         account: row.get(30)?,
+        device: row.get(31)?,
     })
 }
 
@@ -1093,6 +1112,9 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
     }
     if !filter.accounts.is_empty() {
         push_in("t.account", false, texts(&filter.accounts));
+    }
+    if !filter.devices.is_empty() {
+        push_in("t.device", false, texts(&filter.devices));
     }
     if !filter.colors.is_empty() {
         push_in("a.color", false, texts(&filter.colors));
@@ -1444,6 +1466,48 @@ mod tests {
         let all = paths(&[])?;
         assert_eq!(all.len(), 4);
         assert!(all.contains(&pair("/old", "")) && all.contains(&pair("/mine", "")));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_device_it_came_from_and_is_not_an_account() -> Result<(), StoreError> {
+        let seed = |path| Seed {
+            host: "app.test",
+            path,
+            status: 200,
+            tool: TrafficTool::Proxy,
+            content_type: "text/plain",
+            body: "",
+            duration_ms: None,
+            ts: 1,
+        };
+        let store = WorkspaceStore::open_in_memory()?;
+        record(&store, &seed("/mine"))?;
+        record(&store.recording_from_device("My phone"), &seed("/phone"))?;
+        assert_eq!(store.list_traffic_devices()?, ["My phone"]);
+        assert!(store.list_traffic_accounts()?.is_empty());
+        let filter = TrafficQueryFilter {
+            devices: vec!["My phone".to_string()],
+            ..TrafficQueryFilter::default()
+        };
+        let sort = TrafficSort {
+            column: TrafficSortColumn::Device,
+            descending: false,
+        };
+        let page = TrafficPage {
+            offset: 0,
+            limit: 10,
+        };
+        let rows = store.query_traffic(&filter, sort, page)?.rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].record.path.as_str(),
+                rows[0].device.as_str(),
+                rows[0].account.as_str()
+            ),
+            ("/phone", "My phone", "")
+        );
         Ok(())
     }
 

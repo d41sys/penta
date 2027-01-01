@@ -4,7 +4,6 @@
 //! and saving the chat when a turn ends.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -300,15 +299,6 @@ fn clip(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}\n[… {} more bytes]", &text[..end], text.len() - end)
-}
-
-pub(super) fn client_proxy_addr(addr: SocketAddr) -> String {
-    let ip = match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    SocketAddr::new(ip, addr.port()).to_string()
 }
 
 // ---- Chats --------------------------------------------------------------------------------
@@ -866,7 +856,7 @@ async fn run_autonomous_task(req: RunRequest) {
     let policy = host.scope.lock().await.for_operator();
     let pacer = Arc::new(host.pacer.lock().await.clone());
     let listener = host.proxy.lock().await.as_ref().map(|p| {
-        let url = format!("http://{}", client_proxy_addr(p.addr));
+        let url = format!("http://{}", p.addr);
         (url, p.chains_upstream())
     });
 

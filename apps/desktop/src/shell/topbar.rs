@@ -17,6 +17,8 @@ use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, space, text};
 
+/// How often an open phone port is asked how it is.
+const PHONE_TICK: f32 = 1.0;
 /// A tab's widest.
 const TAB_MAX_W: f32 = 220.0;
 /// A tab's close button.
@@ -847,6 +849,47 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
 }
 
 /// Open browser: with accounts to open one for, a menu of them.
+/// The mark that a port is open to the network, there for as long as it is, with the way to
+/// close it. It also keeps the window up to date with the port.
+fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
+    let t = cx.theme();
+    let key = if status.waiting.is_empty() {
+        "phone.mark"
+    } else {
+        "phone.mark_waiting"
+    };
+    let label = cx.format(key, &[("addr", &status.addr.to_string())]);
+    let button = tool(
+        cx,
+        "shell-phone",
+        &label,
+        icons::smartphone(),
+        Some(t.colors.warning),
+    )
+    .fill(t.colors.warning.with_alpha(0.14))
+    .on_interval_with(PHONE_TICK, super::phone::tick);
+    ui::dropdown(
+        cx,
+        "shell-phone",
+        label.as_str(),
+        button,
+        app.phone.menu.is_open(),
+    )
+    .items(vec![
+        MenuOption::new(cx.text("phone.close"))
+            .icon(icons::radio())
+            .on_press(|s: &mut App, _| super::phone::close(s)),
+        MenuOption::new(cx.text("phone.manage"))
+            .icon(icons::settings())
+            .on_press(|s: &mut App, a| {
+                crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
+            }),
+    ])
+    .bind(&app.phone.menu, |s: &mut App| &mut s.phone.menu)
+    .placement(Side::Bottom, Cross::End)
+    .build(cx)
+}
+
 fn browser_tool(app: &App, cx: &Cx) -> El<App> {
     let label = cx.text("shell.topbar.open_browser_through_proxy");
     let button = tool(cx, "shell-browser", label, icons::global(), None);
@@ -1028,6 +1071,9 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         .placement(Side::Bottom, Cross::End)
         .build(cx),
     );
+    if let Some(status) = &app.phone.status {
+        out = out.child(phone_tool(app, cx, status));
+    }
     out = out.child(browser_tool(app, cx)).child(vsep(cx));
     out = out
         .child(
