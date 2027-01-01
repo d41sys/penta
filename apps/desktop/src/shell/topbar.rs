@@ -826,11 +826,21 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     } else {
         app.text("shell.topbar.start_proxy")
     };
-    vec![
+    let mut items = vec![
         MenuOption::new(toggle)
             .icon(icons::radio())
             .disabled(app.proxy_busy)
             .on_press(|s: &mut App, _| s.toggle_proxy()),
+    ];
+    if super::system_proxy::offered() {
+        items.push(
+            MenuOption::new(app.text("shell.mac_proxy.use"))
+                .checked(app.mac_proxy.is_on())
+                .disabled(app.proxy_busy || app.host.is_none())
+                .on_press(|s: &mut App, _| s.toggle_mac_proxy()),
+        );
+    }
+    items.extend([
         MenuOption::separator(),
         MenuOption::new(app.text("shell.topbar.copy_ca_certificate_pem"))
             .icon(icons::copy())
@@ -843,7 +853,8 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
             .on_press(|s: &mut App, a| {
                 crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
             }),
-    ]
+    ]);
+    items
 }
 
 /// Open browser: with accounts to open one for, a menu of them.
@@ -1010,7 +1021,14 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
     }
     let (proxy_label, proxy_ink) = match &app.proxy_addr {
         Some(addr) => (
-            cx.format("shell.topbar.proxy_listening_on", &[("addr", &addr)]),
+            cx.format(
+                if app.mac_proxy.is_on() {
+                    "shell.topbar.proxy_used_by_mac"
+                } else {
+                    "shell.topbar.proxy_listening_on"
+                },
+                &[("addr", &addr)],
+            ),
             Some(t.colors.success),
         ),
         None => (cx.text("shell.topbar.proxy_off").to_string(), None),

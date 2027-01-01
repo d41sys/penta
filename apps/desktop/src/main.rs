@@ -66,8 +66,10 @@ pub struct App {
     pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
     pub proxy_addr: Option<String>,
-    /// A start or stop of the proxy is in flight.
+    /// A start or stop of the proxy, or of its use for this Mac, is in flight.
     pub proxy_busy: bool,
+    /// Whether the Mac's apps are sent to the proxy.
+    pub(crate) mac_proxy: Arc<shell::system_proxy::SystemProxy>,
     pub history: history::State,
     pub intercept: intercept::State,
     pub repeater: repeater::State,
@@ -171,6 +173,7 @@ impl App {
             crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
+            mac_proxy: shell::system_proxy::SystemProxy::detached(),
             history: history::State::default(),
             intercept: intercept::State::default(),
             repeater: repeater::State::default(),
@@ -526,8 +529,20 @@ impl App {
         }
         self.proxy_busy = true;
         if self.proxy_addr.is_some() {
-            self.spawn(host.stop_proxy(), |app, _, ()| {
+            let back = shell::system_proxy::turn_off(Arc::clone(&self.mac_proxy));
+            let stop = host.stop_proxy();
+            // While the Mac still uses the proxy, stopping it would cut every app off.
+            let stop = async move {
+                back.await?;
+                stop.await;
+                Ok::<(), shell::system_proxy::Fault>(())
+            };
+            self.spawn(stop, |app, _, result| {
                 app.proxy_busy = false;
+                if let Err(e) = result {
+                    app.mac_proxy_failed(&e);
+                    return;
+                }
                 app.proxy_addr = None;
                 app.toast(Tone::Neutral, app.text("shell.main.proxy_stopped"));
                 intercept::refresh(app);
@@ -575,6 +590,7 @@ impl App {
         panes::findings::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
         self.stop_server = None;
+        self.leave_mac_proxy();
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
@@ -637,6 +653,7 @@ impl App {
             )
         });
         let abandoned = panes::extensions::stop_running_jobs(&self.extensions);
+        self.leave_mac_proxy();
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
@@ -1231,6 +1248,15 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             },
         );
     }
+    let mac = Arc::clone(&rt.state().mac_proxy);
+    let mac_ui = ui.clone();
+    // Each setting is a program to run: not on the window's thread.
+    std::thread::spawn(move || {
+        let result = mac.recover();
+        if result != Ok(false) {
+            mac_ui.send(move |app: &mut App, _| app.mac_proxy_recovered(result));
+        }
+    });
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         ui.send(|app: &mut App, _| {
@@ -1348,9 +1374,12 @@ fn pacing(r: &shell::rendering::RenderingPrefs) -> Pacing {
 }
 
 /// Children run in groups of their own, which the desktop's signals do not reach: a signal
-/// that ends the window ends them first.
-fn end_on_signals() -> std::io::Result<()> {
-    policy::stop::on_termination(|signal| {
+/// that ends the window ends them first. The Mac is not left on a proxy that is gone.
+fn end_on_signals(mac: Arc<shell::system_proxy::SystemProxy>) -> std::io::Result<()> {
+    policy::stop::on_termination(move |signal| {
+        if let Err(e) = mac.turn_off() {
+            eprintln!("this Mac's proxy settings were not put back: {e:?}");
+        }
         policy::stop::end_children();
         std::process::exit(128 + signal);
     })
@@ -1360,8 +1389,14 @@ fn main() -> Result<(), String> {
     ::host::diag::init("desktop");
     let args = Args::from_env()?;
     let headless = args.headless();
-    end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
-    let app = App::new(&host::workspace_folder(), headless);
+    let mac = if headless {
+        shell::system_proxy::SystemProxy::detached()
+    } else {
+        shell::system_proxy::SystemProxy::of_this_mac()
+    };
+    end_on_signals(Arc::clone(&mac)).map_err(|e| format!("cannot watch for signals: {e}"))?;
+    let mut app = App::new(&host::workspace_folder(), headless);
+    app.mac_proxy = mac;
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)
     })

@@ -7,6 +7,7 @@ use protocol::StoppedProcess;
 use weft::Proxy;
 use weft::kit::Tone;
 
+use super::system_proxy;
 use crate::App;
 
 const PROGRAM: &str = "Penta desktop";
@@ -142,10 +143,16 @@ fn note(app: &App, note: &str) -> String {
         policy::stop::NOTE_AUTHZ_OFF => app.text("toast.stop.note.authz_off"),
         policy::stop::NOTE_ENRICH_OFF => app.text("toast.stop.note.enrich_off"),
         policy::stop::NOTE_WINDOWS_TERMINALS => app.text("toast.stop.note.windows_terminals"),
-        other => match other.strip_prefix(policy::stop::NOTE_AUTHZ_UNSAVED) {
-            Some(error) => app.format("toast.stop.note.authz_unsaved", &[("error", &error)]),
-            None => other.to_string(),
-        },
+        system_proxy::NOTE_BACK => app.text("shell.mac_proxy.off"),
+        other => {
+            if let Some(error) = other.strip_prefix(policy::stop::NOTE_AUTHZ_UNSAVED) {
+                app.format("toast.stop.note.authz_unsaved", &[("error", &error)])
+            } else if let Some(e) = other.strip_prefix(system_proxy::NOTE_NOT_BACK) {
+                app.format("shell.mac_proxy.not_back", &[("e", &e)])
+            } else {
+                other.to_string()
+            }
+        }
     }
 }
 
