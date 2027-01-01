@@ -105,7 +105,7 @@ pub use proof_gate::{
     Counterevidence, DraftError, FindingDraft, GateContext, GateError, GateOutcome,
     ParsedSubmission, parse_submission, submit_finding,
 };
-pub use routing::{ModelRole, ModelRoleRouting, PlaybookRefinementProposal, ProposalState};
+pub use routing::{ModelRole, ModelRoleRouting};
 pub use self_debug::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
     DIAGNOSTIC_ASSISTANT_PREFS_KV, DIAGNOSTIC_SCHEDULE_KV, DiagnosticSchedule, DiagnosticTask,

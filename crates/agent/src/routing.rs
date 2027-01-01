@@ -1,4 +1,4 @@
-//! Which model does which kind of work, and human-approved playbook/memory refinement proposals.
+//! Which model does which kind of work.
 
 use serde::{Deserialize, Serialize};
 
@@ -57,55 +57,5 @@ impl ModelRoleRouting {
                 *model = None;
             }
         }
-    }
-}
-
-/// Human-approved refinement proposal for workspace `SKILL.md` playbooks or `MEMORY.md` notes.
-/// Never auto-applied: an operator must explicitly transition `Pending -> Approved`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalState {
-    Pending,
-    Approved,
-    Rejected,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybookRefinementProposal {
-    pub id: String,
-    pub target_file: String,
-    pub rationale: String,
-    pub proposed_patch: String,
-    pub state: ProposalState,
-}
-
-impl PlaybookRefinementProposal {
-    #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        target_file: impl Into<String>,
-        rationale: impl Into<String>,
-        proposed_patch: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            target_file: target_file.into(),
-            rationale: rationale.into(),
-            proposed_patch: proposed_patch.into(),
-            state: ProposalState::Pending,
-        }
-    }
-
-    pub fn approve(&mut self) {
-        self.state = ProposalState::Approved;
-    }
-
-    pub fn reject(&mut self) {
-        self.state = ProposalState::Rejected;
-    }
-
-    #[must_use]
-    pub fn can_apply(&self) -> bool {
-        self.state == ProposalState::Approved
     }
 }
