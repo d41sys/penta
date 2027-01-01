@@ -2416,19 +2416,20 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         )],
                     ),
                 ),
-                form::row(
+                form::stacked(
                     cx,
                     "extensions-approve-folder",
-                    size,
                     cx.text("extensions.approve.folder"),
                     "",
-                    value(
+                    role::body(
+                        t,
                         p.dirs
                             .run_dir
                             .strip_prefix(&p.dirs.workspace)
                             .map(|r| r.display().to_string())
                             .unwrap_or_default(),
-                    ),
+                    )
+                    .w_full(),
                 ),
             ];
             if p.manifest.env_for(&p.action).next().is_some() {
@@ -3029,13 +3030,12 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         );
     }
     let (words, tone) = status_words(cx, &job.status);
-    let mut facts = vec![form::row(
+    let mut facts = vec![form::stacked(
         cx,
         "extensions-run-command",
-        size,
         cx.text("extensions.approve.command"),
         "",
-        ui::form::value(t, job.command.clone()),
+        role::body(t, job.command.clone()).w_full(),
     )];
     facts.push(form::row(
         cx,
@@ -3046,13 +3046,12 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         ui::form::value(t, job.run_rel.clone()),
     ));
     if let JobStatus::Failed(e) = &job.status {
-        facts.push(form::row(
+        facts.push(form::stacked(
             cx,
             "extensions-run-error",
-            size,
             cx.text("extensions.job.error"),
             "",
-            role::body(t, e.clone()).color(t.colors.danger),
+            role::body(t, e.clone()).color(t.colors.danger).w_full(),
         ));
     }
     if let Some(RunResult::Failed(e)) = &job.result {

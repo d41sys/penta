@@ -121,21 +121,21 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
                 .filter_map(|r| Some(r.as_array()?.iter().map(cell_text).collect::<Vec<_>>()));
             let mut tbl = col().w_full().gap(space::XXS);
             if !columns.is_empty() {
-                let mut hdr = row().w_full().gap(space::MD).pad_xy(space::XS, space::XXS);
+                let mut hdr = row().w_full().gap(space::MD).pad_xy(0.0, space::XXS);
                 for col_name in &columns {
                     hdr = hdr.child(
                         text::label(t, col_name.as_str())
                             .color(t.colors.text_muted)
-                            .grow(1.0)
-                            .min_w(0.0),
+                            .w(0.0)
+                            .grow(1.0),
                     );
                 }
                 tbl = tbl.child(hdr).child(ui::divider(t));
             }
             for r in rows {
-                let mut line = row().w_full().gap(space::MD).pad_xy(space::XS, space::XXS);
+                let mut line = row().w_full().gap(space::MD).pad_xy(0.0, space::XXS);
                 for cell in r {
-                    line = line.child(text::data(t, cell).max_lines(1).grow(1.0).min_w(0.0));
+                    line = line.child(text::data(t, cell).w(0.0).grow(1.0));
                 }
                 tbl = tbl.child(line);
             }
@@ -147,7 +147,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
                 tbl = tbl.child(
                     text::label(t, more)
                         .color(t.colors.text_muted)
-                        .pad_xy(space::XS, space::XXS),
+                        .pad_xy(0.0, space::XXS),
                 );
             }
             tbl
