@@ -1023,8 +1023,12 @@ async fn an_unanswered_probe_makes_its_finding_once_it_can_be_stored() -> TestRe
     settle_callbacks(&store, None);
     assert_eq!(store.list_findings()?.len(), 1);
     let evidence = store.list_finding_evidence(Some(&finding))?;
+    let attack = evidence
+        .iter()
+        .find(|evidence| evidence.note.ends_with("attack"))
+        .ok_or("no attack is cited")?;
     let carrier = store
-        .get_traffic_by_id(evidence[0].traffic_id)?
+        .get_traffic_by_id(attack.traffic_id)?
         .ok_or("the exchange")?;
     assert!(
         carrier.path.contains("url=http%3A%2F%2F"),

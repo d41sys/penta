@@ -25,7 +25,7 @@ use domain::{
     WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
-use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
+use plugins::mcp_http::{McpHttpError, McpHttpSession};
 use plugins::{AdmissionError, Admissions};
 use policy::{
     ActionRisk, AgentGrants, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision,
@@ -585,12 +585,6 @@ impl AutonomousConfig {
         self.workspace_dir = Some(dir.into());
         self
     }
-
-    #[must_use]
-    pub fn with_stagnation_threshold(mut self, threshold: usize) -> Self {
-        self.stagnation_threshold = threshold.max(1);
-        self
-    }
 }
 
 /// Borrowed runtime environment for `run_autonomous_loop_with_options`.
@@ -837,26 +831,8 @@ impl AutonomousRunOptions {
     }
 
     #[must_use]
-    pub fn with_repo_root(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.repo_root = Some(dir.into());
-        self
-    }
-
-    #[must_use]
     pub fn with_pacer(mut self, pacer: Arc<EgressPacer>) -> Self {
         self.pacer = Some(pacer);
-        self
-    }
-
-    #[must_use]
-    pub fn with_stream_callback(mut self, callback: StreamCallback) -> Self {
-        self.stream_callback = Some(callback);
-        self
-    }
-
-    #[must_use]
-    pub fn with_remote_mcp(mut self, registry: Arc<RemoteMcpRegistry>) -> Self {
-        self.remote_mcp = Some(registry);
         self
     }
 }
@@ -3801,12 +3777,6 @@ impl RemoteMcpEndpointConfig {
     }
 
     #[must_use]
-    pub fn with_allowed_tools(mut self, allowed_tools: Vec<String>) -> Self {
-        self.allowed_tools = allowed_tools;
-        self
-    }
-
-    #[must_use]
     pub fn with_read_only_tools(mut self, read_only_tools: Vec<String>) -> Self {
         self.read_only_tools = read_only_tools;
         self
@@ -3815,12 +3785,6 @@ impl RemoteMcpEndpointConfig {
     #[must_use]
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = timeout_secs.clamp(1, 60);
-        self
-    }
-
-    #[must_use]
-    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
-        self.max_response_bytes = max_response_bytes.clamp(1, MAX_REMOTE_MCP_RESPONSE_BYTES);
         self
     }
 
@@ -3850,18 +3814,6 @@ impl RemoteMcpEndpointConfig {
     #[must_use]
     pub fn is_tool_read_only(&self, tool_name: &str) -> bool {
         self.read_only_tools.iter().any(|t| t == tool_name)
-    }
-
-    #[must_use]
-    pub fn to_plugin_server_config(&self, allow_local: bool) -> RemoteMcpServerConfig {
-        RemoteMcpServerConfig {
-            id: self.server_name.clone(),
-            name: self.server_name.clone(),
-            endpoint_url: self.endpoint_url.clone(),
-            auth_header: self.auth_header.clone(),
-            allow_local,
-            enabled: true,
-        }
     }
 }
 
@@ -4014,11 +3966,6 @@ impl RemoteMcpRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pins.is_empty()
-    }
-
-    #[must_use]
-    pub fn contains_tool(&self, qualified_name: &str) -> bool {
-        self.pins.contains_key(qualified_name)
     }
 
     #[must_use]
@@ -4183,20 +4130,6 @@ impl RemoteMcpRegistry {
         }
 
         Ok(pins)
-    }
-
-    /// Invoke a pinned remote MCP tool by `(server_name, tool_name)` through all policy, pin,
-    /// rug-pull, size, and nonce-framing guardrails.
-    pub async fn invoke_remote_mcp_tool_by_parts_guarded(
-        &self,
-        server_name: &str,
-        tool_name: &str,
-        arguments: &Value,
-        policy: &ScopePolicy,
-    ) -> Result<RemoteMcpInvocationResult, RemoteMcpError> {
-        let qualified = qualified_remote_mcp_tool_name(server_name, tool_name);
-        self.invoke_remote_mcp_tool_guarded(&qualified, arguments, policy)
-            .await
     }
 
     /// Invoke a pinned remote MCP tool (`mcp__{server}__{tool}`) through fail-closed policy,

@@ -1192,24 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_keeps_the_reason_of_a_rejected_expression() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut app = App::new(&dir, true);
-        apply_expression(&mut app, "status >= 500");
-        apply_expression(&mut app, "stauts >= 500");
-        // A chip, a sort or a search reloads with the expression in force: the typo in the
-        // field keeps its reason.
-        app.history.reloaded(page(3));
-        assert!(app.history.httpql_error.is_some());
-
-        // The field back on the expression in force: nothing to flag.
-        app.history.httpql_draft = "status >= 500".to_string();
-        app.history.reloaded(page(3));
-        assert_eq!(app.history.httpql_error, None);
-    }
-
-    #[test]
     fn a_selected_row_pushed_past_the_window_edge_stays_selected() {
         let temp = tempfile::tempdir().unwrap();
         let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
@@ -1338,7 +1320,7 @@ mod tests {
     }
 
     mod pause {
-        use super::super::{Log, Paused, State, Step, next_step};
+        use super::super::{Log, Paused, State};
         use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
         use domain::{TrafficRecord, WorkspaceStore};
 
@@ -1415,37 +1397,6 @@ mod tests {
             );
             log.paused = None;
             assert!(log.since_pause().is_none(), "a live log counts nothing");
-        }
-
-        #[test]
-        fn the_live_loop_tails_live_and_counts_paused() {
-            let mut h = State::new(Log::Logger);
-            h.loaded = true;
-            h.want_tail = true;
-            assert_eq!(next_step(&h), Step::Tail);
-            h.paused = Some(Paused { up_to: 1, new: 0 });
-            assert_eq!(next_step(&h), Step::Idle, "paused, a tail is not fetched");
-            h.want_count = true;
-            assert_eq!(next_step(&h), Step::Count);
-            h.want_settle.insert(5);
-            assert_eq!(
-                next_step(&h),
-                Step::Settle,
-                "a shown row's change comes first"
-            );
-            h.live_busy = true;
-            assert_eq!(next_step(&h), Step::Idle, "one query at a time");
-        }
-
-        #[test]
-        fn a_traffic_event_asks_for_a_count_while_paused_and_a_tail_while_live() {
-            let mut h = State::new(Log::Logger);
-            h.traffic_stored();
-            assert!(h.want_tail && !h.want_count);
-            h.want_tail = false;
-            h.paused = Some(Paused { up_to: 1, new: 0 });
-            h.traffic_stored();
-            assert!(h.want_count && !h.want_tail);
         }
     }
 

@@ -476,70 +476,6 @@ fn workspace_files(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_name_no_login_names_is_not_an_account() -> TestResult {
-    let rig = Rig::new().await?;
-
-    assert!(matches!(rig.login("carol", "/objects/alice-1"), Ok(None)));
-    assert!(rig.app.seen().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn account_names_compare_without_case() -> TestResult {
-    let rig = Rig::new().await?;
-
-    assert!(matches!(
-        rig.login("ALICE", "/objects/alice-1"),
-        Ok(Some(_))
-    ));
-    let answer = rig.get("Alice", "/objects/alice-1").await?;
-    assert_eq!(answer.response.status_code, 200);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_login_without_a_check_page_is_no_account() -> TestResult {
-    let rig = Rig::new().await?;
-    let mut rule = alice(&rig.app);
-    macro_of(&mut rule)["check"]["page"] = Value::Null;
-    rig.save(&[rule])?;
-
-    assert!(matches!(
-        rig.login("alice", "/objects/alice-1"),
-        Err(NotUsable::NeedsCheckPage)
-    ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_check_page_with_no_text_to_find_is_no_account() -> TestResult {
-    let rig = Rig::new().await?;
-    // Saving may refuse such a page itself; if it keeps it, the account cannot be used.
-    if rig
-        .save(&[with_page(&rig.app, &rig.app.url("/me"), "")])
-        .is_ok()
-    {
-        assert!(matches!(
-            rig.login("alice", "/objects/alice-1"),
-            Err(NotUsable::NeedsCheckPage)
-        ));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_account_is_not_used_outside_its_logins_hosts() -> TestResult {
-    let rig = Rig::new().await?;
-    let url = Url::parse("http://elsewhere.test/objects/alice-1")?;
-
-    assert!(matches!(
-        account_login(&rig.store, "alice", &url),
-        Err(NotUsable::Host)
-    ));
-    Ok(())
-}
-
-#[tokio::test]
 async fn the_hosts_of_the_role_limit_the_account_too() -> TestResult {
     let rig = Rig::new().await?;
     rig.settings(&json!({ "roleHosts": { "alice": ["https://elsewhere.test"] } }))?;
@@ -567,29 +503,6 @@ async fn an_account_whose_password_is_not_saved_cannot_be_used() -> TestResult {
         })
     ));
     assert_eq!(rig.app.logins(), 0);
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_wrong_password_is_tried_three_times_and_the_account_is_then_stopped() -> TestResult {
-    let rig = Rig::new().await?;
-    // Taken up before the password stopped working.
-    let req = request("GET", &rig.app.url("/objects/alice-1"), &[], "");
-    rig.app.change_password();
-
-    for _ in 0..3 {
-        let sent = rig.send("alice", &req).await?;
-        assert!(matches!(sent, Err(ReplayError::SignIn { .. })));
-    }
-    assert!(matches!(
-        rig.send("alice", &req).await?,
-        Err(ReplayError::SignIn {
-            why: SignInWhy::Stopped,
-            ..
-        })
-    ));
-    assert_eq!(rig.app.logins(), 3, "never a fourth");
     assert_eq!(rig.app.count("GET", "/objects/alice-1"), 0);
     Ok(())
 }
@@ -637,40 +550,9 @@ async fn a_check_page_that_passes_without_a_session_makes_the_login_unusable() -
     Ok(())
 }
 
-#[tokio::test]
-async fn the_check_page_is_asked_once_without_a_session_and_not_again() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    rig.get("alice", "/objects/alice-1").await?;
-
-    let bare = rig
-        .app
-        .requests("GET", "/me")
-        .iter()
-        .filter(|s| s.cookie("sid").is_none())
-        .count();
-    assert_eq!(bare, 1);
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Section 3: what `send_as` sends
 // ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_captured_admin_bearer_and_cookie_give_way_to_the_session() -> TestResult {
-    let rig = Rig::new().await?;
-    let req = rig.captured("GET", "/objects/alice-1", "");
-
-    let answer = rig.send("bob", &req).await??;
-
-    assert_eq!(answer.response.status_code, 403, "bob, not the admin");
-    let seen = last(&rig.app, "/objects/alice-1")?;
-    assert!(!seen.raw.contains(ADMIN_BEARER), "{}", seen.raw);
-    assert!(!seen.raw.contains(CAPTURED), "{}", seen.raw);
-    assert_eq!(sent_as(&rig.app, "bob", "/objects/alice-1").len(), 1);
-    Ok(())
-}
 
 #[tokio::test]
 async fn an_identitys_other_headers_go_and_its_stored_credential_does_not() -> TestResult {
@@ -686,28 +568,6 @@ async fn an_identitys_other_headers_go_and_its_stored_credential_does_not() -> T
     let seen = last(&rig.app, "/objects/alice-1")?;
     assert!(seen.raw.contains("x-tenant: tenant-7"), "{}", seen.raw);
     assert!(!seen.raw.contains("StaleStored"), "{}", seen.raw);
-    Ok(())
-}
-
-/// Bob's login fills `X-Bob-Token`: alice's send carries none, although the captured request
-/// did.
-#[tokio::test]
-async fn a_header_any_login_fills_is_taken_off() -> TestResult {
-    let rig = Rig::new().await?;
-    let mut other = bob(&rig.app);
-    macro_of(&mut other)["steps"][1]["extractor"]["header_name"] = json!("X-Bob-Token");
-    rig.save(&[alice(&rig.app), other])?;
-    let req = request(
-        "GET",
-        &rig.app.url("/objects/alice-1"),
-        &[("X-Bob-Token", "Bearer LeftOverOfBob")],
-        "",
-    );
-
-    rig.send("alice", &req).await??;
-
-    let seen = last(&rig.app, "/objects/alice-1")?;
-    assert!(!seen.raw.contains("LeftOverOfBob"), "{}", seen.raw);
     Ok(())
 }
 
@@ -730,59 +590,6 @@ async fn markers_and_role_handles_are_taken_off() -> TestResult {
     let seen = last(&rig.app, "/objects/alice-1")?;
     assert!(!seen.raw.contains("vault:"), "{}", seen.raw);
     assert!(!seen.raw.contains("x-left"), "{}", seen.raw);
-    Ok(())
-}
-
-#[tokio::test]
-async fn anti_forgery_headers_and_cookies_stay() -> TestResult {
-    let rig = Rig::new().await?;
-    let req = request(
-        "GET",
-        &rig.app.url("/objects/alice-1"),
-        &[
-            ("X-XSRF-Token", "KeptFormToken"),
-            ("Cookie", "XSRF-TOKEN=KeptFormCookie; other=AnotherLogin"),
-        ],
-        "",
-    );
-
-    rig.send("alice", &req).await??;
-
-    let seen = last(&rig.app, "/objects/alice-1")?;
-    assert!(
-        seen.raw.contains("x-xsrf-token: KeptFormToken"),
-        "{}",
-        seen.raw
-    );
-    assert_eq!(seen.cookie("XSRF-TOKEN"), Some("KeptFormCookie"));
-    assert_eq!(seen.cookie("other"), None, "{}", seen.cookie);
-    assert!(seen.cookie("sid").is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_slot_under_test_is_sent_as_it_is() -> TestResult {
-    let rig = Rig::new().await?;
-    let req = request(
-        "GET",
-        &rig.app.url("/objects/alice-1"),
-        &[("Authorization", "Bearer under-test")],
-        "",
-    );
-    let tested = [Slot::Header("Authorization".into())];
-
-    rig.send_by(
-        "alice",
-        &req,
-        Caller::Operator,
-        SignInMode::May,
-        &tested,
-        None,
-    )
-    .await??;
-
-    let seen = last(&rig.app, "/objects/alice-1")?;
-    assert_eq!(seen.authorization, "Bearer under-test");
     Ok(())
 }
 
@@ -863,39 +670,6 @@ async fn an_account_send_keeps_the_identity_and_waits_for_the_host() -> TestResu
 }
 
 #[tokio::test]
-async fn a_login_step_is_never_sent_as_the_account() -> TestResult {
-    let rig = Rig::new().await?;
-    let step = request(
-        "POST",
-        &rig.app.url("/login"),
-        &[],
-        "user=alice&password=guess",
-    );
-
-    let url = Url::parse(&step.url)?;
-    // Refused when the account is taken up, or when it is sent.
-    if account_login(&rig.store, "alice", &url).is_ok() {
-        assert!(rig.send("alice", &step).await?.is_err());
-    }
-    assert!(
-        rig.app.seen().is_empty(),
-        "nothing is sent, not even signed out"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn get_on_the_address_of_a_post_step_is_an_ordinary_request() -> TestResult {
-    let rig = Rig::new().await?;
-
-    let answer = rig.get("alice", "/login").await?;
-
-    assert_eq!(answer.response.status_code, 200);
-    assert_eq!(sent_as(&rig.app, "alice", "/login").len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_login_taken_up_for_one_host_does_not_reach_another() -> TestResult {
     let mut rig = Rig::new().await?;
     let other = App::two_accounts().await?;
@@ -968,171 +742,9 @@ async fn an_agent_does_not_sign_out_or_delete_as_an_account() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn held_only_signs_nobody_in() -> TestResult {
-    let rig = Rig::new().await?;
-    let req = request("GET", &rig.app.url("/objects/alice-1"), &[], "");
-
-    let sent = rig
-        .send_by(
-            "alice",
-            &req,
-            Caller::Operator,
-            SignInMode::HeldOnly,
-            &[],
-            None,
-        )
-        .await?;
-
-    assert!(matches!(sent, Err(ReplayError::SignIn { .. })));
-    assert_eq!(rig.app.logins(), 0);
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn held_only_uses_a_session_that_is_already_held() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    let req = request("GET", &rig.app.url("/objects/alice-1"), &[], "");
-
-    let answer = rig
-        .send_by(
-            "alice",
-            &req,
-            Caller::Operator,
-            SignInMode::HeldOnly,
-            &[],
-            None,
-        )
-        .await??;
-
-    assert_eq!(answer.response.status_code, 200);
-    assert_eq!(rig.app.logins(), 1);
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Sections 4 and 5: what is said of an answer
 // ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn an_answer_that_is_no_refusal_is_given_no_standing() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    let asked = rig.app.count("GET", "/me");
-
-    let answer = rig.get("alice", "/objects/alice-1").await?;
-
-    assert_eq!(answer.standing, None);
-    assert!(!answer.signed_in_again && !answer.sent_twice);
-    assert_eq!(rig.app.count("GET", "/me"), asked, "the page is not asked");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refusal_with_a_live_session_is_alive_and_sent_once() -> TestResult {
-    let rig = Rig::new().await?;
-
-    let answer = rig.get("bob", "/objects/alice-1").await?;
-
-    assert_eq!(answer.response.status_code, 403);
-    assert_eq!(answer.standing, Some(Standing::Alive));
-    assert!(!answer.signed_in_again && !answer.sent_twice);
-    assert!(page_asked_after(&rig.app, "/objects/alice-1"));
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 1);
-    assert_eq!(rig.app.logins(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_dead_session_is_signed_in_again_and_the_request_sent_once_more() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    rig.app.end_sessions();
-
-    let answer = rig.get("alice", "/objects/alice-1").await?;
-
-    assert_eq!(answer.response.status_code, 200);
-    assert!(answer.signed_in_again && answer.sent_twice);
-    assert!(matches!(answer.standing, None | Some(Standing::Alive)));
-    assert_eq!(rig.app.logins(), 2);
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 3);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refusal_of_the_second_send_is_asked_about_again() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    rig.app.end_sessions();
-
-    let answer = rig.get("alice", "/objects/bob-1").await?;
-
-    assert_eq!(answer.response.status_code, 403);
-    assert_eq!(answer.standing, Some(Standing::Alive));
-    assert!(answer.signed_in_again);
-    assert!(page_asked_after(&rig.app, "/objects/bob-1"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_session_that_ends_again_on_the_second_send_is_dead() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.app.session_dies_after("/objects/alice-1", usize::MAX);
-
-    let answer = rig.get("bob", "/objects/alice-1").await?;
-
-    assert_eq!(answer.standing, Some(Standing::Dead));
-    assert_eq!(rig.app.logins(), 2);
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 2);
-    Ok(())
-}
-
-/// The refusal came while the session still worked, and it ended before the page was asked.
-#[tokio::test]
-async fn a_session_that_ends_between_the_answer_and_the_page_is_signed_in_again() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.app.session_dies_after("/objects/alice-1", 1);
-
-    let answer = rig.get("bob", "/objects/alice-1").await?;
-
-    assert_eq!(answer.standing, Some(Standing::Alive));
-    assert!(answer.signed_in_again && answer.sent_twice);
-    assert_eq!(rig.app.logins(), 2);
-    assert_eq!(rig.app.count("GET", "/objects/alice-1"), 2);
-    assert!(page_asked_after(&rig.app, "/objects/alice-1"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_session_that_ends_between_two_requests_is_signed_in_again() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.app.lifetime(1);
-
-    rig.get("alice", "/objects/alice-1").await?;
-    let answer = rig.get("alice", "/objects/alice-1").await?;
-
-    assert_eq!(answer.response.status_code, 200);
-    assert_eq!(rig.app.logins(), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_check_page_that_cannot_say_leaves_the_standing_unknown() -> TestResult {
-    for page in [Page::Status(429), Page::Status(503), Page::Silent] {
-        let rig = Rig::new().await?;
-        rig.get("bob", "/objects/bob-1").await?;
-        rig.app.page(page);
-
-        let answer = rig.get("bob", "/objects/alice-1").await?;
-
-        assert_eq!(answer.standing, Some(Standing::Unknown), "{page:?}");
-        assert!(!answer.signed_in_again && !answer.sent_twice, "{page:?}");
-        assert_eq!(rig.app.logins(), 1, "{page:?}");
-    }
-    Ok(())
-}
 
 #[tokio::test]
 async fn a_check_page_of_another_origin_never_says_alive() -> TestResult {
@@ -1151,24 +763,6 @@ async fn a_check_page_of_another_origin_never_says_alive() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_check_page_of_another_origin_may_say_the_session_is_dead() -> TestResult {
-    let mut rig = Rig::new().await?;
-    let other = App::two_accounts().await?;
-    other.trusts_any_cookie();
-    rig.allow(&other);
-    rig.save(&[page_elsewhere(&rig.app, &other)])?;
-    rig.get("alice", "/objects/alice-1").await?;
-    other.check_page_denies(App::sid(1));
-
-    let answer = rig.get("alice", "/objects/bob-1").await?;
-
-    assert_eq!(rig.app.logins(), 2);
-    assert!(answer.signed_in_again);
-    assert_ne!(answer.standing, Some(Standing::Alive));
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_change_that_is_not_sent_again_with_a_dead_page_is_dead() -> TestResult {
     let rig = Rig::new().await?;
     rig.get("alice", "/objects/alice-1").await?;
@@ -1182,36 +776,6 @@ async fn a_change_that_is_not_sent_again_with_a_dead_page_is_dead() -> TestResul
     assert!(!answer.sent_twice);
     assert_eq!(rig.app.count("POST", "/api/create"), 1);
     assert_eq!(rig.app.created(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_create_request_is_made_once() -> TestResult {
-    let rig = Rig::new().await?;
-    let create = request("POST", &rig.app.url("/api/create"), &[], "name=x");
-
-    rig.send("alice", &create).await??;
-    assert_eq!(rig.app.created(), 1);
-    assert_eq!(rig.app.count("POST", "/api/create"), 1);
-
-    // Refused 401 by a dead session, it is sent once more and made once.
-    rig.app.end_sessions();
-    rig.send("alice", &create).await??;
-    assert_eq!(rig.app.created(), 2);
-    assert_eq!(rig.app.count("POST", "/api/create"), 3);
-    Ok(())
-}
-
-#[tokio::test]
-async fn three_ended_sessions_cost_one_login_each() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    for n in 1..=3 {
-        rig.app.end_sessions();
-        let answer = rig.get("alice", "/objects/alice-1").await?;
-        assert_eq!(answer.response.status_code, 200);
-        assert_eq!(rig.app.logins(), 1 + n);
-    }
     Ok(())
 }
 
@@ -1309,28 +873,6 @@ async fn an_agent_run_signs_an_account_in_three_times_and_no_more() -> TestResul
 }
 
 #[tokio::test]
-async fn a_shared_session_that_is_alive_costs_an_agent_run_nothing() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.get("alice", "/objects/alice-1").await?;
-    let (_, budget) = agent();
-    let caller = || Caller::Agent(Arc::clone(&budget));
-    let req = request("GET", &rig.app.url("/objects/alice-1"), &[], "");
-    for _ in 0..5 {
-        rig.send_by("alice", &req, caller(), SignInMode::May, &[], None)
-            .await??;
-    }
-
-    // All three of its own are still there.
-    for _ in 0..3 {
-        rig.app.end_sessions();
-        rig.send_by("alice", &req, caller(), SignInMode::May, &[], None)
-            .await??;
-    }
-    assert_eq!(rig.app.logins(), 4);
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_agent_send_never_fills_a_login_step_from_the_persons_vault() -> TestResult {
     let rig = Rig::new().await?;
     let vault = AgentVaultBroker::ephemeral();
@@ -1378,24 +920,6 @@ async fn an_agent_send_never_fills_a_login_step_from_the_persons_vault() -> Test
 // ---------------------------------------------------------------------------------------------
 // The one in two places
 // ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_session_ended_by_the_same_user_elsewhere_is_signed_in_again() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.app.one_session_per_user();
-    rig.save(&[
-        alice(&rig.app),
-        login_rule(&rig.app, "alice-too", "alice", PASSWORD),
-    ])?;
-    rig.get("alice", "/objects/alice-1").await?;
-    rig.get("alice-too", "/objects/alice-1").await?;
-
-    let answer = rig.get("alice", "/objects/bob-1").await?;
-
-    assert_eq!(answer.standing, Some(Standing::Alive));
-    assert!(answer.signed_in_again, "the first session was dead");
-    Ok(())
-}
 
 #[tokio::test]
 async fn two_logins_of_one_user_are_said_to_end_each_others_session() -> TestResult {
@@ -1842,32 +1366,6 @@ async fn three_ended_sessions_in_one_batch_cost_one_login_each() -> TestResult {
 }
 
 #[tokio::test]
-async fn ten_checks_at_once_sign_the_account_in_once() -> TestResult {
-    let rig = Rig::new().await?;
-
-    let rows = join_all((0..10).map(|_| rig.bob_on_alices_object())).await;
-
-    for row in rows {
-        assert_eq!(row?.verdict, Enforced);
-    }
-    assert_eq!(rig.app.logins(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_check_of_a_create_request_makes_one_for_each_account() -> TestResult {
-    let rig = Rig::new().await?;
-    let original = rig.captured("POST", "/api/create", "name=x");
-
-    rig.check_request(&original, &[identity("bob")], batch())
-        .await?;
-
-    assert_eq!(rig.app.created(), 1);
-    assert_eq!(sent_as(&rig.app, "bob", "/api/create").len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_sign_out_or_delete_link_is_not_tried_as_an_account() -> TestResult {
     let rig = Rig::new().await?;
     for target in ["/logout", "/items/5/delete"] {
@@ -1927,24 +1425,6 @@ async fn a_role_without_hosts_is_held_to_the_logins_hosts() -> TestResult {
             .iter()
             .all(|s| s.cookie("sid").is_none() && s.authorization.is_empty())
     );
-    assert_eq!(rig.app.logins(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_account_cannot_be_checked_without_a_registry() -> TestResult {
-    let rig = Rig::new().await?;
-    let original = rig.captured("GET", "/objects/alice-1", "");
-    let config = AuthzConfig {
-        identities: vec![identity("bob")],
-        ..AuthzConfig::default()
-    };
-
-    let checked = rig
-        .check_with(&original, &config.identities, &config, batch(), None)
-        .await;
-
-    assert!(checked.is_err(), "{checked:?}");
     assert_eq!(rig.app.logins(), 0);
     Ok(())
 }

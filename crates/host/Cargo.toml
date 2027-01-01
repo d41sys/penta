@@ -12,7 +12,6 @@ os = { path = "../os" }
 policy = { path = "../policy" }
 protect = { path = "../protect", default-features = false }
 protocol = { path = "../protocol" }
-settings = { path = "../settings" }
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true

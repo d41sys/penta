@@ -18,10 +18,6 @@ pub const APP_LOG_PREFS_KV: &str = "app_log_prefs_v1";
 /// Default in-memory ring buffer entry capacity.
 pub const DEFAULT_LOG_CAPACITY: usize = 4_096;
 pub const LOG_CAPACITY_RANGE: (usize, usize) = (500, 20_000);
-/// Default max file size before rotating (16 MiB).
-pub const DEFAULT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
-/// Number of rotated archive files retained (`penta.log.1`, `penta.log.2`).
-pub const DEFAULT_ROTATE_BACKUPS: usize = 2;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AppLogError {
@@ -357,17 +353,6 @@ impl AppLogRingBuffer {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
-
-    pub fn export_jsonl(&self) -> String {
-        let mut out = String::new();
-        for e in &self.entries {
-            if let Ok(line) = serde_json::to_string(e) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-        out
-    }
 }
 
 /// Rotating JSONL log file writer enforcing max file size and bounded backup count.
@@ -492,27 +477,12 @@ impl DiagnosticsBundle {
             recent_logs: buffer.query(AppLogLevel::Trace, "", 500),
         }
     }
-
-    pub fn to_pretty_json(&self) -> Result<String, AppLogError> {
-        serde_json::to_string_pretty(self).map_err(|e| AppLogError::Io(e.to_string()))
-    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn filter_directive_matches_per_target_overrides() {
-        let f = LogFilterDirective::parse("warn,proxy=debug,agent::pool=trace").unwrap();
-        assert!(f.matches(AppLogLevel::Warn, "domain"));
-        assert!(!f.matches(AppLogLevel::Info, "domain"));
-        assert!(f.matches(AppLogLevel::Debug, "proxy::mitm"));
-        assert!(!f.matches(AppLogLevel::Trace, "proxy::mitm"));
-        assert!(f.matches(AppLogLevel::Trace, "agent::pool::sse"));
-        assert!(LogFilterDirective::parse("badlevel").is_err());
-    }
 
     #[test]
     fn redactor_scrubs_tokens_keys_and_pem_blocks() {

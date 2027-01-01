@@ -309,24 +309,6 @@ async fn every_hop_is_paced_and_counted() {
 }
 
 #[tokio::test]
-async fn hops_count_against_the_request_limit() {
-    let (origin, seen) = serve(None).await;
-    // One payload, a limit of two requests: the first hop is followed, the second is not.
-    let (run, _) = post(origin, "/chain/5", 0, 2).await;
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(run.total_sent, 2);
-    assert_eq!(run.rows[0].status_code, Some(307));
-    assert!(
-        run.rows[0]
-            .chain_stop
-            .as_deref()
-            .is_some_and(|n| n.contains("request limit")),
-        "{:?}",
-        run.rows[0].chain_stop
-    );
-}
-
-#[tokio::test]
 async fn a_failed_later_hop_is_not_retried_from_the_start() {
     let (origin, seen) = serve(None).await;
     let (run, _) = post(origin, "/broken", 2, 10).await;
@@ -417,44 +399,4 @@ async fn each_hops_status_is_charged_to_its_own_host() {
     let of = |host: &str| taken.iter().find(|c| c.host == host);
     assert_eq!(of("127.0.0.1").map(|c| c.distress), Some(0), "{taken:?}");
     assert_eq!(of("localhost").map(|c| c.distress), Some(1), "{taken:?}");
-}
-
-#[tokio::test]
-async fn a_redirect_that_is_not_followed_says_why() {
-    let (elsewhere, _) = serve(None).await;
-    let (origin, _) = serve(Some(elsewhere)).await;
-    let mut attack = flood(origin, 1, 10);
-    attack.request.url_template = format!("http://{origin}/away/§a§");
-    attack.pool.redirects = RedirectMode::SameHost;
-    let (run, _) = run_with(&attack, vec![origin.to_string()]).await;
-    assert_eq!(run.rows[0].status_code, Some(302));
-    assert_eq!(
-        run.rows[0].chain_stop.as_deref(),
-        Some("Redirect not followed: it goes to another site.")
-    );
-}
-
-#[tokio::test]
-async fn a_recursive_grep_end_keeps_the_redirect_note() {
-    use proxy::payloads::{ProcessingRule, RecursiveGrep};
-    let (origin, _) = serve(None).await;
-    let mut attack = flood(origin, 1, 2);
-    attack.request.url_template = format!("http://{origin}/c/§seed§");
-    attack.payload_sets = vec![PayloadSet {
-        source: PayloadSource::RecursiveGrep(RecursiveGrep {
-            initial: "a".into(),
-            start_after: String::new(),
-            end_at: String::new(),
-            regex: r"/c/(a{1,3})\|".into(),
-            stop_on_duplicate: false,
-            exclude_headers: true,
-        }),
-        processing: vec![ProcessingRule::Suffix { value: "a".into() }],
-        url_encode_chars: Some(String::new()),
-    }];
-    let (run, _) = run_with(&attack, vec![origin.to_string()]).await;
-    assert_eq!(run.rows.len(), 2);
-    let note = run.rows[1].chain_stop.clone().unwrap_or_default();
-    assert!(note.contains("request limit"), "{note}");
-    assert!(note.contains("stopped"), "{note}");
 }

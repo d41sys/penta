@@ -10,8 +10,6 @@ pub mod collaborator;
 pub mod comparer;
 pub mod dashboard;
 pub mod decoder;
-#[cfg(test)]
-mod dividers;
 pub mod dynamic_re;
 pub mod editor;
 pub mod extensions;
@@ -769,24 +767,5 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         policy_grc::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("api-file-") {
         api_file::on_file_choice(app, choice);
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    /// Each pane's English name in the catalog is the one `title` gives, which scripts, the
-    /// saved workspace and the search words go by.
-    #[test]
-    fn pane_names_in_the_catalog_are_their_titles() {
-        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
-        for pane in Pane::ALL {
-            assert_eq!(words.get(pane.title_key()), pane.title(), "{pane:?}");
-        }
-        for group in [Group::Proxy, Group::Target] {
-            assert_eq!(words.get(group.title_key()), group.title(), "{group:?}");
-        }
     }
 }

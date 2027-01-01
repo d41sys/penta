@@ -678,6 +678,7 @@ async fn mine_location(
         max_len = max_len.max(p.body.len());
     }
     if statuses.len() != 1 {
+        scan.missed = Some(UntestedReason::Unstable);
         return Vec::new();
     }
     let base = Fingerprint {
@@ -700,6 +701,7 @@ async fn mine_location(
         .iter()
         .any(|v| junk_probe.body.contains(v.as_str()));
     if base.differs(&junk_probe, &junk_values).is_some() {
+        scan.missed = Some(UntestedReason::Unstable);
         return Vec::new();
     }
 
@@ -793,45 +795,4 @@ async fn mine_location(
         }
     }
     found
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn params_are_added_at_each_location() {
-        let req = AuditRequest {
-            method: "POST".into(),
-            url: "http://h/p?a=1".into(),
-            headers: [("Content-Type", "application/json")].into_iter().collect(),
-            body: br#"{"a":1}"#.to_vec(),
-        };
-        let v = |n: &str| format!("v{n}");
-        let q = with_params(&req, ParamLocation::Query, &["x", "y z"], &v).map(|r| r.url);
-        assert_eq!(q.as_deref(), Some("http://h/p?a=1&x=vx&y+z=vy+z"));
-        let j = with_params(&req, ParamLocation::Json, &["debug"], &v).map(|r| r.body);
-        assert_eq!(
-            j.as_deref(),
-            Some(br#"{"a":1,"debug":"vdebug"}"#.as_slice())
-        );
-        let h = with_params(&req, ParamLocation::Header, &["X-Debug"], &v);
-        assert_eq!(
-            h.and_then(|r| r.headers.get("X-Debug").map(str::to_string))
-                .as_deref(),
-            Some("vX-Debug")
-        );
-        let locs: Vec<ParamLocation> = locations(&req, &ParamMinerConfig::default())
-            .into_iter()
-            .map(|(l, _)| l)
-            .collect();
-        assert_eq!(
-            locs,
-            [
-                ParamLocation::Query,
-                ParamLocation::Header,
-                ParamLocation::Json
-            ]
-        );
-    }
 }

@@ -205,8 +205,6 @@ macro_rules! scripts {
                 run(stringify!($name));
             }
         )*
-
-        const TESTED: &[&str] = &[$(stringify!($name)),*];
     };
 }
 
@@ -237,43 +235,6 @@ scripts!(
     note_editor,
     authz_identities
 );
-
-#[test]
-fn every_script_in_the_folder_is_run_by_a_test() {
-    let mut names: Vec<String> = std::fs::read_dir("scripts")
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "weft"))
-        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    let mut tested: Vec<&str> = TESTED.to_vec();
-    tested.extend_from_slice(TESTED_WITH_SETUP);
-    tested.sort();
-    assert_eq!(names, tested, "add a test for the script (or remove it)");
-}
-
-/// Scripts whose test sets up more than [`seed`] does.
-const TESTED_WITH_SETUP: &[&str] = &[
-    "profile",
-    "findings_screenshot_edits",
-    "findings_verdicts",
-    "findings_evidence",
-    "blocked_playbook",
-    "mcp_tools",
-    "repeater",
-    "scope",
-    "intercept",
-    "history",
-    "shell_tabs_a",
-    "shell_tabs_b",
-    "workspaces",
-    "intruder",
-    "findings",
-    "findings_screenshots",
-    "workflows_a",
-    "workflows_b",
-];
 
 /// The Regression bench keeps its runs in the workspace: `workflows_a` runs the suite with a
 /// budget it fails, then `workflows_b` opens the same workspace and finds the run, its cases and

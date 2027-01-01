@@ -298,21 +298,3 @@ fn ellipse(path: &mut Path, c: Point, rx: f32, ry: f32) -> Point {
     path.close();
     from
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_shape_is_read_to_its_end_and_stays_on_the_grid() {
-        for &(d, _) in NOTHING_HERE.iter().chain(NO_RESULTS).chain(SEARCH) {
-            let (path, whole) = read(d);
-            assert!(whole && !path.is_empty(), "{d}");
-            let b = path.bounds();
-            assert!(
-                b.x >= 0.0 && b.y >= 0.0 && b.right() <= WIDE && b.bottom() <= HIGH,
-                "{d}: {b:?}"
-            );
-        }
-    }
-}

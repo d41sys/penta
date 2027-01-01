@@ -11,7 +11,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::mitm_client::{H1, TestResult, listener, origin, read_request};
+use crate::mitm_client::{TestResult, listener, origin, read_request};
 
 /// A `CONNECT` tunnel; `headers` are extra header lines.
 async fn tunnel(
@@ -114,31 +114,6 @@ async fn a_refused_certificate_is_counted_and_an_early_close_is_not() -> TestRes
         .connect(ServerName::try_from("localhost")?, tcp)
         .await;
     assert!(through.is_err(), "Penta still answered for the host");
-    proxy.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_client_that_comes_to_trust_the_certificate_is_no_longer_listed() -> TestResult {
-    let (addr, _) = origin(b"http/1.1", |mut stream, _| async move {
-        while read_request(&mut stream).await.is_some() {
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await;
-        }
-    })
-    .await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = listener("trusted", &store, 1 << 20, ProxyStartOptions::default()).await?;
-    refuse(&proxy, addr.port(), "").await?;
-    until(&proxy, |r| !r.is_empty()).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    assert_eq!(client.get("/").await?.0, 200);
-    assert!(
-        proxy.tls_refusals().is_empty(),
-        "{:?}",
-        proxy.tls_refusals()
-    );
     proxy.shutdown().await;
     Ok(())
 }

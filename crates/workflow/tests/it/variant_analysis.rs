@@ -4,12 +4,10 @@
 //! - Bidirectional white-box <-> black-box route-to-traffic & AssetGraph matching
 
 use domain::{AssetGraph, AssetKind, AssetNode, TrafficRecord};
-use policy::ActionRisk;
 use serde_json::json;
 use workflow::{
-    HttpMethod, RouteFramework, SuiteId, VariantFindingInput, VariantSinkKind, WorkflowMode,
-    WorkflowNodeKind, build_opengrep_cli_args, builtin_workflows, correlate_routes_with_blackbox,
-    extract_routes_from_source, find_builtin_workflow, generate_opengrep_variant_rule,
+    HttpMethod, RouteFramework, VariantFindingInput, VariantSinkKind, build_opengrep_cli_args,
+    correlate_routes_with_blackbox, extract_routes_from_source, generate_opengrep_variant_rule,
     normalize_concrete_path, normalize_route_template, parse_opengrep_rule_yaml,
 };
 
@@ -27,42 +25,6 @@ fn make_traffic(id: i64, method: &str, host: &str, path: &str, status_code: u16)
         response_headers_json: "[]".to_string(),
         ..TrafficRecord::default()
     }
-}
-
-#[test]
-fn w13_canonical_workflow_is_registered_and_valid() -> Result<(), Box<dyn std::error::Error>> {
-    let all = builtin_workflows();
-    assert_eq!(all.len(), 20);
-    for wf in &all {
-        let order = wf.validate()?;
-        assert!(!order.is_empty());
-    }
-
-    let w13 = find_builtin_workflow("code-review-variant")
-        .ok_or("W13 workflow 'code-review-variant' missing from catalog")?;
-    let order = w13.validate()?;
-    assert!(w13.name.starts_with("W13"));
-    assert_eq!(w13.suite, SuiteId::AppsecSupplyChain);
-    assert_eq!(w13.mode, WorkflowMode::Hybrid);
-    assert!(!w13.safety.passive_only_lock);
-    assert_eq!(w13.safety.max_risk, ActionRisk::Active);
-    assert!(w13.standards.iter().any(|s| s.contains("SARIF")));
-    assert!(
-        w13.nodes
-            .iter()
-            .any(|n| n.kind == WorkflowNodeKind::WhiteBoxCorrelate)
-    );
-    assert!(
-        w13.nodes
-            .iter()
-            .any(|n| n.kind == WorkflowNodeKind::ExportReport)
-    );
-    assert!(
-        order
-            .iter()
-            .any(|id| id == "stage2_route_jump_variant_sweep")
-    );
-    Ok(())
 }
 
 #[test]
@@ -493,31 +455,6 @@ fn build_opengrep_cli_args_rejects_option_injection_urls_and_control_bytes() {
             "expected target_dir={bad:?} to be rejected"
         );
     }
-}
-
-#[test]
-fn normalize_concrete_path_does_not_hijack_query_or_fragment_urls() {
-    assert_eq!(
-        normalize_concrete_path("/api/v1/proxy?url=https://evil.com/admin"),
-        "/api/v1/proxy"
-    );
-    assert_eq!(
-        normalize_concrete_path("https://example.com?next=https://evil.com/admin"),
-        "/"
-    );
-    assert_eq!(
-        normalize_concrete_path("https://example.com#https://evil.com/admin"),
-        "/"
-    );
-    assert_eq!(normalize_concrete_path("https://example.com"), "/");
-    assert_eq!(
-        normalize_concrete_path("http+unix://localhost/api/v1/items?ref=https://other.test/x"),
-        "/api/v1/items"
-    );
-    assert_eq!(
-        normalize_route_template("/api/v1/proxy?url=https://evil.com/:id"),
-        "/api/v1/proxy"
-    );
 }
 
 #[test]

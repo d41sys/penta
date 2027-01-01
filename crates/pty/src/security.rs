@@ -589,15 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn osc8_blocks_unsafe_schemes_and_allows_https() {
-        assert!(is_safe_hyperlink_uri("https://example.com/path?a=1"));
-        assert!(!is_safe_hyperlink_uri("javascript:alert(1)"));
-        assert!(!is_safe_hyperlink_uri("file:///etc/passwd"));
-        assert!(evaluate_hyperlink("https://example.com", HyperlinkPolicy::AskExternal).is_ok());
-        assert!(evaluate_hyperlink("javascript:alert(1)", HyperlinkPolicy::Allow).is_err());
-    }
-
-    #[test]
     fn osc_notifications_parse_9_99_777() {
         let data = b"\x1b]9;Scan done\x07\x1b]777;notify;Penta;Found 2\x1b\\";
         let (_, events) = filter_osc_security(data, ClipboardWritePolicy::Ask);

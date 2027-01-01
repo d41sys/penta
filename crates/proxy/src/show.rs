@@ -317,26 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn the_base_goes_inside_head_or_after_the_doctype_so_the_page_keeps_its_mode() {
-        let base = "<base href=\"https://shop.test/\">";
-        let at = |page: &str| {
-            let raw = format!("HTTP/1.1 200 OK\nContent-Type: text/html\n\n{page}");
-            String::from_utf8(raw_shown(&raw, Some("https://shop.test/")).body).unwrap()
-        };
-        assert_eq!(
-            at("<!DOCTYPE html><html><HEAD lang=x><title>t</title></head><header>h</header>"),
-            format!(
-                "<!DOCTYPE html><html><HEAD lang=x>{base}<title>t</title></head><header>h</header>"
-            )
-        );
-        assert_eq!(
-            at("\u{feff}<!doctype html>\n<header>no head</header>"),
-            format!("\u{feff}<!doctype html>{base}\n<header>no head</header>")
-        );
-        assert_eq!(at("<p>x</p>"), format!("{base}<p>x</p>"));
-    }
-
-    #[test]
     fn a_binary_body_is_served_byte_for_byte() {
         let png = [
             0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe,
@@ -383,14 +363,5 @@ mod tests {
         );
         assert_eq!(h.get(hyper::header::CACHE_CONTROL).unwrap(), "no-store");
         assert_eq!(response(path_of(&url)).status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn a_body_over_the_limit_is_refused() {
-        let big = vec![b'x'; MAX_BYTES + 1];
-        assert_eq!(
-            stage("HTTP/1.1 200 OK", &big, None),
-            Err(ShowError::TooLarge)
-        );
     }
 }

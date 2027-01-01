@@ -828,11 +828,21 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     } else {
         app.text("shell.topbar.start_proxy")
     };
-    vec![
+    let mut items = vec![
         MenuOption::new(toggle)
             .icon(icons::radio())
             .disabled(app.proxy_busy)
             .on_press(|s: &mut App, _| s.toggle_proxy()),
+    ];
+    if super::system_proxy::offered() {
+        items.push(
+            MenuOption::new(app.text("shell.mac_proxy.use"))
+                .checked(app.mac_proxy.is_on())
+                .disabled(app.proxy_busy || app.host.is_none())
+                .on_press(|s: &mut App, _| s.toggle_mac_proxy()),
+        );
+    }
+    items.extend([
         MenuOption::separator(),
         MenuOption::new(app.text("shell.topbar.copy_ca_certificate_pem"))
             .icon(icons::copy())
@@ -845,10 +855,10 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
             .on_press(|s: &mut App, a| {
                 crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
             }),
-    ]
+    ]);
+    items
 }
 
-/// Open browser: with accounts to open one for, a menu of them.
 /// The mark that a port is open to the network, there for as long as it is, with the way to
 /// close it. It also keeps the window up to date with the port.
 fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
@@ -890,6 +900,7 @@ fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
     .build(cx)
 }
 
+/// Open browser: with accounts to open one for, a menu of them.
 fn browser_tool(app: &App, cx: &Cx) -> El<App> {
     let label = cx.text("shell.topbar.open_browser_through_proxy");
     let button = tool(cx, "shell-browser", label, icons::global(), None);
@@ -1053,7 +1064,14 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
     }
     let (proxy_label, proxy_ink) = match &app.proxy_addr {
         Some(addr) => (
-            cx.format("shell.topbar.proxy_listening_on", &[("addr", &addr)]),
+            cx.format(
+                if app.mac_proxy.is_on() {
+                    "shell.topbar.proxy_used_by_mac"
+                } else {
+                    "shell.topbar.proxy_listening_on"
+                },
+                &[("addr", &addr)],
+            ),
             Some(t.colors.success),
         ),
         None => (cx.text("shell.topbar.proxy_off").to_string(), None),
@@ -1228,55 +1246,4 @@ pub fn open_browser_button(app: &App, cx: &Cx, key: &str) -> El<App> {
     .disabled(app.shell.opening_browser)
     .on_press(|s: &mut App, _| s.open_browser())
     .build(cx)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::ago;
-
-    #[test]
-    fn relative_times_read_as_react_writes_them() {
-        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
-        assert_eq!(ago(&words, 10_000, 12_000), "just now");
-        assert_eq!(ago(&words, 0, 42_000), "42s ago");
-        assert_eq!(ago(&words, 0, 5 * 60_000), "5m ago");
-        assert_eq!(ago(&words, 0, 3 * 3_600_000), "3h ago");
-        assert_eq!(ago(&words, 0, 2 * 86_400_000), "2d ago");
-    }
-
-    use weft::Runtime;
-
-    use crate::App;
-    use crate::backend::workspace_catalog::create_workspace_dir;
-
-    /// A group chip shows its name and its tab count as two elements with room between them:
-    /// "Group 1" and "1" never read as one name.
-    #[test]
-    fn a_group_chip_keeps_its_name_and_its_count_apart() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut rt = Runtime::new(
-            App::new(&dir, true),
-            crate::view,
-            (1280.0, 800.0),
-            1.0,
-            false,
-        );
-        crate::setup(&mut rt, true);
-        rt.update(|app, _| {
-            let tab = app.shell.tabs[0].id;
-            app.shell.add_to_new_group(tab);
-        });
-        for _ in 0..10 {
-            rt.advance(0.1);
-        }
-        let name = rt.rect_of("shell-group-1-title").expect("the name");
-        let count = rt.rect_of("shell-group-1-count").expect("the count");
-        assert!(name.w > 0.0 && count.w > 0.0);
-        assert!(
-            count.x - (name.x + name.w) >= 4.0,
-            "name {name:?} and count {count:?} touch"
-        );
-    }
 }

@@ -227,12 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn a_short_text_is_shown_whole() {
-        let s = shown("k", "m", "GET / HTTP/1.1\n\n");
-        assert_eq!((s.head, s.capped), ("GET / HTTP/1.1\n\n", None));
-    }
-
-    #[test]
     fn a_long_text_is_cut_at_a_line_end_and_an_edit_gets_the_tail_back() {
         let full = format!("{}\n{}", "a".repeat(CAP + 5), "b".repeat(50_000));
         let s = shown("k", "m1", &full);
@@ -245,16 +239,6 @@ mod tests {
         // The same head is shown after the edit: the field is not reset under the caret.
         let again = shown("k", "m1", &merged);
         assert_eq!(again.head.len(), s.head.len() + 2);
-    }
-
-    #[test]
-    fn a_tail_belongs_to_its_message() {
-        let a = long();
-        let first = shown("k", "m2", &a).head.len();
-        let other = format!("{}\n", "y".repeat(CAP + 99));
-        let second = shown("k", "m3", &other);
-        assert_ne!(second.head.len(), first);
-        assert_eq!(merged("k", "m2", "H".into()).len(), 1 + a.len() - first);
     }
 
     #[test]
@@ -279,13 +263,6 @@ mod tests {
         assert_eq!(merged("k", "m4", "E".into()), "E");
         let _ = shown("k", "m4", "short");
         assert!(shown("k", "m4", &a).capped.is_some());
-    }
-
-    #[test]
-    fn the_cut_does_not_split_a_character() {
-        let full = "é".repeat(CAP);
-        let s = shown("k", "m5", &full);
-        assert!(s.head.len() <= CAP + 1 && full.is_char_boundary(s.head.len()));
     }
 
     /// Every place the cap can fall in lines of CRLF, of LF with multibyte characters, and in

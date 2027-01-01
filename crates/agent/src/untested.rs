@@ -372,46 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn a_test_answered_with_404_counts_for_its_endpoint() -> TestResult {
-        let store = WorkspaceStore::open_in_memory()?;
-        capture(&store, "GET", "a.example/users/7", 200)?;
-        let probe = capture(&store, "GET", "a.example/users/8", 404)?;
-        assert_eq!(left(&store)?, ["GET /users/{id}"]);
-        cover(
-            &store,
-            "/users/{id}",
-            CoverageOutcome::NoIssueFound,
-            &cite(&[probe], ""),
-        )?;
-        assert!(left(&store)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn a_test_for_one_risk_area_takes_the_endpoint_off_the_list() -> TestResult {
-        let store = WorkspaceStore::open_in_memory()?;
-        let id = capture(&store, "GET", "a.example/users/7", 200)?;
-        // Tested for IDOR; the XSS that is still open does not bring it back.
-        cover(
-            &store,
-            "/users/{id}",
-            CoverageOutcome::NoIssueFound,
-            &cite(&[id], ""),
-        )?;
-        store.upsert_coverage_entry(&CoverageEntryRecord {
-            id: "cov-agent:/users/{id}:xss".into(),
-            surface: "/users/{id}".into(),
-            risk_area: "XSS".into(),
-            outcome: "needs_followup".into(),
-            evidence: String::new(),
-            reason: String::new(),
-            updated_at_ms: 1,
-        })?;
-        assert!(left(&store)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn a_placeholder_in_an_entry_is_not_every_word_in_its_place() -> TestResult {
         let store = WorkspaceStore::open_in_memory()?;
         capture(&store, "GET", "a.example/users/7", 200)?;

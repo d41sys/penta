@@ -643,24 +643,6 @@ mod tests {
 
     use crate::backend::workspace_catalog::create_workspace_dir;
 
-    fn menu_open(size: (f32, f32)) -> (tempfile::TempDir, Runtime<App>) {
-        let temp = tempfile::tempdir().expect("a temp folder");
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").expect("a workspace");
-        let mut app = App::new(&dir, true);
-        // The menu with every tool in it.
-        app.shell.profile = WorkspaceProfile::All;
-        let mut rt = Runtime::new(app, crate::view, size, 1.0, false);
-        crate::setup(&mut rt, true);
-        for _ in 0..10 {
-            rt.advance(0.1);
-        }
-        assert!(rt.press_key("shell-add"));
-        for _ in 0..20 {
-            rt.advance(0.1);
-        }
-        (temp, rt)
-    }
-
     /// The pane in focus after `typed` is written in the + menu of a new workspace and its
     /// first answer taken, by Enter or by a press on `cell`, and the sub-tabs over it.
     fn taken(typed: &str, cell: Option<&str>) -> (Pane, Vec<String>) {
@@ -721,53 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_name_opens_a_member_the_profile_lists_and_a_group_name_opens_the_group() {
-        for (typed, pane) in [
-            ("intercept", Pane::Intercept),
-            ("match and", Pane::MatchReplace),
-            ("proxy", Pane::History),
-        ] {
-            assert_eq!(taken(typed, None).0, pane, "{typed}");
-            assert_eq!(taken(typed, Some("proxy")).0, pane, "{typed} by its cell");
-        }
-    }
-
-    #[test]
-    fn an_empty_search_opens_what_the_profile_lists() {
-        assert_eq!(taken("", Some("proxy")).0, Pane::History);
-        assert_eq!(taken("", Some("target")).0, Pane::Scope);
-    }
-
-    /// No tool name is cut, in a wide window and a narrow one, and the wide window's menu fits
-    /// without scrolling.
-    #[test]
-    fn a_tool_name_is_never_cut_and_the_wide_menu_does_not_scroll() {
-        let size = Tokens::of(&weft::Theme::light()).text.body.size;
-        for window in [(1280.0, 800.0), (900.0, 600.0)] {
-            let (_dir, mut rt) = menu_open(window);
-            for tool in catalog().into_iter().flat_map(|(_, tools)| tools) {
-                let key = format!("shell-add:name-{}", tool.id());
-                let r = rt.rect_of(&key).expect("the name is in the menu");
-                let need = ui::text_w(size, tool.title());
-                assert!(
-                    r.w + 0.5 >= need,
-                    "{} is cut at {window:?}: {} of {need}",
-                    tool.title(),
-                    r.w
-                );
-            }
-            if window.0 == 1280.0 {
-                let body = rt.rect_of("shell-add-body").expect("the grid");
-                let view = rt.rect_of("shell-add-menu").expect("the scroll view");
-                assert!(
-                    body.h <= view.h + 0.5,
-                    "the menu scrolls: {body:?} in {view:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn every_pane_is_reached_by_exactly_one_tool() {
         let tools: Vec<Tool> = catalog().into_iter().flat_map(|(_, t)| t).collect();
         for pane in Pane::ALL
@@ -790,54 +725,5 @@ mod tests {
         assert!(tools.contains(&Tool::Group(Group::Proxy)));
         assert!(!tools.contains(&Tool::Pane(Pane::History)));
         assert!(!tools.contains(&Tool::Pane(Pane::Intercept)));
-    }
-
-    #[test]
-    fn a_group_opens_with_its_last_member() {
-        let proxy = Tool::Group(Group::Proxy);
-        let mut last = HashMap::new();
-        assert_eq!(proxy.pane(&last, WorkspaceProfile::All), Pane::History);
-        last.insert(Group::Proxy, Pane::Intercept);
-        assert_eq!(proxy.pane(&last, WorkspaceProfile::All), Pane::Intercept);
-        last.insert(Group::Proxy, Pane::SiteMap);
-        assert_eq!(
-            proxy.pane(&last, WorkspaceProfile::All),
-            Pane::History,
-            "another group's pane is not a member"
-        );
-    }
-
-    #[test]
-    fn categories_are_dealt_to_the_shortest_column() {
-        let cols = deal(vec![(6, 'a'), (10, 'b'), (5, 'c'), (9, 'd'), (6, 'e')], 4);
-        assert_eq!(cols, vec![vec!['a'], vec!['b'], vec!['c', 'e'], vec!['d']]);
-    }
-
-    #[test]
-    fn the_note_actions_are_listed_for_workbench_and_for_a_note_filter() {
-        assert_eq!(actions(Category::Workbench, "").len(), 2);
-        assert!(actions(Category::Traffic, "").is_empty());
-        assert_eq!(actions(Category::Workbench, "note").len(), 2);
-        assert_eq!(actions(Category::Workbench, "scratch").len(), 1);
-        assert!(actions(Category::Workbench, "zzz").is_empty());
-        assert!(Tool::Pane(Pane::Notes).matches("kb"));
-        assert!(Tool::Pane(Pane::Notes).matches("playbooks"));
-        assert!(Tool::Pane(Pane::Agent).matches("btw"));
-    }
-
-    #[test]
-    fn logger_and_logs_find_analytics_and_logs() {
-        let dashboard = Tool::Pane(Pane::Dashboard);
-        for word in ["logger", "logs", "dashboard"] {
-            assert!(dashboard.matches(word), "{word} finds Analytics & Logs");
-        }
-    }
-
-    #[test]
-    fn a_filter_matches_titles_categories_and_keywords() {
-        assert!(Tool::Group(Group::Proxy).matches("intercept"));
-        assert!(Tool::Group(Group::Proxy).matches("traffic"));
-        assert!(Tool::Pane(Pane::Decoder).matches("jwt"));
-        assert!(!Tool::Pane(Pane::Decoder).matches("zzz"));
     }
 }

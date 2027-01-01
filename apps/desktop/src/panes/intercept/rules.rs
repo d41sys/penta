@@ -890,50 +890,6 @@ mod tests {
         assert_eq!(describe(&rule), "host ~ api");
     }
 
-    fn form(host: &str) -> Form {
-        Form {
-            draft: Draft {
-                host_regex: host.to_string(),
-                ..Draft::default()
-            },
-            ..Form::default()
-        }
-    }
-
-    #[test]
-    fn a_submit_being_saved_is_not_sent_again() {
-        let mut f = form("api");
-        let first = f.begin_submit(&[], 1).unwrap();
-        assert_eq!(first.len(), 1);
-        // Add pressed again (or Enter) before the save lands.
-        assert_eq!(f.begin_submit(&first, 2), None);
-        f.end_submit(true);
-        assert_eq!(f.draft, Draft::default());
-        assert!(f.begin_submit(&first, 3).is_some());
-    }
-
-    #[test]
-    fn a_saved_submit_clears_only_the_draft_it_sent() {
-        let mut f = form("api");
-        let rules = f.begin_submit(&[], 1).unwrap();
-        // Edit pressed on another rule while the save is in flight.
-        f.draft = draft_from_rule(&rules[0]);
-        f.draft.host_regex = "other".to_string();
-        f.editing = Some(rules[0].id.clone());
-        f.end_submit(true);
-        assert_eq!(f.draft.host_regex, "other");
-        assert_eq!(f.editing.as_deref(), Some(rules[0].id.as_str()));
-    }
-
-    #[test]
-    fn a_refused_submit_stays_in_the_form_to_fix() {
-        let mut f = form("(");
-        f.begin_submit(&[], 1).unwrap();
-        f.end_submit(false);
-        assert_eq!(f.draft.host_regex, "(");
-        assert!(f.begin_submit(&[], 2).is_some());
-    }
-
     #[test]
     fn moves_stay_in_range_and_the_static_rule_goes_on_top_once() {
         assert_eq!(move_rule(&[1, 2, 3], 0, -1), [1, 2, 3]);

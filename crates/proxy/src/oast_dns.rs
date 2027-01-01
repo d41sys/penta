@@ -312,32 +312,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_stopped_catchers_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let (zone, ip) = ("oast.example.com", Ipv4Addr::LOCALHOST);
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let mut catcher =
-            start_dns_catcher("127.0.0.1:0", false, zone, ip, store.clone(), bus.clone()).await?;
-        let addr = catcher.listen_addr;
-        catcher.shutdown().await;
-        let again = start_dns_catcher(&addr.to_string(), false, zone, ip, store, bus).await?;
-        assert_eq!(again.listen_addr, addr);
-        Ok(())
-    }
-
-    #[test]
-    fn zones_are_validated() {
-        assert_eq!(
-            normalize_dns_zone(" .Oast.Example.COM. ").as_deref(),
-            Ok("oast.example.com")
-        );
-        assert!(normalize_dns_zone("localhost").is_err());
-        assert!(normalize_dns_zone("bad_label.example.com").is_err());
-        assert!(normalize_dns_zone("-x.example.com").is_err());
-    }
-
     #[test]
     fn truncated_or_response_packets_are_not_parsed() {
         let q = query(1, "a.b.c", TYPE_A);

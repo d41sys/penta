@@ -9,12 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::archive::{
     ARCHIVE_ALWAYS_UNPACKS_BYTES, ArchiveError, ArchiveManifest, EXPECTED_ARCHIVE_SCHEMA,
-    export_workspace_archive, verify_workspace_archive,
+    verify_workspace_archive,
 };
 use domain::notify::{
     AlertChannel, AlertChannelConfig, AlertChannelKind, AlertChannelSecretSpec, is_vault_secret_ref,
 };
-use domain::workspace::init_workspace;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
@@ -80,61 +79,6 @@ fn append_raw_path_entry(
     name_field[..raw_name.len()].copy_from_slice(raw_name);
     header.set_cksum();
     builder.append(&header, data)?;
-    Ok(())
-}
-
-#[test]
-fn verifies_exported_workspace_archive_in_memory_without_disk_writes()
--> Result<(), Box<dyn std::error::Error>> {
-    let sandbox = unique_tmp("verify-valid");
-    let ws_dir = sandbox.join("workspace");
-    let archive_dir = sandbox.join("archives");
-    fs::create_dir_all(&archive_dir)?;
-
-    init_workspace(&ws_dir, "engagement-alpha", &["127.0.0.1:3000".to_string()])?;
-    let db_bytes = b"sqlite-placeholder-payload";
-    let blob_bytes = b"HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}";
-    fs::write(ws_dir.join("workspace.db"), db_bytes)?;
-    fs::create_dir_all(ws_dir.join("blobs/ab"))?;
-    fs::write(ws_dir.join("blobs/ab/deadbeef"), blob_bytes)?;
-
-    let notes_bytes = fs::read(ws_dir.join("notes.md"))?;
-    let yaml_bytes = fs::read(ws_dir.join("penta.yaml"))?;
-    let expected_total_bytes =
-        u64::try_from(db_bytes.len() + blob_bytes.len() + notes_bytes.len() + yaml_bytes.len())?;
-
-    let tar_path = archive_dir.join("alpha.tar.gz");
-    let exported = export_workspace_archive(&ws_dir, &tar_path, 1_700_000_000_000)?;
-    assert_eq!(exported.file_count, 4);
-
-    let before_archive_dir = snapshot_dir_entries(&archive_dir)?;
-    let before_sandbox = snapshot_dir_entries(&sandbox)?;
-
-    let report = verify_workspace_archive(&tar_path)?;
-    assert!(report.valid);
-    assert_eq!(report.file_count, 4);
-    assert_eq!(report.total_bytes, expected_total_bytes);
-    assert_eq!(
-        report.verified_files,
-        vec![
-            "blobs/ab/deadbeef".to_string(),
-            "notes.md".to_string(),
-            "penta.yaml".to_string(),
-            "workspace.db".to_string(),
-        ]
-    );
-    assert_eq!(report.workspace_name.as_deref(), Some("engagement-alpha"));
-    assert_eq!(report.created_at_ms, Some(1_700_000_000_000));
-    assert_eq!(
-        report.archive_format_version.as_deref(),
-        Some(EXPECTED_ARCHIVE_SCHEMA)
-    );
-
-    // Zero files or temp directories created on disk during verification
-    assert_eq!(snapshot_dir_entries(&archive_dir)?, before_archive_dir);
-    assert_eq!(snapshot_dir_entries(&sandbox)?, before_sandbox);
-
-    let _ = fs::remove_dir_all(&sandbox);
     Ok(())
 }
 

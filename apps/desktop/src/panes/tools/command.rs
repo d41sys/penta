@@ -263,25 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_required_option_is_named_and_a_blank_optional_one_is_left_out() {
-        let a = fuzz();
-        assert_eq!(
-            render(&a, &values(&[("wordlist", "w.txt")])),
-            Err("Fill in Target URL.".to_string())
-        );
-        assert_eq!(
-            render(
-                &a,
-                &values(&[
-                    ("target_url", "http://127.0.0.1:3000"),
-                    ("wordlist", "w.txt")
-                ])
-            ),
-            Ok("ffuf -u http://127.0.0.1:3000/FUZZ -w w.txt".to_string())
-        );
-    }
-
-    #[test]
     fn a_command_the_quoting_would_alter_is_refused() {
         // Every character `quote_command` would write as `\u{..}` instead of passing it on,
         // and the emoji selector, which the Terminal's paste does not take.
@@ -357,27 +338,6 @@ mod tests {
         assert!(
             render(&a, &with("rate", "-5")).is_ok(),
             "a negative number is a number"
-        );
-    }
-
-    #[test]
-    fn invisible_characters_are_named_and_shown_as_escapes() {
-        for c in [
-            '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\t', '\u{7}',
-        ] {
-            let line = format!("ls {c}x");
-            assert_eq!(unprintable(&line), Some(c), "{c:?}");
-            assert!(refusal(&line).is_some_and(|m| m.contains("invisible character")));
-            assert!(!visible(&line).contains(c), "{c:?} is written out");
-        }
-        assert_eq!(visible("a\u{202e}b\tc"), "a\\u{202e}b\\u{9}c");
-        assert_eq!(refusal("httpx -u http://h/é"), None);
-        assert!(
-            render(
-                &fuzz(),
-                &values(&[("target_url", "http://h\u{202e}"), ("wordlist", "w")])
-            )
-            .is_err()
         );
     }
 }

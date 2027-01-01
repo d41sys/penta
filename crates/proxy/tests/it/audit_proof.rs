@@ -18,6 +18,7 @@ use proxy::active::{
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::oast_dns::start_dns_catcher;
+use proxy::scan_report::UntestedReason;
 use tokio::net::{TcpListener, UdpSocket};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -42,6 +43,13 @@ fn query(path: &str, id: &str, quoted: &AtomicUsize) -> String {
         // Only the wrapper's name shows, whatever broke.
         "/generic" if odd => "org.postgresql.util.PSQLException".into(),
         "/generic/any" if !number => "org.postgresql.util.PSQLException".into(),
+        // Two checks prove it: the quote, and the condition.
+        "/both" if odd => "ERROR: unterminated quoted string at or near \"'\"".into(),
+        "/both" if id.contains("7=8") || id.contains("'7'='8") => "<p>no rows</p>".into(),
+        // A script that keeps its quotes; tags come through only beside the 8.
+        "/echo" if id.starts_with('8') => format!("<html><script>var id = '{id}'</script>"),
+        "/echo" => format!("<html><script>var id = '{}'</script>", id.replace('<', "")),
+        "/changing" => "x".repeat(1_000 * (1 + quoted.fetch_add(1, Ordering::SeqCst))),
         "/numeric" if id.contains(['\'', '"', '\\']) => {
             "SQLSTATE[42601]: Syntax error: 7 ERROR: syntax error at or near \"'\"".into()
         }
@@ -239,6 +247,7 @@ async fn a_quote_that_breaks_a_string_and_its_pair_that_does_not_is_injection() 
                 ("control", "7''"),
                 ("repeat", "7'"),
                 ("repeat", "7''"),
+                ("baseline", "7"),
             ])
         );
         assert_eq!(
@@ -277,7 +286,12 @@ async fn an_error_the_control_also_causes_waits_for_the_other_sql_checks() -> Te
     assert_eq!(lead.severity, "medium");
     assert_eq!(
         evidence(&store, &lead.id)?,
-        rows(&[("attack", "7'"), ("control", "7''"), ("repeat", "7'")])
+        rows(&[
+            ("attack", "7'"),
+            ("control", "7''"),
+            ("repeat", "7'"),
+            ("baseline", "7"),
+        ])
     );
 
     // A later scan that proves it turns the lead into the finding,
@@ -286,7 +300,7 @@ async fn an_error_the_control_also_causes_waits_for_the_other_sql_checks() -> Te
     assert_eq!(proven.id, lead.id);
     assert_eq!(proven.title, "SQL injection (boolean condition) in `id`");
     assert_eq!(proven.severity, "critical");
-    assert_eq!(evidence(&store, &proven.id)?.len(), 3 + 4);
+    assert_eq!(evidence(&store, &proven.id)?.len(), 4 + 5);
 
     // and one that sees only the error again takes nothing back.
     audit(&store, addr, &target, only(&[CheckId::SqlError])).await;
@@ -348,7 +362,7 @@ async fn an_error_seen_once_or_with_no_meaning_is_not_a_finding() -> TestResult 
 }
 
 #[tokio::test]
-async fn a_boolean_finding_keeps_its_four_exchanges() -> TestResult {
+async fn a_boolean_finding_keeps_its_exchanges_and_the_text_that_names_them() -> TestResult {
     let addr = start_app(None).await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::open(dir.path().join("blobs"))?;
@@ -358,17 +372,123 @@ async fn a_boolean_finding_keeps_its_four_exchanges() -> TestResult {
         ("control", "7 AND 7=7"),
         ("repeat", "7 AND 7=8"),
         ("repeat", "7 AND 7=7"),
+        ("baseline", "7"),
     ]);
     let cfg = only(&[CheckId::SqlBoolean]);
     audit(&store, addr, &["/numeric?id=7"], cfg.clone()).await;
-    let id = finding(&store)?.id;
+    let first = finding(&store)?;
+    let id = first.id.clone();
     assert_eq!(evidence(&store, &id)?, expected);
 
-    // A rescan adds nothing, and clearing History takes nothing.
+    // A rescan changes nothing.
+    audit(&store, addr, &["/numeric?id=7"], cfg.clone()).await;
+    assert_eq!(evidence(&store, &id)?, expected);
+    let again = finding(&store)?;
+    assert_eq!(again.summary, first.summary);
+    assert_eq!(again.traffic_id, first.traffic_id);
+    // A text an older version took from another scan than its evidence gets its own.
+    let elsewhere = store
+        .list_traffic(50)?
+        .iter()
+        .map(|row| row.id)
+        .find(|id| !first.summary.contains(&format!("#{id} ")))
+        .ok_or("no other exchange")?;
+    let apart = FindingRecord {
+        traffic_id: Some(elsewhere),
+        ..first
+    };
+    store.upsert_finding(&apart, domain::VerdictSource::Scan)?;
     audit(&store, addr, &["/numeric?id=7"], cfg).await;
-    assert_eq!(evidence(&store, &id)?, expected);
+    let repaired = finding(&store)?;
+    assert_eq!(evidence(&store, &id)?.len(), 2 * expected.len());
+    for row in &store.list_finding_evidence(Some(&id))?[..expected.len()] {
+        let named = format!("#{} (", row.traffic_id);
+        assert!(repaired.summary.contains(&named), "{}", repaired.summary);
+    }
+
+    // Clearing History takes none of it.
+    let kept = evidence(&store, &id)?;
     store.purge_all_traffic(&blobs)?;
-    assert_eq!(evidence(&store, &id)?, expected);
+    assert_eq!(evidence(&store, &id)?, kept);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finding_two_checks_prove_or_a_person_judged_gets_its_evidence_once() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let cfg = only(&[CheckId::SqlError, CheckId::SqlBoolean]);
+    let targets = ["/both?id=7", "/both?id=8"];
+    let report = audit(&store, addr, &targets, cfg.clone()).await;
+    let proven: Vec<CheckId> = report.issues.iter().map(|issue| issue.check).collect();
+    assert_eq!(proven, [CheckId::SqlError, CheckId::SqlBoolean].repeat(2));
+    let first = finding(&store)?;
+    let kept = evidence(&store, &first.id)?;
+    assert_eq!(kept.len(), 5 + 5);
+    audit(&store, addr, &targets, cfg.clone()).await;
+    assert_eq!(evidence(&store, &first.id)?, kept);
+    assert_eq!(finding(&store)?.summary, first.summary);
+
+    // Text and evidence of an older version came apart, and a person judged it since.
+    let elsewhere = store.list_traffic(500)?.iter().map(|row| row.id).max();
+    let apart = FindingRecord {
+        traffic_id: Some(elsewhere.ok_or("no exchange")?),
+        ..first.clone()
+    };
+    store.upsert_finding(&apart, domain::VerdictSource::Scan)?;
+    store.set_findings_triage_state(std::slice::from_ref(&first.id), "false_positive")?;
+    audit(&store, addr, &targets, cfg).await;
+    assert_eq!(evidence(&store, &first.id)?, kept);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_surer_proof_replaces_the_text_of_a_finding_and_adds_its_evidence() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let cfg = only(&[CheckId::XssReflected]);
+    audit(&store, addr, &["/echo?id=7"], cfg.clone()).await;
+    let guess = finding(&store)?;
+    assert!(guess.summary.contains("Confidence: Tentative"), "{guess:?}");
+
+    audit(&store, addr, &["/echo?id=8"], cfg.clone()).await;
+    let proven = finding(&store)?;
+    assert_eq!(proven.id, guess.id);
+    assert!(proven.summary.contains("Confidence: Firm"), "{proven:?}");
+    assert_ne!(proven.traffic_id, guess.traffic_id);
+    let kept = evidence(&store, &proven.id)?;
+    assert_eq!(kept.len(), 2 + 2);
+
+    // Neither the weaker proof nor the same one again changes it.
+    audit(&store, addr, &["/echo?id=7", "/echo?id=8"], cfg).await;
+    assert_eq!(finding(&store)?.summary, proven.summary);
+    assert_eq!(evidence(&store, &proven.id)?, kept);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_input_whose_answers_change_by_themselves_is_counted_as_not_tested() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let report = audit(
+        &store,
+        addr,
+        &["/changing?id=7"],
+        only(&[CheckId::SqlBoolean]),
+    )
+    .await;
+    assert!(report.issues.is_empty(), "{:#?}", report.issues);
+    assert_eq!(
+        report.untested.total(),
+        report.untested.count(UntestedReason::Unstable)
+    );
+    assert!(
+        report
+            .untested
+            .listed()
+            .iter()
+            .any(|left| left.input.as_ref().is_some_and(|(_, name)| name == "id"))
+    );
     Ok(())
 }
 
@@ -397,8 +517,9 @@ async fn a_callback_names_the_request_that_caused_it() -> TestResult {
     assert!(later.issues.is_empty(), "{:#?}", later.issues);
     assert!(blind.summary.contains("/fetch?id=7"), "{}", blind.summary);
     let kept = evidence(&store, &blind.id)?;
-    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.len(), 2);
     assert_eq!(kept[0].0, "attack");
+    assert_eq!(kept[1], ("baseline".to_string(), "7".to_string()));
     assert!(kept[0].1.ends_with(&format!("{ZONE}/")), "{kept:?}");
     let exchange = store
         .get_traffic_by_id(blind.traffic_id.ok_or("no exchange")?)?
@@ -410,7 +531,7 @@ async fn a_callback_names_the_request_that_caused_it() -> TestResult {
     assert_eq!(report.issues.len(), 1, "{:#?}", report.issues);
     let id = report.issues[0].finding_id.as_deref().ok_or("not stored")?;
     let kept = evidence(&store, id)?;
-    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.len(), 2);
     assert!(kept[0].1.starts_with("7|nslookup "), "{kept:?}");
     Ok(())
 }

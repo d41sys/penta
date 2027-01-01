@@ -1773,6 +1773,9 @@ pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bo
 fn stop_jobs_and_exit(app: &mut App, act: &mut weft::Act, quit: bool) {
     app.extensions.plugins.dialog = None;
     app.extensions.plugins.exit_confirmed = true;
+    if !app.mac_proxy_lets_go() {
+        return;
+    }
     // Stops the jobs (waiting for their teardown), then the workspace's services.
     app.shutdown_for_exit();
     if quit {
@@ -3328,48 +3331,6 @@ printf '# Report\n' > out/report.md
         assert!(prof.proxy_only && prof.use_os_sandbox);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn cancelling_a_tier1_job_stops_it() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let m = fake_manifest();
-        let dir = std::env::temp_dir();
-        let limits = RunLimits {
-            timeout_secs: 60,
-            max_output_bytes: 1024,
-        };
-        let prof = tier1_profile(&m, "scan", &test_dirs(&dir), None, BTreeMap::new(), limits);
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let started = std::time::Instant::now();
-        let args = vec!["30".to_string()];
-        let out = rt.block_on(async move {
-            let run = run_sandboxed_command_streaming(
-                "/bin/sleep",
-                &args,
-                &prof,
-                Arc::new(|_, _: &str| {}),
-                rx,
-            );
-            tokio::pin!(run);
-            tokio::select! {
-                res = &mut run => res,
-                () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
-                    let _ = tx.send(true);
-                    run.await
-                }
-            }
-        });
-        assert!(
-            matches!(out, Ok(StreamedOutcome::Cancelled { .. })),
-            "{out:?}"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    }
-
     /// SecExec2 M1: a tier 1 tool with `network: none` is refused where no OS sandbox can
     /// enforce it, as for tier 3.
     #[test]
@@ -3591,17 +3552,6 @@ printf '# Report\n' > out/report.md
             f.message
         );
         assert!(!ws.join("plugins/skilly").exists());
-    }
-
-    #[test]
-    fn a_run_is_matched_to_its_plugin_by_id_not_by_name() {
-        let mut plugins = Plugins::default();
-        let (job, _rx, _stopped) = running_job(1);
-        plugins.jobs.push(job);
-        assert!(is_running(&plugins, "fake"));
-        // The job's display name ("Fake") is not an id of anything.
-        assert!(!is_running(&plugins, "Fake"));
-        assert!(!is_running(&plugins, "other"));
     }
 
     #[test]

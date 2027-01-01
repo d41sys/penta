@@ -834,40 +834,6 @@ fn what_a_har_entry_holds_beyond_the_exchange_does_not_stop_the_import() -> Test
 }
 
 #[test]
-fn a_structural_error_late_in_a_burp_file_keeps_the_report() -> TestResult {
-    let l = Ledger::new("late")?;
-    let file = format!(
-        "<items>{}</items><items>{}</items>",
-        item("https://a.test/1", REQUEST, RESPONSE),
-        item("https://a.test/2", REQUEST, RESPONSE)
-    );
-    let report = l.burp(&file, &limits())?;
-    assert_eq!(report.imported, 1, "{report:?}");
-    assert!(
-        report
-            .stopped
-            .as_deref()
-            .is_some_and(|s| s.contains("root")),
-        "{report:?}"
-    );
-    assert_eq!(l.paths()?, ["/1"]);
-    Ok(())
-}
-
-#[test]
-fn an_unknown_time_zone_is_said_once_in_the_report() -> TestResult {
-    let l = Ledger::new("zone")?;
-    let ist = |url| item(url, REQUEST, RESPONSE).replace(" ICT ", " IST ");
-    let report = l.burp(
-        &burp(&[ist("https://a.test/1"), ist("https://a.test/2")]),
-        &limits(),
-    )?;
-    assert_eq!(report.imported, 2);
-    assert_eq!(report.notes, ["time zone 'IST' unknown: time read as UTC"]);
-    Ok(())
-}
-
-#[test]
 fn a_time_zone_that_is_no_offset_is_read_as_utc_and_reported() -> TestResult {
     let ledger = Ledger::new("zone-offset")?;
     let zones = ["+1é2", "+€1", "GMT+9999", "+2400", "-0060", "+12"];

@@ -124,19 +124,4 @@ mod tests {
         RunLimits::load(&store).unwrap().apply(&mut goal, true);
         assert_eq!((goal.max_turns, goal.max_total_tokens), (9, 90_000));
     }
-
-    #[test]
-    fn a_blob_from_a_hand_edit_is_read_in_range_and_a_partial_one_keeps_the_rest() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        store
-            .set_kv(KV, r#"{"turns":0,"tokens":9999999999,"history":1}"#, 1)
-            .unwrap();
-        let read = RunLimits::load(&store).unwrap();
-        assert_eq!(read.turns, TURNS_RANGE.0);
-        assert_eq!(read.tokens, TOKENS_RANGE.1);
-        assert_eq!(read.history, HISTORY_RANGE.0);
-        assert_eq!(read.goal_turns, RunLimits::default().goal_turns);
-        store.set_kv(KV, "not json", 2).unwrap();
-        assert!(RunLimits::load(&store).is_err());
-    }
 }

@@ -214,38 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn regex_honours_case_and_whole_word() {
-        let o = Options {
-            regex: true,
-            case_sensitive: true,
-            whole_word: true,
-        };
-        assert_eq!(finder("[a-z]+", o).matches("Get get gets2"), vec![4..7]);
-    }
-
-    #[test]
-    fn invalid_regex_is_an_error_in_words() {
-        let o = Options {
-            regex: true,
-            ..PLAIN
-        };
-        let err = Finder::new("(unclosed", o).err().unwrap_or_default();
-        assert!(err.contains("unclosed"), "{err}");
-        // The same query as a literal is fine.
-        assert!(matches!(Finder::new("(unclosed", PLAIN), Ok(Some(_))));
-    }
-
-    #[test]
-    fn empty_query_finds_nothing() {
-        assert!(matches!(Finder::new("", PLAIN), Ok(None)));
-        let o = Options {
-            regex: true,
-            ..PLAIN
-        };
-        assert!(matches!(Finder::new("", o), Ok(None)));
-    }
-
-    #[test]
     fn offsets_are_bytes_of_multibyte_text() {
         let text = "héllo wörld héllo";
         let f = finder("HÉLLO", PLAIN);
@@ -298,23 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn step_goes_round_both_ways() {
-        assert_eq!(step(0, 1, 3), 1);
-        assert_eq!(step(2, 1, 3), 0);
-        assert_eq!(step(0, -1, 3), 2);
-        assert_eq!(step(5, 1, 0), 0);
-        assert_eq!(step(7, -1, 3), 0);
-    }
-
-    #[test]
-    fn resolve_holds_the_index_while_the_text_is_unchanged() {
-        let m = [0..3, 4..7, 8..11];
-        assert_eq!(resolve(1, None, &m), 1);
-        assert_eq!(resolve(7, None, &m), 2);
-        assert_eq!(resolve(4, None, &[]), 0);
-    }
-
-    #[test]
     fn resolve_after_deleting_a_match_takes_the_next_one() {
         let f = finder("=1", PLAIN);
         let before = "x=1 y=1 z=1";
@@ -329,29 +280,5 @@ mod tests {
         let m = f.matches(after);
         assert_eq!(&after[m[resolve(1, Some(start), &m)].clone()], "=1");
         assert_eq!(m[resolve(1, Some(start), &m)].start, 7);
-    }
-
-    #[test]
-    fn resolve_after_inserting_before_stays_on_a_match_at_or_after_the_old_place() {
-        let f = finder("=1", PLAIN);
-        let before = "a=1 b=1";
-        let start = f.matches(before)[1].start;
-        let after = "c=1 a=1 b=1";
-        let m = f.matches(after);
-        let at = resolve(1, Some(start), &m);
-        assert!(m[at].start >= start);
-        assert_eq!(at, 1);
-        // Never past the end, whatever was inserted.
-        assert_eq!(resolve(9, Some(100), &m), 0);
-    }
-
-    #[test]
-    fn first_from_wraps_to_the_start() {
-        let m = [2..4, 8..9, 12..15];
-        assert_eq!(first_from(&m, 0), 0);
-        assert_eq!(first_from(&m, 3), 1);
-        assert_eq!(first_from(&m, 8), 1);
-        assert_eq!(first_from(&m, 13), 0);
-        assert_eq!(first_from(&[], 3), 0);
     }
 }

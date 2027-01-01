@@ -89,7 +89,7 @@ async fn scanned(dir: &Path) -> Result<(String, i64), Box<dyn Error>> {
     Err("no payload was sent".into())
 }
 
-/// The findings of `store`, each with the exchanges that prove it.
+/// The findings of `store`, each with the exchanges that prove it: not the request as it was.
 fn proven(store: &WorkspaceStore) -> Result<Vec<Vec<i64>>, Box<dyn Error>> {
     store
         .list_findings()?
@@ -98,6 +98,7 @@ fn proven(store: &WorkspaceStore) -> Result<Vec<Vec<i64>>, Box<dyn Error>> {
             Ok(store
                 .list_finding_evidence(Some(&finding.id))?
                 .iter()
+                .filter(|evidence| !evidence.note.ends_with("baseline"))
                 .map(|evidence| evidence.traffic_id)
                 .collect())
         })

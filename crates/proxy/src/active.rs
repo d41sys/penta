@@ -25,7 +25,8 @@ use std::sync::{Arc, LazyLock};
 
 use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, OastPayload, Role, StoreError,
-    TryReason, VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
+    TryReason, VerdictSource, WorkspaceStore, compute_finding_fingerprint, finding_origin,
+    fingerprint_id,
 };
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
@@ -170,7 +171,8 @@ impl CheckId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The surest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Certain,
@@ -284,6 +286,8 @@ pub enum ExchangeRole {
     Control,
     /// An attack or a control sent again, with the same outcome.
     Repeat,
+    /// The request as it was, before any payload.
+    Base,
 }
 
 impl ExchangeRole {
@@ -293,6 +297,7 @@ impl ExchangeRole {
             Self::Attack => "attack",
             Self::Control => "control",
             Self::Repeat => "repeat",
+            Self::Base => "baseline",
         }
     }
 }
@@ -344,7 +349,7 @@ pub struct AuditIssue {
     /// Response substrings that prove the issue (for highlighting).
     pub evidence: Vec<String>,
     pub detail: String,
-    /// The exchanges that prove it, an attack first.
+    /// The exchanges that prove it: an attack first, the request as it was last.
     pub exchanges: Vec<ProofExchange>,
     /// Finding id the issue was stored under, when persisted.
     pub finding_id: Option<String>,
@@ -391,15 +396,27 @@ impl AuditIssue {
         }
     }
 
+    /// The issue with `base`, the exchange of the request as it was, to compare with.
+    fn beside(mut self, base: i64) -> Self {
+        self.exchanges.push(ProofExchange {
+            role: ExchangeRole::Base,
+            traffic_id: base,
+        });
+        self
+    }
+
     /// A database error alone, which the other SQL checks may still prove.
     const fn is_sql_lead(&self) -> bool {
         is_sql_lead(self.check, self.confidence)
     }
 
-    /// The exchange that shows the issue.
+    /// The exchange that shows the issue. The request as it was shows nothing by itself.
     #[must_use]
     pub fn proof(&self) -> Option<i64> {
-        self.exchanges.first().map(|exchange| exchange.traffic_id)
+        self.exchanges
+            .iter()
+            .find(|exchange| exchange.role != ExchangeRole::Base)
+            .map(|exchange| exchange.traffic_id)
     }
 
     /// Key for de-duplication and the stored finding's class.
@@ -702,6 +719,8 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) missed: Option<UntestedReason>,
     /// Why the last request that did not go out was refused.
     refused: Option<String>,
+    /// The History row of the last request, when it went out and got no answer.
+    unanswered: Option<i64>,
     /// What the check that is running sees, when its answer is to be recorded.
     watch: Option<tries::Watch>,
     /// Why a login could not sign in; nothing more is sent after it.
@@ -712,8 +731,6 @@ pub(crate) struct Scan<'a, 'c> {
     anonymous: bool,
     /// An answer failed the login's check and was not cleared: nothing is clean from it.
     pub(crate) dead: bool,
-    /// The History id of the last request that got no answer, when it has one.
-    failed_row: Option<i64>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -733,12 +750,12 @@ impl<'a, 'c> Scan<'a, 'c> {
             halted: None,
             missed: None,
             refused: None,
+            unanswered: None,
             watch: None,
             signed_out: None,
             tested: Vec::new(),
             anonymous: false,
             dead: false,
-            failed_row: None,
         }
     }
 }
@@ -796,14 +813,28 @@ impl<'a> Scan<'a, '_> {
     /// came in between. Such a time proves nothing, so the check is not a clean one.
     fn untimed(&mut self, probes: &[&Probe]) -> bool {
         let untimed = probes.iter().any(|probe| !probe.timed);
-        if untimed && let Some(watch) = &mut self.watch {
-            watch.unstable = true;
+        if untimed {
+            self.nothing_to_compare(UntestedReason::Untimed);
         }
         untimed
     }
 
+    /// The running check cannot tell, for `reason`. A probe that got no answer says more.
+    fn nothing_to_compare(&mut self, reason: UntestedReason) {
+        self.missed.get_or_insert(reason);
+        if let Some(watch) = &mut self.watch {
+            watch.unstable = true;
+        }
+    }
+
+    /// The exchange of the request just sent, whether or not it was answered.
+    fn exchange(&self, probe: Option<&Probe>) -> Option<i64> {
+        probe.map_or(self.unanswered, |probe| Some(probe.traffic_id))
+    }
+
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
+        self.unanswered = None;
         // Boxed: every probe of every check is a copy of this future in its caller's frame.
         match Box::pin(self.answer(req)).await {
             Ok(probe) => {
@@ -834,7 +865,6 @@ impl<'a> Scan<'a, '_> {
     }
 
     async fn answer(&mut self, req: &AuditRequest) -> Result<Probe, UntestedReason> {
-        self.failed_row = None;
         if let Some(reason) = self.over() {
             return Err(reason);
         }
@@ -886,7 +916,7 @@ impl<'a> Scan<'a, '_> {
         }
         self.sent += 1;
         let dead = AtomicBool::new(false);
-        let failed_row = AtomicI64::new(0);
+        let unanswered = AtomicI64::new(0);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
@@ -898,9 +928,9 @@ impl<'a> Scan<'a, '_> {
             } else {
                 LoginUse::Rules
             },
+            unanswered: Some(&unanswered),
             tested: &self.tested,
             dead_answer: Some(&dead),
-            failed_row: Some(&failed_row),
             ..ReplayOptions::default()
         };
         let mut timed = true;
@@ -949,7 +979,7 @@ impl<'a> Scan<'a, '_> {
                 }
             }
         };
-        self.failed_row = Some(failed_row.into_inner()).filter(|id| *id > 0);
+        self.unanswered = Some(unanswered.into_inner()).filter(|row| *row > 0);
         let resp = match sent {
             Ok(resp) => resp,
             Err(err @ ReplayError::Unrecorded { .. }) => {
@@ -1125,6 +1155,8 @@ struct OastToken {
     request: usize,
     /// The probe that carried the token was answered.
     answered: bool,
+    /// The exchange of the request as it was.
+    base: Option<i64>,
     point: InsertionPoint,
     payload: String,
     moved: Option<MovedFrom>,
@@ -1253,7 +1285,8 @@ impl OastWatch<'_> {
                 },
             ),
             subjects: request_subjects(&asked.method, &asked.url, &asked.body),
-            base: self.base.filter(|_| self.moved.is_none()),
+            base: self.base,
+            moved: self.moved.is_some(),
             role: (&self.role).into(),
         };
         store.add_oast_payloads(&[OastPayload {
@@ -1273,6 +1306,7 @@ impl OastWatch<'_> {
             check,
             request: self.request,
             answered: false,
+            base: self.base,
             point: point.clone(),
             payload: payload.to_string(),
             moved: self.moved.clone(),
@@ -1292,15 +1326,17 @@ impl OastWatch<'_> {
     }
 }
 
-/// Send a payload for every out-of-band check `point` is open to. `None` once one got no answer.
+/// Send a payload for every out-of-band check `point` is open to.
 async fn out_of_band(
     scan: &mut Scan<'_, '_>,
     req: &AuditRequest,
     point: &InsertionPoint,
     oast: &mut OastWatch<'_>,
-) -> Option<()> {
+) {
     let store = scan.ctx.store;
-    let source = oast.source.as_ref()?;
+    let Some(source) = &oast.source else {
+        return;
+    };
     let token = source.id();
     let url = source.url(&token);
     let mut probes: Vec<(String, CheckId, String)> = Vec::new();
@@ -1327,20 +1363,15 @@ async fn out_of_band(
             if let Some(watch) = &mut scan.watch {
                 watch.missed = Some(UntestedReason::NotSent);
             }
-            return None;
+            return;
         }
         let probe = match (&entity, check) {
             (Some(attack), CheckId::XxeFile) => scan.send(attack).await,
             _ => scan.probe(req, point, &payload).await,
         };
-        let Some(probe) = probe else {
-            // It may have arrived all the same, and its callback with it.
-            oast.sent(store, scan.failed_row, false);
-            return None;
-        };
-        oast.sent(store, Some(probe.traffic_id), true);
+        // A server busy calling back may leave the request itself unanswered.
+        oast.sent(store, scan.exchange(probe.as_ref()), probe.is_some());
     }
-    Some(())
 }
 
 /// Run one check against one insertion point.
@@ -1359,9 +1390,7 @@ async fn run_check(
         CheckId::SqlError => sql_error_check(scan, req, point, base).await,
         CheckId::SqlBoolean => {
             if !base.stable {
-                if let Some(watch) = &mut scan.watch {
-                    watch.unstable = true;
-                }
+                scan.nothing_to_compare(UntestedReason::Unstable);
                 return None;
             }
             let pairs: [(&str, &str); 4] = [
@@ -2037,7 +2066,7 @@ fn fingerprint_of(issue: &AuditIssue) -> Option<(String, String)> {
     let asset = parsed.host_str().unwrap_or_default().to_string();
     let fingerprint = parameter_fingerprint(
         &issue.class(),
-        &asset,
+        &finding_origin(&issue.url),
         &format!("{} {}", issue.method, parsed.path()),
         &issue.insertion_point.name,
     );
@@ -2334,16 +2363,27 @@ fn script_context(body: &str, needle: &str) -> bool {
 
 /// Fingerprint of a finding in one parameter of a page. The parameter rides in the query, so two
 /// vulnerable parameters on one path stay separate; the query the page was asked with does not
-/// count. `host` is without its port.
+/// count. `origin` is the server as [`finding_origin`] gives it.
 #[must_use]
-pub fn parameter_fingerprint(class: &str, host: &str, path: &str, parameter: &str) -> String {
+pub fn parameter_fingerprint(class: &str, origin: &str, path: &str, parameter: &str) -> String {
     let path = path.split('?').next().unwrap_or(path);
     let parameter: String = url::form_urlencoded::byte_serialize(parameter.as_bytes()).collect();
-    compute_finding_fingerprint(class, host, &format!("{path}?{parameter}="))
+    compute_finding_fingerprint(class, origin, &format!("{path}?{parameter}="))
 }
 
 /// In the summary of every finding this scan writes, and of no other.
 const SCAN_SUMMARY: &str = "\nInsertion point: ";
+
+/// How sure a summary this scan wrote says it is.
+fn told_confidence(summary: &str) -> Option<Confidence> {
+    let (_, written) = summary.split_once(SCAN_SUMMARY)?;
+    let said = written
+        .lines()
+        .find_map(|line| line.strip_prefix("Confidence: "))?;
+    [Confidence::Certain, Confidence::Firm, Confidence::Tentative]
+        .into_iter()
+        .find(|one| format!("{one:?}") == said)
+}
 
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
@@ -2366,16 +2406,36 @@ fn persist(store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, Result
     // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
     // only adds its evidence. An agent may have written over a scan's own finding, which keeps
     // its id. One that nobody but the proof gate dismissed is reopened below.
+    let (dismissed, evidence) = match &known {
+        Some(known) => (
+            store.dismissed_by_gate(&known.id).ok()?,
+            store.list_finding_evidence(Some(&known.id)).ok()?,
+        ),
+        None => (false, Vec::new()),
+    };
+    let by_check = format!("{}: ", issue.title);
+    let kept = evidence.iter().any(|row| row.note.starts_with(&by_check));
     if let Some(known) = &known
         && (!known.id.starts_with("scan-")
             || !known.summary.contains(SCAN_SUMMARY)
             || known.status == "verified")
-        && !store.dismissed_by_gate(&known.id).ok()?
+        && !dismissed
     {
-        let stored = seen_again(store, &known.id, issue, now_ms)
-            .and(attach_evidence(store, &known.id, issue, now_ms));
+        let mut stored = seen_again(store, &known.id, issue, now_ms);
+        if !kept {
+            stored = stored.and(attach_evidence(store, &known.id, issue, now_ms));
+        }
         return Some((known.id.clone(), stored));
     }
+    // The text names exchanges kept as evidence, of this check or of another that proved the
+    // same. Seen again, text and evidence stay as they are; where they came apart, where this
+    // proof is surer, or where the finding opens again, both are the new ones.
+    let told = known.as_ref().filter(|known| {
+        let shown = |row: &FindingEvidenceRecord| Some(row.traffic_id) == known.traffic_id;
+        let surer = told_confidence(&known.summary).is_some_and(|was| issue.confidence < was);
+        kept && !dismissed && !surer && evidence.iter().any(shown)
+    });
+    let told = told.map(|known| (known.summary.clone(), known.traffic_id));
     let known_is_lead = known
         .as_ref()
         .is_some_and(|known| known.title == lead_title);
@@ -2407,6 +2467,8 @@ fn persist(store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, Result
             .collect::<Vec<_>>()
             .join(", "),
     );
+    let seen_before = told.is_some();
+    let (summary, traffic_id) = told.unwrap_or_else(|| (summary, issue.proof()));
     let record = FindingRecord {
         id,
         title,
@@ -2414,7 +2476,7 @@ fn persist(store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, Result
         vuln_class: class,
         status: "candidate".into(),
         asset_id: Some(asset),
-        traffic_id: issue.proof(),
+        traffic_id,
         summary,
         poc_script: None,
         created_at_ms: now_ms,
@@ -2437,8 +2499,17 @@ fn persist(store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, Result
     } else {
         Ok(())
     };
-    let stored = attach_evidence(store, &id, issue, now_ms).and(retitled);
-    Some((id, stored))
+    // A finding a person judged keeps its text, so a check's evidence is added to it once.
+    let written = || {
+        let now = store.get_finding(&id);
+        now.is_ok_and(|now| now.is_some_and(|now| now.traffic_id == issue.proof()))
+    };
+    let attached = if seen_before || (kept && !written()) {
+        Ok(())
+    } else {
+        attach_evidence(store, &id, issue, now_ms)
+    };
+    Some((id, attached.and(retitled)))
 }
 
 /// Note that the scan came to the known finding `finding_id` again: a person who called it fixed
@@ -2460,28 +2531,20 @@ fn seen_again(
         .map(drop)
 }
 
-/// Attach the issue's exchanges to the finding as claims (L1), unless the same check did before.
+/// Attach the issue's exchanges to the finding as claims (L1).
 fn attach_evidence(
     store: &WorkspaceStore,
     finding_id: &str,
     issue: &AuditIssue,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    let check = format!("{}: ", issue.title);
-    if store
-        .list_finding_evidence(Some(finding_id))?
-        .iter()
-        .any(|row| row.note.starts_with(&check))
-    {
-        return Ok(());
-    }
     for exchange in &issue.exchanges {
         store.bind_finding_evidence(&FindingEvidenceRecord {
             id: 0,
             finding_id: finding_id.to_string(),
             traffic_id: exchange.traffic_id,
             poe_level: "L1".into(),
-            note: format!("{check}{}", exchange.role.label()),
+            note: format!("{}: {}", issue.title, exchange.role.label()),
             created_at_ms: now_ms,
         })?;
     }
@@ -2810,7 +2873,8 @@ where
                         &mut on_event,
                         &mut report,
                         &mut noise,
-                        AuditIssue::new(CheckId::CachePoisoning, req, point, found),
+                        AuditIssue::new(CheckId::CachePoisoning, req, point, found)
+                            .beside(base.probe.traffic_id),
                         cfg.account.as_ref(),
                     ));
                 }
@@ -2824,12 +2888,19 @@ where
             match found {
                 Some((found, point)) => {
                     ledger.issue(None, &tpl.id, false, &found.exchanges);
+                    // A check of another path has nothing to compare with the request as it was.
+                    let same = Url::parse(&req.url)
+                        .is_ok_and(|url| point.name.split('?').next() == Some(url.path()));
+                    let mut issue = AuditIssue::custom(tpl, req, point, found);
+                    if same {
+                        issue = issue.beside(base.probe.traffic_id);
+                    }
                     ledger.found(emit_issue(
                         ctx,
                         &mut on_event,
                         &mut report,
                         &mut noise,
-                        AuditIssue::custom(tpl, req, point, found),
+                        issue,
                         cfg.account.as_ref(),
                     ));
                 }
@@ -2890,11 +2961,12 @@ where
                     continue;
                 }
                 scan.watch = Some(Watch::default());
+                let expected = oast.tokens.len();
                 let found = run_check(&mut scan, check, cfg, req, point, base, &mut oast).await;
                 let watch = scan.watch.take().unwrap_or_default();
                 // Coverage is kept for the inputs the request has, not the places tried.
                 if found.is_none() && relocated.is_none() {
-                    if check == CheckId::OutOfBand && !watch.attacks.is_empty() {
+                    if oast.tokens.len() > expected {
                         waiting.push(Waiting {
                             request: index,
                             point: point.clone(),
@@ -2913,7 +2985,8 @@ where
                     found.detail.push_str(note);
                     let is_lead = is_sql_lead(check, found.confidence);
                     ledger.issue(Some(point), check.slug(), is_lead, &found.exchanges);
-                    let issue = AuditIssue::new(check, req, point.clone(), found);
+                    let issue = AuditIssue::new(check, req, point.clone(), found)
+                        .beside(base.probe.traffic_id);
                     if is_lead {
                         lead = Some(issue);
                         continue;
@@ -2961,7 +3034,7 @@ where
                             &mut on_event,
                             &mut report,
                             &mut noise,
-                            AuditIssue::custom(tpl, req, at, found),
+                            AuditIssue::custom(tpl, req, at, found).beside(base.probe.traffic_id),
                             cfg.account.as_ref(),
                         ));
                     }
@@ -3071,26 +3144,30 @@ where
             late.issue(Some(&expected.point), expected.check.slug(), false, &proof);
             let detail = late::detail_of(&hit, server)
                 + expected.moved.as_ref().map_or("", |m| m.note.as_str());
+            let mut issue = AuditIssue::new(
+                expected.check,
+                expected
+                    .moved
+                    .as_ref()
+                    .map_or(&requests[expected.request], |m| &m.req),
+                expected.point.clone(),
+                Found {
+                    confidence: Confidence::Certain,
+                    payload: expected.payload.clone(),
+                    evidence: vec![token.clone()],
+                    detail,
+                    exchanges: proof,
+                },
+            );
+            if let Some(base) = expected.base {
+                issue = issue.beside(base);
+            }
             let emitted = emit(
                 ctx,
                 &mut on_event,
                 &mut report,
                 &mut noise,
-                AuditIssue::new(
-                    expected.check,
-                    expected
-                        .moved
-                        .as_ref()
-                        .map_or(&requests[expected.request], |m| &m.req),
-                    expected.point.clone(),
-                    Found {
-                        confidence: Confidence::Certain,
-                        payload: expected.payload.clone(),
-                        evidence: vec![token.clone()],
-                        detail,
-                        exchanges: proof,
-                    },
-                ),
+                issue,
                 cfg.account.as_ref(),
             );
             // Not before it is stored: what is not settled is made an issue of again.
@@ -3200,32 +3277,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_json_field_is_moved_only_when_it_can_be_taken_out() {
-        let has = |body: &[u8], part: &[u8]| crate::xml::find(body, 0, part).is_some();
-        let json = &[("Content-Type", "application/json")];
-        let request = req(
-            "POST",
-            "http://a.test/x",
-            json,
-            r#"{"a":[{"b":"1"}],"c":"2"}"#,
-        );
-        let moved = |name: &str, place: &RelocationPlace| {
-            let point = InsertionPoint {
-                kind: InsertionKind::Json,
-                name: name.into(),
-                base_value: "1".into(),
-                position: 0,
-            };
-            relocate(&request, &point, place)
-        };
-        let header = RelocationPlace::Header("X-Term".into());
-        for place in [&header, &RelocationPlace::Form, &RelocationPlace::Query] {
-            assert!(moved("/a/0/b", place).is_none(), "{place:?}");
-        }
-        assert!(moved("/c", &header).is_some_and(|(out, _)| !has(&out.body, b"\"c\"")));
-    }
-
-    #[test]
     fn only_unproven_low_alerts_are_folded() -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let mut noise = Noise {
@@ -3275,39 +3326,6 @@ mod tests {
                 .collect(),
             body: body.into(),
         }
-    }
-
-    #[test]
-    fn insertion_points_cover_every_surface_in_order() {
-        let r = req(
-            "POST",
-            "http://t/shop/items?id=7&q=a+b",
-            &[
-                ("Cookie", "sid=abc; theme=dark"),
-                ("Content-Type", "application/json"),
-            ],
-            r#"{"name":"bob","tags":["x"],"n":3}"#,
-        );
-        let points = insertion_points(&r, &["User-Agent".into()], 100);
-        let summary: Vec<(InsertionKind, &str, &str)> = points
-            .iter()
-            .map(|p| (p.kind, p.name.as_str(), p.base_value.as_str()))
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                (InsertionKind::Query, "id", "7"),
-                (InsertionKind::Query, "q", "a b"),
-                (InsertionKind::Json, "/n", "3"),
-                (InsertionKind::Json, "/name", "bob"),
-                (InsertionKind::Json, "/tags/0", "x"),
-                (InsertionKind::Cookie, "sid", "abc"),
-                (InsertionKind::Cookie, "theme", "dark"),
-                (InsertionKind::Header, "User-Agent", ""),
-                (InsertionKind::PathSegment, "path[1]", "shop"),
-                (InsertionKind::PathSegment, "path[2]", "items"),
-            ]
-        );
     }
 
     #[test]

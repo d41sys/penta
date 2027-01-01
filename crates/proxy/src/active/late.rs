@@ -40,6 +40,8 @@ pub(super) struct Tested {
     pub subjects: Vec<RequestSubject>,
     /// The exchange of the request as it was.
     pub base: Option<i64>,
+    /// The input was moved to another place than the request has it in.
+    pub moved: bool,
     pub role: TestedAs,
 }
 
@@ -141,6 +143,13 @@ fn settle(store: &WorkspaceStore, payload: &OastPayload) -> Option<String> {
     let mut issue = tested.issue;
     issue.exchanges = proof(store, &payload.id, &hit, !payload.server.is_empty()).ok()?;
     issue.detail = detail_of(&hit, &payload.server) + &issue.detail;
+    // An exchange that was erased since cannot be cited.
+    let base = tested
+        .base
+        .filter(|id| matches!(store.get_traffic_by_id(*id), Ok(Some(_))));
+    if let Some(base) = base {
+        issue = issue.beside(base);
+    }
     let (finding, stored) = persist(store, &issue)?;
     // Evidence that could not be attached is tried again with the next callback.
     if stored.is_ok() {
@@ -148,10 +157,7 @@ fn settle(store: &WorkspaceStore, payload: &OastPayload) -> Option<String> {
     }
 
     let mut ledger = RequestTries::of(tested.subjects, &payload.run, tested.role.into());
-    // An exchange that was erased since cannot be cited.
-    ledger.base = tested
-        .base
-        .filter(|id| matches!(store.get_traffic_by_id(*id), Ok(Some(_))));
+    ledger.base = base.filter(|_| !tested.moved);
     ledger.issue(
         Some(&issue.insertion_point),
         issue.check.slug(),

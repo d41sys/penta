@@ -310,6 +310,7 @@ fn run_check(app: &mut App, id: u32) {
                         receipt: report.verification_receipt.clone(),
                         retained: u32::try_from(report.retained_locations.len())
                             .unwrap_or(u32::MAX),
+                        unseen_markers: report.unseen_markers.clone(),
                     };
                     let words = app.format(
                         "privacy.check.done",
@@ -934,6 +935,20 @@ fn erasure(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
                     .min_w(0.0),
                 ),
         );
+        if !done.unseen_markers.is_empty() {
+            let positions: Vec<String> = done.unseen_markers.iter().map(usize::to_string).collect();
+            tail = tail.child(
+                ui::text::label(
+                    t,
+                    cx.format(
+                        "privacy.check.unseen",
+                        &[("markers", &positions.join(", "))],
+                    ),
+                )
+                .key("privacy-check-unseen")
+                .max_lines(2),
+            );
+        }
     }
     if let Some((rid, report)) = &c.report
         && *rid == id

@@ -463,6 +463,20 @@ pub(super) fn is_judged(conn: &Connection, id: &str) -> Result<bool, StoreError>
     Ok(judgement(conn, id)?.is_some())
 }
 
+/// Whether the last thing a machine made of the finding `id` is a proof that failed.
+pub(super) fn last_failed_its_proof(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT given_by = 'proof' AND status = 'dismissed' FROM finding_verdicts
+             WHERE finding_id = ?1 AND given_by <> 'person' AND effect = 'applied'
+             ORDER BY id DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Add a row for the finding `id` in the state it is in now. A machine row that says what the
 /// newest row says, from the same source and with the same effect, only moves that row.
 #[allow(clippy::too_many_arguments)]

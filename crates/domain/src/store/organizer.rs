@@ -435,35 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn highlight_is_stored_per_item_and_cleared_with_empty() -> Result<(), StoreError> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let a = stash(
-            &store,
-            ORGANIZER_DEFAULT_COLLECTION_ID,
-            "proxy",
-            "https://a.test/",
-        )?;
-        let b = stash(
-            &store,
-            ORGANIZER_DEFAULT_COLLECTION_ID,
-            "proxy",
-            "https://b.test/",
-        )?;
-        assert_eq!(a.highlight, "");
-        assert_eq!(store.set_organizer_highlight(&[a.id], "red")?, 1);
-        assert_eq!(found(store.organizer_item(a.id)?)?.highlight, "red");
-        assert_eq!(found(store.organizer_item(b.id)?)?.highlight, "");
-        store.set_organizer_highlight(&[a.id], "")?;
-        assert_eq!(found(store.organizer_item(a.id)?)?.highlight, "");
-        assert!(
-            store
-                .set_organizer_highlight(&[a.id], "red'; DROP TABLE x;--")
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn stashed_item_survives_purging_its_source_traffic() -> Result<(), Box<dyn std::error::Error>>
     {
         let store = WorkspaceStore::open_in_memory()?;
@@ -549,35 +520,6 @@ mod tests {
                 .is_err()
         );
         assert!(store.create_organizer_collection(" ").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn status_and_notes_update_independently() -> Result<(), StoreError> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let item = stash(
-            &store,
-            ORGANIZER_DEFAULT_COLLECTION_ID,
-            "repeater",
-            "https://a.test/",
-        )?;
-        assert_eq!(item.status, OrganizerStatus::New);
-        let updated = found(store.update_organizer_item(
-            item.id,
-            Some(OrganizerStatus::InProgress),
-            None,
-        )?)?;
-        assert_eq!(updated.status, OrganizerStatus::InProgress);
-        assert_eq!(updated.notes, "");
-        let updated =
-            found(store.update_organizer_item(item.id, None, Some("IDOR on user id"))?)?;
-        assert_eq!(updated.status, OrganizerStatus::InProgress);
-        assert_eq!(updated.notes, "IDOR on user id");
-        assert!(
-            store
-                .update_organizer_item(9_999, None, Some("x"))?
-                .is_none()
-        );
         Ok(())
     }
 

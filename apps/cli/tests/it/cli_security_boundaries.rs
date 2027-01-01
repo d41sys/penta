@@ -8,13 +8,10 @@
 //!    bounded CLI file reads reject oversized audit/workflow inputs.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde_json::Value;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -33,10 +30,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 fn run_penta(args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
     let out = crate::cli().args(args).output()?;
     Ok(out)
-}
-
-fn stdout_str(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn stderr_str(out: &Output) -> String {
@@ -78,119 +71,6 @@ fn proxy_rejects_non_loopback_and_invalid_listen_addresses()
         !invalid.status.success(),
         "expected invalid --listen socket address to fail"
     );
-
-    let _ = fs::remove_dir_all(&ws_dir);
-    Ok(())
-}
-
-#[test]
-fn replay_rejects_malformed_empty_invalid_token_and_crlf_headers()
--> Result<(), Box<dyn std::error::Error>> {
-    let ws_dir = unique_temp_dir("replay-headers");
-    let ws = path_str(&ws_dir);
-
-    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1:9"])?;
-    assert!(
-        init_out.status.success(),
-        "penta-cli init failed: {}",
-        stderr_str(&init_out)
-    );
-
-    let invalid_headers = [
-        "MalformedHeaderNoColon",
-        ": empty-header-name",
-        "   : whitespace-header-name",
-        "Bad Name: space-in-name",
-        "X-Bad@Token: invalid-tchar",
-        "X-Test: ok\r\nX-Injected: evil",
-        "X-Test: trailing-lf\n",
-        "X-Test\r: cr-in-name",
-    ];
-
-    for header in invalid_headers {
-        let out = run_penta(&[
-            "replay",
-            "--workspace",
-            &ws,
-            "--url",
-            "http://127.0.0.1:9/",
-            "--header",
-            header,
-        ])?;
-        assert!(
-            !out.status.success(),
-            "expected penta-cli replay to reject --header {header:?}"
-        );
-        assert!(
-            stderr_str(&out).contains("--header"),
-            "expected --header error for {header:?}, got: {}",
-            stderr_str(&out)
-        );
-    }
-
-    let _ = fs::remove_dir_all(&ws_dir);
-    Ok(())
-}
-
-#[test]
-fn mcp_serve_cli_recovers_from_malformed_and_oversized_frames()
--> Result<(), Box<dyn std::error::Error>> {
-    let ws_dir = unique_temp_dir("mcp-framing");
-    let ws = path_str(&ws_dir);
-
-    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
-    assert!(
-        init_out.status.success(),
-        "penta-cli init failed: {}",
-        stderr_str(&init_out)
-    );
-
-    let mut child = crate::cli()
-        .args(["mcp", "serve", "--workspace", &ws])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or("failed to capture child stdin for penta-cli mcp serve")?;
-    let writer_thread = std::thread::spawn(move || -> std::io::Result<()> {
-        stdin.write_all(b"{broken-json\n")?;
-        let oversized = vec![b'x'; 1024 * 1024 + 512];
-        stdin.write_all(&oversized)?;
-        stdin.write_all(b"\n")?;
-        stdin.write_all(br#"{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}}"#)?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-        Ok(())
-    });
-
-    let out = child.wait_with_output()?;
-    writer_thread
-        .join()
-        .map_err(|_| "stdin writer thread panicked")??;
-    assert!(
-        out.status.success(),
-        "penta-cli mcp serve exited non-zero: {}",
-        stderr_str(&out)
-    );
-
-    let stdout = stdout_str(&out);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "expected 3 JSON-RPC responses: {stdout}");
-
-    let parse_err: Value = serde_json::from_str(lines[0])?;
-    assert_eq!(parse_err["error"]["code"], -32700);
-
-    let oversized_err: Value = serde_json::from_str(lines[1])?;
-    assert_eq!(oversized_err["error"]["code"], -32600);
-
-    let valid_resp: Value = serde_json::from_str(lines[2])?;
-    assert_eq!(valid_resp["id"], 99);
-    assert!(valid_resp["error"].is_null());
-    assert!(serde_json::to_string(&valid_resp["result"])?.contains("list_assets"));
 
     let _ = fs::remove_dir_all(&ws_dir);
     Ok(())

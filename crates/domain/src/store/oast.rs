@@ -13,10 +13,10 @@ use super::{
     OastCallbackRecord, StoreError, TrafficRecord, TrafficTool, WorkspaceStore, clamp_query_limit,
 };
 
-pub(super) const MIGRATION_0043_NAME: &str = "0043_oast_payloads";
+pub(super) const MIGRATION_0046_NAME: &str = "0046_oast_payloads";
 /// The identifiers the Collaborator pane kept in one key-value entry become payloads, and the
 /// callbacks that named one are tied to it.
-pub(super) const MIGRATION_0043_SQL: &str = r#"
+pub(super) const MIGRATION_0046_SQL: &str = r#"
 CREATE TABLE oast_payloads (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,

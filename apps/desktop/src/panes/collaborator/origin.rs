@@ -134,8 +134,9 @@ impl Host {
         let (store, blobs) = (self.store.clone(), self.blobs.clone());
         async move {
             tokio::task::spawn_blocking(move || {
-                let (Ok(request) | Err(request)) =
-                    request_from_traffic(&store, &blobs, traffic_id)?;
+                // What is left of it will do: most payloads are in the address or a header.
+                let request = request_from_traffic(&store, &blobs, traffic_id)
+                    .unwrap_or_else(|left| left.request);
                 Some(payload_place(&request, &payload)?.to_string())
             })
             .await

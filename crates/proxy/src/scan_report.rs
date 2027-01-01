@@ -1,6 +1,6 @@
 //! How an audit or a parameter mining run ended, and which inputs it did not test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -76,10 +76,19 @@ pub enum UntestedReason {
     /// Whether the target called back could not be learned: the callbacks could not be fetched,
     /// or some of them were lost.
     CallbacksUnknown,
+    /// The answers change by themselves, or with any parameter, so nothing can be compared.
+    Unstable,
+    /// The time of an answer says nothing: the request is slow by itself, or a sign-in came in
+    /// between.
+    Untimed,
+    /// A History row chosen for the scan is no longer there.
+    Gone,
+    /// History could not give a chosen row, or the body it recorded.
+    NotRead,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -95,6 +104,10 @@ impl UntestedReason {
         Self::RequestDestroys,
         Self::Unreadable,
         Self::CallbacksUnknown,
+        Self::Unstable,
+        Self::Untimed,
+        Self::Gone,
+        Self::NotRead,
     ];
 
     /// The strategy left the input out; the scan is whole without it.
@@ -154,6 +167,26 @@ impl Untested {
         }
         let room = MAX_LISTED_UNTESTED.saturating_sub(self.listed.len());
         self.listed.extend(other.listed.into_iter().take(room));
+    }
+
+    /// [`Self::merge`] with what an earlier phase left out of the same requests: a request
+    /// this one already lists as not tested is not listed twice.
+    pub fn merge_unlisted(&mut self, mut earlier: Self) {
+        let listed: BTreeSet<(&str, &str)> = self
+            .listed
+            .iter()
+            .filter(|left| !left.reason.is_by_strategy())
+            .map(|left| (left.method.as_str(), left.url.as_str()))
+            .collect();
+        earlier.listed.retain(|left| {
+            let twice = listed.contains(&(left.method.as_str(), left.url.as_str()));
+            if twice && let Some(count) = earlier.counts.get_mut(&left.reason) {
+                *count -= 1;
+            }
+            !twice
+        });
+        earlier.counts.retain(|_, count| *count > 0);
+        self.merge(earlier);
     }
 
     pub(crate) fn add(

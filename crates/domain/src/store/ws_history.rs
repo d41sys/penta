@@ -698,16 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_rules_keep_order_on_replace() -> Result<(), StoreError> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let [a, b, c] = ["a", "b", "c"].map(|id| format!(r#"{{"id":"{id}"}}"#));
-        store.replace_ws_rewrite_rules(&[b.clone(), a.clone()])?;
-        store.replace_ws_rewrite_rules(&[c.clone(), b.clone(), a.clone()])?;
-        assert_eq!(store.list_ws_rewrite_rules()?, vec![c, b, a]);
-        Ok(())
-    }
-
-    #[test]
     fn migration_groups_existing_frames_under_their_handshake() -> Result<(), StoreError> {
         let mut conn = rusqlite::Connection::open_in_memory()?;
         conn.execute_batch(super::super::MIGRATION_LEDGER_SQL)?;

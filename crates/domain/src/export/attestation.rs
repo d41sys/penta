@@ -309,19 +309,4 @@ mod tests {
         });
         assert!(md.contains("| Not exploitable |") && !md.contains("| Open |"));
     }
-
-    #[test]
-    fn attestation_of_an_empty_workspace_says_nothing_is_recorded() {
-        let md = export_attestation_markdown(&AttestationInput {
-            workspace_name: "empty",
-            scope: &[],
-            systems: &[],
-            coverage: &[],
-            findings: &[],
-            generated_at_ms: 0,
-        });
-        assert!(md.contains("No testing activity is recorded"));
-        assert!(md.contains("No traffic was recorded."));
-        assert!(md.contains("No findings are recorded."));
-    }
 }

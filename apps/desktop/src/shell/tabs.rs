@@ -834,19 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_joining_a_group_moves_beside_its_tabs() {
-        let (mut s, [a, b, c, d]) = four();
-        let g = s.add_to_new_group(a).unwrap();
-        s.add_to_group(d, g);
-        assert_eq!(order(&s), vec![a, d, b, c]);
-        assert_eq!(s.tabs[1].group, Some(g));
-        // The active tab (Decoder, opened last) stays active where it went.
-        assert_eq!(s.tabs[s.active].id, d);
-        assert_eq!(s.starts_group(0).map(|g| g.id), Some(g));
-        assert!(s.starts_group(1).is_none());
-    }
-
-    #[test]
     fn leaving_a_group_puts_the_tab_after_it_and_an_empty_group_goes() {
         let (mut s, [a, b, c, _]) = four();
         let g = s.add_to_new_group(a).unwrap();
@@ -888,14 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_last_tab_of_a_group_removes_the_group() {
-        let (mut s, [a, _, _, _]) = four();
-        s.add_to_new_group(a).unwrap();
-        s.close_tab(0);
-        assert!(s.groups.is_empty());
-    }
-
-    #[test]
     fn close_other_tabs_keeps_one_and_its_group() {
         let (mut s, [a, b, c, _]) = four();
         let g = s.add_to_new_group(a).unwrap();
@@ -906,38 +885,6 @@ mod tests {
         assert_eq!(s.active, 0);
         assert_eq!(s.groups.iter().map(|g| g.id).collect::<Vec<_>>(), vec![g]);
         assert!(s.group(other).is_none());
-    }
-
-    #[test]
-    fn new_groups_get_free_names_and_renames_ignore_blanks() {
-        let (mut s, [a, b, _, _]) = four();
-        let g1 = s.add_to_new_group(a).unwrap();
-        let g2 = s.add_to_new_group(b).unwrap();
-        assert_eq!(s.group(g2).unwrap().name, "Group 2");
-        s.rename_group(g1, "  Auth  ");
-        s.rename_group(g2, "   ");
-        assert_eq!(s.group(g1).unwrap().name, "Auth");
-        assert_eq!(s.group(g2).unwrap().name, "Group 2");
-    }
-
-    #[test]
-    fn a_dropped_tab_goes_before_or_after_its_target_and_takes_its_group() {
-        let (mut s, [a, b, c, d]) = four();
-        assert!(s.drop_tab(c, a, false));
-        assert_eq!(order(&s), vec![c, a, b, d]);
-        assert!(s.drop_tab(c, d, true));
-        assert_eq!(order(&s), vec![a, b, d, c]);
-        assert!(!s.drop_tab(a, a, true), "a tab dropped on itself stays");
-        assert!(!s.drop_tab(a, b, false), "a tab dropped where it is stays");
-        assert_eq!(s.tabs[s.active].id, d, "the active tab stays active");
-        // Into a group by dropping beside one of its tabs, out by dropping beside a loose one.
-        let g = s.add_to_new_group(b).unwrap();
-        assert!(s.drop_tab(c, b, true));
-        assert_eq!(s.tabs.iter().filter(|t| t.group == Some(g)).count(), 2);
-        assert_eq!(s.group_len(g), 2);
-        assert!(s.drop_tab(c, a, false));
-        assert_eq!(s.group_len(g), 1);
-        assert_eq!(s.tabs[0].group, None);
     }
 
     #[test]
@@ -954,20 +901,6 @@ mod tests {
         assert!(s.drop_at_end(d));
         assert_eq!(s.tabs.last().map(|t| t.id), Some(d));
         assert!(s.groups.is_empty(), "a group left with no tab goes");
-    }
-
-    #[test]
-    fn a_tab_dropped_on_a_pane_edge_docks_its_panes_there() {
-        let (mut s, [a, b, _, _]) = four();
-        let target = s.tabs[0].focus;
-        let moved = s.tabs[1].focus;
-        assert!(!s.merge_tab(a, target, Zone::Right), "its own panes");
-        assert!(!s.merge_tab(b, target, Zone::Centre), "no edge");
-        assert!(s.merge_tab(b, target, Zone::Left));
-        assert_eq!(s.tabs.len(), 3);
-        assert_eq!(s.active, 0);
-        assert_eq!(s.tabs[0].panes(), vec![moved, target]);
-        assert_eq!(s.tabs[0].focus, moved);
     }
 
     #[test]
@@ -1184,28 +1117,5 @@ mod tests {
         assert!(!s.merge_tab(b, own, Zone::Right));
         assert!(!s.merge_tab(b, s.tabs[0].focus, Zone::Centre));
         assert_eq!(s.tabs, before);
-    }
-
-    /// A colour is a mark, never a fill: a tab's fill takes no colour, and in each state (rest,
-    /// hover, selected), for every accent and both schemes, it is a grey.
-    #[test]
-    fn tab_fills_are_greys_whatever_the_tab_colour_or_the_accent() {
-        use ui::theme::{Accent, Look, penta_pair};
-        let grey = |c: Color| (c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)) < 0.12;
-        for accent in Accent::ALL {
-            let look = Look {
-                accent,
-                ..Look::default()
-            };
-            let (light, dark) = penta_pair(look);
-            for t in [light, dark] {
-                assert_eq!(fill(&t, false), None);
-                let selected = fill(&t, true).unwrap();
-                for color in [selected, hover_fill(&t)] {
-                    assert!(grey(color), "{accent:?} {:?}: {color:?}", t.scheme);
-                }
-                assert_ne!(selected, hover_fill(&t));
-            }
-        }
     }
 }

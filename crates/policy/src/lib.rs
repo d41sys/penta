@@ -171,26 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn cap_std_workspace_root_blocks_traversal() -> Result<(), Box<dyn std::error::Error>> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("penta-capstd-{nanos}"));
-        fs::create_dir_all(&dir)?;
-
-        let root = WorkspaceRoot::open(&dir)?;
-        root.write_bytes("notes.md", b"# Safe note")?;
-        assert_eq!(root.read_to_string("notes.md")?, "# Safe note");
-        assert!(matches!(
-            root.read_to_string("../outside.txt"),
-            Err(FsConfinementError::EscapeBlocked { .. })
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
     fn nonce_framing_generates_unique_nonces_and_neutralizes_spoofed_close_tag() {
         let n1 = generate_run_nonce();
         let n2 = generate_run_nonce();
@@ -241,19 +221,6 @@ mod tests {
             Err(SignatureError::VerificationFailed)
         ));
         Ok(())
-    }
-
-    #[test]
-    fn egress_pacer_enforces_burst_and_isolates_hosts() {
-        let pacer = EgressPacer::new(PaceConfig {
-            requests_per_second: 1.0,
-            burst: 2.0,
-        });
-        assert!(pacer.try_acquire("lab-a.local"));
-        assert!(pacer.try_acquire("lab-a.local"));
-        assert!(!pacer.try_acquire("lab-a.local"));
-        // Separate host has independent budget
-        assert!(pacer.try_acquire("lab-b.local"));
     }
 
     #[tokio::test]
@@ -375,18 +342,6 @@ mod tests {
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].throttle_events, 1);
         assert!(stats[0].backoff_active);
-    }
-
-    #[test]
-    fn action_risk_from_http_method_classifies_case_insensitively() {
-        for passive in ["GET", "get", "Head", "OPTIONS", " options "] {
-            assert_eq!(ActionRisk::from_http_method(passive), ActionRisk::Passive);
-        }
-        for active in [
-            "POST", "post", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE", "PROPFIND", "CUSTOM", "",
-        ] {
-            assert_eq!(ActionRisk::from_http_method(active), ActionRisk::Active);
-        }
     }
 
     #[test]

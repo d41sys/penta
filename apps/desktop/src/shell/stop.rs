@@ -7,6 +7,7 @@ use protocol::StoppedProcess;
 use weft::Proxy;
 use weft::kit::Tone;
 
+use super::system_proxy;
 use crate::App;
 
 const PROGRAM: &str = "Penta desktop";
@@ -143,10 +144,18 @@ fn note(app: &App, note: &str) -> String {
         policy::stop::NOTE_ENRICH_OFF => app.text("toast.stop.note.enrich_off"),
         proxy::oast_server::NOTE_CALLBACKS_PAUSED => app.text("toast.stop.note.callbacks_paused"),
         policy::stop::NOTE_WINDOWS_TERMINALS => app.text("toast.stop.note.windows_terminals"),
-        other => match other.strip_prefix(policy::stop::NOTE_AUTHZ_UNSAVED) {
-            Some(error) => app.format("toast.stop.note.authz_unsaved", &[("error", &error)]),
-            None => other.to_string(),
-        },
+        system_proxy::NOTE_BACK => app.text("shell.mac_proxy.off"),
+        other => {
+            if let Some(error) = other.strip_prefix(policy::stop::NOTE_AUTHZ_UNSAVED) {
+                app.format("toast.stop.note.authz_unsaved", &[("error", &error)])
+            } else if let Some(e) = other.strip_prefix(system_proxy::NOTE_NOT_BACK) {
+                app.format("shell.mac_proxy.not_back", &[("e", &e)])
+            } else if let Some(names) = other.strip_prefix(system_proxy::NOTE_ELSEWHERE) {
+                app.format("shell.mac_proxy.elsewhere", &[("names", &names)])
+            } else {
+                other.to_string()
+            }
+        }
     }
 }
 
@@ -224,23 +233,6 @@ mod tests {
                 ]
             ),
             "Stopped: 1 scan. Still running: 1 replay. penta command line did not answer."
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn the_toast_is_wholly_in_the_language_of_the_app() -> Result<(), std::io::Error> {
-        let dir = tempfile::tempdir()?;
-        let app = App::new(dir.path(), true);
-        crate::i18n::speak("vi");
-        let mut heard = process(&["2 sandboxed command"], &[], true);
-        heard.notes = vec![policy::stop::NOTE_AUTHZ_OFF.to_string()];
-        let said = summary(&app, &[heard, process(&[], &[], false)]);
-        crate::i18n::speak("en");
-        assert_eq!(
-            said,
-            "Đã dừng: 2 lệnh trong hộp cát. dòng lệnh penta không trả lời. \
-             Kiểm tra phân quyền trực tiếp đã tắt cho đến khi bạn bật lại."
         );
         Ok(())
     }

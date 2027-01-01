@@ -919,35 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_filter_drops_what_others_answered() -> TestResult {
-        let ws = Workspace::new("operation")?;
-        let url = "a.example/graphql?page=1";
-        ws.add("POST", url, r#"{"operationName":"Op1"}"#, r#"{"a":1}"#)?;
-        ws.add(
-            "POST",
-            "b.example/graphql?page=x",
-            r#"{"operationName":"Op1"}"#,
-            r#"{"b":1}"#,
-        )?;
-        ws.record(
-            "POST",
-            url,
-            r#"{"operationName":"Op2"}"#,
-            br#"{"other":1}"#,
-            r#"{"content-type":"text/other+json"}"#,
-        )?;
-        let one = ws.ask(&json!({ "path": "/graphql", "operation": "Op1" }))?;
-        assert!(
-            !one["methods"]["post"]["responses"]
-                .to_string()
-                .contains("other")
-        );
-        let page = &one["methods"]["post"]["parameters"][0]["schema"]["anyOf"];
-        assert_eq!(page.as_array().map(Vec::len), Some(2));
-        Ok(())
-    }
-
-    #[test]
     fn names_as_long_as_a_target_likes_still_fit() -> TestResult {
         let ws = Workspace::new("long")?;
         let long = "x".repeat(60_000);

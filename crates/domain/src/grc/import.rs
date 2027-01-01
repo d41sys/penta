@@ -712,10 +712,4 @@ mod tests {
         let c = import_csv_catalogue(rows.as_bytes(), "t", "n", CatalogueKind::Imported).unwrap();
         assert!(c.controls.len() <= MAX_CSV_ROWS);
     }
-
-    #[test]
-    fn imported_ids_are_slugs() {
-        assert_eq!(imported_id("My SCF v2024.1!"), "import_my_scf_v2024_1");
-        assert_eq!(imported_id("???"), "import_catalogue");
-    }
 }

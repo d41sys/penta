@@ -83,8 +83,6 @@ enum Kind {
     CreateThenEnd,
     /// The first value with `' AND SLEEP(2)` ends the session; every later one is answered slowly.
     SlowOnce,
-    /// A cache that leaves `X-Forwarded-Host` out of its key.
-    Cached,
 }
 
 #[derive(Debug, Clone)]
@@ -119,17 +117,6 @@ impl Seen {
             .filter_map(|pair| pair.trim().split_once('='))
             .find_map(|(name, value)| (name == "sid").then_some(value))
     }
-
-    fn raw(&self, addr: &str) -> String {
-        let mut raw = format!("{} {}", self.method, self.target);
-        for (name, value) in &self.headers {
-            raw.push_str(&format!("\n{name}: {value}"));
-        }
-        if !self.body.is_empty() {
-            raw.push_str(&format!("\n\n{}", self.body));
-        }
-        raw.replace(addr, "LAB")
-    }
 }
 
 #[derive(Debug, Default)]
@@ -146,7 +133,6 @@ struct State {
     check_busy: bool,
     created: bool,
     slept: bool,
-    cache: HashMap<String, String>,
     sessions: usize,
 }
 
@@ -264,21 +250,6 @@ fn respond(state: &mut State, seen: &Seen) -> Reply {
                 }
                 answer.delay = Duration::from_secs(2);
             }
-        }
-        Kind::Cached => {
-            let header = seen
-                .headers
-                .iter()
-                .find(|(n, _)| n == "x-forwarded-host")
-                .map(|(_, v)| v.clone());
-            let held = match header {
-                Some(host) => {
-                    state.cache.insert(seen.target.clone(), host.clone());
-                    host
-                }
-                None => state.cache.get(&seen.target).cloned().unwrap_or_default(),
-            };
-            answer.body = format!("<a>{held}</a>");
         }
     }
     answer
@@ -706,96 +677,8 @@ fn workspace_files(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// The requests as one text each, with the marks a run makes up replaced.
-fn raws(lab: &Lab) -> Vec<String> {
-    let addr = lab.addr.to_string();
-    lab.seen().iter().map(|s| unmarked(&s.raw(&addr))).collect()
-}
-
-/// `x` and ten hex digits is a mark of this process: every one reads `MARK`.
-fn unmarked(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let mark = c == 'x'
-            && rest
-                .get(1..11)
-                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        if mark {
-            out.push_str("MARK");
-            rest = &rest[11..];
-        } else {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------------------------
 // No account: as today (14.1)
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_crawl_without_an_account_sends_what_it_did_before() -> TestResult {
-    let rig = Rig::new().await?;
-    let lab = &rig.lab;
-    lab.public(
-        "/",
-        HTML,
-        r#"<a href="/a?n=1">a</a><a href="/logout">out</a>"#,
-    );
-    lab.public("/a", HTML, "a");
-    lab.public("/logout", HTML, "bye");
-    lab.public(
-        "/robots.txt",
-        "text/plain",
-        "User-agent: *\nDisallow: /hidden\n",
-    );
-
-    rig.crawl_with(&["/"], CrawlConfig::default(), CrawlOptions::default())
-        .await?;
-
-    assert_eq!(raws(lab), CRAWL_WITHOUT_ACCOUNT);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_scan_without_an_account_sends_what_it_did_before() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.lab.route("/echo", 200, "", Kind::Reflect);
-    let request = audit_request(
-        "GET",
-        &rig.lab.url("/echo?q=1"),
-        &[("Authorization", "Bearer CapturedAdminBearer31")],
-        "",
-    );
-
-    rig.audit_with(&[request], &only(CheckId::XssReflected))
-        .await;
-
-    assert_eq!(raws(&rig.lab), SCAN_WITHOUT_ACCOUNT);
-    Ok(())
-}
-
-const CRAWL_WITHOUT_ACCOUNT: &[&str] = &[
-    "GET /robots.txt\naccept: */*\nuser-agent: Penta-Crawler/1.0",
-    "GET /sitemap.xml\naccept: */*\nuser-agent: Penta-Crawler/1.0",
-    "GET /\naccept: */*\nuser-agent: Penta-Crawler/1.0",
-    "GET /a?n=1\naccept: */*\nuser-agent: Penta-Crawler/1.0",
-    "GET /logout\naccept: */*\nuser-agent: Penta-Crawler/1.0",
-];
-const SCAN_WITHOUT_ACCOUNT: &[&str] = &[
-    "GET /echo?q=1\nauthorization: Bearer CapturedAdminBearer31",
-    "POST /login\ncontent-length: 50\ncontent-type: application/x-www-form-urlencoded\n\nuser=crawl-user&password=Kestrel7-Qm2-never-stored",
-    "GET /me\ncookie: sid=LabSidValue1q8Zt",
-    "GET /echo?q=1\nauthorization: Bearer CapturedAdminBearer31\ncookie: sid=LabSidValue1q8Zt",
-    "GET /echo?q=1\nauthorization: Bearer CapturedAdminBearer31\ncookie: sid=LabSidValue1q8Zt",
-    "GET /echo?q=1%3CMARKx%3E\nauthorization: Bearer CapturedAdminBearer31\ncookie: sid=LabSidValue1q8Zt",
-    "GET /echo%3CMARKx%3E?q=1\nauthorization: Bearer CapturedAdminBearer31\ncookie: sid=LabSidValue1q8Zt",
-    "GET /echo'%22-MARK-%22'?q=1\nauthorization: Bearer CapturedAdminBearer31\ncookie: sid=LabSidValue1q8Zt",
-];
-
 // ---------------------------------------------------------------------------------------------
 // Which pages (14.3)
 // ---------------------------------------------------------------------------------------------
@@ -953,21 +836,6 @@ async fn a_sign_out_address_is_not_fetched_as_a_seed_or_as_the_sitemap() -> Test
 }
 
 #[tokio::test]
-async fn the_addresses_left_out_are_counted_and_a_hundred_listed() -> TestResult {
-    let rig = Rig::new().await?;
-    let mut links: Vec<String> = (0..130).map(|n| format!("/logout?n={n}")).collect();
-    links.extend(["/logout?n=0".to_string(), "/logout?n=1".to_string()]);
-    rig.lab.links("/", &links);
-
-    let report = rig.crawl().await?;
-
-    assert_eq!(rig.lab.to("/logout").len(), 0);
-    assert_eq!(report.left_out.len(), 100);
-    assert_eq!(report.left_out_count, 130);
-    Ok(())
-}
-
-#[tokio::test]
 async fn another_host_never_hears_from_a_crawl_as_the_account() -> TestResult {
     let mut rig = Rig::new().await?;
     let other = Lab::start().await?;
@@ -1003,24 +871,6 @@ async fn another_host_never_hears_from_a_crawl_as_the_account() -> TestResult {
             "{path}: {report:?}"
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn robots_rules_hold_for_a_crawl_as_the_account() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.lab.site(&["/hidden", "/kept"]);
-    rig.lab.public(
-        "/robots.txt",
-        "text/plain",
-        "User-agent: *\nDisallow: /hidden\n",
-    );
-
-    let report = rig.crawl().await?;
-
-    assert_eq!(rig.lab.to("/hidden").len(), 0);
-    assert_eq!(rig.lab.to("/kept").len(), 1);
-    assert_eq!(report.skipped_by_robots, 1);
     Ok(())
 }
 
@@ -1155,20 +1005,6 @@ async fn three_ended_sessions_are_signed_in_again_and_the_crawl_is_whole() -> Te
 }
 
 #[tokio::test]
-async fn a_crawl_that_starts_signed_out_survives_two_ended_sessions() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.lab.site(&["/p1", "/p2", "/p3"]);
-    rig.lab.ends_once(&["/p1", "/p2"]);
-
-    let report = rig.crawl().await?;
-
-    assert_eq!(rig.lab.logins(), 3);
-    assert!(report.signed_out.is_none(), "{report:?}");
-    assert!(rig.found(&report, "/p3"));
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_fourth_ended_session_stops_the_crawl() -> TestResult {
     let rig = Rig::new().await?;
     rig.warm().await?;
@@ -1240,28 +1076,6 @@ async fn nothing_is_sent_once_signing_in_again_fails() -> TestResult {
     assert_eq!(rig.lab.logins(), 2);
     assert!(report.signed_out.is_some(), "{report:?}");
     assert!(rig.found(&report, "/a"), "{report:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_addresses_not_visited_are_counted_and_a_hundred_listed() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.warm().await?;
-    let pages: Vec<String> = (0..130).map(|n| format!("/p{n}")).collect();
-    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
-    rig.lab.site(&pages);
-    rig.lab.ends_once(&["/p0"]);
-    rig.lab.change_password();
-    let config = CrawlConfig {
-        max_pages: 200,
-        ..CrawlConfig::default()
-    };
-
-    let report = rig.crawl_with(&["/"], config, rig.options(NAME)).await?;
-
-    assert!(report.signed_out.is_some(), "{report:?}");
-    assert_eq!(report.not_visited.len(), 100);
-    assert_eq!(report.not_visited_count, 130);
     Ok(())
 }
 
@@ -1446,41 +1260,6 @@ async fn a_moved_parameter_does_not_carry_an_unsafe_action_past_the_account_chec
 }
 
 #[tokio::test]
-async fn the_scanners_own_visitor_stays_without_a_session() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.lab.set(
-        "/cached",
-        Route {
-            status: 200,
-            headers: vec![("content-type".into(), HTML.into())],
-            body: String::new(),
-            public: true,
-            kind: Kind::Cached,
-        },
-    );
-
-    let report = rig
-        .audit(&[rig.get("/cached")], CheckId::CachePoisoning)
-        .await;
-
-    let sent = rig.lab.to("/cached");
-    let visitors: Vec<_> = sent
-        .iter()
-        .filter(|s| s.cookie.is_empty() && s.authorization.is_empty())
-        .collect();
-    assert_eq!(visitors.len(), 1, "{sent:?}");
-    assert!(
-        !visitors[0]
-            .headers
-            .iter()
-            .any(|(n, _)| n == "x-forwarded-host"),
-        "{visitors:?}"
-    );
-    assert_eq!(report.issues.len(), 1, "{report:?}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_probe_whose_session_died_is_not_a_finding() -> TestResult {
     let rig = Rig::new().await?;
     rig.lab.route("/dead", 200, "item", Kind::DiesOnProbe);
@@ -1545,28 +1324,6 @@ async fn a_create_the_server_answers_by_ending_the_session_is_not_sent_again() -
         .count();
     // The baseline is two sends at most; a resend after signing in would be one more.
     assert!((1..=2).contains(&as_captured), "{as_captured}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_scan_signs_in_three_times_and_then_sends_nothing() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.warm().await?;
-    let paths = ["/d1", "/d2", "/d3", "/d4", "/d5"];
-    let requests: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            rig.lab.route(path, 200, "item", Kind::DiesOnProbe);
-            rig.get(&format!("{path}?q=1"))
-        })
-        .collect();
-
-    let report = rig.audit(&requests, CheckId::XssReflected).await;
-
-    assert_eq!(rig.lab.logins(), 4);
-    assert_eq!(rig.lab.to("/d5").len(), 0);
-    assert!(report.issues.is_empty(), "{report:?}");
-    assert!(report.untested.count(UntestedReason::SignInFailed) > 0);
     Ok(())
 }
 

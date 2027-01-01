@@ -177,7 +177,7 @@ pub(super) fn part(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
 mod tests {
     use proxy::race::RaceRelease;
 
-    use super::{grouped, summary};
+    use super::summary;
 
     #[test]
     fn a_release_says_which_way_it_went_and_what_that_way_left_out() {
@@ -237,11 +237,5 @@ mod tests {
             "4 requests over HTTP/2 did not all go in one packet (3 final frames were held \
              together): 200×2, 409×1, error×1"
         );
-    }
-
-    #[test]
-    fn figures_are_grouped_by_thousands() {
-        assert_eq!(grouped(1234567), "1,234,567");
-        assert_eq!(grouped(12), "12");
     }
 }

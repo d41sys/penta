@@ -131,26 +131,6 @@ pub struct JsAnalysisReport {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Extract inline `<script ...>...</script>` blocks if `html_or_js` looks like HTML.
-///
-/// - Case-insensitive tag matching (`<script`, `<SCRIPT`, `</script>`, `</SCRIPT>`).
-/// - Skips self-closing tags (`<script src="..." />`) and external-only tags with empty bodies
-///   (`<script src="app.js"></script>`).
-/// - If `html_or_js` does not look like HTML containing `<script>` tags, returns it as a single
-///   raw JavaScript block (or an empty vector if blank).
-#[must_use]
-pub fn extract_script_blocks(html_or_js: &str) -> Vec<String> {
-    let bounded = truncate_utf8(html_or_js, MAX_JS_INPUT_BYTES);
-    if !looks_like_html_with_script(bounded) {
-        if bounded.trim().is_empty() {
-            return Vec::new();
-        }
-        return vec![bounded.to_string()];
-    }
-
-    extract_inline_html_scripts(bounded)
-}
-
 /// Run bounded static JavaScript deobfuscation and security artifact extraction.
 ///
 /// Never executes JavaScript. Enforces [`MAX_JS_INPUT_BYTES`], [`MAX_STRING_TABLE_ENTRIES`],

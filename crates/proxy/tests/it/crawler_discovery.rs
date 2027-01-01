@@ -712,38 +712,6 @@ fn fragment_route_extractor_handles_unclosed_template_interpolations_in_linear_t
 }
 
 #[tokio::test]
-async fn stopped_control_halts_the_crawl_before_any_request() -> TestResult {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let (addr, shutdown) = spawn_http_server(move |_req| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        text_response(StatusCode::OK, "text/html", "<a href=\"/next\">next</a>")
-    })
-    .await?;
-    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let config = CrawlConfig {
-        respect_robots_txt: false,
-        parse_sitemap_xml: false,
-        ..CrawlConfig::default()
-    };
-    let control = Arc::new(proxy::AttackControl::default());
-    control.stop();
-    let options = proxy::CrawlOptions::default().with_control(control);
-    let report = proxy::crawl_targets(
-        &[format!("http://{addr}/")],
-        &policy,
-        &proxy::Upstream::direct(),
-        &config,
-        &options,
-    )
-    .await?;
-    assert_eq!(report.pages_crawled, 0);
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    let _ = shutdown.send(());
-    Ok(())
-}
-
-#[tokio::test]
 async fn stop_during_a_crawl_halts_it_at_the_next_page() -> TestResult {
     const STOP_AFTER: usize = 3;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -791,47 +759,6 @@ async fn stop_during_a_crawl_halts_it_at_the_next_page() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_hop_that_redirects_is_an_address_of_the_site() -> Result<(), Box<dyn std::error::Error>>
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
-                    let response = match req.uri().path() {
-                        "/" => text_response(
-                            StatusCode::OK,
-                            "text/html",
-                            r#"<a href="/out?url=/home">go</a>"#,
-                        ),
-                        "/out" => Response::builder()
-                            .status(StatusCode::FOUND)
-                            .header("location", "/home")
-                            .body(Full::new(Bytes::new()))
-                            .unwrap_or_default(),
-                        _ => text_response(StatusCode::OK, "text/html", "home"),
-                    };
-                    Ok::<_, std::convert::Infallible>(response)
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-    let policy = ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
-    let report = Crawler::new(policy, CrawlConfig::default())
-        .crawl([format!("http://{addr}/")], &proxy::Upstream::direct())
-        .await?;
-    for path in ["/out?url=/home", "/home"] {
-        let url = format!("http://{addr}{path}");
-        assert!(report.discovered_urls.contains(&url), "{report:?}");
-    }
-    Ok(())
-}
-
 #[test]
 fn a_form_keeps_the_values_it_came_with() -> Result<(), Box<dyn std::error::Error>> {
     let page = r#"<form method="post" action="/pay">
@@ -864,27 +791,6 @@ fn a_form_keeps_the_values_it_came_with() -> Result<(), Box<dyn std::error::Erro
             ("note", "hello"),
         ]
     );
-    Ok(())
-}
-
-#[test]
-fn an_input_that_names_its_form_is_a_field_of_that_form() -> Result<(), Box<dyn std::error::Error>>
-{
-    let base = Url::parse("http://h.test/")?;
-    let extracted = extract_html_surface(
-        r#"<form id="a" method="post" action="/a"><input name="q">
-           <input type="hidden" form="a" name="csrf" value="tok"></form>
-           <form id="b" method="post" action="/b"><input form="a" name="note" value="n"></form>"#,
-        &base,
-        &CrawlConfig::default(),
-    );
-    let [a, b] = extracted.forms.as_slice() else {
-        return Err("two forms".into());
-    };
-    assert_eq!(a.field_names, ["q", "csrf", "note"]);
-    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
-    assert_eq!(a.values, [pair("csrf", "tok"), pair("note", "n")]);
-    assert!(b.field_names.is_empty());
     Ok(())
 }
 

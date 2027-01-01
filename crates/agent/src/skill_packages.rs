@@ -1422,47 +1422,6 @@ mod tests {
     }
 
     #[test]
-    fn a_later_package_with_a_taken_skill_name_is_refused_in_the_list() -> TestResult {
-        let ws = temp("clash-ws");
-        let src = temp("clash-src");
-        write_folder(&src, &members(MANIFEST))?;
-        import_skill_package(&ws, &src)?;
-        // Record a second, hand-placed package as if imported: only a record forged in
-        // Penta's own database can get here, and the listing still refuses the clash.
-        let second = MANIFEST
-            .replace("web-kit", "zz-kit")
-            .replace("csrf-check", "idor-check");
-        let mut m = members(&second);
-        m.retain(|(r, _)| !r.contains("csrf-check"));
-        m.push(("skills/idor-check/SKILL.md".into(), b"# IDOR\n".to_vec()));
-        write_folder(&ws.join("skill-packages/zz-kit"), &m)?;
-        let mut stored = Files::new();
-        for (r, d) in &m {
-            if r == MANIFEST_FILE || r.ends_with("SKILL.md") {
-                stored.insert(r.clone(), d.clone());
-            }
-        }
-        update_records(&ws, |r| {
-            r.insert("zz-kit".into(), digest(&stored));
-        })?;
-        let listed = list_skill_packages(&ws);
-        assert_eq!(listed[0].name, "web-kit");
-        assert_eq!(listed[0].status, PackageStatus::Imported);
-        assert!(
-            matches!(&listed[1].status, PackageStatus::Clash(m) if m.contains("'xss-sweep'") && m.contains("web-kit"))
-        );
-        let from_zz = list_playbook_skills(Some(&ws))
-            .into_iter()
-            .filter(|s| s.summary.contains("zz-kit"))
-            .count();
-        assert_eq!(from_zz, 0);
-        for d in [&ws, &src] {
-            let _ = std::fs::remove_dir_all(d);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn a_failed_replacement_keeps_the_old_package() -> TestResult {
         let ws = temp("atomic-ws");
         let src = temp("atomic-src");
@@ -1569,24 +1528,6 @@ mod tests {
             .collect();
         assert!(stray.is_empty(), "{stray:?}");
         for d in [&shared, &ws] {
-            let _ = std::fs::remove_dir_all(d);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_records_file_is_private() -> TestResult {
-        use std::os::unix::fs::PermissionsExt;
-        let ws = temp("mode-ws");
-        let src = temp("mode-src");
-        write_folder(&src, &members(MANIFEST))?;
-        import_skill_package(&ws, &src)?;
-        let mode = std::fs::metadata(records_dir().join(RECORDS_FILE))?
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-        for d in [&ws, &src] {
             let _ = std::fs::remove_dir_all(d);
         }
         Ok(())

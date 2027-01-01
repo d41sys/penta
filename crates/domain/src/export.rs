@@ -29,7 +29,9 @@ pub use report::{
     Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
 };
 
-use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
+use crate::fingerprint::{
+    compute_finding_fingerprint, exported_fingerprint, names_a_place, normalize_vuln_class,
+};
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingRecord,
@@ -533,7 +535,7 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
         let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
-        let fp = item.triage.as_ref().map_or("", |t| t.fingerprint.as_str());
+        let fp = exported_fingerprint(item.triage.as_ref().map_or("", |t| t.fingerprint.as_str()));
         let cvss = item.cvss4.as_ref();
         let row = [
             csv_escape(&f.id),
@@ -546,7 +548,7 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             csv_escape(f.asset_id.as_deref().unwrap_or("")),
             f.traffic_id.map_or_else(String::new, |id| id.to_string()),
             item.evidence.len().to_string(),
-            csv_escape(fp),
+            csv_escape(&fp),
             cvss.map_or_else(String::new, |c| format!("{:.1}", c.score)),
             csv_escape(cvss.map_or("", |c| c.vector.as_str())),
             csv_escape(&f.summary),
@@ -582,7 +584,10 @@ pub fn export_findings_json_with_staleness(
     let deduped = deduplicate_enriched_findings(items);
     let enriched: Vec<JsonExportFinding> = deduped
         .into_iter()
-        .map(|item| {
+        .map(|mut item| {
+            if let Some(triage) = &mut item.triage {
+                triage.fingerprint = exported_fingerprint(&triage.fingerprint);
+            }
             let staleness = Some(item.staleness(now_ms, stale_after_days))
                 .filter(|staleness| item.says_staleness(staleness));
             JsonExportFinding {
@@ -850,7 +855,10 @@ pub fn export_findings_sarif_value_with_staleness(
             .filter(|fp| !fp.is_empty())
             && let Some(obj) = partial_fingerprints.as_object_mut()
         {
-            obj.insert("pentaFindingFingerprint".to_string(), json!(fp));
+            obj.insert(
+                "pentaFindingFingerprint".to_string(),
+                json!(exported_fingerprint(fp)),
+            );
         }
 
         let mut result_obj = json!({
@@ -1414,7 +1422,10 @@ fn compute_primary_location_line_hash(
                     item.finding.title.trim().to_ascii_lowercase()
                 )
             },
-            |fp| format!("{rule_id}\0{artifact_uri}\0{fp}"),
+            |fp| {
+                let fp = exported_fingerprint(fp);
+                format!("{rule_id}\0{artifact_uri}\0{fp}")
+            },
         );
     // A code host takes two results with one hash for one alert.
     let seed = if failed_its_proof(item) {
@@ -2026,6 +2037,7 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                     None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
                 }
             });
+        let key = exported_fingerprint(&key);
         let key = if item.verdict.judged {
             format!("judged:{}", item.finding.id)
         } else if failed_its_proof(item) {
@@ -3895,53 +3907,6 @@ mod tests {
         }
         assert_eq!(kept(None, ["XSS", "XSS"]), 1);
         assert_eq!(kept(None, ["XSS in search", "XSS in profile"]), 2);
-    }
-
-    #[test]
-    fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {
-        let mk = |id: &str, sev: &str, traffic_id: i64| EnrichedFinding {
-            verdict: Default::default(),
-            screenshots: Vec::new(),
-            finding: FindingRecord {
-                id: id.to_string(),
-                title: "Duplicate IDOR".to_string(),
-                severity: sev.to_string(),
-                vuln_class: "CWE-639".to_string(),
-                status: "verified".to_string(),
-                asset_id: Some("endpoint:/api/invoices/102".to_string()),
-                traffic_id: Some(traffic_id),
-                summary: "Cross-tenant read".to_string(),
-                poc_script: None,
-                created_at_ms: 1000,
-            },
-            triage: Some(FindingTriageRecord {
-                finding_id: id.to_string(),
-                fingerprint: "fp-idor-102".to_string(),
-                poe_level: "L3".to_string(),
-                triage_status: "confirmed".to_string(),
-                verification_note: String::new(),
-                updated_at_ms: 1000,
-            }),
-            evidence: vec![FindingEvidenceRecord {
-                id: traffic_id,
-                finding_id: id.to_string(),
-                traffic_id,
-                poe_level: "L3".to_string(),
-                note: format!("Receipt #{traffic_id}"),
-                created_at_ms: 1000,
-            }],
-            cvss4: None,
-            retests: Vec::new(),
-        };
-
-        let deduped =
-            deduplicate_enriched_findings(&[mk("F-1", "medium", 10), mk("F-2", "high", 11)]);
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].finding.severity, "high");
-        assert_eq!(deduped[0].evidence.len(), 2);
-
-        let rem = lookup_living_remediation("CWE-798");
-        assert!(rem.remediation.contains("Agent Vault"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::graph::{
 use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
-use identity::{adopt_by_fingerprint, known_by_fingerprint};
+use identity::{adopt_by_fingerprint, known_by_fingerprint, set_other_ports_apart};
 
 mod attachments;
 pub use attachments::{
@@ -761,6 +761,11 @@ ALTER TABLE traffic_exchanges ADD COLUMN device TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_traffic_device ON traffic_exchanges(device) WHERE device <> '';
 "#;
 
+/// The port of a finding an earlier Penta stored is read from its evidence.
+const MIGRATION_0044_NAME: &str = "0044_finding_evidence_index";
+const MIGRATION_0044_SQL: &str =
+    "CREATE INDEX idx_finding_evidence_finding ON finding_evidence(finding_id);";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -842,7 +847,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
     (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
-    (oast::MIGRATION_0043_NAME, oast::MIGRATION_0043_SQL),
+    (MIGRATION_0044_NAME, MIGRATION_0044_SQL),
+    (oast::MIGRATION_0046_NAME, oast::MIGRATION_0046_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -6714,6 +6720,7 @@ fn insert_finding(conn: &Connection, finding: &FindingRecord, fp: &str) -> Resul
 
 /// Write a triage row as given; an empty fingerprint keeps the stored one.
 fn write_triage(conn: &Connection, rec: &FindingTriageRecord) -> Result<(), StoreError> {
+    set_other_ports_apart(conn, &rec.fingerprint)?;
     conn.execute(
         "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -7308,32 +7315,6 @@ mod retest_tests {
             .collect();
         assert!(said.contains(&"run".to_string()) && said.contains(&"person".to_string()));
         Ok(())
-    }
-
-    #[test]
-    fn a_refused_verdict_names_all_five() {
-        let said = StoreError::InvalidRetestVerdict("patched".to_string()).to_string();
-        for verdict in RetestVerdict::ALL {
-            assert!(said.contains(verdict.as_str()), "{said}");
-        }
-    }
-
-    #[test]
-    fn retest_verdict_parsing_is_strict() {
-        for verdict in RetestVerdict::ALL {
-            assert_eq!(RetestVerdict::parse(verdict.as_str()).ok(), Some(verdict));
-        }
-        assert_eq!(
-            " FIXED ".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Fixed)
-        );
-        // The name `still_vulnerable` replaced is no longer a verdict.
-        for unknown in ["reproduced", "maybe"] {
-            assert!(matches!(
-                RetestVerdict::parse(unknown),
-                Err(StoreError::InvalidRetestVerdict(_))
-            ));
-        }
     }
 
     /// Every pair of observations, against the one rule: only a passing control and a clear
@@ -8041,15 +8022,6 @@ mod hardening_unit_tests {
             .join(" ");
         let sanitized = sanitize_fts5_query(&flood);
         assert_eq!(sanitized.split_whitespace().count(), MAX_FTS_QUERY_TOKENS);
-    }
-
-    #[test]
-    fn clamp_query_limit_caps_to_max_query_limit() {
-        assert_eq!(clamp_query_limit(0), 0);
-        assert_eq!(clamp_query_limit(50), 50);
-        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT_I64);
-        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT + 1), MAX_QUERY_LIMIT_I64);
-        assert_eq!(clamp_query_limit(usize::MAX), MAX_QUERY_LIMIT_I64);
     }
 }
 

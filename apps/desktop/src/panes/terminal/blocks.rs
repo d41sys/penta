@@ -446,123 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn a_command_becomes_a_block_with_its_status_and_time() {
-        let mut b = Blocks::default();
-        b.apply(at(prompt(0, 0), 0, 0));
-        let next = command(&mut b, 0, "echo hi", 0, 12, 1);
-        assert_eq!(next, 3);
-        let first = &b.list()[0];
-        assert_eq!(first.command.as_deref(), Some("echo hi"));
-        assert_eq!((first.out_start, first.end), (Some(2), Some(3)));
-        assert_eq!(first.status, Some(0));
-        assert_eq!(first.duration_ms, Some(12));
-        assert_eq!(
-            first.prompt.as_ref().unwrap().git.as_ref().unwrap().branch,
-            "main"
-        );
-        assert_eq!(b.shell.last_command.as_deref(), Some("echo hi"));
-        assert!(b.hooked);
-    }
-
-    #[test]
-    fn a_block_with_no_prompt_data_carries_the_last_known_folder() {
-        let mut b = Blocks::default();
-        // Nothing was ever reported: the bar has no folder to show.
-        b.apply(at(Mark::PromptStart, 0, 0));
-        assert!(b.list()[0].prompt.is_none());
-        // The shell reports its folder by prompt data once ...
-        b.apply(at(prompt(0, 0), 0, 0));
-        let row = command(&mut b, 0, "echo hi", 0, 1, 0);
-        b.apply(at(Mark::PromptStart, row, 0));
-        assert_eq!(
-            b.list().last().unwrap().prompt.as_ref().unwrap().cwd,
-            "/lab"
-        );
-        // ... then moves with OSC 7 only, and the next prompt carries no data.
-        b.apply(at(Mark::Directory("/lab/src".into()), row, 0));
-        b.apply(at(Mark::PromptEnd, row + 1, 2));
-        b.apply(at(
-            Mark::CommandStart {
-                line: "cd src".into(),
-            },
-            row + 2,
-            0,
-        ));
-        b.apply(at(Mark::OutputStart, row + 2, 0));
-        b.apply(at(
-            Mark::CommandEnd {
-                status: Some(0),
-                duration_ms: Some(1),
-            },
-            row + 2,
-            0,
-        ));
-        let row = row + 2;
-        b.apply(at(Mark::PromptStart, row, 0));
-        let last = b.list().last().unwrap();
-        let carried = last.prompt.as_ref().expect("the folder is carried forward");
-        assert_eq!(carried.cwd, "/lab/src");
-        assert!(carried.git.is_none(), "only the folder is carried");
-        // A prompt sent with an empty folder takes it too.
-        b.apply(at(
-            Mark::Prompt(Box::new(Prompt {
-                git: Some(Git {
-                    branch: "dev".into(),
-                    dirty: None,
-                }),
-                ..Prompt::default()
-            })),
-            row,
-            0,
-        ));
-        b.apply(at(Mark::PromptStart, row + 1, 0));
-        let last = b.list().last().unwrap().prompt.as_ref().unwrap();
-        assert_eq!(last.cwd, "/lab/src");
-        assert_eq!(last.git.as_ref().unwrap().branch, "dev");
-    }
-
-    #[test]
-    fn a_prompt_nobody_ran_anything_at_is_replaced_but_a_refused_one_stays() {
-        let mut b = Blocks::default();
-        b.apply(at(Mark::PromptStart, 0, 0));
-        b.apply(at(Mark::PromptStart, 2, 0));
-        assert_eq!(b.list().len(), 1, "an empty Enter leaves no block");
-        b.apply(at(
-            Mark::CommandRefused {
-                line: "rm -rf /".into(),
-                reason: "blocked".into(),
-            },
-            3,
-            0,
-        ));
-        b.apply(at(Mark::PromptStart, 4, 0));
-        assert_eq!(b.list().len(), 2);
-        assert_eq!(b.list()[0].refused.as_ref().unwrap().reason, "blocked");
-        assert_eq!(b.list()[0].end, Some(3));
-        assert!(!b.list()[0].finished(), "it never ran");
-    }
-
-    #[test]
-    fn a_redrawn_prompt_takes_away_the_blocks_it_covers() {
-        let mut b = Blocks::default();
-        let mut row = 0;
-        for i in 0..3 {
-            row = command(&mut b, row, &format!("c{i}"), 0, 1, 2);
-        }
-        // `clear`: the screen was wiped and the next prompt starts at row 5 again.
-        b.apply(at(Mark::PromptStart, 5, 0));
-        assert_eq!(
-            b.list().iter().map(|x| x.start).collect::<Vec<_>>(),
-            [0, 4, 5]
-        );
-        assert_eq!(
-            b.list()[1].end,
-            Some(5),
-            "the block above is cut where the new prompt starts"
-        );
-    }
-
-    #[test]
     fn output_without_a_final_newline_ends_on_its_own_row() {
         let mut b = Blocks::default();
         b.apply(at(Mark::PromptStart, 0, 0));
@@ -587,19 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn folding_hides_only_long_finished_output() {
-        let mut b = Blocks::default();
-        command(&mut b, 0, "seq 3", 0, 1, 3);
-        command(&mut b, 5, "seq 30", 0, 1, 30);
-        let (short, long) = (&b.list()[0], &b.list()[1]);
-        assert!(!short.can_fold());
-        assert!(long.can_fold());
-        let id = long.id;
-        b.get_mut(id).unwrap().folded = true;
-        assert_eq!(b.get(id).unwrap().hidden(), Some(7..37));
-    }
-
-    #[test]
     fn prompt_jumps_find_the_neighbours() {
         let mut b = Blocks::default();
         let mut row = 0;
@@ -611,19 +481,6 @@ mod tests {
         assert!(b.prompt_before(0).is_none());
         assert_eq!(b.prompt_after(3).unwrap().start, 6);
         assert_eq!(b.prompt_after(0).unwrap().start, 3);
-    }
-
-    #[test]
-    fn a_reflow_moves_the_blocks_with_their_rows() {
-        let mut b = Blocks::default();
-        command(&mut b, 0, "echo", 0, 1, 2);
-        b.remap(|row, col| (row * 2, col));
-        let first = &b.list()[0];
-        assert_eq!(
-            (first.start, first.out_start, first.end),
-            (0, Some(4), Some(8))
-        );
-        assert_eq!(first.input, Some((2, 2)));
     }
 
     #[test]

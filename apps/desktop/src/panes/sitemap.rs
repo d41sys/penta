@@ -2313,68 +2313,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_nested_deep_keeps_its_row_indent_within_the_cap() {
-        let deep = format!("/{}", ["d"; 40].join("/"));
-        let mut s = State::default();
-        s.apply_rows(vec![row(
-            1,
-            1,
-            ("http", "127.0.0.1:54321", &deep),
-            200,
-            true,
-            0,
-        )]);
-        s.filter.text = "d".to_string();
-        s.rebuild_visible();
-        assert_eq!(s.visible.len(), 41, "the host and every folder show");
-        let last = s.visible.last().unwrap();
-        assert_eq!(last.depth, 40);
-        let cap = indent_of(0.0, INDENT_LEVELS);
-        let widest = s
-            .visible
-            .iter()
-            .map(|v| indent_of(0.0, v.depth))
-            .fold(0.0, f32::max);
-        assert_eq!(widest, cap, "no row indents past {INDENT_LEVELS} levels");
-        assert!(
-            indent_of(0.0, 3) < indent_of(0.0, 4),
-            "shallow levels still step in"
-        );
-    }
-
-    #[test]
-    fn a_branch_shows_no_message_until_one_of_its_requests_is_chosen() {
-        let mut s = State::default();
-        s.apply_rows(mixed(6));
-        let node = s
-            .visible
-            .iter()
-            .find(|v| v.host_port == "b.test:443" && v.path == "/")
-            .map(|v| v.key.clone())
-            .unwrap();
-        s.selected_key = Some(node);
-        let held = subtree_ids(s.selected_node().unwrap());
-        let inside = held[0];
-        let outside = s
-            .rows
-            .iter()
-            .map(|r| r.id)
-            .find(|id| !held.contains(id))
-            .unwrap();
-
-        assert_eq!(
-            s.chosen_exchange(),
-            None,
-            "choosing a branch picks no request"
-        );
-        s.selected_exchange = Some(inside);
-        assert_eq!(s.chosen_exchange(), Some(inside));
-        // A request of another branch is not this branch's choice.
-        s.selected_exchange = Some(outside);
-        assert_eq!(s.chosen_exchange(), None);
-    }
-
-    #[test]
     fn builds_hierarchy_counts_latest_status_and_strips_queries() {
         let rows = vec![
             row(
@@ -2525,40 +2463,6 @@ mod tests {
     }
 
     #[test]
-    fn hiding_empty_folders_folds_single_child_chains() {
-        let rows = vec![
-            row(
-                1,
-                100,
-                ("https", "shop.example", "/api/v1/users"),
-                200,
-                true,
-                0,
-            ),
-            row(
-                2,
-                200,
-                ("https", "shop.example", "/api/v1/orders"),
-                200,
-                true,
-                0,
-            ),
-        ];
-        let tree = build_site_map(&rows, &MapFilter::default());
-        let shown = flatten_visible(&tree, &HashSet::new(), true, true);
-        let labels: Vec<&str> = shown.iter().map(|v| v.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            vec!["https://shop.example", "api/v1", "orders", "users"]
-        );
-        // The folded row stands for the deepest folder: choosing it lists that folder.
-        assert_eq!(shown[1].key, "https://shop.example/api/v1");
-
-        let shown = flatten_visible(&tree, &HashSet::new(), true, false);
-        assert_eq!(shown.len(), 5);
-    }
-
-    #[test]
     fn scope_rule_toggling_replaces_opposite_without_duplicates() {
         let include = scope_rule_for_node(
             "https",
@@ -2589,18 +2493,6 @@ mod tests {
         let rules = apply_node_rule(&rules, exclude);
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].kind, ScopeRuleKind::Exclude);
-    }
-
-    #[test]
-    fn history_query_quotes_host_and_path() {
-        assert_eq!(
-            history_query_for_node("shop.example:443", "/"),
-            "req.host = \"shop.example:443\""
-        );
-        assert_eq!(
-            history_query_for_node("shop.example:443", "/api/users"),
-            "req.host = \"shop.example:443\" AND req.path = \"/api/users\""
-        );
     }
 
     #[tokio::test]

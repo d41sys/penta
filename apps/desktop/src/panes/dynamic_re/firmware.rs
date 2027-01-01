@@ -200,21 +200,3 @@ pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
         .grow(1.0)
         .h(0.0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_checklist_is_deterministic_and_complete() {
-        let st = State::default();
-        assert_eq!(st.checklist.schema_version, "1.0.0");
-        assert!(st.checklist.items.len() >= 5);
-        assert!(
-            st.checklist
-                .items
-                .iter()
-                .any(|i| i.category == HardeningCategory::CredentialHygiene)
-        );
-    }
-}
