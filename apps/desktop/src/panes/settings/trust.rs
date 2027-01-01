@@ -99,6 +99,7 @@ fn accept(app: &mut App, digest: &str) {
             } else {
                 app.toast(Tone::Warning, app.text("settings.trust.changed"));
             }
+            crate::panes::editor::extra::hooks_changed(app);
             // The lists of the page show the permission as on again.
             app.scope.workspace_page.loaded = false;
             super::workspace_page::load(app);

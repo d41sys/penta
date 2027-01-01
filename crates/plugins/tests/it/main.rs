@@ -26,3 +26,4 @@ mod runner_hardening;
 mod screening;
 mod script_run;
 mod upstream_rules;
+mod view_hooks;

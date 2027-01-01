@@ -100,6 +100,31 @@ async fn a_saved_hook_and_host_rule_hold_for_what_is_sent() -> TestResult {
     assert!(!refused.status.success(), "{}", out(&refused));
     ok(&["host-rule", "off", "--workspace", &ws, "no"]).await?;
     ok(&["hook", "delete", "--workspace", &ws, "tag"]).await?;
+
+    let view = dir.path().join("view.luau");
+    std::fs::write(
+        &view,
+        "function on_view(msg) if msg.side == 'response' then return 'body ' .. msg.body end end",
+    )?;
+    let view = view.to_string_lossy().into_owned();
+    let save = [
+        "hook",
+        "save",
+        "--workspace",
+        &ws,
+        "--name",
+        "v",
+        "--phase",
+        "view",
+    ];
+    ok(&[&save[..], &["--file", &view]].concat()).await?;
+    let tried = ok(&["hook", "test", "--workspace", &ws, "v", "--exchange", "1"]).await?;
+    assert!(
+        tried.contains("--- request\n(no view)\n--- response\nbody ok"),
+        "{tried}"
+    );
+    ok(&["hook", "on", "--workspace", &ws, "v"]).await?;
+    ok(&["hook", "off", "--workspace", &ws, "v"]).await?;
     ok(&send).await?;
     assert!(!seen.recv().await.ok_or("nothing sent")?.contains("x-tag"));
     Ok(())

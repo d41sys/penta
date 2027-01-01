@@ -1059,7 +1059,7 @@ fn evidence(app: &App, cx: &Cx, id: i64, width: f32) -> El<App> {
         .width(width)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }
 
 /// The instances of group `at`: a virtual grid, so a group of thousands builds the rows in
