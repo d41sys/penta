@@ -751,6 +751,10 @@ ALTER TABLE traffic_exchanges ADD COLUMN account TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_traffic_account ON traffic_exchanges(account) WHERE account <> '';
 "#;
 
+/// Bodies may be stored compressed, which an older Penta would call damaged.
+const MIGRATION_0045_NAME: &str = "0045_compressed_blobs";
+const MIGRATION_0045_SQL: &str = "-- written by blobs::pack\n";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -831,6 +835,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
+    (MIGRATION_0045_NAME, MIGRATION_0045_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

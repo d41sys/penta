@@ -2,12 +2,15 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -163,6 +166,56 @@ pub struct BlobGcReport {
 /// blob store takes that much, so an accepted body can be stored.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// What a compressed body's file starts with; the body's own length (little endian) and its
+/// deflate stream follow.
+const PACKED_MARK: [u8; 8] = *b"\0pentaz\x01";
+const PACKED_HEADER: usize = PACKED_MARK.len() + size_of::<u64>();
+
+/// A smaller body takes one disk block either way.
+const PACK_FROM_BYTES: usize = 4096;
+
+/// The file for `data` when it is kept compressed: it is long enough and a tenth or more is
+/// saved. A body that starts with the mark itself always is, so that a file starting with the
+/// mark says its body's length.
+fn pack(data: &[u8]) -> Option<Vec<u8>> {
+    let marked = data.starts_with(&PACKED_MARK);
+    if data.len() < PACK_FROM_BYTES && !marked {
+        return None;
+    }
+    let mut file = Vec::with_capacity(PACKED_HEADER + data.len() / 4);
+    file.extend_from_slice(&PACKED_MARK);
+    file.extend_from_slice(&u64::try_from(data.len()).ok()?.to_le_bytes());
+    let mut encoder = DeflateEncoder::new(file, Compression::fast());
+    encoder.write_all(data).ok()?;
+    let file = encoder.finish().ok()?;
+    (marked || file.len() <= data.len() - data.len() / 10).then_some(file)
+}
+
+/// How long the body is that a compressed file holds, from the start of the file; `None` for
+/// a file that is the body itself.
+fn packed_len(file: &[u8]) -> Option<u64> {
+    let len = file.strip_prefix(&PACKED_MARK)?.first_chunk()?;
+    Some(u64::from_le_bytes(*len))
+}
+
+/// How long the body in the regular file at `path`, which takes `on_disk` bytes, is.
+fn body_len(path: &Path, on_disk: u64) -> io::Result<u64> {
+    let mut start = Vec::with_capacity(PACKED_HEADER);
+    fs::File::open(path)?
+        .take(PACKED_HEADER as u64)
+        .read_to_end(&mut start)?;
+    Ok(packed_len(&start).unwrap_or(on_disk))
+}
+
+/// What the bodies of a store take and hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlobUsage {
+    /// Bytes on disk.
+    pub on_disk: u64,
+    /// Bytes of the bodies themselves.
+    pub held: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum BlobError {
     #[error("blob size {size} exceeds configured limit {limit}")]
@@ -181,6 +234,9 @@ pub enum BlobError {
 }
 
 /// Content-addressed blob store backed by `<workspace>/blobs/<prefix>/<blake3-hex>`.
+///
+/// A file is the body itself or, when that saves room, the body compressed (see [`pack`]).
+/// The name is the hash of the body in both cases, which also tells them apart.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     root: PathBuf,
@@ -277,6 +333,8 @@ impl BlobStore {
                 "blob target path missing parent directory",
             )
         })?;
+        let packed = pack(data);
+        let data = packed.as_deref().unwrap_or(data);
         let Some(quota) = &self.quota else {
             self.write_new(data, parent, &hash, &target)?;
             return Ok(hash);
@@ -337,9 +395,27 @@ impl BlobStore {
         Ok(())
     }
 
-    /// How long the blob `hash` is, without reading it.
+    /// How long the body `hash` is, without reading it.
     pub fn size(&self, hash: &str) -> Result<u64, BlobError> {
-        Ok(fs::symlink_metadata(self.path_for_hash(hash)?)?.len())
+        let path = self.path_for_hash(hash)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.file_type().is_file() {
+            return Ok(meta.len());
+        }
+        Ok(body_len(&path, meta.len())?)
+    }
+
+    /// What all bodies take on disk and hold. Opens every file: not for the UI thread.
+    pub fn usage(&self) -> Result<BlobUsage, BlobError> {
+        let mut usage = BlobUsage::default();
+        each_file(&self.root, |path, on_disk| {
+            // A file gone since the listing takes nothing.
+            if let Ok(held) = body_len(path, on_disk) {
+                usage.on_disk = usage.on_disk.saturating_add(on_disk);
+                usage.held = usage.held.saturating_add(held);
+            }
+        })?;
+        Ok(usage)
     }
 
     /// Read raw bytes by BLAKE3 digest and verify integrity on read.
@@ -364,24 +440,46 @@ impl BlobStore {
             )));
         }
         let file = fs::File::open(&target)?;
-        let read_limit = u64::try_from(self.max_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
+        // A body kept compressed though it does not shrink takes a little more than its length.
+        let read_limit = self.max_bytes.saturating_add(self.max_bytes / 1024 + 128);
         let mut bytes = Vec::new();
-        file.take(read_limit).read_to_end(&mut bytes)?;
-        if bytes.len() > self.max_bytes {
-            return Err(BlobError::TooLarge {
-                size: bytes.len(),
-                limit: self.max_bytes,
-            });
+        file.take(u64::try_from(read_limit).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)?;
+        let too_large = |size| BlobError::TooLarge {
+            size,
+            limit: self.max_bytes,
+        };
+        let damaged = || BlobError::IntegrityMismatch {
+            hash: hash.to_string(),
+        };
+        let is_body = |bytes: &[u8]| blake3::hash(bytes).to_hex().as_str() == hash;
+        let Some(len) = packed_len(&bytes) else {
+            return if bytes.len() > self.max_bytes {
+                Err(too_large(bytes.len()))
+            } else if is_body(&bytes) {
+                Ok(bytes)
+            } else {
+                Err(damaged())
+            };
+        };
+        // Stored as it is by a Penta that did not compress.
+        if bytes.len() <= self.max_bytes && is_body(&bytes) {
+            return Ok(bytes);
         }
-        let actual = blake3::hash(&bytes).to_hex().to_string();
-        if actual != hash {
-            return Err(BlobError::IntegrityMismatch {
-                hash: hash.to_string(),
-            });
+        let size = usize::try_from(len).unwrap_or(usize::MAX);
+        if size > self.max_bytes {
+            return Err(too_large(size));
         }
-        Ok(bytes)
+        // Never more than the length it says, which is within the limit.
+        let mut body = Vec::with_capacity(size);
+        DeflateDecoder::new(&bytes[PACKED_HEADER..])
+            .take(len.saturating_add(1))
+            .read_to_end(&mut body)
+            .map_err(|_| damaged())?;
+        if body.len() != size || !is_body(&body) {
+            return Err(damaged());
+        }
+        Ok(body)
     }
 
     /// Remove the blob `hash` (a deleted row's body nothing else references), unless it was
@@ -523,23 +621,30 @@ impl BlobStore {
     }
 }
 
-/// The bytes the files in the store's prefix folders take; links are not followed.
+/// The bytes the files in the store's prefix folders take.
 fn bytes_on_disk(root: &Path) -> io::Result<u64> {
     let mut total = 0_u64;
+    each_file(root, |_, size| total = total.saturating_add(size))?;
+    Ok(total)
+}
+
+/// Every file in the store's prefix folders with the bytes it takes; links are not followed.
+fn each_file(root: &Path, mut found: impl FnMut(&Path, u64)) -> io::Result<()> {
     for prefix in fs::read_dir(root)?.flatten() {
         if !prefix.file_type()?.is_dir() {
             continue;
         }
         for blob in fs::read_dir(prefix.path())?.flatten() {
+            let path = blob.path();
             // A file gone between the listing and the look takes nothing.
-            if let Ok(meta) = fs::symlink_metadata(blob.path())
+            if let Ok(meta) = fs::symlink_metadata(&path)
                 && meta.is_file()
             {
-                total = total.saturating_add(meta.len());
+                found(&path, meta.len());
             }
         }
     }
-    Ok(total)
+    Ok(())
 }
 
 fn is_staging_temp_name(name: &str) -> bool {
@@ -844,7 +949,7 @@ mod tests {
         assert!(matches!(
             tight_store.get(&hash),
             Err(BlobError::TooLarge {
-                size: 17,
+                size: 32,
                 limit: 16
             })
         ));

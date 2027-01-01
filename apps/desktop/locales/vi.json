@@ -1769,6 +1769,7 @@
   "settings.general.profile_deleted": "Đã xoá hồ sơ của {account}.",
   "settings.general.profile_not_deleted": "Chưa xoá được hồ sơ: {e}",
   "settings.general.profiles_not_listed": "Không liệt kê được hồ sơ theo tài khoản: {e}",
+  "settings.workspace_page.storage_usage": "Nội dung đã ghi chiếm {taken} trên đĩa, khi mở ra là {held}.",
   "agent.unreadable_body": "Penta không xác định được phần body này làm gì.",
   "agent.starter.map": "Lập bản đồ từ dữ liệu History",
   "agent.starter.map_prompt": "Liệt kê các host trong phạm vi và những endpoint History đã thấy ở mỗi host.",

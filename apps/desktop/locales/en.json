@@ -1434,6 +1434,7 @@
   "settings.general.profile_deleted": "Deleted the profile of {account}.",
   "settings.general.profile_not_deleted": "The profile was not deleted: {e}",
   "settings.general.profiles_not_listed": "Account profiles could not be listed: {e}",
+  "settings.workspace_page.storage_usage": "Recorded bodies take {taken} on disk and hold {held}.",
   "history.refused.leave": "Leave encrypted",
   "history.refused.once": "{host} refused Penta's certificate once",
   "history.refused.times": "{host} refused Penta's certificate, {n} times",

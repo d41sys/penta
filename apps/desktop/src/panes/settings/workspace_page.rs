@@ -14,6 +14,7 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, load_noise_profile, now_ms};
+use crate::panes::files::size_words;
 use ui::{self, Kind, Size, Tokens, space, text};
 
 use super::prefs::{
@@ -46,6 +47,8 @@ pub(super) struct WorkspacePageState {
     pub gc_summary: Option<(Tone, String)>,
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
+    /// What the recorded bodies take and hold, once counted.
+    usage: Option<domain::BlobUsage>,
 
     // Database backups
     pub backup: Option<domain::BackupSettings>,
@@ -164,6 +167,20 @@ fn load_host_figures(app: &mut App) {
         figures.sort_by_key(|f| std::cmp::Reverse(f.requests_total));
         app.scope.workspace_page.host_figures = figures;
     });
+}
+
+/// Counts what the recorded bodies take and hold.
+pub(super) fn load_usage(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || host.blobs.usage())
+                .await
+                .ok()?
+                .ok()
+        },
+        |app, _, usage| app.scope.workspace_page.usage = usage,
+    );
 }
 
 fn read(app: &mut App) {
@@ -498,6 +515,7 @@ fn compact_and_gc(app: &mut App) {
                         ],
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
+                    load_usage(app);
                     app.toast(
                         Tone::Success,
                         app.text("settings.workspace_page.storage_compacted_and_unreferenced_b"),
@@ -1150,6 +1168,22 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                 .build(cx),
             ),
     );
+
+    if let Some(usage) = s.usage.filter(|usage| usage.held > 0) {
+        body = body.child(
+            text::data_muted(
+                t,
+                cx.format(
+                    "settings.workspace_page.storage_usage",
+                    &[
+                        ("taken", &size_words(usage.on_disk)),
+                        ("held", &size_words(usage.held)),
+                    ],
+                ),
+            )
+            .key("settings-storage-usage"),
+        );
+    }
 
     for (key, item) in [
         ("settings-storage-integrity-out", &s.integrity_summary),
