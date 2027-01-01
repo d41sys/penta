@@ -289,7 +289,7 @@ fn answer(sent: &Sent) -> Option<Seen> {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        body: hop.body.clone(),
+        body: hop.body.to_vec(),
     })
 }
 

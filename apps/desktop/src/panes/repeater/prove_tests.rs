@@ -270,7 +270,7 @@ fn answered(rt: &mut Runtime<App>, body: &str) {
             status: 200,
             headers,
             body_text: body.to_string(),
-            body: body.as_bytes().to_vec(),
+            body: Arc::new(body.as_bytes().to_vec()),
             body_len: body.len(),
             duration_ms: 1,
             version: Some(HttpVersion::Http11),
