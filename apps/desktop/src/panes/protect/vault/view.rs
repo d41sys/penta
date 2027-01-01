@@ -4,7 +4,8 @@
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
-use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, State};
+use super::lists::{self, Section};
+use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, State, import};
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, form, space};
@@ -16,13 +17,14 @@ pub(super) const HIDDEN: &str = "••••••••";
 
 pub(in crate::panes::protect) fn view(app: &App, cx: &Cx) -> El<App> {
     match app.protect.vault.phase {
+        Phase::Unlocked if app.protect.vault.section != Section::Secrets => lists::view(app, cx),
         Phase::Unlocked => unlocked(app, cx),
         _ => closed(app, cx),
     }
 }
 
 /// What the last step said: the notice, and its error when no dialog shows it.
-fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
+pub(super) fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
     let t = cx.theme();
     let note = st
         .notice
@@ -38,7 +40,7 @@ fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
     let error = st
         .error
         .as_ref()
-        .filter(|_| !matches!(st.dialog, Some(Dialog::Add | Dialog::Restore(_))))
+        .filter(|_| st.dialog.is_none())
         .map(|err| {
             ui::text::body(t, err.as_str())
                 .key("protect-vault-error")
@@ -202,15 +204,20 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
             cx.text("protect.vault.empty.title"),
             Some(cx.text("protect.vault.empty.body")),
             Some(
-                ui::button(
-                    cx,
-                    "protect-vault-add-empty",
-                    cx.text("protect.add_secret"),
-                    Kind::Quiet,
-                )
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
-                .build(cx),
+                row()
+                    .gap(tk.gap)
+                    .child(
+                        ui::button(
+                            cx,
+                            "protect-vault-add-empty",
+                            cx.text("protect.add_secret"),
+                            Kind::Quiet,
+                        )
+                        .icon(Builtin::Plus)
+                        .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
+                        .build(cx),
+                    )
+                    .child(lists::import_button(cx)),
             ),
         );
         return col()
@@ -561,7 +568,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 /// What the last failed step said, inside the dialog it came from.
-fn dialog_error(cx: &Cx, st: &State) -> El<App> {
+pub(super) fn dialog_error(cx: &Cx, st: &State) -> El<App> {
     st.error
         .as_ref()
         .map(|e| {
@@ -577,6 +584,11 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.protect.vault;
     match &st.dialog {
         None => Vec::new(),
+        Some(Dialog::Import) => import::dialog(cx, st),
+        Some(Dialog::Program) => lists::program_dialog(cx, st),
+        Some(Dialog::Lend) => lists::lend_dialog(cx, st),
+        Some(Dialog::Certificate) => lists::certificate_dialog(cx, st),
+        Some(Dialog::End(ending)) => lists::end_dialog(cx, st, ending),
         Some(Dialog::Add) => {
             let field = |key: &str,
                          label: &str,

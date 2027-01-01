@@ -105,6 +105,8 @@ pub struct Host {
     auto_enrich: enrich::AutoEnrich,
     /// Turns that switch off at a stop.
     _enrich_stop: policy::stop::HookGuard,
+    /// Raises the alarm for a saved honeytoken in traffic or in a model's answer.
+    _canary_watch: proxy::canary_watch::CanaryWatch,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
     /// The signed-in sessions of the workspace's logins.
@@ -265,10 +267,15 @@ impl Host {
             runtime.handle(),
         );
         let enrich_stop = auto_enrich.off_at_stop();
+        let canary_watch = {
+            let _on_runtime = runtime.enter();
+            proxy::canary_watch::CanaryWatch::start(store.clone(), blobs.clone(), &bus)
+        };
         let host = Host {
             _stop: stop,
             auto_enrich,
             _enrich_stop: enrich_stop,
+            _canary_watch: canary_watch,
             runtime,
             name,
             folder: folder.to_path_buf(),

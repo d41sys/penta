@@ -7,18 +7,33 @@ pub(super) const HONEYTOKEN_KINDS: [(&str, HoneytokenKind); 4] = [
     ("protect.ht.kind.aws", HoneytokenKind::AwsStyleKey),
 ];
 
+/// The saved honeytokens, and when and where each was seen.
+type Saved = (Vec<HoneytokenRow>, Vec<CanarySightings>);
+
+fn saved(store: &domain::WorkspaceStore) -> Result<Saved, domain::StoreError> {
+    Ok((
+        store.list_honeytoken_rows()?,
+        protect::canary_sightings(store)?,
+    ))
+}
+
+fn show_saved(app: &mut App, (rows, seen): Saved) {
+    app.protect.ht_rows = rows;
+    app.protect.ht_seen = seen;
+}
+
 pub(super) fn load_honeytokens(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let store = host.store.clone();
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || store.list_honeytoken_rows())
+            tokio::task::spawn_blocking(move || saved(&store))
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())
         },
         |app, _, res| match res {
-            Ok(rows) => app.protect.ht_rows = rows,
+            Ok(rows) => show_saved(app, rows),
             Err(e) => {
                 app.toast(
                     Tone::Danger,
@@ -66,19 +81,10 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
             tokio::task::spawn_blocking(move || {
                 let mut reg = HoneytokenRegistry::new();
                 let minted = reg.mint(label, kind, placement, oast.as_deref());
-                let row = HoneytokenRow {
-                    id: minted.id.clone(),
-                    label: minted.label.clone(),
-                    kind: honeytoken_kind_str(minted.kind).to_string(),
-                    decoy_value: minted.decoy_value.clone(),
-                    placement: minted.placement.clone(),
-                    created_at_ms: i64::try_from(minted.created_at_ms).unwrap_or_else(|_| now_ms()),
-                    trigger_count: i64::try_from(minted.trigger_count).unwrap_or(0),
-                };
                 store
-                    .upsert_honeytoken_row(&row)
-                    .map_err(|e| e.to_string())?;
-                store.list_honeytoken_rows().map_err(|e| e.to_string())
+                    .upsert_honeytoken_row(&minted.into())
+                    .and_then(|()| saved(&store))
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())?
@@ -87,7 +93,7 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
             app.protect.ht_busy = false;
             match res {
                 Ok(rows) => {
-                    app.protect.ht_rows = rows;
+                    show_saved(app, rows);
                     app.toast(Tone::Success, app.text("protect.canary_created"));
                 }
                 Err(e) => app.toast(
@@ -107,7 +113,7 @@ fn delete_honeytoken(app: &mut App, id: String) {
             tokio::task::spawn_blocking(move || {
                 store
                     .delete_honeytoken_row(&id)
-                    .and_then(|()| store.list_honeytoken_rows())
+                    .and_then(|()| saved(&store))
                     .map_err(|e| e.to_string())
             })
             .await
@@ -115,7 +121,7 @@ fn delete_honeytoken(app: &mut App, id: String) {
         },
         |app, _, res| match res {
             Ok(rows) => {
-                app.protect.ht_rows = rows;
+                show_saved(app, rows);
                 app.toast(Tone::Neutral, app.text("protect.ht.deleted"));
             }
             Err(e) => app.toast(
@@ -124,15 +130,6 @@ fn delete_honeytoken(app: &mut App, id: String) {
             ),
         },
     );
-}
-
-pub(super) fn honeytoken_kind_str(kind: HoneytokenKind) -> &'static str {
-    match kind {
-        HoneytokenKind::GenericCanary => "generic_canary",
-        HoneytokenKind::BearerToken => "bearer_token",
-        HoneytokenKind::AwsStyleKey => "aws_style_key",
-        HoneytokenKind::OastCallbackUrl => "oast_callback_url",
-    }
 }
 
 /// A decoy value as the table shows it until it is revealed.
@@ -144,7 +141,7 @@ pub(super) fn masked(value: &str) -> String {
 pub(super) fn honeytoken_kind_label(app: &App, stored: &str) -> String {
     HONEYTOKEN_KINDS
         .iter()
-        .find(|(_, k)| honeytoken_kind_str(*k) == stored)
+        .find(|(_, k)| k.as_str() == stored)
         .map_or_else(|| stored.replace('_', " "), |(key, _)| app.text(key))
 }
 
@@ -159,6 +156,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
         Col::text(cx.text("ui.kind"), 140.0).drops(2),
         Col::text(cx.text("protect.ht.col.placement"), 160.0).drops(1),
         Col::num(cx.text("protect.ht.col.triggers"), 80.0),
+        Col::text(cx.text("protect.ht.col.seen"), 136.0).drops(3),
         Col::text(cx.text("ui.value"), 140.0),
         Col::text("", act_w),
     ];
@@ -170,6 +168,13 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
             let shown = st.ht_revealed.contains(&ht.id);
             let (id_reveal, val_copy) = (ht.id.clone(), ht.decoy_value.clone());
             let id_delete = ht.id.clone();
+            let seen = st.ht_seen.iter().find(|s| s.id == ht.id);
+            let last = seen.and_then(|s| s.last_ms).map(ui::utc_stamp);
+            let places = seen
+                .map(|s| s.seen_at.iter().map(String::as_str).collect::<Vec<_>>())
+                .filter(|places| !places.is_empty())
+                .map(|places| ui::text::sanitize_display(places.join("\n")));
+            let hits = grid::figure(&ink, ht.trigger_count.to_string());
             let actions = row()
                 .gap(tk.gap)
                 .child(
@@ -231,7 +236,11 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
                             ink.body,
                         )),
                         Some(grid::mono(&ink, ht.placement.as_str(), ink.body)),
-                        Some(grid::figure(&ink, ht.trigger_count.to_string())),
+                        Some(match &places {
+                            Some(places) => hits.tooltip(places.clone()),
+                            None => hits,
+                        }),
+                        Some(grid::words(&ink, last.unwrap_or_default(), ink.body)),
                         Some(grid::data(
                             &ink,
                             if shown {

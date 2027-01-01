@@ -19,7 +19,9 @@
 //! a time (`State::busy`), and the screen changes only after the step has succeeded: what is
 //! shown is what is stored.
 
+mod import;
 mod io;
+mod lists;
 mod view;
 
 use std::time::SystemTime;
@@ -37,6 +39,7 @@ use crate::App;
 use crate::panes::Pane;
 use io::{Failure, Mode, Target};
 
+pub(super) use lists::{header_tools, on_file_choice};
 pub(super) use view::{dialogs, view};
 
 /// The shortest passphrase a new vault takes.
@@ -170,6 +173,12 @@ pub(super) enum Dialog {
     Delete(String),
     /// The key typed in Add belongs to a revoked secret: it is brought back only by choice.
     Restore(String),
+    Import,
+    /// A new program (machine identity).
+    Program,
+    Lend,
+    Certificate,
+    End(lists::Ending),
 }
 
 /// What an unlocked vault holds.
@@ -196,6 +205,11 @@ pub(super) struct State {
     pub shown: Option<Shown>,
     pub dialog: Option<Dialog>,
     pub add: AddDraft,
+    /// Which list is shown.
+    section: lists::Section,
+    books: lists::Books,
+    draft: lists::Draft,
+    import: import::State,
     /// The policy rows' draft, for the secret `policy_for`.
     pub policy: PolicyDraft,
     pub policy_for: Option<String>,
@@ -228,6 +242,10 @@ impl Default for State {
             shown: None,
             dialog: None,
             add: AddDraft::default(),
+            section: lists::Section::default(),
+            books: lists::Books::default(),
+            draft: lists::Draft::default(),
+            import: import::State::default(),
             policy: PolicyDraft::default(),
             policy_for: None,
             idle_lock: IdleLock::Min15,
@@ -301,6 +319,9 @@ impl State {
             }
         }
         if self.phase == Phase::Unlocked {
+            changed |= self.books.tick(
+                u64::try_from(crate::host::now_ms()).unwrap_or(0),
+            );
             self.idle += seconds;
             // The longer of the two counts: awake time, and wall time (which includes sleep).
             let by_wall = now
@@ -326,6 +347,9 @@ impl State {
         self.passphrase = Zeroizing::default();
         self.repeat = Zeroizing::default();
         self.add = AddDraft::default();
+        self.books = lists::Books::default();
+        self.draft = lists::Draft::default();
+        self.import = import::State::default();
         self.policy = PolicyDraft::default();
         self.dialog = None;
         self.secrets.clear();
@@ -459,6 +483,9 @@ fn work<T: Send + 'static>(
         },
         move |app, _, result| {
             app.protect.vault.busy = false;
+            if app.protect.vault.audit.take_lost() {
+                app.toast(Tone::Danger, app.text("protect.vault.audit_lost"));
+            }
             match result {
                 Ok(v) => ok(app, v),
                 Err(e) => {
@@ -578,7 +605,13 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
                 key: opened.key,
             });
             v.phase = Phase::Unlocked;
-            v.error = None;
+            // The secrets open all the same when the lists beside them do not.
+            let (books, error) = match opened.books {
+                Ok(books) => (books, None),
+                Err(why) => (lists::Books::default(), Some(why)),
+            };
+            v.books = books;
+            v.error = error;
             v.notice = notice;
             v.selected = v.secrets.first().map(|r| r.key.clone());
             v.policy_for = None;
@@ -624,8 +657,12 @@ fn on_screen(app: &App) -> bool {
             .is_some_and(|t| t.root.contains(Pane::Protect.into()))
 }
 
-/// Reads the idle time saved for this workspace; a missing or unknown value is the default.
+/// Reads the idle time saved for this workspace; a missing or unknown value is the default. The
+/// vault's audit log is this workspace's from here on.
 pub(super) fn load_settings(app: &mut App) {
+    if let Some(host) = app.host.as_ref() {
+        app.protect.vault.audit = ProtectionAuditLog::kept_in(host.store.clone());
+    }
     let saved = app
         .host
         .as_ref()

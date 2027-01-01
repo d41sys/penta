@@ -7,10 +7,14 @@ use std::path::PathBuf;
 use domain::{WorkspaceLayout, WorkspaceStore, load_manifest};
 use protect::keychain::EncryptedFileKeySealer;
 use protect::keychain::{KdfCost, KdfUpgrade, KeyFileState};
-use protect::{ProtectVaultError, ProtectionAuditLog, SecretVault};
+use protect::{
+    InfisicalSyncError, LeaseBroker, LeaseError, PkiError, PrivatePkiCa, ProtectVaultError,
+    ProtectionAuditLog, SealedState, SecretVault,
+};
 use zeroize::Zeroizing;
 
 use super::Phase;
+use super::lists::Books;
 use crate::App;
 
 /// The key file's name: the one `penta vault` uses.
@@ -62,6 +66,8 @@ pub(super) struct Opened {
     pub bad: Vec<String>,
     /// Whether the key file was upgraded to the current format, or could not be: said once.
     pub upgrade: KdfUpgrade,
+    /// The programs, leases and certificates, or why they cannot be read.
+    pub books: Result<Books, String>,
 }
 
 /// Why a step did not work. The step runs off the UI thread; [`Failure::say`] puts it in words
@@ -76,6 +82,24 @@ pub(super) enum Failure {
 impl From<ProtectVaultError> for Failure {
     fn from(e: ProtectVaultError) -> Self {
         Self::Vault(e)
+    }
+}
+
+impl From<LeaseError> for Failure {
+    fn from(e: LeaseError) -> Self {
+        Self::Other(e.to_string())
+    }
+}
+
+impl From<PkiError> for Failure {
+    fn from(e: PkiError) -> Self {
+        Self::Other(e.to_string())
+    }
+}
+
+impl From<InfisicalSyncError> for Failure {
+    fn from(e: InfisicalSyncError) -> Self {
+        Self::Other(e.to_string())
     }
 }
 
@@ -136,12 +160,12 @@ pub(super) fn probe(t: &Target) -> Result<Phase, Failure> {
     let sealer = t
         .sealer(Zeroizing::new("probe".to_string()))
         .map_err(Failure::Other)?;
-    let rows = t
+    let sealed = t
         .store
-        .list_vault_secret_rows()
+        .sealed_item_count()
         .map_err(|e| Failure::Other(e.to_string()))?;
     match sealer.probe() {
-        KeyFileState::Missing if rows.is_empty() => Ok(Phase::Missing),
+        KeyFileState::Missing if sealed == 0 => Ok(Phase::Missing),
         KeyFileState::Missing => Err(Failure::Said("protect.vault.err.keychain")),
         KeyFileState::Present { .. } => Ok(Phase::Locked),
         KeyFileState::Unusable(why) => Err(Failure::Other(why)),
@@ -179,11 +203,33 @@ pub(super) fn open(
             (vault, bad, key, unlocked.upgrade.clone())
         }
     };
+    let books = books(t, &vault, &audit).map_err(|e| match e {
+        Failure::Other(why) => why,
+        Failure::Vault(e) => e.to_string(),
+        Failure::Said(key) => key.to_string(),
+    });
     Ok(Opened {
         vault: vault.with_audit_log(audit),
         key,
         bad,
         upgrade,
+        books,
+    })
+}
+
+/// The programs, leases and certificates as they are stored now; leases that ran out end here.
+pub(super) fn books(
+    t: &Target,
+    vault: &SecretVault,
+    audit: &ProtectionAuditLog,
+) -> Result<Books, Failure> {
+    let sealed = SealedState::open(vault, &t.store, audit.clone());
+    let (programs, leases) = LeaseBroker::open(sealed.clone())?.list()?;
+    Ok(Books {
+        programs,
+        leases,
+        certs: PrivatePkiCa::new(sealed).list()?,
+        now_ms: u64::try_from(crate::host::now_ms()).unwrap_or(0),
     })
 }
 

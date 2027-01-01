@@ -27,7 +27,9 @@ use domain::{
     EventKind, HoneytokenRow, LivingRemediation, StoredBinaryTriageRecord, WorkspaceEvent,
     lookup_living_remediation,
 };
-use protect::{HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner};
+use protect::{
+    CanarySightings, HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner,
+};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ButtonVariant, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, FileChoice, OpenOptions, TextAlign, col, el, row};
@@ -201,6 +203,8 @@ pub struct State {
     ht_placement: String,
     ht_oast_url: String,
     ht_rows: Vec<HoneytokenRow>,
+    /// When and where each of them was seen.
+    ht_seen: Vec<CanarySightings>,
     ht_busy: bool,
     /// The New canary dialog is open.
     ht_new: bool,
@@ -275,6 +279,7 @@ impl Default for State {
             ht_placement: "staging/.env".to_string(),
             ht_oast_url: "http://127.0.0.1:49999".to_string(),
             ht_rows: Vec::new(),
+            ht_seen: Vec::new(),
             ht_busy: false,
             ht_new: false,
             ht_revealed: BTreeSet::new(),
@@ -390,7 +395,9 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
     let Some(path) = choice.paths.first().cloned() else {
         return;
     };
-    if choice.tag == "protect-re-binary" {
+    if choice.tag.starts_with("protect-vault-") {
+        vault::on_file_choice(app, choice, path);
+    } else if choice.tag == "protect-re-binary" {
         let file_name = ui::text::sanitize_display(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -532,21 +539,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         };
     match st.tab {
         ProtectTab::Vault => match st.vault.phase {
-            vault::Phase::Unlocked => tools
-                .tool(
-                    "protect-vault-lock",
-                    cx.text("protect.lock"),
-                    Builtin::Lock,
-                    false,
-                    |s, _| vault::lock(s),
-                )
-                .primary(
-                    "protect-vault-add",
-                    cx.text("protect.add_secret"),
-                    Some(Builtin::Plus),
-                    false,
-                    |s, _| s.protect.vault.dialog = Some(vault::Dialog::Add),
-                ),
+            vault::Phase::Unlocked => vault::header_tools(app, cx, tools),
             _ => tools,
         },
         ProtectTab::Secrets => secrets::header_tools(app, cx, tools),
