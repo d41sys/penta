@@ -4,6 +4,7 @@
 
 pub mod abuse_control;
 pub mod active;
+pub mod alerts;
 pub mod api_audit;
 pub mod api_import;
 pub mod api_map;
@@ -16,6 +17,7 @@ pub mod ca;
 mod ca_store;
 mod client_key;
 mod xml;
+pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
@@ -260,8 +262,9 @@ pub use sequencer::{
     FipsTestResult, MAX_SEQUENCER_SAMPLES, TokenLocation, analyze_token_samples,
 };
 pub use session::{
-    AuthMacroOutcome, build_cookie_header_for_url, execute_auth_macro,
-    execute_auth_macro_with_headers, extract_macro_token, parse_set_cookie,
+    AuthMacroOutcome, SessionClientProfile, build_cookie_header_for_url, execute_auth_macro,
+    execute_auth_macro_with_headers, execute_auth_macro_with_profile, extract_macro_token,
+    parse_set_cookie,
 };
 pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
