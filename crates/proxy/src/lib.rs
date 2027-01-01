@@ -53,6 +53,7 @@ pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
+pub mod phone;
 mod pool;
 pub mod privacy_audit;
 pub mod race;
@@ -229,6 +230,11 @@ pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts_with_context,
 };
+pub use phone::{
+    Ended as PhoneEnded, LanAddress, PairedPhone, PhoneCapture, PhoneError, PhoneOptions,
+    PhonePage, PhoneStatus, WaitingPhone, grouped_fingerprint, lan_addresses,
+    raise_open_file_limit,
+};
 pub use privacy_audit::{
     DSAR_CANARY_HASH_DOMAIN, DSAR_RECEIPT_DOMAIN, DsarRetainedLocation, DsarSurfaceResult,
     DsarSurfaceStatus, DsarVerdict, DsarVerificationReport, DsarVerifyConfig, MAX_DSAR_CANARY_LEN,
@@ -329,6 +335,10 @@ pub use ws_workbench::{
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
+    #[error(
+        "the proxy listens on this computer only, not on {0}: save a loopback address such as 127.0.0.1"
+    )]
+    Listen(std::net::IpAddr),
     #[error("proxy I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("CA error: {0}")]
@@ -460,9 +470,54 @@ struct ProxyState {
     /// Whether the connections come from Penta's own browser crawl: recorded as its traffic and
     /// never held at Intercept.
     from_crawler: bool,
+    /// Set when the connections are a paired device's ([`phone`]): what they may use.
+    device: Option<dial::Grant>,
 }
 
 impl ProxyState {
+    /// [`dial::route`], and no further than the client may go.
+    async fn route(
+        &self,
+        policy: &ScopePolicy,
+        pipeline: &ProxyPipelineControls,
+        upstream: &Upstream,
+        host: &str,
+        port: u16,
+        risk: ActionRisk,
+    ) -> Result<Route, RouteError> {
+        let route = dial::route(
+            policy,
+            &self.resolver,
+            Some(pipeline),
+            upstream,
+            host,
+            port,
+            risk,
+        )
+        .await?;
+        self.within_reach(route, host)
+    }
+
+    fn within_reach(&self, mut route: Route, host: &str) -> Result<Route, RouteError> {
+        let Some(grant) = self.device else {
+            return Ok(route);
+        };
+        if !grant.sessions {
+            route = route.without_identity();
+        }
+        if !grant.this_computer {
+            if route.reaches_this_computer() {
+                return Err(RouteError::Refused(format!(
+                    "{host} is the computer Penta runs on, which this device may not reach"
+                )));
+            }
+            if route.proxy_is_here() {
+                route = route.asking_for_checked_address();
+            }
+        }
+        Ok(route)
+    }
+
     fn scope_snapshot(&self) -> Arc<ScopePolicy> {
         Arc::clone(
             &self
@@ -481,13 +536,27 @@ impl ProxyState {
         )
     }
 
-    fn pipeline_snapshot(&self) -> Arc<ProxyPipelineControls> {
+    /// The request controls as they are set, the same `Arc` until they are changed.
+    fn saved_pipeline(&self) -> Arc<ProxyPipelineControls> {
         Arc::clone(
             &self
                 .pipeline
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The request controls, without the saved session cookies for a device that may not use
+    /// them.
+    fn pipeline_snapshot(&self) -> Arc<ProxyPipelineControls> {
+        let pipeline = self.saved_pipeline();
+        if pipeline.session_jar.is_some() && self.device.is_some_and(|grant| !grant.sessions) {
+            return Arc::new(ProxyPipelineControls {
+                session_jar: None,
+                ..(*pipeline).clone()
+            });
+        }
+        pipeline
     }
 }
 
@@ -609,6 +678,19 @@ impl RunningProxy {
             .pipeline
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
+    }
+
+    /// Open a port on the private network for the person's own phones, recorded and handled
+    /// like the main listener's traffic but for what [`phone`] says. It closes when the handle
+    /// is dropped and when this proxy stops.
+    ///
+    /// Call it only for something the person themselves did: no saved setting, agent or plugin
+    /// may open this port.
+    ///
+    /// # Errors
+    /// `options.ip` is not of a private network, or the port could not be opened.
+    pub async fn phone_listener(&self, options: PhoneOptions) -> Result<PhoneCapture, PhoneError> {
+        phone::open(Arc::clone(&self.state), options, self.running.subscribe()).await
     }
 
     /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
@@ -763,7 +845,14 @@ pub async fn start_proxy_with_options(
         Some(upstream) => upstream,
         None => Upstream::load(&store).map_err(ProxyError::Upstream)?,
     };
-    let listener = TcpListener::bind(&config.listen_addr).await?;
+    // Whoever saved the address, this port serves this computer alone: it authenticates nobody.
+    let asked: Vec<SocketAddr> = tokio::net::lookup_host(&config.listen_addr)
+        .await?
+        .collect();
+    if let Some(open) = asked.iter().find(|a| !a.ip().is_loopback()) {
+        return Err(ProxyError::Listen(open.ip()));
+    }
+    let listener = TcpListener::bind(asked.as_slice()).await?;
     let addr = listener.local_addr()?;
     upstream
         .check_listener(addr)
@@ -820,6 +909,7 @@ pub async fn start_proxy_with_options(
         listen_port: addr.port(),
         tls_refusals: Arc::clone(&tls_refusals),
         from_crawler: false,
+        device: None,
     });
 
     let announced = options.announce_in.and_then(|workspace| {
@@ -1136,13 +1226,17 @@ async fn forward_http_exchange(
         return ca_download_response(&state.ca, &path_and_query);
     }
     if mitm_host.is_none() && host.eq_ignore_ascii_case(show::SHOW_HOST) {
+        // Staged for a browser here: History's own content.
+        if state.device.is_some() {
+            return denied_response("that address is for a browser on the computer Penta runs on");
+        }
         return show::response(&path_and_query).map(Either::Left);
     }
 
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
+    let pipeline_judged = state.saved_pipeline();
     let pipeline = state.pipeline_snapshot();
-    let pipeline_judged = Arc::clone(&pipeline);
     // A browser's cookies are the target's writing: one that names a secret is not sent. Taken
     // out here, before rules, hooks and Intercept, where a handle is the person's own.
     if state.vault_broker.is_some() {
@@ -1218,16 +1312,16 @@ async fn forward_http_exchange(
         _ => ActionRisk::Active,
     };
     let upstream = state.upstream_snapshot();
-    let mut route = match dial::route(
-        &initial_policy,
-        &state.resolver,
-        Some(&pipeline),
-        &upstream,
-        &host,
-        port,
-        risk_of(&method_str),
-    )
-    .await
+    let mut route = match state
+        .route(
+            &initial_policy,
+            &pipeline,
+            &upstream,
+            &host,
+            port,
+            risk_of(&method_str),
+        )
+        .await
     {
         Ok(route) => route,
         Err(err) => {
@@ -1375,7 +1469,8 @@ async fn forward_http_exchange(
     // Without the key only a handle the text of a rule holds is filled. One that appears any
     // other way may be the page's own text, decoded or put together by a rule or a hook.
     let url_of = |path: &str| format!("{scheme_str}://{host_port}{path}");
-    let rule_handles = if state.vault_broker.is_some() && !has_key {
+    let secrets = state.device.is_none_or(|grant| grant.sessions);
+    let rule_handles = if state.vault_broker.is_some() && !has_key && secrets {
         rewrite.request_handles()
     } else {
         BTreeMap::new()
@@ -1600,16 +1695,16 @@ async fn forward_http_exchange(
     // A scope or upstream setting changed while the request was held applies to this send.
     let current = state.upstream_snapshot();
     if !Arc::ptr_eq(&initial_policy, &policy) || !Arc::ptr_eq(&upstream, &current) {
-        route = match dial::route(
-            &policy,
-            &state.resolver,
-            Some(&pipeline),
-            &current,
-            &host,
-            port,
-            risk_of(&method_str),
-        )
-        .await
+        route = match state
+            .route(
+                &policy,
+                &pipeline,
+                &current,
+                &host,
+                port,
+                risk_of(&method_str),
+            )
+            .await
         {
             Ok(route) => route,
             Err(err) => return denied_response(&err.to_string()),
@@ -1648,7 +1743,9 @@ async fn forward_http_exchange(
         ) {
             Ok(inj) => Some(inj),
             Err(AgentVaultError::NotWritten(handle)) if !has_key => {
-                let how = if protect::is_account_handle(&handle) {
+                let how = if !secrets {
+                    "this device gets saved secrets only after you let it use your sessions"
+                } else if protect::is_account_handle(&handle) {
                     "name the role to send as in the call (`role`) instead of writing its handle"
                 } else {
                     "it is filled only for a client that gives the key in the address \
@@ -1699,8 +1796,8 @@ async fn forward_http_exchange(
     }
 
     let started = Instant::now();
-    let (wire_uri, proxy_auth_hdr) = match route.proxy() {
-        Some(proxy) if proxy.forwards_absolute_form(upstream_tls) => (
+    let (wire_uri, proxy_auth_hdr) = match route.absolute_form_proxy(upstream_tls) {
+        Some(proxy) => (
             format!("http://{host_port}{wire_path}"),
             proxy.proxy_authorization(),
         ),
@@ -1808,7 +1905,7 @@ async fn forward_http_exchange(
         let unchanged = || {
             Arc::ptr_eq(&policy, &state.scope_snapshot())
                 && Arc::ptr_eq(&current, &state.upstream_snapshot())
-                && Arc::ptr_eq(&pipeline_judged, &state.pipeline_snapshot())
+                && Arc::ptr_eq(&pipeline_judged, &state.saved_pipeline())
         };
         if sent_again || !may_repeat || !unchanged() {
             return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
@@ -2818,7 +2915,7 @@ async fn serve_mitm<S>(
         let target = target.clone();
         let pool = Arc::clone(&pool);
         // Some clients repeat it inside the tunnel. Another one is the target's business.
-        if state.client_key.is_in(req.headers()) {
+        if state.device.is_some() || state.client_key.is_in(req.headers()) {
             req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         }
         async move {
@@ -2854,18 +2951,20 @@ async fn connect_passthrough(
         .map_err(Refusal::Denied)?;
     let upstream = state.upstream_snapshot();
     let routed = if policy.in_scope(host_port) {
-        dial::route(
-            policy,
-            &state.resolver,
-            Some(&pipeline),
-            &upstream,
-            host,
-            port,
-            ActionRisk::Passive,
-        )
-        .await
+        state
+            .route(
+                policy,
+                &pipeline,
+                &upstream,
+                host,
+                port,
+                ActionRisk::Passive,
+            )
+            .await
     } else {
-        dial::browse(policy, &state.resolver, &pipeline, &upstream, host, port).await
+        dial::browse(policy, &state.resolver, &pipeline, &upstream, host, port)
+            .await
+            .and_then(|route| state.within_reach(route, host))
     };
     let route = routed.map_err(|err| match err {
         dial::RouteError::Target(

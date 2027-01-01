@@ -1,7 +1,7 @@
 //! A request that would come back to Penta's own listener is refused once, with one History row;
 //! another port of the same machine is reached as ever.
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,13 +20,12 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const STEP: Duration = Duration::from_secs(5);
 
-fn scope(more: &[IpAddr]) -> ScopePolicy {
-    let mut hosts = vec![
+fn scope() -> ScopePolicy {
+    let hosts = vec![
         "127.0.0.1".to_string(),
         "localhost".to_string(),
         "::1".to_string(),
     ];
-    hosts.extend(more.iter().map(ToString::to_string));
     ScopePolicy::new(hosts, vec![], true).for_operator()
 }
 
@@ -104,13 +103,7 @@ async fn server() -> std::io::Result<SocketAddr> {
 #[tokio::test]
 async fn a_request_for_the_proxy_itself_is_refused_once() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
-    let proxy = proxy_at(
-        "127.0.0.1:0",
-        scope(&[]),
-        &store,
-        ProxyStartOptions::default(),
-    )
-    .await?;
+    let proxy = proxy_at("127.0.0.1:0", scope(), &store, ProxyStartOptions::default()).await?;
     let port = proxy.addr.port();
 
     let answer = ask(proxy.addr, &get(&format!("127.0.0.1:{port}"))).await?;
@@ -131,39 +124,11 @@ async fn a_request_for_the_proxy_itself_is_refused_once() -> TestResult {
 }
 
 #[tokio::test]
-async fn listeners_on_ipv6_and_every_address_know_themselves() -> TestResult {
+async fn a_listener_on_ipv6_knows_itself() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
-    let v6 = proxy_at("[::1]:0", scope(&[]), &store, ProxyStartOptions::default()).await?;
+    let v6 = proxy_at("[::1]:0", scope(), &store, ProxyStartOptions::default()).await?;
     let answer = ask(v6.addr, &get(&v6.addr.to_string())).await?;
-    refused_once(&answer, &store, 1)?;
-
-    // This machine's address on the network, when it has one. Nothing is sent to find it.
-    let lan = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|socket| {
-            socket.connect("192.0.2.1:9")?;
-            socket.local_addr()
-        })
-        .ok()
-        .map(|addr| addr.ip())
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
-    let store = WorkspaceStore::open_in_memory()?;
-    let lan_hosts: Vec<IpAddr> = lan.into_iter().collect();
-    let any = proxy_at(
-        "0.0.0.0:0",
-        scope(&lan_hosts),
-        &store,
-        ProxyStartOptions::default(),
-    )
-    .await?;
-    let port = any.addr.port();
-    let here = SocketAddr::from(([127, 0, 0, 1], port));
-    let answer = ask(here, &get(&here.to_string())).await?;
-    refused_once(&answer, &store, 1)?;
-    if let Some(ip) = lan {
-        let answer = ask(here, &get(&SocketAddr::new(ip, port).to_string())).await?;
-        refused_once(&answer, &store, 2)?;
-    }
-    Ok(())
+    refused_once(&answer, &store, 1)
 }
 
 #[tokio::test]
@@ -181,13 +146,7 @@ async fn a_tunnel_to_the_proxy_itself_is_refused_once() -> TestResult {
 
     // In scope and decrypted: the request inside is refused.
     let store = WorkspaceStore::open_in_memory()?;
-    let proxy = proxy_at(
-        "127.0.0.1:0",
-        scope(&[]),
-        &store,
-        ProxyStartOptions::default(),
-    )
-    .await?;
+    let proxy = proxy_at("127.0.0.1:0", scope(), &store, ProxyStartOptions::default()).await?;
     let authority = format!("localhost:{}", proxy.addr.port());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(proxy.ca_pem.as_bytes())?)?;
@@ -224,7 +183,7 @@ async fn the_socks_listener_and_pentas_own_sends_are_refused_too() -> TestResult
     let store = WorkspaceStore::open_in_memory()?;
     let socks = proxy::start_socks5_proxy(
         "127.0.0.1:0",
-        Arc::new(scope(&[])),
+        Arc::new(scope()),
         Upstream::direct(),
         EventBus::new(),
     )
@@ -245,20 +204,14 @@ async fn the_socks_listener_and_pentas_own_sends_are_refused_too() -> TestResult
     .await??;
     assert_eq!(reply, [5, 2], "not allowed");
 
-    let proxy = proxy_at(
-        "127.0.0.1:0",
-        scope(&[]),
-        &store,
-        ProxyStartOptions::default(),
-    )
-    .await?;
+    let proxy = proxy_at("127.0.0.1:0", scope(), &store, ProxyStartOptions::default()).await?;
     let send = ReplayRequest {
         method: "GET".into(),
         url: format!("http://{}/", proxy.addr),
         headers: Default::default(),
         body: Vec::new(),
     };
-    let sent = replay_with_options(&send, &scope(&[]), &store, ReplayOptions::default()).await;
+    let sent = replay_with_options(&send, &scope(), &store, ReplayOptions::default()).await;
     assert!(
         matches!(&sent, Err(ReplayError::PolicyDenied(why)) if why.contains("Penta's own proxy")),
         "{sent:?}"

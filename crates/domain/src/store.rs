@@ -751,6 +751,14 @@ ALTER TABLE traffic_exchanges ADD COLUMN account TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_traffic_account ON traffic_exchanges(account) WHERE account <> '';
 "#;
 
+/// The paired device that sent the exchange, by the name the person gave it; empty for every
+/// other exchange. A device is not an account, so it has a column of its own.
+const MIGRATION_0042_NAME: &str = "0042_traffic_device";
+const MIGRATION_0042_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN device TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_device ON traffic_exchanges(device) WHERE device <> '';
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -831,6 +839,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
+    (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1503,6 +1512,8 @@ pub struct WorkspaceStore {
     new_assets: tokio::sync::broadcast::Sender<AssetNode>,
     /// The account this handle's exchanges are recorded under ([`Self::recording_as`]).
     account: Option<Arc<str>>,
+    /// The paired device its exchanges are recorded from ([`Self::recording_from_device`]).
+    device: Option<Arc<str>>,
 }
 
 /// How many written assets a watcher may be behind before the oldest are dropped.
@@ -1545,6 +1556,15 @@ impl WorkspaceStore {
     pub fn recording_as(&self, name: &str) -> Self {
         Self {
             account: Some(Arc::from(name)),
+            ..self.clone()
+        }
+    }
+
+    /// A handle that records every exchange it writes as sent from the device `name`.
+    #[must_use]
+    pub fn recording_from_device(&self, name: &str) -> Self {
+        Self {
+            device: Some(Arc::from(name)),
             ..self.clone()
         }
     }
@@ -1636,6 +1656,7 @@ impl WorkspaceStore {
             secrets: Arc::default(),
             new_assets: asset_feed(),
             account: None,
+            device: None,
         })
     }
 
@@ -1664,6 +1685,7 @@ impl WorkspaceStore {
             secrets: Arc::default(),
             new_assets: asset_feed(),
             account: None,
+            device: None,
         })
     }
 
@@ -1753,6 +1775,7 @@ impl WorkspaceStore {
             secrets: Arc::default(),
             new_assets: asset_feed(),
             account: None,
+            device: None,
         })
     }
 
@@ -2037,6 +2060,7 @@ impl WorkspaceStore {
             resp_body_text,
             duration_ms,
             self.account.as_deref(),
+            self.device.as_deref(),
         )?;
         tx.commit()?;
         Ok(id)
@@ -7096,6 +7120,7 @@ fn insert_exchange(
     resp_body_text: &str,
     duration_ms: Option<u64>,
     account: Option<&str>,
+    device: Option<&str>,
 ) -> Result<i64, StoreError> {
     let request_headers = normalized_headers_json(&record.request_headers_json);
     let response_headers = normalized_headers_json(&record.response_headers_json);
@@ -7110,8 +7135,8 @@ fn insert_exchange(
             (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
              request_headers_json, response_headers_json, scheme, tool,
              response_length, mime_type, page_title, duration_ms, extension,
-             http_version, state, state_reason, param_count, request_body_missing, account)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             http_version, state, state_reason, param_count, request_body_missing, account, device)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             record.timestamp_ms,
             record.method,
@@ -7135,6 +7160,7 @@ fn insert_exchange(
             traffic_query::param_count(&record.path, &request_headers, req_body_text),
             record.request_body_missing,
             account.unwrap_or_default(),
+            device.unwrap_or_default(),
         ],
     )?;
     let id = tx.last_insert_rowid();
