@@ -32,6 +32,7 @@ mod recording;
 pub mod rendering;
 mod stage;
 pub(crate) mod stop;
+pub(crate) mod system_proxy;
 mod tab_drag;
 pub mod tabs;
 mod topbar;

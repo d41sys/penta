@@ -268,34 +268,6 @@ pub async fn run_workflow(
     run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
 }
 
-/// Execute a validated `WorkflowSpec` DAG with optional live LLM backend (for `AgentIntent`
-/// multi-turn workers) and Zero-Leak `AgentVaultBroker`.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_workflow_with_runtime(
-    spec: &WorkflowSpec,
-    ctx: &WorkflowRunContext,
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: &EventBus,
-    vault: &AgentVaultBroker,
-    llm_backend: Option<&dyn LlmBackend>,
-    registry: Option<&PluginRegistry>,
-    prior_state: Option<WorkflowRunState>,
-) -> Result<WorkflowRunState, WorkflowEngineError> {
-    let runtime = WorkflowRuntime {
-        policy,
-        store,
-        blobs,
-        bus,
-        vault,
-        llm_backend,
-        registry,
-        cleanup_hook: None,
-    };
-    run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
-}
-
 /// Execute or resume a validated `WorkflowSpec` DAG using `WorkflowRuntime` (including optional
 /// `WorkflowCleanupHook` rollback callback, per-node SQLite checkpointing, safety enforcement,
 /// and RAII Drop-guarded cleanup).

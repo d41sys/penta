@@ -14,7 +14,7 @@ use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
     HeaderList, MachineResult, PocReplayRecord, ProofManifest, ProvenFinding, ProvenWrite, Role,
     StoreError, TrafficRecord, TrafficScheme, TrafficState, VerdictSource, WorkspaceStore,
-    compute_finding_fingerprint, severity_label,
+    compute_finding_fingerprint, finding_origin, severity_label,
 };
 use policy::ScopePolicy;
 use proxy::browser::find_chromium;
@@ -1042,18 +1042,18 @@ const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a re
     deletes data more than once, so nothing was sent. Send it once yourself and cite the \
     recorded exchange.";
 
-/// Fingerprint of a finding: class, host and attack URL, so the same bug found twice shares one.
+/// Fingerprint of a finding: class, server and attack URL, so the same bug found twice shares one.
 fn fingerprint(draft: &FindingDraft, proof: &PocProof) -> String {
     fingerprint_for(&draft.cwe, &proof.attack.method, &proof.attack.url)
 }
 
 /// [`fingerprint`] from a CWE, the method and the attacked URL.
 pub(crate) fn fingerprint_for(cwe: &str, method: &str, attack_url: &str) -> String {
-    let host = url::Url::parse(attack_url)
-        .ok()
-        .and_then(|u| u.host_str().map(ToString::to_string))
-        .unwrap_or_else(|| "workspace".to_string());
-    compute_finding_fingerprint(cwe, &host, &format!("{} {attack_url}", method.trim()))
+    compute_finding_fingerprint(
+        cwe,
+        &finding_origin(attack_url),
+        &format!("{} {attack_url}", method.trim()),
+    )
 }
 
 /// Why History row `id` is not the control of `proof`, which is an answered exchange of the
@@ -2623,6 +2623,51 @@ mod tests {
             weaker,
             Err(StoreError::FindingHeld { same_bug: true, .. })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_bug_on_two_ports_is_two_findings() -> TestResult {
+        let (_, one) = leaking_server();
+        let (_, two) = leaking_server();
+        let (one, two) = (one.await?, two.await?);
+        let r = rig(one)?;
+        let policy = ScopePolicy::new(vec![two.to_string()], vec![], true);
+        let on_two = GateContext {
+            policy: &policy,
+            ..r.ctx(6, true)
+        };
+        let first = args(&r.store, one, r.traffic_id);
+        submit(&r.ctx(5, true), &first).await?;
+        let kept = r.store.get_finding("F-ECHO-1")?.ok_or("stored")?;
+        assert_eq!(kept.status, "verified");
+
+        // An earlier Penta kept it under a key without its port.
+        let mut triage = r.store.list_finding_triages()?.remove(0);
+        triage.fingerprint = compute_finding_fingerprint("cwe-116", "127.0.0.1", "GET /search?q=");
+        r.store
+            .upsert_finding_triage(&triage, VerdictSource::Proof)?;
+
+        // Its id is taken on the other port, and free to be proven again on its own.
+        let mut second = args(&r.store, two, r.traffic_id);
+        let parsed = parse_submission(&second)?;
+        let refused = submit_finding(&on_two, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+        assert!(matches!(refused, Err(GateError::IdInUse(id)) if id == "F-ECHO-1"));
+        assert_eq!(r.store.get_finding("F-ECHO-1")?.ok_or("kept")?, kept);
+        let again = submit(&r.ctx(7, true), &first).await?;
+        assert!(matches!(again, GateOutcome::Verified { .. }));
+
+        second["finding_id"] = json!("F-ECHO-2");
+        submit(&on_two, &second).await?;
+        for (addr, id) in [(one, "F-ECHO-1"), (two, "F-ECHO-2")] {
+            let url = format!("http://{addr}/search?q=1");
+            let fp = fingerprint_for("cwe-116", "GET", &url);
+            assert_eq!(
+                r.store.find_finding_by_fingerprint(&fp)?.as_deref(),
+                Some(id)
+            );
+        }
+        std::fs::remove_dir_all(&r.dir)?;
         Ok(())
     }
 

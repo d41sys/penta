@@ -2535,6 +2535,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_nuclei_match_on_two_ports_is_two_findings() -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        // Nuclei 3 names the host without its port, and a service by `host:port`.
+        let scan = [
+            "http://shop.lab.local:3000/login",
+            "http://shop.lab.local:8080/login",
+            "http://shop.lab.local/login",
+            "http://shop.lab.local:80/login",
+            "shop.lab.local:22",
+            "shop.lab.local:2222",
+        ]
+        .map(|at| {
+            format!(
+                r#"{{"template-id":"xss-q","info":{{"name":"XSS","severity":"high"}},"host":"shop.lab.local","matched-at":"{at}"}}"#
+            )
+        })
+        .join("\n");
+        let report = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!(
+            (report.findings_added, report.findings_deduplicated),
+            (5, 1)
+        );
+
+        // An earlier Penta kept the one on port 22 under a key without it.
+        let mut triage = store
+            .list_finding_triages()?
+            .into_iter()
+            .find(|t| t.fingerprint.contains(":22:"))
+            .ok_or("port 22")?;
+        let place = triage.fingerprint.rsplit(':').next().ok_or("key")?;
+        triage.fingerprint = format!("{place}:");
+        store.upsert_finding_triage(&triage, domain::VerdictSource::Scan)?;
+        let again = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!((again.findings_added, again.findings_deduplicated), (0, 6));
+        Ok(())
+    }
+
     /// Stores the finding `id` as the proof gate leaves one whose proof did not hold.
     fn gate_dismissed(store: &WorkspaceStore, id: &str, url: &str) -> Result<(), StoreError> {
         store

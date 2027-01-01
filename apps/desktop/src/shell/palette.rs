@@ -120,6 +120,7 @@ pub(super) enum Run {
     Browser,
     CopyCa,
     RevealCa,
+    MacProxy,
     Workspace(PathBuf),
     OpenFolder,
     NewWorkspace,
@@ -662,6 +663,23 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         ),
     };
     out.push(proxy.keywords(["listener", "mitm"]));
+    if super::system_proxy::offered() {
+        let words = if app.mac_proxy.is_on() {
+            "shell.palette.mac_proxy_off"
+        } else {
+            "shell.palette.mac_proxy_on"
+        };
+        out.push(
+            Entry::new(
+                Scope::Proxy,
+                "mac-proxy-toggle",
+                cx.text(words),
+                icons::global(),
+                Run::MacProxy,
+            )
+            .keywords(["system proxy", "macos", "apps", "networksetup"]),
+        );
+    }
     out.push(
         Entry::new(
             Scope::Proxy,
@@ -923,6 +941,7 @@ impl App {
             Run::Browser => self.open_browser(),
             Run::CopyCa => self.copy_ca(),
             Run::RevealCa => self.reveal_ca(),
+            Run::MacProxy => self.toggle_mac_proxy(),
             Run::Workspace(path) => self.switch_workspace(act, path),
             Run::OpenFolder => act.open_panel(
                 "shell-workspace-pick",

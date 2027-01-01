@@ -46,6 +46,9 @@ fn query(path: &str, id: &str, quoted: &AtomicUsize) -> String {
         // Two checks prove it: the quote, and the condition.
         "/both" if odd => "ERROR: unterminated quoted string at or near \"'\"".into(),
         "/both" if id.contains("7=8") || id.contains("'7'='8") => "<p>no rows</p>".into(),
+        // A script that keeps its quotes; tags come through only beside the 8.
+        "/echo" if id.starts_with('8') => format!("<html><script>var id = '{id}'</script>"),
+        "/echo" => format!("<html><script>var id = '{}'</script>", id.replace('<', "")),
         "/changing" => "x".repeat(1_000 * (1 + quoted.fetch_add(1, Ordering::SeqCst))),
         "/numeric" if id.contains(['\'', '"', '\\']) => {
             "SQLSTATE[42601]: Syntax error: 7 ERROR: syntax error at or near \"'\"".into()
@@ -436,6 +439,30 @@ async fn a_finding_two_checks_prove_or_a_person_judged_gets_its_evidence_once() 
     store.set_findings_triage_state(std::slice::from_ref(&first.id), "false_positive")?;
     audit(&store, addr, &targets, cfg).await;
     assert_eq!(evidence(&store, &first.id)?, kept);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_surer_proof_replaces_the_text_of_a_finding_and_adds_its_evidence() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let cfg = only(&[CheckId::XssReflected]);
+    audit(&store, addr, &["/echo?id=7"], cfg.clone()).await;
+    let guess = finding(&store)?;
+    assert!(guess.summary.contains("Confidence: Tentative"), "{guess:?}");
+
+    audit(&store, addr, &["/echo?id=8"], cfg.clone()).await;
+    let proven = finding(&store)?;
+    assert_eq!(proven.id, guess.id);
+    assert!(proven.summary.contains("Confidence: Firm"), "{proven:?}");
+    assert_ne!(proven.traffic_id, guess.traffic_id);
+    let kept = evidence(&store, &proven.id)?;
+    assert_eq!(kept.len(), 2 + 2);
+
+    // Neither the weaker proof nor the same one again changes it.
+    audit(&store, addr, &["/echo?id=7", "/echo?id=8"], cfg).await;
+    assert_eq!(finding(&store)?.summary, proven.summary);
+    assert_eq!(evidence(&store, &proven.id)?, kept);
     Ok(())
 }
 

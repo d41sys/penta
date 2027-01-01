@@ -367,14 +367,6 @@ fn tokenize(text: &str) -> Vec<&str> {
     tokens
 }
 
-/// Word-level diff: words, whitespace runs and punctuation are aligned as units, and runs
-/// with the same op are merged into spans. With `ignore_whitespace`, any two whitespace runs
-/// compare equal.
-#[must_use]
-pub fn compute_word_diff(left: &str, right: &str, ignore_whitespace: bool) -> WordDiffResult {
-    compute_word_diff_masked(left, right, ignore_whitespace, &DiffMasks::default())
-}
-
 /// The tokens of `text`, each flagged when it is a masked run: the tokens a mask's match
 /// touches are joined into one, so masked runs of any length align as one unit.
 fn masked_tokens<'a>(text: &'a str, masks: &DiffMasks) -> Vec<(&'a str, bool)> {
@@ -414,7 +406,9 @@ fn masked_tokens<'a>(text: &'a str, masks: &DiffMasks) -> Vec<(&'a str, bool)> {
     out
 }
 
-/// [`compute_word_diff`], with `masks`' matches ignored.
+/// Word-level diff: words, whitespace runs and punctuation are aligned as units, and runs
+/// with the same op are merged into spans. With `ignore_whitespace`, any two whitespace runs
+/// compare equal. `masks`' matches are ignored.
 #[must_use]
 pub fn compute_word_diff_masked<'a>(
     left: &'a str,
@@ -618,10 +612,11 @@ mod tests {
 
     #[test]
     fn word_diff_marks_changed_words_inside_a_line() {
-        let diff = compute_word_diff(
+        let diff = compute_word_diff_masked(
             r#"{"owner": "alice", "role": "user"}"#,
             r#"{"owner": "alice", "role": "admin"}"#,
             false,
+            &DiffMasks::default(),
         );
         assert_eq!(diff.removed_words, 1);
         assert_eq!(diff.added_words, 1);
@@ -636,7 +631,7 @@ mod tests {
             vec![(DiffOp::Removed, "user"), (DiffOp::Added, "admin")]
         );
 
-        let ws = compute_word_diff("a  b\tc", "a b c", true);
+        let ws = compute_word_diff_masked("a  b\tc", "a b c", true, &DiffMasks::default());
         assert!(ws.spans.iter().all(|s| s.op == DiffOp::Equal));
     }
 

@@ -736,24 +736,6 @@ pub fn parse_intake_json(
     }
 }
 
-/// Parse HackerOne report JSON (single report, JSON:API `{ "data": ... }`, or report array).
-pub fn parse_hackerone_json(raw_json: &str) -> Result<Vec<TriageFinding>, TriageError> {
-    let value = parse_bounded_json(raw_json)?;
-    parse_hackerone_value(&value)
-}
-
-/// Parse Bugcrowd submission JSON (single submission, `{ "submissions": [...] }`, or array).
-pub fn parse_bugcrowd_json(raw_json: &str) -> Result<Vec<TriageFinding>, TriageError> {
-    let value = parse_bounded_json(raw_json)?;
-    parse_bugcrowd_value(&value)
-}
-
-/// Parse OASIS SARIF 2.1.0 JSON results into normalized [`TriageFinding`] entries.
-pub fn parse_sarif_json(raw_json: &str) -> Result<Vec<TriageFinding>, TriageError> {
-    let value = parse_bounded_json(raw_json)?;
-    parse_sarif_value(&value)
-}
-
 fn parse_bounded_json(raw_json: &str) -> Result<Value, TriageError> {
     if raw_json.len() > MAX_INTAKE_JSON_BYTES {
         return Err(TriageError::InputTooLarge {
@@ -1620,45 +1602,6 @@ pub fn export_triage_queue_markdown(entries: &[TriageQueueEntry]) -> String {
             safe_target,
         ));
     }
-    out
-}
-
-/// Export a triage queue to XSS-escaped HTML table rows with strictly validated reference links.
-#[must_use]
-pub fn export_triage_queue_html(entries: &[TriageQueueEntry]) -> String {
-    let mut out = String::from(
-        "<table class=\"penta-triage-queue\"><thead><tr><th>Tier</th><th>Score</th><th>Severity</th><th>KEV</th><th>EPSS</th><th>SLA</th><th>ID</th><th>Title</th><th>Reporter</th><th>Target</th></tr></thead><tbody>",
-    );
-    for entry in entries {
-        let f = &entry.finding;
-        let epss = f
-            .epss_score
-            .map(|v| format!("{v:.2}"))
-            .unwrap_or_else(|| "-".to_string());
-        let target_cell = f
-            .target_url
-            .as_deref()
-            .and_then(|u| validate_safe_reference_url(u).ok())
-            .map(|u| {
-                let escaped = escape_html(&u);
-                format!("<a href=\"{escaped}\" rel=\"noopener noreferrer\">{escaped}</a>")
-            })
-            .unwrap_or_else(|| "-".to_string());
-        out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(entry.priority.tier.as_str()),
-            entry.priority.score,
-            escape_html(f.severity.as_str()),
-            if f.in_kev { "YES" } else { "no" },
-            epss,
-            escape_html(&entry.sla.status.label()),
-            escape_html(&f.id),
-            escape_html(&f.title),
-            escape_html(f.reporter.as_deref().unwrap_or("-")),
-            target_cell,
-        ));
-    }
-    out.push_str("</tbody></table>");
     out
 }
 

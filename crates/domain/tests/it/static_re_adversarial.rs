@@ -367,7 +367,7 @@ fn parses_valid_elf64_sections_mitigations_and_anomalies() -> Result<(), Box<dyn
         .iter()
         .find(|s| s.name == ".rwx")
         .ok_or("missing .rwx section")?;
-    assert!(rwx.is_rwx());
+    assert!(rwx.readable && rwx.writable && rwx.executable);
 
     assert!(report.anomalies.iter().any(|a| matches!(
         a,

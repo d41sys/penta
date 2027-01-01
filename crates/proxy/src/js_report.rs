@@ -333,7 +333,6 @@ pub struct JsCache {
     /// is no script.
     referers: HashMap<(i64, i64), Option<(String, Server)>>,
     read: usize,
-    loaded: usize,
 }
 
 impl JsCache {
@@ -341,12 +340,6 @@ impl JsCache {
     #[must_use]
     pub const fn responses_read(&self) -> usize {
         self.read
-    }
-
-    /// How many History rows have been loaded since the cache was made.
-    #[must_use]
-    pub const fn rows_loaded(&self) -> usize {
-        self.loaded
     }
 }
 
@@ -1126,7 +1119,6 @@ impl Reader<'_> {
     }
 
     fn response(&mut self, id: i64) -> Result<Option<Response>, String> {
-        self.cache.loaded += 1;
         let record = self
             .store
             .get_traffic_by_id(id)

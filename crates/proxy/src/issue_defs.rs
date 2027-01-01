@@ -7,8 +7,6 @@
 //! issues and fail when one of their rule ids has no definition, or a definition names a rule
 //! no module raises.
 
-use std::cmp::Ordering;
-
 /// Whether a rule only reads traffic or sends its own requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueKind {
@@ -103,14 +101,6 @@ pub fn catalog() -> &'static [IssueDef] {
 #[must_use]
 pub fn find(id: &str) -> Option<&'static IssueDef> {
     CATALOG.iter().find(|d| d.id == id)
-}
-
-/// Definitions sorted for a table: by severity (highest first), then name.
-#[must_use]
-pub fn compare_by_severity(a: &IssueDef, b: &IssueDef) -> Ordering {
-    b.typical_severity
-        .cmp(&a.typical_severity)
-        .then_with(|| a.name.cmp(b.name))
 }
 
 const MDN_CSP: &str =

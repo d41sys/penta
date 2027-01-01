@@ -231,8 +231,6 @@ struct Index {
     file: Ranges,
     mapped: Ranges,
     code: Ranges,
-    /// Sections by id.
-    sections: Ranges,
 }
 
 impl Image {
@@ -300,16 +298,10 @@ impl Image {
                 .map(|s| (s.addr, s.addr + s.size, 0))
                 .collect()
         };
-        let sections = self
-            .sections
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.addr, s.addr + s.size, i as u32));
         self.index = Index {
             file: Ranges::build(file),
             mapped: Ranges::build(mapped),
             code: Ranges::build(code),
-            sections: Ranges::build(sections),
         };
         Ok(())
     }
@@ -345,12 +337,6 @@ impl Image {
         };
         let delta = addr.checked_sub(start)?;
         Some((off.checked_add(delta)?, file_size.checked_sub(delta)?))
-    }
-
-    /// The section that holds `addr`, if any.
-    #[must_use]
-    pub fn section_of(&self, addr: u64) -> Option<&Section> {
-        self.sections.get(self.index.sections.find(addr)? as usize)
     }
 
     /// Whether `addr` lies in an executable section (or segment, when there are no sections).
@@ -461,8 +447,7 @@ impl Image {
             .sum();
         let index = self.index.file.footprint()
             + self.index.mapped.footprint()
-            + self.index.code.footprint()
-            + self.index.sections.footprint();
+            + self.index.code.footprint();
         size_of::<Self>()
             + name(&self.machine)
             + sections

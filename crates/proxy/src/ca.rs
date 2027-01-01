@@ -39,8 +39,6 @@ pub(crate) const MAX_STORED_CA_BYTES: u64 = 64 * 1024;
 /// Host the proxy answers itself, without contacting any upstream or recording traffic:
 /// `http://penta/` links to the CA certificate, `http://penta/cert` downloads it.
 pub const CA_DOWNLOAD_HOST: &str = "penta";
-/// Address of the CA download page for clients using the proxy.
-pub const CA_DOWNLOAD_URL: &str = "http://penta/";
 const CA_DOWNLOAD_FILENAME: &str = "penta-ca.der";
 const CA_DOWNLOAD_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Penta CA certificate</title></head><body><h1>Penta proxy</h1><p><a href=\"/cert\">Download the CA certificate</a> (penta-ca.der) and trust it to inspect HTTPS through this proxy.</p></body></html>";
 
@@ -658,12 +656,6 @@ impl WorkspaceCa {
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
-    }
-
-    /// The CA certificate in DER form, byte-identical to the certificate inside the PEM.
-    #[must_use]
-    pub fn ca_cert_der(&self) -> &[u8] {
-        self.ca_der.as_ref()
     }
 
     /// SHA-256 of the DER certificate as colon-separated uppercase hex, as browsers show it.

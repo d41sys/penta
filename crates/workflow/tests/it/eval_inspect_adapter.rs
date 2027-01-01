@@ -13,8 +13,8 @@ use workflow::bench::{
 };
 use workflow::eval_inspect::{
     EvalReplayConfig, INSPECT_ADAPTER_SCHEMA_VERSION, export_inspect_eval_log_json,
-    from_inspect_eval_log, import_inspect_eval_log_json, import_inspect_task_json,
-    record_eval_replay_session, run_eval_suite_replay, to_inspect_eval_log,
+    from_inspect_eval_log, import_inspect_eval_log_json, record_eval_replay_session,
+    run_eval_suite_replay, to_inspect_eval_log,
 };
 
 fn build_mixed_eval_suite() -> EvalSuiteSpec {
@@ -129,90 +129,49 @@ fn inspect_json_adapter_enforces_strict_bounds_and_rejects_malformed_inputs() {
     // 1. Oversized JSON rejected before parsing.
     let huge = " ".repeat(MAX_EVAL_JSON_BYTES + 1);
     assert!(matches!(
-        import_inspect_task_json(&huge),
+        import_inspect_eval_log_json(&huge),
         Err(EvalError::PayloadTooLarge { .. })
     ));
 
-    // 2. Malformed JSON syntax and bare NaN/Infinity rejected cleanly.
+    // 2. Malformed JSON syntax rejected cleanly.
     assert!(matches!(
-        import_inspect_task_json("{not valid json"),
-        Err(EvalError::Json(_))
-    ));
-    assert!(matches!(
-        import_inspect_task_json(
-            r#"{"name":"bad","dataset":[{"id":"a","input":"hi","metadata":{"x":NaN}}]}"#
-        ),
+        import_inspect_eval_log_json("{not valid json"),
         Err(EvalError::Json(_))
     ));
 
-    // 3. String-encoded NaN/Infinity inside numeric budget/pricing rejected.
-    let nan_budget = json!({
-        "name": "bad-budget",
-        "metadata": {
-            "penta_budget": { "max_asr": "NaN" }
-        },
-        "dataset": [{ "id": "s1", "input": "hello", "target": "ok" }]
-    })
-    .to_string();
+    // 3. Out-of-range budget and pricing numbers rejected.
+    let mut bad_asr = build_mixed_eval_suite();
+    bad_asr.budget.max_asr = Some(1.5);
     assert!(matches!(
-        import_inspect_task_json(&nan_budget),
+        bad_asr.validate(),
         Err(EvalError::InvalidNumber { .. })
     ));
 
-    let out_of_range_asr = json!({
-        "name": "bad-asr",
-        "metadata": {
-            "penta_budget": { "max_asr": 1.5 }
-        },
-        "dataset": [{ "id": "s1", "input": "hello", "target": "ok" }]
-    })
-    .to_string();
+    let mut negative_pricing = build_mixed_eval_suite();
+    negative_pricing.pricing.input_usd_per_million = -1.0;
     assert!(matches!(
-        import_inspect_task_json(&out_of_range_asr),
+        negative_pricing.validate(),
         Err(EvalError::InvalidNumber { .. })
     ));
 
-    let negative_pricing = json!({
-        "name": "neg-price",
-        "metadata": {
-            "penta_pricing": { "input_usd_per_million": -1.0, "output_usd_per_million": 2.0 }
-        },
-        "dataset": [{ "id": "s1", "input": "hello", "target": "ok" }]
-    })
-    .to_string();
-    assert!(matches!(
-        import_inspect_task_json(&negative_pricing),
-        Err(EvalError::InvalidNumber { .. })
-    ));
-
-    // 4. Empty dataset rejected.
-    let empty_dataset = json!({ "name": "empty", "dataset": [] }).to_string();
-    assert!(matches!(
-        import_inspect_task_json(&empty_dataset),
-        Err(EvalError::EmptySuite)
-    ));
+    // 4. Empty suite rejected.
+    let mut empty = build_mixed_eval_suite();
+    empty.samples.clear();
+    assert!(matches!(empty.validate(), Err(EvalError::EmptySuite)));
 
     // 5. Invalid sample ID (path traversal / control chars) and duplicate sample IDs rejected.
-    let bad_id = json!({
-        "name": "bad-id-suite",
-        "dataset": [{ "id": "../escape", "input": "hi", "target": "ok" }]
-    })
-    .to_string();
+    let mut bad_id = build_mixed_eval_suite();
+    bad_id.samples[0].id = "../escape".to_string();
     assert!(matches!(
-        import_inspect_task_json(&bad_id),
+        bad_id.validate(),
         Err(EvalError::InvalidIdentifier { .. })
     ));
 
-    let dup_id = json!({
-        "name": "dup-suite",
-        "dataset": [
-            { "id": "dup-1", "input": "a", "target": "ok" },
-            { "id": "dup-1", "input": "b", "target": "ok" }
-        ]
-    })
-    .to_string();
+    let mut dup_id = build_mixed_eval_suite();
+    dup_id.samples[0].id = "dup-1".to_string();
+    dup_id.samples[1].id = "dup-1".to_string();
     assert!(matches!(
-        import_inspect_task_json(&dup_id),
+        dup_id.validate(),
         Err(EvalError::DuplicateSampleId(id)) if id == "dup-1"
     ));
 

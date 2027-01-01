@@ -45,15 +45,6 @@ impl FrameRateCap {
             FrameRateCap::Fps30 => "30 fps",
         }
     }
-
-    pub fn target_frame_ms(self) -> Option<f32> {
-        match self {
-            FrameRateCap::Display => None,
-            FrameRateCap::Fps120 => Some(1000.0 / 120.0),
-            FrameRateCap::Fps60 => Some(1000.0 / 60.0),
-            FrameRateCap::Fps30 => Some(1000.0 / 30.0),
-        }
-    }
 }
 
 /// Graphics backend preference (takes effect on next launch).

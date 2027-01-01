@@ -364,11 +364,6 @@ impl TabletopSession {
     }
 
     #[must_use]
-    pub const fn current_inject_index(&self) -> usize {
-        self.cursor
-    }
-
-    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.cursor >= self.scenario.injects.len()
     }
