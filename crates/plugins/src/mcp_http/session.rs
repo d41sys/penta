@@ -75,7 +75,7 @@ impl McpHttpSession {
         let params = json!({
             "protocolVersion": ASKED_VERSION,
             "capabilities": {},
-            "clientInfo": { "name": client_name, "version": "0.1.0" }
+            "clientInfo": { "name": client_name, "version": env!("CARGO_PKG_VERSION") }
         });
         match session.request(0, "initialize", params).await {
             Ok(answer) => {

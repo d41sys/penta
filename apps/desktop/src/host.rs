@@ -233,6 +233,9 @@ impl Host {
             eprintln!("penta-weft: secrets not moved out of the workspace: {e}");
             Vec::new()
         });
+        if let Err(e) = proxy::move_mcp_headers(&store) {
+            eprintln!("penta-weft: MCP headers not moved out of the workspace: {e}");
+        }
         if let Err(e) = proxy::seal_stored_logins(&store) {
             eprintln!("penta-weft: login passwords not sealed: {e}");
         }

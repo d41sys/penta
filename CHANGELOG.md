@@ -8,6 +8,13 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 - **Ask History over thousands of exchanges.** The filter reaches account, in scope, header, cookie and parameter names and values, JSON paths in either body and cookies set without Secure, HttpOnly or SameSite (`resp.cookie_without:secure`). Add columns of your own (header, cookie, parameter, JSON path or regex) and sort by them; Values lists every distinct value of one over the rows shown, with counts, narrows History to one, and copies or exports CSV. `penta-cli search` takes `--filter`, `--column`, `--values` and `--csv`.
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
+
+## 0.1.1 - 2027-01-01
+
+For macOS 13 or later on Apple silicon.
+
+### Added
+
 - **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
 - **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
 - **See what a host's JavaScript says.** Site map › JavaScript and `penta-cli js --workspace <dir> --host <host>` list the endpoints the recorded scripts name that nobody has called, the secrets in them (masked) and the third-party packages, with known-vulnerable versions. Inline source maps are read; an external one is asked for only when you press Fetch source maps: from the origin of the host's own script, or from a scope you declared. Nothing is looked up in a public registry.
@@ -21,6 +28,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- **The Authorization header of an MCP server is no longer saved in the workspace's database.** It is kept with the other saved secrets, outside the workspace, so an export or a copy of the workspace does not carry it. Opening a workspace to work in it moves the headers it has; a list that is not allowed on this computer waits until you allow it. Exports, copies and backups made before still hold them: delete those, or replace the tokens. A header goes only to the address it was saved for, and a moved or copied workspace has none: remove the server there and add it again.
 - Stop all ends the turn of an agent such as Claude Code, Codex or omp as Cancelled. The chat no longer reports it as an error, and an agent that exits by itself is told once, not twice.
 - A new match and replace rule, scope rule or privacy request opens with the cursor in the first field to fill in, and Match and replace and WebSockets open with it in their search.
 - A recorded request whose body is larger than 4 MB is counted as not tested, and the scan ends Incomplete; it was left out with only a line in the log.

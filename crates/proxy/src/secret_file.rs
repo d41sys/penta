@@ -15,11 +15,12 @@ use policy::fs_root::create_private_dir;
 use policy::{FsConfinementError, WorkspaceLock, WorkspaceRoot, effective_user};
 use zeroize::Zeroizing;
 
-/// The login passwords, the proxy passwords, the JWT keys and, before each id, a client
-/// certificate with its key.
+/// The login passwords, the proxy passwords, the JWT keys, the headers of remote MCP servers
+/// and, before each id, a client certificate with its key.
 pub(crate) const LOGINS: &str = ".penta-vault-logins.json";
 pub(crate) const PROXY_PASSWORDS: &str = ".penta-vault-proxy-auth.json";
 pub const JWT_KEYS_FILE: &str = ".penta-vault-jwt-keys.json";
+pub(crate) const MCP_HEADERS: &str = ".penta-vault-mcp-headers.json";
 pub(crate) const CERT_PREFIX: &str = ".penta-vault-client-cert-";
 /// After a certificate's file name: the file naming the destination it was saved for.
 pub(crate) const BINDING_SUFFIX: &str = ".for";
@@ -350,8 +351,9 @@ impl<'a> Secrets<'a> {
     /// # Errors
     /// The new file cannot be written. The old one stays.
     fn move_in(&self, name: &str) -> Result<Moved, String> {
-        // Older versions recorded no destination: one found in a workspace is not adopted.
-        if name.starts_with(CERT_PREFIX) && name.ends_with(BINDING_SUFFIX) {
+        // Older versions recorded no destination and had no file of MCP headers: one found in a
+        // workspace is not adopted.
+        if name == MCP_HEADERS || name.starts_with(CERT_PREFIX) && name.ends_with(BINDING_SUFFIX) {
             return Ok(Moved::Done);
         }
         // Whatever cannot be read as a plain file of this folder is left, and said. A link is
@@ -445,6 +447,22 @@ impl<'a> Secrets<'a> {
         false
     }
 
+    /// Whether the user Penta runs as owns both the workspace and Penta's folder: a run as
+    /// somebody else must not take the only copy of a secret.
+    pub(crate) fn are_ours(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir = self.store.and_then(WorkspaceStore::folder);
+            !self.foreign_home()
+                && dir
+                    .and_then(|dir| std::fs::metadata(dir).ok())
+                    .is_some_and(|dir| Some(dir.uid()) == self.user)
+        }
+        #[cfg(not(unix))]
+        true
+    }
+
     /// Whether a secret of this workspace is saved in the new place.
     fn holds_any(&self) -> bool {
         let folder = self
@@ -453,7 +471,7 @@ impl<'a> Secrets<'a> {
             .and_then(|path| WorkspaceRoot::open(path).ok());
         let entries = folder.and_then(|folder| folder.read_dir(None, usize::MAX).ok());
         entries.into_iter().flatten().any(|entry| {
-            [LOGINS, PROXY_PASSWORDS, JWT_KEYS_FILE].contains(&entry.name.as_str())
+            [LOGINS, PROXY_PASSWORDS, JWT_KEYS_FILE, MCP_HEADERS].contains(&entry.name.as_str())
                 || entry.name.starts_with(CERT_PREFIX) && entry.name.ends_with(".pem")
         })
     }
