@@ -414,13 +414,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
 ];
 
 /// The model that does the work of `role`: the chat's own, or one of the linked providers.
-fn role_row(
-    app: &App,
-    cx: &Cx,
-    size: Size,
-    view: &AgentSettingsView,
-    role: ModelRole,
-) -> Row<App> {
+fn role_row(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView, role: ModelRole) -> Row<App> {
     let (base, label, help) = match role {
         ModelRole::Small => (
             "small",

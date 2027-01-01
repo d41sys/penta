@@ -8,8 +8,8 @@ use domain::SentRefs;
 use std::sync::Arc;
 
 use ::agent::{
-    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, ModelRole,
-    estimate_request_tokens, request_body,
+    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, ModelRole, estimate_request_tokens,
+    request_body,
 };
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use protect::{AgentVaultBroker, SecretScanner};

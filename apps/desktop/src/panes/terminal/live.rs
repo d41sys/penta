@@ -2005,7 +2005,8 @@ fn a_saved_transcript_holds_what_was_shown_without_escapes_or_secrets() {
         tab.life = Life::Running;
         tab.request_resize((20, 6));
         // Longer than the scrollback: its first rows leave, its end stays.
-        tab.screen.feed(format!("start {}\r\n", token.repeat(3)).as_bytes());
+        tab.screen
+            .feed(format!("start {}\r\n", token.repeat(3)).as_bytes());
         tab.screen.feed(b"\r\n\r\n\r\n");
         // Both secrets come in two pieces, and the 20 columns wrap them.
         let (a, b) = token.split_at(9);
@@ -2039,11 +2040,17 @@ fn a_saved_transcript_holds_what_was_shown_without_escapes_or_secrets() {
     let json = saved_transcript(&mut rt, "json");
 
     for file in [&text, &json] {
-        assert!(!file.contains(|c: char| c.is_control() && c != '\n'), "{file:?}");
+        assert!(
+            !file.contains(|c: char| c.is_control() && c != '\n'),
+            "{file:?}"
+        );
         for at in 0..token.len() - 8 {
             assert!(!file.contains(&token[at..at + 8]), "{file}");
         }
-        assert!(!file.contains(&KNOWN[..8]) && !file.contains(&KNOWN[12..]), "{file}");
+        assert!(
+            !file.contains(&KNOWN[..8]) && !file.contains(&KNOWN[12..]),
+            "{file}"
+        );
     }
     assert!(text.contains("$ env\nnew "), "{text}");
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();

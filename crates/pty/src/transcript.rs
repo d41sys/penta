@@ -170,7 +170,9 @@ fn match_pem_private_key(input: &str, start: usize) -> Option<usize> {
     let window = &input[body..];
     let window = &window[..floor_char_boundary(window, MAX_PEM_BYTES)];
     // The last line of another key is not this one's.
-    let own = window.find(PEM_BEGIN).map_or(window, |next| &window[..next]);
+    let own = window
+        .find(PEM_BEGIN)
+        .map_or(window, |next| &window[..next]);
     let closed = own
         .match_indices(PEM_END)
         .find_map(|(at, _)| match_pem_marker(input, body + at, PEM_END));
@@ -667,4 +669,3 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     }
     end
 }
-

@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
-    LlmBackend, LlmPoolEntry, LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute,
-    StopReason, ToolApprover,
-    ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
-    tool_reaches_target,
+    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmBackend,
+    LlmPool, LlmPoolEntry, LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute,
+    StopReason, ToolApprover, ToolCall, ToolDecision, list_playbook_skills,
+    run_autonomous_loop_with_options, tool_reaches_target,
 };
 use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
@@ -992,7 +991,7 @@ async fn run_autonomous_task(req: RunRequest) {
                 Some(id) => Some(resolve_provider(&host, Some(&Backend::Provider(id)))?),
                 None => None,
             };
-            Ok((main, small))
+            Ok::<_, String>((main, small))
         }
     })
     .await

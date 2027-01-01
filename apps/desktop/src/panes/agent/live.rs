@@ -154,7 +154,7 @@ fn acp_workspace(name: &str, addr: SocketAddr) -> (PathBuf, PathBuf) {
 }
 
 /// A fresh workspace with `settings` saved the way Settings > Agents saves them.
-fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
+pub(super) fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("penta-weft-agent-live")
         .join(name);
@@ -168,7 +168,7 @@ fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
     folder
 }
 
-fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+pub(super) fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         rt.run_proxied();
@@ -189,7 +189,7 @@ fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
 }
 
 /// The app on the Agent pane of `folder`, its linked models read.
-fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
+pub(super) fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
     let shots = folder.parent().unwrap().join(format!(
         "shots-{}",
         folder.file_name().unwrap().to_string_lossy()
@@ -240,7 +240,7 @@ fn bodies(seen: &Bodies) -> Vec<Value> {
         .collect()
 }
 
-fn two_providers(addr: SocketAddr) -> AgentSettings {
+pub(super) fn two_providers(addr: SocketAddr) -> AgentSettings {
     AgentSettings {
         providers: vec![
             provider_entry("p-a", "model-a", addr),

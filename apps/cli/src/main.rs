@@ -4292,7 +4292,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         gate.clone(),
                     )
                 };
-                options.small_backend = small_model.map(|model| Arc::new(backend(model)) as _);
+                options.small_backend = small_model
+                    .map(|model| Arc::new(backend(model)) as Arc<dyn agent::LlmBackend>);
                 let backend = backend(model);
                 run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
                     .await

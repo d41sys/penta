@@ -126,8 +126,9 @@ fn a_transcript_holds_no_credential_and_no_control_character() {
         assert!(!plain_export.contains(secret.as_str()), "{secret} is left");
     }
     assert!(
-        !plain_export
-            .contains(|c: char| c.is_control() && c != '\n' || ('\u{202a}'..='\u{202e}').contains(&c)),
+        !plain_export.contains(
+            |c: char| c.is_control() && c != '\n' || ('\u{202a}'..='\u{202e}').contains(&c)
+        ),
         "{plain_export:?}"
     );
 

@@ -28,7 +28,7 @@ fn chat_key(id: ChatId) -> String {
 
 /// The note a fork starts with, under the messages it took along.
 pub(super) const FORKED: &str = "Forked from “{title}”. New messages stay in this chat.";
-pub(super) const NOTHING_TO_FORK: &str = "There is nothing to fork yet: send a message first.";
+const NOTHING_TO_FORK: &str = "There is nothing to fork yet: send a message first.";
 const GONE: &str = "This chat no longer exists.";
 const NOT_WAITING: &str = "This tool call is no longer waiting for approval.";
 /// What a read failure starts with; the store's own words follow.
@@ -797,7 +797,10 @@ mod tests {
         }
         let fork = registry.fork(source, None, "Fork").unwrap();
         let guard = registry.lock();
-        assert!(guard.contains_key(&source), "the source made room for its fork");
+        assert!(
+            guard.contains_key(&source),
+            "the source made room for its fork"
+        );
         assert_eq!(guard.len(), MAX_CHATS);
         let fork = &guard[&fork];
         assert!(fork.grants.is_empty(), "the fork inherited an approval");
@@ -814,6 +817,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(open.is_empty() && fork.history.len() == 5, "{:?}", fork.history);
+        assert!(
+            open.is_empty() && fork.history.len() == 5,
+            "{:?}",
+            fork.history
+        );
     }
 }
