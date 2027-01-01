@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+## 0.1.1 - 2027-01-01
+
+For macOS 13 or later on Apple silicon.
+
 ### Added
 
 - **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
