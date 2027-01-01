@@ -333,7 +333,9 @@ impl Sender<'_, '_> {
             Err(err) => {
                 let reason = match &err {
                     _ if self.control.is_stopped() => UntestedReason::Stopped,
-                    ReplayError::Dns(_) | ReplayError::Transport(_) => UntestedReason::NoAnswer,
+                    ReplayError::Dns(_) | ReplayError::Transport(_) | ReplayError::TimedOut(_) => {
+                        UntestedReason::NoAnswer
+                    }
                     _ => UntestedReason::NotSent,
                 };
                 if let ReplayError::PolicyDenied(why) = err {

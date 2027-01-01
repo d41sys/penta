@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, CUT_BODY_REASON, EventBus, HeaderList, TrafficState, WorkspaceStore};
-use policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use policy::{ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
+use proxy::api_scan::{ApiScanOptions, requests_from_spec, run_api_scan};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
+use proxy::intruder::{AttackContext, AttackControl};
 use proxy::race::run_last_byte_race;
 use proxy::replay::{
     ConnectionSlot, RedirectMode, ReplayInput, ReplayOptions, ReplayRequest,
     replay_following_redirects, replay_with_options,
 };
+use proxy::scan_report::UntestedReason;
 use proxy::{
     CrawlConfig, CrawlOptions, HostOverrideSetting, ListenerSettings, ProxyConfig,
     ProxyStartOptions, SecretChanges, TargetTimeouts, TlsVersions, Upstream, UpstreamKind,
@@ -766,6 +769,37 @@ async fn the_connection_limit_ends_a_handshake_nobody_answers() -> TestResult {
     assert_eq!(status, 502);
     assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
     proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_api_audit_lists_a_request_the_limit_ended_as_unanswered() -> TestResult {
+    let (addr, log) = plain(b"").await?;
+    let (store, _) = saved(&limits(|t| t.first_byte = Some(1)))?;
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
+        "paths":{"/users/1":{"get":{}}}}"#;
+    let requests = requests_from_spec(spec, &base, &HeaderList::new())?.requests;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let report = run_api_scan(
+        &requests,
+        ApiScanOptions::default(),
+        AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert!(!logged(&log).is_empty(), "the request left");
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
+    assert_eq!(report.untested.count(UntestedReason::NotSent), 0);
     Ok(())
 }
 
