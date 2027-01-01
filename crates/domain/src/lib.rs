@@ -386,6 +386,7 @@ mod tests {
                 "0038_retest_applied",
                 "0039_session_logins",
                 "0040_finding_identity",
+                "0041_traffic_account",
             ]
         );
 
