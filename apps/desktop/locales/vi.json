@@ -1793,6 +1793,7 @@
   "settings.reach.built_in": "Có sẵn",
   "settings.reach.bounds": "Nhập từ {from} đến {to}.",
   "settings.reach.limits_not_saved": "Chưa lưu giới hạn thời gian: có giá trị ngoài khoảng cho phép.",
+  "settings.workspace_page.storage_usage": "Nội dung đã ghi chiếm {taken} trên đĩa, khi mở ra là {held}.",
   "settings.network.mac_proxy_help": "Ghi lại các app dùng cài đặt proxy của macOS. HTTPS cần chứng chỉ (các bước bên dưới). Nếu bị buộc thoát, hãy mở lại Penta để có lại cài đặt cũ.",
   "settings.network.this_mac": "Máy Mac này",
   "settings.network.mac_keychain": "Cho Safari, Chrome và các app khác dùng chứng chỉ của máy Mac.",

@@ -1456,6 +1456,7 @@
   "settings.reach.built_in": "Built-in",
   "settings.reach.bounds": "Enter {from} to {to}.",
   "settings.reach.limits_not_saved": "Time limits not saved: one is out of range.",
+  "settings.workspace_page.storage_usage": "Recorded bodies take {taken} on disk and hold {held}.",
   "settings.network.mac_proxy_help": "Records apps that use the macOS proxy settings. HTTPS needs the certificate (steps below). After a force quit, open Penta to get your old settings back.",
   "settings.network.this_mac": "This Mac",
   "settings.network.mac_keychain": "For Safari, Chrome and other apps that use the Mac's own certificates.",
