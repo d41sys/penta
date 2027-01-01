@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+## 0.1.1 - 2027-01-01
+
+For macOS 13 or later on Apple silicon.
+
 ### Added
 
 - **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
@@ -20,6 +24,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- **The Authorization header of an MCP server is no longer saved in the workspace's database.** It is kept with the other saved secrets, outside the workspace, so an export or a copy of the workspace does not carry it. Opening a workspace to work in it moves the headers it has; a list that is not allowed on this computer waits until you allow it. Exports, copies and backups made before still hold them: delete those, or replace the tokens. A header goes only to the address it was saved for, and a moved or copied workspace has none: remove the server there and add it again.
 - Stop all ends the turn of an agent such as Claude Code, Codex or omp as Cancelled. The chat no longer reports it as an error, and an agent that exits by itself is told once, not twice.
 - A new match and replace rule, scope rule or privacy request opens with the cursor in the first field to fill in, and Match and replace and WebSockets open with it in their search.
 - A recorded request whose body is larger than 4 MB is counted as not tested, and the scan ends Incomplete; it was left out with only a line in the log.

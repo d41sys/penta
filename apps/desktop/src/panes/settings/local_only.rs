@@ -47,6 +47,7 @@ pub(super) fn load(app: &mut App) {
                 // A list the Tools pane cannot read either must not hide how the switch stands.
                 let servers: Vec<String> = load_remote_mcp_servers(&host.store)
                     .unwrap_or_default()
+                    .0
                     .into_iter()
                     .map(|server| server.name)
                     .collect();

@@ -43,6 +43,7 @@ pub mod jwt_attack;
 pub mod linkfinder;
 mod listener_task;
 mod login;
+mod mcp_servers;
 pub mod model_view;
 mod next_data;
 pub mod oast;
@@ -369,6 +370,9 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
 }
 
 pub use dial::{Route, RouteError, proxy_may_resolve, route};
+pub use mcp_servers::{
+    MCP_SERVERS_KEY, McpServers, load_mcp_servers, move_mcp_headers, save_mcp_servers,
+};
 pub use secret_file::{
     Left, LeftBehind, SAVED_ELSEWHERE, migrate_secrets, secret_folder, secrets_saved_elsewhere,
 };

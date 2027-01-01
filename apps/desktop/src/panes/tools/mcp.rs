@@ -17,7 +17,7 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, Strings, col, el, row};
 
 use super::custom::parse_json_params_object;
-use super::{OpenMenu, REMOTE_MCP_KV, State, ToolsTab, refresh_all};
+use super::{OpenMenu, State, ToolsTab, refresh_all};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
@@ -46,23 +46,27 @@ pub fn validate_mcp_server_url(words: &Strings, raw: &str) -> Result<String, Str
     Ok(trimmed.to_string())
 }
 
+/// The saved servers, and why the headers of some are missing or still in the database.
 pub fn load_remote_mcp_servers(
     store: &WorkspaceStore,
-) -> Result<Vec<RemoteMcpServerConfig>, String> {
-    match store.get_kv(REMOTE_MCP_KV).map_err(|e| e.to_string())? {
-        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
-        None => Ok(Vec::new()),
-    }
+) -> Result<(Vec<RemoteMcpServerConfig>, Option<String>), String> {
+    // Not only at open: the list may have been allowed since.
+    let unmoved = proxy::move_mcp_headers(store).err();
+    let loaded = proxy::load_mcp_servers(store)?;
+    let servers = serde_json::from_value(loaded.servers.into()).map_err(|e| e.to_string())?;
+    Ok((servers, loaded.headers_unread.or(unmoved)))
 }
 
 pub fn save_remote_mcp_servers(
     store: &WorkspaceStore,
     servers: &[RemoteMcpServerConfig],
 ) -> Result<(), String> {
-    let raw = serde_json::to_string(servers).map_err(|e| e.to_string())?;
-    store
-        .set_kv(REMOTE_MCP_KV, &raw, now_ms())
-        .map_err(|e| e.to_string())
+    let servers = servers
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    proxy::save_mcp_servers(store, servers)
 }
 
 /// Validate a Remote MCP server endpoint against workspace `ScopePolicy` and clamp `allow_local`.
@@ -1240,9 +1244,10 @@ mod tests {
     }
 
     #[test]
-    fn remote_mcp_config_persists_in_kv_and_enforces_scope() {
-        let store = WorkspaceStore::open_in_memory().expect("store");
-        assert!(load_remote_mcp_servers(&store).expect("empty").is_empty());
+    fn remote_mcp_config_persists_without_its_header_and_enforces_scope() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = WorkspaceStore::open(dir.path().join("workspace.sqlite")).expect("store");
+        assert_eq!(load_remote_mcp_servers(&store), Ok((Vec::new(), None)));
 
         let server = RemoteMcpServerConfig {
             id: "mcp-1".to_string(),
@@ -1254,7 +1259,9 @@ mod tests {
         };
         save_remote_mcp_servers(&store, std::slice::from_ref(&server)).expect("save");
         let loaded = load_remote_mcp_servers(&store).expect("load");
-        assert_eq!(loaded, vec![server.clone()]);
+        assert_eq!(loaded, (vec![server.clone()], None));
+        let raw = store.get_kv(proxy::MCP_SERVERS_KEY).expect("kv");
+        assert!(raw.is_some_and(|raw| !raw.contains("secret")));
 
         // URL validator rejects bad schemes and control chars.
         assert!(validate_mcp_server_url(&crate::i18n::words(), "ftp://example.com").is_err());
