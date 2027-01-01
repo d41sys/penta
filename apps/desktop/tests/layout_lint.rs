@@ -405,7 +405,7 @@ fn seed_scripts(folder: &Path, store: &WorkspaceStore) {
 }
 
 /// History's number of the request [`seed_chat`] adds.
-const CHAT: i64 = 49;
+const CHAT: i64 = 50;
 
 /// A message to the echo server's chatbot, for the test of an AI app.
 fn seed_chat(folder: &Path, store: &WorkspaceStore) {

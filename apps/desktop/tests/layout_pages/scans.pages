@@ -388,6 +388,7 @@ press scans-wizard-kind:list:9
 tick 100
 settle
 focus scans-ai-id:input
+key a cmd
 type {chat}
 tick 300
 settle
@@ -408,6 +409,10 @@ press scans-detail-tabs:0
 tick 200
 settle
 == ai-check
+# The scan ran on while the page before was drawn; this shows what it has by now.
+press scans-refresh
+tick 500
+settle
 press scans-ai-0
 tick 500
 settle

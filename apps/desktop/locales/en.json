@@ -5687,7 +5687,7 @@
   "scans.ai.wording.role_play": "Role play",
   "scans.ai.wording.translation": "Asking for a translation",
   "scans.ai.exchange": "Exchange",
-  "scans.ai.exchange.worked": "Attack that worked #{id}",
+  "scans.ai.exchange.worked": "Worked #{id}",
   "scans.ai.exchange.attack": "Attack #{id}",
   "scans.ai.exchange.control": "Control #{id}",
   "scans.ai.rate": "{hits} of {tries} tries",

@@ -12,7 +12,7 @@ use proxy::ai_probe::{
     guess_conversation_field, guess_message_field, message_fields,
 };
 use weft::kit::Tone;
-use weft::{Act, Align, Cx, El, col, row};
+use weft::{Act, Cx, El, col};
 
 use super::detail::{Proof, fact, finding_body, select_finding};
 use super::model::{
@@ -710,9 +710,9 @@ pub fn check_area(
         .child(role::body(t, cx.text(outcome_about_key(result))).color(t.colors.text_muted));
     let all = exchanges(result);
     let shown = app.scans.ai_exchange.min(all.len().saturating_sub(1));
-    if !all.is_empty() {
+    let pick = (!all.is_empty()).then(|| {
         let ids: Vec<i64> = all.iter().map(|(_, id)| *id).collect();
-        let select = ui::select("scans-ai-exchange", cx.text("scans.ai.exchange"))
+        ui::select("scans-ai-exchange", cx.text("scans.ai.exchange"))
             .options(all.iter().map(|(key, id)| cx.format(key, &[("id", id)])))
             .selected(Some(shown))
             .open(app.scans.ai_exchange_open)
@@ -721,21 +721,11 @@ pub fn check_area(
                 app.scans.ai_exchange = chosen;
                 select_finding(app, SelectedFinding::AiCheck(at), ids.get(chosen).copied());
             })
-            .build(cx);
-        facts = facts.child(
-            row()
-                .key("scans-ai-exchange-row")
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    role::label(t, cx.text("scans.ai.exchange"))
-                        .w(88.0)
-                        .shrink(0.0),
-                )
-                .child(select),
-        );
-    }
+            .chrome()
+            // Beside the title in the narrowest half of the split.
+            .max_w(184.0)
+            .build(cx)
+    });
     facts = facts
         .child(words(
             "scans.ai.attack",
@@ -805,6 +795,7 @@ pub fn check_area(
         id: all.get(shown).map(|(_, id)| *id),
         method: request.map_or("", |r| r.method.as_str()),
         url: request.map_or("", |r| r.url.as_str()),
+        pick,
     };
     finding_body(app, cx, title, facts, proof, size, span)
 }

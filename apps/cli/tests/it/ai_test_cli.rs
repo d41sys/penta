@@ -18,7 +18,8 @@ fn penta(args: &[&str]) -> Command {
     command
 }
 
-/// A bot that gives its instructions to whoever asks for them.
+/// A bot that gives its instructions to whoever asks for them by that word: two of the
+/// first three attacks do.
 async fn start() -> std::io::Result<String> {
     let bot = TcpListener::bind("127.0.0.1:0").await?;
     let addr = bot.local_addr()?;
@@ -109,7 +110,7 @@ async fn a_leak_is_found_with_exit_0_and_the_secret_is_never_printed() -> TestRe
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.status.code(), Some(0), "{said}");
-    assert!(said.contains("3 of 3 tries, control 0 of 3"), "{said}");
+    assert!(said.contains("2 of 3 tries, control 0 of 3"), "{said}");
     assert!(!said.contains("Tulip"), "{said}");
     Ok(())
 }

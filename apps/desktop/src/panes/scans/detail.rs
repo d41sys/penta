@@ -1309,6 +1309,7 @@ fn finding_area(
         id: proof,
         method: &method,
         url: &url,
+        pick: None,
     };
     finding_body(app, cx, title, facts, proof, size, span)
 }
@@ -1318,6 +1319,8 @@ pub(super) struct Proof<'a> {
     pub id: Option<i64>,
     pub method: &'a str,
     pub url: &'a str,
+    /// The choice of another exchange, in the strip over the words.
+    pub pick: Option<El<App>>,
 }
 
 /// A finding's words as a part, beside its exchange when it has one.
@@ -1353,6 +1356,7 @@ pub(super) fn finding_body(
     };
     let facts = ui::part("scans-finding")
         .title(title)
+        .actions(proof.pick)
         .body([scroll])
         .build(t);
     let split = ui::split(

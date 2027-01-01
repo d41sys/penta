@@ -90,7 +90,7 @@ settle
 == results-dialog
 hover history-request-menu:menu:5
 tick 600
-press history-request-menu:menu:5:sub:7
+press history-request-menu:menu:5:sub:8
 tick 300
 settle
 == results-closed
