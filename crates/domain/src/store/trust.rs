@@ -129,6 +129,8 @@ fn kv_grant(key: &str) -> Option<Kv> {
         "proxy_listener_json" => Kv::Fields(&[
             ("/upstream_rules", Safe::EmptyList),
             ("/client_certs", Safe::EmptyList),
+            // A name sent to another machine.
+            ("/host_overrides", Safe::EmptyList),
             ("/bind_address", Safe::Text("127.0.0.1")),
         ]),
         "authz_settings" => Kv::Fields(&[

@@ -514,6 +514,9 @@ fn scope() {
     want["port"] = 18899.into();
     // A save writes every field of the settings.
     want["client_certs"] = serde_json::json!([]);
+    want["host_overrides"] = serde_json::json!([]);
+    want["timeouts"] = serde_json::json!({});
+    want["tls_versions"] = "all".into();
     assert_eq!(
         kv("proxy_listener_json"),
         want,

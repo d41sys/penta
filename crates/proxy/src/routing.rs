@@ -73,6 +73,27 @@ impl HostPattern {
         Ok(Self { host, port })
     }
 
+    /// What sorts a more exact pattern before a wider one.
+    pub(crate) fn breadth(&self) -> impl Ord + use<> {
+        let domain = match &self.host {
+            HostMatch::Exact(_) => (0, 0),
+            HostMatch::Suffix(suffix) => (1, usize::MAX - suffix.len()),
+            HostMatch::Any => (2, 0),
+        };
+        (domain, self.port.is_none())
+    }
+
+    /// Whether it names hosts: not `*`, and not an address in any spelling.
+    pub(crate) fn is_for_names(&self) -> bool {
+        match &self.host {
+            HostMatch::Any => false,
+            HostMatch::Exact(host) => {
+                !host.contains(':') && matches!(url::Host::parse(host), Ok(url::Host::Domain(_)))
+            }
+            HostMatch::Suffix(_) => true,
+        }
+    }
+
     #[must_use]
     pub fn matches(&self, host: &str, port: u16) -> bool {
         if self.port.is_some_and(|p| p != port) {
@@ -501,14 +522,15 @@ impl PinnedProxy {
 
     /// Connect to the proxy's pinned address and, when `tunnel` is set or the proxy is SOCKS5,
     /// open a tunnel to `host:port`. The destination name is handed to the proxy, which
-    /// resolves it.
+    /// resolves it. `limit` replaces the time this may take.
     pub(crate) async fn dial(
         &self,
         host: &str,
         port: u16,
         tunnel: bool,
+        limit: Option<Duration>,
     ) -> std::io::Result<RouteStream> {
-        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
+        tokio::time::timeout(limit.unwrap_or(UPSTREAM_DIAL_TIMEOUT), async {
             let stream = TcpStream::connect(self.addrs.as_slice()).await?;
             self.proxy.handshake(stream, host, port, tunnel).await
         })

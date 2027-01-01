@@ -763,7 +763,7 @@ enum Line {
     SkippedMore(Skipped, usize),
 }
 
-/// The addresses a crawl as an account did not read.
+/// The addresses a crawl did not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Skipped {
     /// It was never going to ask for them.

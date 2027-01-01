@@ -469,7 +469,9 @@ impl Run {
             Ok(response) => response,
             Err(err) => {
                 match err {
-                    ReplayError::Transport(_) | ReplayError::Unrecorded { .. } => self.count_sent(),
+                    ReplayError::Transport(_)
+                    | ReplayError::TimedOut(_)
+                    | ReplayError::Unrecorded { .. } => self.count_sent(),
                     ReplayError::Dns(_) => self.unresolved.set(self.unresolved.get() + 1),
                     _ => {}
                 }

@@ -31,6 +31,7 @@ mod monitoring;
 mod network;
 mod phone;
 mod prefs;
+mod reach;
 mod rendering;
 mod sessions;
 mod target;
@@ -466,6 +467,7 @@ pub struct State {
     /// Why the proxy settings could not be read.
     proxy_error: Option<String>,
     upstream: upstream::UpstreamState,
+    reach: reach::ReachState,
     bind_input: String,
     port_input: String,
     browsers: Option<BrowserView>,
@@ -1193,6 +1195,62 @@ mod tests {
             store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap(),
             saved
         );
+    }
+
+    #[test]
+    fn a_host_override_and_the_limits_are_saved_or_say_what_is_wrong_beside_the_field() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Proxy);
+        let settle = |rt: &mut Runtime<App>| {
+            rt.run_proxied();
+            for _ in 0..10 {
+                rt.advance(0.1);
+            }
+        };
+        let enter = |rt: &mut Runtime<App>, field: &str, words: &str| {
+            assert!(rt.focus(&format!("{field}:input")), "{field}");
+            assert!(rt.type_text(words), "{field}");
+            settle(rt);
+        };
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        let saved = || proxy::ListenerSettings::load(&store).unwrap();
+
+        enter(&mut rt, "settings-reach-host", "*.shop.example");
+        enter(&mut rt, "settings-reach-address", "shop");
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-error").is_some());
+        assert!(saved().host_overrides.is_empty());
+
+        // Typing again takes the error away; the field keeps what was typed.
+        rt.update(|app, _| app.scope.reach.address.clear());
+        enter(&mut rt, "settings-reach-address", "10.20.0.5");
+        assert!(rt.rect_of("settings-reach-error").is_none());
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        let host = saved().host_overrides.remove(0);
+        assert_eq!(
+            (host.enabled, host.host.as_str(), host.address.as_str()),
+            (true, "*.shop.example", "10.20.0.5")
+        );
+        assert!(rt.press_key("settings-reach-host-0-on"));
+        settle(&mut rt);
+        assert!(!saved().host_overrides[0].enabled);
+        assert!(rt.press_key("settings-reach-host-0-remove"));
+        settle(&mut rt);
+        assert!(saved().host_overrides.is_empty());
+
+        enter(&mut rt, "settings-reach-connect", "999");
+        assert!(rt.rect_of("settings-reach-connect-error").is_some());
+        assert!(rt.press_key("settings-proxy-save"));
+        settle(&mut rt);
+        assert_eq!(saved().timeouts, proxy::TargetTimeouts::default());
+        rt.update(|app, _| app.scope.reach.limits = Default::default());
+        enter(&mut rt, "settings-reach-idle", "90");
+        assert!(rt.press_key("settings-proxy-save"));
+        settle(&mut rt);
+        assert_eq!(saved().timeouts.idle, Some(90));
+        assert_eq!(saved().timeouts.connect, None);
     }
 
     // ---- The pane ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::dial::{self, RouteError};
+use crate::reach::TlsVersions;
 use crate::routing::RouteStream;
 use crate::upstream::Upstream;
 
@@ -639,6 +640,7 @@ pub struct PinnedTlsConnection {
 pub struct PinnedTlsConnector {
     spec: TlsProfileSpec,
     resolver: PinnedResolver,
+    extra_roots: Vec<CertificateDer<'static>>,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -671,8 +673,23 @@ impl PinnedTlsConnector {
         Ok(Self {
             spec,
             resolver,
+            extra_roots: extra_roots
+                .iter()
+                .map(|cert| cert.clone().into_owned())
+                .collect(),
             tls_config: Arc::new(config),
         })
+    }
+
+    /// The config of this profile, left with those of its TLS versions that `versions` allows.
+    fn config_within(&self, versions: TlsVersions) -> Result<Arc<ClientConfig>, TlsProfileError> {
+        if versions == TlsVersions::All {
+            return Ok(Arc::clone(&self.tls_config));
+        }
+        let mut spec = self.spec.clone();
+        spec.tls_versions
+            .retain(|v| versions.allows(v.to_rustls_version()));
+        spec.build_client_config(&self.extra_roots).map(Arc::new)
     }
 
     /// Return the active [`TlsProfileSpec`].
@@ -741,7 +758,7 @@ impl PinnedTlsConnector {
             None => tcp.tcp().peer_addr().ok(),
         };
 
-        let mut config = Arc::clone(&self.tls_config);
+        let mut config = self.config_within(route.tls_versions())?;
         if let Some(identity) = route.identity() {
             let certified = CertifiedKey::from_der(
                 identity.cert_chain().to_vec(),
@@ -752,7 +769,12 @@ impl PinnedTlsConnector {
             Arc::make_mut(&mut config).client_auth_cert_resolver =
                 Arc::new(SingleCertAndKey::from(certified));
         }
-        let tls_stream = handshake(config, tcp, clean_host).await?;
+        let tls_stream = dial::limited(
+            route.timeouts().connect(),
+            "no TLS handshake",
+            handshake(config, tcp, clean_host),
+        )
+        .await?;
         let (_, conn) = tls_stream.get_ref();
         let negotiated_version = conn
             .protocol_version()

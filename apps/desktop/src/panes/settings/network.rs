@@ -4,7 +4,7 @@
 use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 
-use super::{upstream, workspace_page};
+use super::{reach, upstream, workspace_page};
 use crate::App;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
@@ -550,7 +550,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let s = &app.scope;
     let listener = s.listener_dirty();
     let identity = s.workspace_page.identity_dirty();
-    let dirty = listener || identity || upstream::port_dirty(app);
+    let dirty = listener || identity || upstream::port_dirty(app) || reach::limits_dirty(app);
     Some(page::footer(
         cx,
         page::status_text(
@@ -577,6 +577,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                     save_listener(s);
                 }
                 upstream::save_port(s);
+                reach::save_limits(s);
                 workspace_page::save_identity(s);
             })
             .build(cx),

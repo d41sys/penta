@@ -16,6 +16,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+use crate::reach::{Pauses, TargetTimeouts, TimedStream, WaitedTooLong};
 use crate::ws_workbench::{WsDirection, WsOpcode};
 
 pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
@@ -1054,6 +1055,8 @@ struct PumpState {
     ctx: Arc<WsRelayContext>,
     owner: WsFrameOwner,
     direction: WsDirection,
+    /// Pauses the workspace's limit on silence while a message is held.
+    pauses: Pauses,
 }
 
 enum FrameOutcome {
@@ -1062,11 +1065,18 @@ enum FrameOutcome {
     Dropped,
 }
 
-/// Relay an upgraded connection frame by frame until both sides finish. `upstream_initial`
-/// holds server bytes that arrived together with the 101 response.
+/// What a connection's message list says when the workspace's limit on silence closed it.
+pub(crate) fn closed_by_limit(late: WaitedTooLong) -> String {
+    format!("Penta closed this connection: {late}")
+}
+
+/// Relay an upgraded connection frame by frame until both sides finish, or until neither has
+/// sent anything for the limit in `timeouts`. `upstream_initial` holds server bytes that
+/// arrived together with the 101 response.
 pub async fn relay_ws_connection<C, U>(
     client: C,
     upstream: U,
+    timeouts: TargetTimeouts,
     upstream_initial: Vec<u8>,
     ctx: WsRelayContext,
 ) where
@@ -1092,18 +1102,23 @@ pub async fn relay_ws_connection<C, U>(
         traffic_id: ctx.traffic_id,
     };
     let ctx = Arc::new(ctx);
+    let upstream = TimedStream::new(upstream, timeouts);
+    let pauses = upstream.pauses();
     let (c_read, c_write) = tokio::io::split(client);
     let (u_read, u_write) = tokio::io::split(upstream);
     let to_server = PumpState {
         ctx: Arc::clone(&ctx),
         owner,
         direction: WsDirection::ClientToServer,
+        pauses: pauses.clone(),
     };
     let to_client = PumpState {
         ctx: Arc::clone(&ctx),
         owner,
         direction: WsDirection::ServerToClient,
+        pauses,
     };
+    let closed = tokio::sync::Notify::new();
     // The connection counts as closed as soon as either side is gone.
     let mark_closed = || {
         if let Some(id) = connection_id {
@@ -1112,17 +1127,24 @@ pub async fn relay_ws_connection<C, U>(
     };
     tokio::join!(
         async {
-            pump(c_read, u_write, Vec::new(), to_server).await;
+            tokio::select! {
+                _ = pump(c_read, u_write, Vec::new(), to_server) => {}
+                () = closed.notified() => {}
+            }
             mark_closed();
         },
         async {
-            pump(u_read, c_write, upstream_initial, to_client).await;
+            let by_limit = pump(u_read, c_write, upstream_initial, to_client).await;
             mark_closed();
+            if by_limit {
+                closed.notify_one();
+            }
         },
     );
 }
 
-async fn pump<R, W>(mut reader: R, mut writer: W, mut buf: Vec<u8>, state: PumpState)
+/// Relay one direction until it ends; `true` when the workspace's limit on silence ended it.
+async fn pump<R, W>(mut reader: R, mut writer: W, mut buf: Vec<u8>, state: PumpState) -> bool
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1145,7 +1167,7 @@ where
                         };
                         buf.drain(..wire_len);
                         if written.is_err() {
-                            return;
+                            return false;
                         }
                     }
                     Ok(None) => break,
@@ -1158,22 +1180,31 @@ where
             }
             if !framing {
                 if writer.write_all(&buf).await.is_err() {
-                    return;
+                    return false;
                 }
                 buf = Vec::new();
             }
         }
         let n = match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => n,
+            Err(err) => {
+                let Some(late) = WaitedTooLong::behind(&err) else {
+                    break;
+                };
+                state.notice(&closed_by_limit(late));
+                let _ = writer.shutdown().await;
+                return true;
+            }
         };
         if framing {
             buf.extend_from_slice(&chunk[..n]);
         } else if writer.write_all(&chunk[..n]).await.is_err() {
-            return;
+            return false;
         }
     }
     let _ = writer.shutdown().await;
+    false
 }
 
 impl PumpState {
@@ -1195,19 +1226,20 @@ impl PumpState {
         );
     }
 
-    /// Leave a `notice` row in the connection's message list (and an event) saying why the
-    /// rest of this direction is relayed raw, unrecorded and not interceptable.
+    /// Say why the rest of this direction is relayed raw, unrecorded and not interceptable.
     fn record_framing_stopped(&self, reason: &str) {
-        let text = format!(
+        self.notice(&format!(
             "Penta stopped reading {} messages on {}: {reason}. The rest of this direction is relayed unchanged and is not recorded, rewritten or intercepted.",
             self.direction.as_str(),
             self.ctx.url
-        );
-        self.ctx.bus.publish(
-            Actor::System,
-            EventKind::WebSocketFrameCaptured,
-            text.clone(),
-        );
+        ));
+    }
+
+    /// Leave a `notice` row in the connection's message list, and an event.
+    fn notice(&self, text: &str) {
+        self.ctx
+            .bus
+            .publish(Actor::System, EventKind::WebSocketFrameCaptured, text);
         if self.ctx.record {
             record_ws_notice(
                 &self.ctx.store,
@@ -1215,7 +1247,7 @@ impl PumpState {
                 &self.ctx.bus,
                 self.owner,
                 self.direction.as_str(),
-                &text,
+                text,
             );
         }
     }
@@ -1249,6 +1281,7 @@ impl PumpState {
         let hold = !self.ctx.from_crawler && self.ctx.control.is_intercepting(self.direction);
         let decided = if hold {
             let candidate = rewritten.unwrap_or_else(|| original.clone());
+            let _paused = self.pauses.pause();
             match self
                 .ctx
                 .control

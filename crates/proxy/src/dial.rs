@@ -4,17 +4,19 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use domain::HeaderList;
 use policy::{
-    ActionRisk, AssetInterceptRule, DnsPinError, PinnedResolver, ScopePolicy,
-    check_asset_intercept_rules, is_denied_metadata_hostname,
+    ActionRisk, AssetInterceptRule, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy,
+    check_asset_intercept_rules, is_denied_metadata_hostname, is_denied_metadata_ip,
 };
 use thiserror::Error;
 use tokio::net::TcpStream;
 
 use crate::ca::ClientIdentity;
 use crate::egress::ProxyPipelineControls;
+use crate::reach::{TargetTimeouts, TlsVersions};
 use crate::routing::{PinnedProxy, RouteStream, UpstreamProxy, UpstreamProxyKind};
 use crate::upstream::{Upstream, is_interface_address, reaches_ip};
 use crate::upstream_tls::{UpstreamTls, config_trusting_proxy_ca, connect_upstream_tls};
@@ -139,6 +141,12 @@ pub(crate) struct ReuseKey {
     /// The certificate presented, by its digest.
     client_cert: Option<String>,
     strict_tls: bool,
+    override_to: Option<IpAddr>,
+    /// Over a tunnel through the proxy: a request in absolute form belongs on no such
+    /// connection, nor the other way round.
+    asks_for_address: bool,
+    timeouts: TargetTimeouts,
+    tls_versions: TlsVersions,
 }
 
 /// A checked, pinned way to one `host:port`.
@@ -157,6 +165,11 @@ pub struct Route {
     /// The upstream proxy is asked for the checked address, not the name (see
     /// [`Self::asking_for_checked_address`]).
     checked_address: bool,
+    /// The workspace sends this name to an address of its own, the one in `addrs`. An upstream
+    /// proxy is asked for that address too.
+    override_to: Option<IpAddr>,
+    timeouts: TargetTimeouts,
+    tls_versions: TlsVersions,
 }
 
 /// `pipeline` with the host rules `upstream` carries added to its own.
@@ -172,6 +185,97 @@ fn with_host_rules<'a>(
             .extend_from_slice(&upstream.host_rules);
     }
     pipeline
+}
+
+/// Whether `ip` is an address on the public internet, which needs no permission of its own.
+fn is_public(ip: IpAddr) -> bool {
+    ScopePolicy::new(Vec::new(), Vec::new(), false).is_dial_ip_allowed(ip)
+}
+
+/// The override [`Upstream`] has for `host:port`, as the refusal of its address says it.
+fn override_refused(host_port: &str, ip: IpAddr, why: impl std::fmt::Display) -> DnsPinError {
+    DnsPinError::ScopeDenied {
+        host: host_port.to_string(),
+        reason: format!("the host override to {ip} is refused: {why}"),
+    }
+}
+
+/// The addresses a send to `host:port` may go to: the one the workspace's host override names,
+/// or those the name resolves to. The scope decides on the name. An override to a private,
+/// loopback or otherwise special address needs what a request to that address itself needs, and
+/// one to a cloud metadata address is for nobody.
+///
+/// # Errors
+/// The name or an address is refused, or the name does not resolve.
+pub(crate) async fn pin_target(
+    policy: &ScopePolicy,
+    resolver: &PinnedResolver,
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+    risk: ActionRisk,
+) -> Result<Vec<SocketAddr>, DnsPinError> {
+    let bare = host.trim_matches(['[', ']']);
+    let Some(ip) = upstream.host_override(bare, port) else {
+        return resolver.resolve_and_pin(policy, host, port, risk).await;
+    };
+    let name = host_port(bare, port);
+    if let PolicyDecision::Deny { reason } = policy.evaluate_host(&name, risk) {
+        return Err(DnsPinError::ScopeDenied { host: name, reason });
+    }
+    refuse_metadata(&name, ip)?;
+    if !is_public(ip) {
+        resolver
+            .resolve_and_pin(policy, &ip.to_string(), port, risk)
+            .await
+            .map_err(|why| override_refused(&name, ip, why))?;
+    } else if policy.denies(&host_port(&ip.to_string(), port)) {
+        return Err(override_refused(
+            &name,
+            ip,
+            "it matches the workspace denylist",
+        ));
+    }
+    Ok(vec![SocketAddr::new(ip, port)])
+}
+
+fn refuse_metadata(host_port: &str, ip: IpAddr) -> Result<(), DnsPinError> {
+    if is_denied_metadata_ip(ip) {
+        return Err(override_refused(
+            host_port,
+            ip,
+            "it is a cloud metadata address",
+        ));
+    }
+    Ok(())
+}
+
+/// [`pin_target`] for a request handed to the proxy at `proxy_url`, which connects by itself.
+/// The workspace's own listener follows its overrides; any other proxy would resolve the name.
+///
+/// # Errors
+/// As [`pin_target`], or the name is overridden and the proxy is not the workspace's own.
+pub async fn pin_target_behind(
+    policy: &ScopePolicy,
+    resolver: &PinnedResolver,
+    upstream: &Upstream,
+    proxy_url: &str,
+    host: &str,
+    port: u16,
+    risk: ActionRisk,
+) -> Result<Vec<SocketAddr>, DnsPinError> {
+    let bare = host.trim_matches(['[', ']']);
+    if let Some(ip) = upstream.host_override(bare, port)
+        && !upstream.is_own_listener(proxy_url)
+    {
+        return Err(override_refused(
+            &host_port(bare, port),
+            ip,
+            "the proxy this tool was given is not this workspace's own and would look the name \
+             up itself. Send it without that proxy, or turn the override off",
+        ));
+    }
+    pin_target(policy, resolver, upstream, host, port, risk).await
 }
 
 /// Where a send to `host:port` goes under `policy`, `pipeline`'s asset rules and `upstream`.
@@ -200,7 +304,7 @@ pub async fn route(
     };
     asset(None)?;
     let way = Way::to(upstream, bare, port)?;
-    let addrs = match resolver.resolve_and_pin(policy, host, port, risk).await {
+    let addrs = match pin_target(policy, resolver, upstream, host, port, risk).await {
         Ok(addrs) => addrs,
         Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
             if way.proxy.is_some() && proxy_may_resolve(bare) =>
@@ -231,9 +335,30 @@ pub(crate) async fn browse(
     let host_port = host_port(bare, port);
     let pipeline = &*with_host_rules(Some(pipeline), upstream);
     let way = Way::to(upstream, bare, port)?;
-    let addrs = resolver
-        .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
-        .await?;
+    let rules = &pipeline.intercept_rules;
+    let addrs = match way.override_to {
+        None => {
+            resolver
+                .resolve_for_authorized_browsing(policy, rules, host, port)
+                .await?
+        }
+        Some(ip) => {
+            if policy.denies(&host_port) || is_denied_metadata_hostname(bare) {
+                return Err(RouteError::Target(DnsPinError::ScopeDenied {
+                    host: host_port,
+                    reason: "it is denylisted or a cloud metadata name".to_string(),
+                }));
+            }
+            refuse_metadata(&host_port, ip)?;
+            pipeline
+                .check_asset_intercept(&host_port, None)
+                .map_err(RouteError::Refused)?;
+            resolver
+                .resolve_for_authorized_browsing(policy, rules, &ip.to_string(), port)
+                .await
+                .map_err(|why| override_refused(&host_port, ip, why))?
+        }
+    };
     for addr in &addrs {
         pipeline
             .check_asset_intercept(&host_port, Some(addr.ip()))
@@ -247,6 +372,9 @@ struct Way<'a> {
     proxy: Option<&'a UpstreamProxy>,
     identity: Option<&'a Arc<ClientIdentity>>,
     strict_tls: bool,
+    override_to: Option<IpAddr>,
+    timeouts: TargetTimeouts,
+    tls_versions: TlsVersions,
 }
 
 impl<'a> Way<'a> {
@@ -256,6 +384,9 @@ impl<'a> Way<'a> {
             proxy: upstream.proxy_for(bare, port).map_err(refused)?,
             identity: upstream.client_identity_for(bare, port).map_err(refused)?,
             strict_tls: upstream.verifies_tls(),
+            override_to: upstream.host_override(bare, port),
+            timeouts: upstream.timeouts,
+            tls_versions: upstream.tls_versions,
         })
     }
 }
@@ -297,6 +428,24 @@ async fn finish(
         strict_tls: way.strict_tls,
         host_rules: pipeline.intercept_rules.clone(),
         checked_address: false,
+        override_to: way.override_to,
+        timeouts: way.timeouts,
+        tls_versions: way.tls_versions,
+    })
+}
+
+/// `work` within `limit`; passing it is [`std::io::ErrorKind::TimedOut`].
+pub(crate) async fn limited<T, E: From<std::io::Error>>(
+    limit: Option<Duration>,
+    what: &str,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Some(limit) = limit else {
+        return work.await;
+    };
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        let late = format!("{what} within {} s", limit.as_secs_f32());
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, late).into())
     })
 }
 
@@ -351,10 +500,15 @@ impl Route {
         self
     }
 
+    /// Whether an upstream proxy is asked for an address instead of the name.
+    fn asks_for_address(&self) -> bool {
+        self.checked_address || self.override_to.is_some()
+    }
+
     /// The upstream proxy that is sent the request in absolute form, when one is.
     pub(crate) fn absolute_form_proxy(&self, tunnel: bool) -> Option<&UpstreamProxy> {
         self.proxy()
-            .filter(|proxy| !self.checked_address && proxy.forwards_absolute_form(tunnel))
+            .filter(|proxy| !self.asks_for_address() && proxy.forwards_absolute_form(tunnel))
     }
 
     /// Whether a request on this route may carry `headers`: the server may answer for the host
@@ -381,7 +535,26 @@ impl Route {
             proxy: self.proxy().map(ToString::to_string),
             client_cert: self.identity().map(|i| i.leaf_sha256().to_string()),
             strict_tls: self.strict_tls(),
+            override_to: self.override_to,
+            asks_for_address: self.asks_for_address(),
+            timeouts: self.timeouts,
+            tls_versions: self.tls_versions,
         }
+    }
+
+    /// The workspace's time limits for this target. [`Self::connect`] and the TLS handshake keep
+    /// the connection limit by themselves; whoever reads the answer keeps the others.
+    #[must_use]
+    pub const fn timeouts(&self) -> TargetTimeouts {
+        self.timeouts
+    }
+
+    pub(crate) const fn override_to(&self) -> Option<IpAddr> {
+        self.override_to
+    }
+
+    pub(crate) const fn tls_versions(&self) -> TlsVersions {
+        self.tls_versions
     }
 
     /// The destination's pinned addresses; empty when only the upstream proxy knows them.
@@ -433,23 +606,45 @@ impl Route {
     /// `tunnel` false an HTTP proxy connection is left open for an absolute-form request.
     ///
     /// # Errors
-    /// The connection failed; a proxy failure names the proxy.
+    /// The connection failed, or took longer than the workspace's limit when it sets one; a
+    /// proxy failure names the proxy.
     pub async fn connect(&self, tunnel: bool) -> std::io::Result<RouteStream> {
+        limited(self.timeouts.connect(), "no connection", self.dial(tunnel)).await
+    }
+
+    /// [`Self::connect`] within `otherwise` when the workspace sets no limit.
+    ///
+    /// # Errors
+    /// As [`Self::connect`]; a passed limit is [`std::io::ErrorKind::TimedOut`].
+    pub async fn connect_within(
+        &self,
+        otherwise: Duration,
+        tunnel: bool,
+    ) -> std::io::Result<RouteStream> {
+        let limit = self.timeouts.connect().unwrap_or(otherwise);
+        limited(Some(limit), "no connection", self.dial(tunnel)).await
+    }
+
+    async fn dial(&self, tunnel: bool) -> std::io::Result<RouteStream> {
         // Again: a listener may have opened since this route was made.
         check_not_own(&self.addrs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         match &self.via {
             Some(via) => {
-                let address = self.addr().filter(|_| self.checked_address);
+                let address = self.addr().filter(|_| self.asks_for_address());
                 let (host, tunnel) = match address {
                     Some(address) => (address.ip().to_string(), true),
                     None => (self.host.clone(), tunnel),
                 };
-                via.dial(&host, self.port, tunnel).await.map_err(|e| {
-                    let why = if address.is_some() {
-                        ": a device that may not reach this computer is sent through a proxy on this computer only by a tunnel to the checked address"
-                    } else {
-                        ""
+                let limit = self.timeouts.connect();
+                via.dial(&host, self.port, tunnel, limit).await.map_err(|e| {
+                    let why = match (self.override_to, address) {
+                        (Some(ip), _) => format!(
+                            ": the host override for {} needs a tunnel to {ip} through this proxy",
+                            self.host
+                        ),
+                        (None, Some(_)) => ": a device that may not reach this computer is sent through a proxy on this computer only by a tunnel to the checked address".to_string(),
+                        (None, None) => String::new(),
                     };
                     std::io::Error::new(
                         e.kind(),
@@ -463,33 +658,56 @@ impl Route {
         }
     }
 
-    /// TLS over `tcp` with the workspace's client certificate and certificate checking.
+    /// TLS over `tcp` with the workspace's client certificate, certificate checking and TLS
+    /// versions, within its connection limit or else `otherwise`.
     pub(crate) async fn tls(
         &self,
         tcp: RouteStream,
         alpn: &[&[u8]],
+        otherwise: Option<Duration>,
     ) -> std::io::Result<UpstreamTls> {
-        connect_upstream_tls(
+        let handshake = connect_upstream_tls(
             tcp,
             &self.host,
             alpn,
             self.identity.as_deref(),
             self.strict_tls,
-        )
-        .await
+            self.tls_versions,
+        );
+        let limit = self.timeouts.connect().or(otherwise);
+        limited(limit, "no TLS handshake", handshake).await
     }
 
     /// An HTTP client that can only reach this route: pinned addresses, the upstream proxy and
-    /// its sign-in, the client certificate, no redirects and no proxy from the environment. It
-    /// verifies the server certificate, whatever the workspace setting says, and an HTTPS proxy's.
+    /// its sign-in, the client certificate, the TLS versions, no redirects and no proxy from the
+    /// environment. It verifies the server certificate, whatever the workspace setting says, and
+    /// an HTTPS proxy's. It keeps the connection limit; its caller waits for the answer by
+    /// [`Self::timeouts`].
     ///
     /// # Errors
-    /// The proxy or the client certificate cannot be used.
+    /// The proxy or the client certificate cannot be used, or the client would hand an upstream
+    /// proxy the name of a host that is overridden, or hold an HTTPS proxy to the TLS versions
+    /// meant for targets.
     pub fn http_client(&self) -> Result<reqwest::ClientBuilder, String> {
         let mut client = reqwest::Client::builder()
             .use_rustls_tls()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
+        if let (Some(ip), Some(proxy)) = (self.override_to, self.proxy()) {
+            return Err(format!(
+                "{} has a host override to {ip}, which this tool cannot ask the upstream proxy \
+                 {proxy} for: send it without the proxy, or turn the override off",
+                self.host
+            ));
+        }
+        if let Some(limit) = self.timeouts.connect() {
+            client = client.connect_timeout(limit);
+        }
+        client = match self.tls_versions {
+            TlsVersions::All => client,
+            TlsVersions::Tls12 => client.max_tls_version(reqwest::tls::Version::TLS_1_2),
+            TlsVersions::Tls13 => client.min_tls_version(reqwest::tls::Version::TLS_1_3),
+        };
         if !self.addrs.is_empty() {
             client = client.resolve_to_addrs(&self.host, &self.addrs);
         }
@@ -515,6 +733,14 @@ impl Route {
             client = client.resolve_to_addrs(host, via.addrs()).proxy(hop);
             if proxy.kind() == UpstreamProxyKind::Https {
                 // reqwest has one TLS config for the proxy and the target.
+                if self.tls_versions != TlsVersions::All {
+                    return Err(format!(
+                        "this tool cannot keep {} to one TLS version without keeping the HTTPS \
+                         upstream proxy {proxy} to it too: offer both versions, or send it \
+                         without the proxy",
+                        self.host
+                    ));
+                }
                 if self.identity.is_some() {
                     return Err(format!(
                         "the client certificate for {} would also be shown to the upstream proxy \

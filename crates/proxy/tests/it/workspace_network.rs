@@ -1,0 +1,1098 @@
+//! What a workspace says about reaching its targets: the address a name is sent to, the TLS
+//! versions offered and how long a target may take. `app.penta.test` resolves nowhere, so
+//! whatever arrives for it came by the override.
+
+use std::error::Error;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{BlobStore, CUT_BODY_REASON, EventBus, HeaderList, TrafficState, WorkspaceStore};
+use policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
+use proxy::race::run_last_byte_race;
+use proxy::replay::{
+    ConnectionSlot, RedirectMode, ReplayInput, ReplayOptions, ReplayRequest,
+    replay_following_redirects, replay_with_options,
+};
+use proxy::{
+    CrawlConfig, CrawlOptions, HostOverrideSetting, ListenerSettings, ProxyConfig,
+    ProxyStartOptions, SecretChanges, TargetTimeouts, TlsVersions, Upstream, UpstreamKind,
+    UpstreamRuleSetting, WsRepeaterRecorder, WsRepeaterTarget, WsReplayRequest,
+};
+use rustls::ProtocolVersion;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::in_folder::ProxyInFolder;
+use crate::mitm_client::{H1, listener, origin, read_request};
+
+type TestResult = Result<(), Box<dyn Error>>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+const NAME: &str = "app.penta.test";
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+/// Above the limit of 1 s the tests set, and below every sender's own.
+const SOON: Duration = Duration::from_secs(5);
+
+fn scope() -> ScopePolicy {
+    let hosts = [NAME, "127.0.0.1", "::1", "localhost"];
+    ScopePolicy::new(hosts.map(str::to_string).to_vec(), vec![], true).for_operator()
+}
+
+fn overridden(to: &str) -> ListenerSettings {
+    ListenerSettings {
+        host_overrides: vec![HostOverrideSetting {
+            id: "host-1".to_string(),
+            enabled: true,
+            host: "*.penta.test".to_string(),
+            address: to.to_string(),
+        }],
+        ..ListenerSettings::default()
+    }
+}
+
+fn saved(
+    settings: &ListenerSettings,
+) -> Result<(WorkspaceStore, Upstream), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let upstream = settings.save(&store, SecretChanges::default())?;
+    Ok((store, upstream))
+}
+
+fn get(url: String) -> ReplayRequest {
+    ReplayRequest {
+        method: "GET".to_string(),
+        url,
+        headers: HeaderList::new(),
+        body: Vec::new(),
+    }
+}
+
+fn logged(log: &Log) -> Vec<String> {
+    log.lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+async fn head(sock: &mut TcpStream) -> std::io::Result<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(sock.read_u8().await?);
+    }
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// A plain HTTP server on `at` that logs each request head and answers `answer`, or accepts a
+/// WebSocket, and then stays silent with the connection open.
+async fn plain_at(at: &str, answer: &'static [u8]) -> std::io::Result<(SocketAddr, Log)> {
+    let listener = TcpListener::bind(at).await?;
+    let addr = listener.local_addr()?;
+    let log: Log = Arc::default();
+    let seen = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok(head) = head(&mut sock).await {
+                    let key = head.lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| value.trim().to_string())
+                    });
+                    if let Ok(mut seen) = seen.lock() {
+                        seen.push(head);
+                    }
+                    let sent = match key {
+                        Some(key) => {
+                            let accept = proxy::compute_ws_accept_key(&key);
+                            let accepted = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                                 Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            sock.write_all(accepted.as_bytes()).await
+                        }
+                        None => sock.write_all(answer).await,
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    Ok((addr, log))
+}
+
+async fn plain(answer: &'static [u8]) -> std::io::Result<(SocketAddr, Log)> {
+    plain_at("127.0.0.1:0", answer).await
+}
+
+async fn proxy_with(
+    store: &WorkspaceStore,
+    policy: ScopePolicy,
+    options: ProxyStartOptions,
+) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = proxy::start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        policy,
+        store.clone(),
+        BlobStore::open(dir.path().join("blobs"))?,
+        EventBus::new(),
+        "workspace-network",
+        options,
+    )
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
+}
+
+/// Everything that answers `raw` at `at`, until the end or a second of silence.
+async fn ask(at: SocketAddr, raw: &str) -> std::io::Result<String> {
+    let mut client = TcpStream::connect(at).await?;
+    client.write_all(raw.as_bytes()).await?;
+    let mut out = Vec::new();
+    let mut part = [0_u8; 4096];
+    while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), client.read(&mut part)).await
+    {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&part[..n]);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn websocket(authority: &str) -> String {
+    format!(
+        "GET http://{authority}/ws HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+}
+
+/// Ask the SOCKS5 listener at `at` for `app.penta.test:port`; its reply and the connection.
+async fn socks(at: SocketAddr, port: u16) -> std::io::Result<(u8, TcpStream)> {
+    let mut client = TcpStream::connect(at).await?;
+    client.write_all(&[5, 1, 0]).await?;
+    client.read_exact(&mut [0_u8; 2]).await?;
+    let mut connect = vec![5, 1, 0, 3, u8::try_from(NAME.len()).unwrap_or(0)];
+    connect.extend_from_slice(NAME.as_bytes());
+    connect.extend_from_slice(&port.to_be_bytes());
+    client.write_all(&connect).await?;
+    let mut reply = [0_u8; 10];
+    client.read_exact(&mut reply).await?;
+    Ok((reply[1], client))
+}
+
+const SENDERS: &[&str] = &[
+    "replay",
+    "verbatim",
+    "group",
+    "race burst",
+    "last byte race",
+    "listener http",
+    "listener websocket",
+    "listener passthrough",
+    "websocket repeater",
+    "websocket replay",
+    "socks5 listener",
+    "crawler",
+    "api probes",
+];
+
+/// The senders built on the plain HTTP client, which cannot ask a proxy for an address.
+const PLAIN_CLIENT: &[&str] = &["crawler", "api probes"];
+
+/// Make `sender` ask for `app.penta.test:port`.
+async fn send(sender: &str, port: u16, store: &WorkspaceStore, upstream: Upstream) -> TestResult {
+    let policy = scope();
+    let authority = format!("{NAME}:{port}");
+    let http = format!("http://{authority}/x");
+    let ws = format!("ws://{authority}/ws");
+    let request = get(http.clone());
+    match sender {
+        "replay" => {
+            let _ = replay_with_options(&request, &policy, store, ReplayOptions::default()).await;
+        }
+        "verbatim" => {
+            let raw = format!("GET /x HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+            let _ = replay_following_redirects(
+                ReplayInput::Verbatim {
+                    url: &http,
+                    raw: raw.as_bytes(),
+                },
+                &policy,
+                store,
+                ReplayOptions::default(),
+                RedirectMode::Never,
+                0,
+            )
+            .await;
+        }
+        "group" => {
+            let one = GroupRequest {
+                request,
+                redirect: RedirectMode::Never,
+                redirect_cookies: false,
+            };
+            send_group(
+                &[one.clone(), one],
+                GroupSendMode::SingleConnection,
+                &policy,
+                store,
+                ReplayOptions::default(),
+            )
+            .await;
+        }
+        "race burst" => {
+            let _ = proxy::run_race_burst(&request, 2, &policy, store, None, None).await;
+        }
+        "last byte race" => {
+            let _ = run_last_byte_race(
+                &[request.clone(), request],
+                &policy,
+                store,
+                &ReplayOptions::default(),
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+        "listener http" | "listener websocket" | "listener passthrough" => {
+            if sender == "listener passthrough" {
+                let mut settings = ListenerSettings::load(store)?;
+                settings.tls_passthrough = vec![NAME.to_string()];
+                settings.save(store, SecretChanges::default())?;
+            }
+            let running = proxy_with(store, policy, ProxyStartOptions::default()).await?;
+            let asked = match sender {
+                "listener http" => {
+                    format!("GET {http} HTTP/1.1\r\nHost: {authority}\r\n\r\n")
+                }
+                "listener websocket" => websocket(&authority),
+                // The bytes after the head go through the tunnel as they are.
+                _ => format!(
+                    "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n\
+                     GET /x HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+                ),
+            };
+            ask(running.addr, &asked).await?;
+            running.shutdown().await;
+        }
+        "websocket repeater" => {
+            let dir = tempfile::tempdir()?;
+            let _ = proxy::open_ws_repeater(
+                &WsRepeaterTarget {
+                    url: ws,
+                    headers: HeaderList::new(),
+                    connect_timeout_ms: 2_000,
+                },
+                &policy,
+                &PinnedResolver::from_system()?,
+                WsRepeaterRecorder {
+                    store: store.clone(),
+                    blobs: BlobStore::open(dir.path().join("blobs"))?,
+                    bus: EventBus::new(),
+                    source_connection_id: None,
+                },
+            )
+            .await;
+        }
+        "websocket replay" => {
+            let mut ping = WsReplayRequest::text(&ws, "ping");
+            ping.timeout_ms = 500;
+            let _ = proxy::execute_ws_replay(&ping, &policy, &upstream).await;
+        }
+        "socks5 listener" => {
+            let mut running = proxy::start_socks5_proxy(
+                "127.0.0.1:0",
+                Arc::new(policy),
+                upstream,
+                EventBus::new(),
+            )
+            .await?;
+            let (_, mut client) = socks(running.listen_addr, port).await?;
+            let asked = format!("GET /x HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+            client.write_all(asked.as_bytes()).await?;
+            let mut answer = [0_u8; 1];
+            let _ = tokio::time::timeout(SOON, client.read(&mut answer)).await;
+            running.shutdown().await;
+        }
+        "crawler" => {
+            let _ = proxy::crawl_targets(
+                &[http],
+                &policy,
+                &upstream,
+                &CrawlConfig::default(),
+                &CrawlOptions::default(),
+            )
+            .await;
+        }
+        "api probes" => {
+            let _ =
+                proxy::run_api_active_probes(&http, &policy, &upstream, &Default::default()).await;
+        }
+        other => return Err(format!("no such sender: {other}").into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_sender_reaches_the_overridden_address_and_keeps_the_name() -> TestResult {
+    let mut wrong = Vec::new();
+    for sender in SENDERS {
+        let (addr, log) = plain(OK).await?;
+        let (store, upstream) = saved(&overridden("127.0.0.1"))?;
+        send(sender, addr.port(), &store, upstream).await?;
+        let host = format!("host: {NAME}:{}", addr.port());
+        let heads = logged(&log);
+        if heads.is_empty()
+            || heads
+                .iter()
+                .any(|h| !h.lines().any(|l| l.eq_ignore_ascii_case(&host)))
+        {
+            wrong.push(format!("{sender}: {heads:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// An HTTP and SOCKS5 proxy that logs what it is asked for and answers a tunnel, then hangs up.
+async fn upstream_proxy() -> std::io::Result<(SocketAddr, Log)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let log: Log = Arc::default();
+    let seen = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let asked = asked_of_proxy(&mut sock).await?;
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push(asked);
+                }
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    Ok((addr, log))
+}
+
+async fn asked_of_proxy(sock: &mut TcpStream) -> std::io::Result<String> {
+    let mut first = [0_u8; 1];
+    sock.peek(&mut first).await?;
+    if first[0] != 5 {
+        let asked = head(sock).await?;
+        sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        return Ok(asked.lines().next().unwrap_or_default().to_string());
+    }
+    let mut hello = [0_u8; 2];
+    sock.read_exact(&mut hello).await?;
+    let mut methods = vec![0_u8; usize::from(hello[1])];
+    sock.read_exact(&mut methods).await?;
+    sock.write_all(&[5, 0]).await?;
+    let mut request = [0_u8; 4];
+    sock.read_exact(&mut request).await?;
+    let host = if request[3] == 1 {
+        let mut ip = [0_u8; 4];
+        sock.read_exact(&mut ip).await?;
+        std::net::Ipv4Addr::from(ip).to_string()
+    } else {
+        let mut name = vec![0_u8; usize::from(sock.read_u8().await?)];
+        sock.read_exact(&mut name).await?;
+        String::from_utf8_lossy(&name).into_owned()
+    };
+    let port = sock.read_u16().await?;
+    sock.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+    Ok(format!("CONNECT {host}:{port} HTTP/1.1"))
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_is_asked_for_the_address_and_never_for_the_name() -> TestResult {
+    let mut wrong = Vec::new();
+    for kind in [UpstreamKind::Http, UpstreamKind::Socks5] {
+        for sender in SENDERS {
+            let (target, direct) = plain(OK).await?;
+            let (via, log) = upstream_proxy().await?;
+            let mut settings = overridden("127.0.0.1");
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "corp".to_string(),
+                enabled: true,
+                // The rule is still chosen by the name.
+                destination: NAME.to_string(),
+                kind,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: via.port(),
+                username: String::new(),
+                proxy_ca: String::new(),
+            }];
+            let (store, upstream) = saved(&settings)?;
+            send(sender, target.port(), &store, upstream).await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let asked = logged(&log);
+            let tunnel = format!("CONNECT 127.0.0.1:{} HTTP/1.1", target.port());
+            let right = asked.iter().all(|line| *line == tunnel)
+                && asked.is_empty() == PLAIN_CLIENT.contains(sender)
+                && logged(&direct).is_empty();
+            if !right {
+                wrong.push(format!("{kind:?} {sender}: {asked:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sni_keeps_the_name_and_history_shows_the_address() -> TestResult {
+    let names: Log = Arc::default();
+    let seen = Arc::clone(&names);
+    let (addr, _) = origin(b"http/1.1", move |mut stream, _| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let sni = stream.get_ref().1.server_name().unwrap_or("").to_string();
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(sni);
+            }
+            while read_request(&mut stream).await.is_some() {
+                let _ = stream.write_all(OK).await;
+            }
+        }
+    })
+    .await?;
+    let (store, _) = saved(&overridden("127.0.0.1"))?;
+    let url = format!("https://{NAME}:{}/", addr.port());
+    replay_with_options(&get(url), &scope(), &store, ReplayOptions::default()).await?;
+    let (plain_addr, _) = plain(OK).await?;
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let authority = format!("{NAME}:{}", plain_addr.port());
+    ask(
+        running.addr,
+        &format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+    )
+    .await?;
+    ask(running.addr, &websocket(&authority)).await?;
+    running.shutdown().await;
+
+    assert_eq!(logged(&names), [NAME]);
+    let rows = store.query_traffic(
+        &TrafficQueryFilter::default(),
+        TrafficSort::default(),
+        TrafficPage {
+            offset: 0,
+            limit: 10,
+        },
+    )?;
+    assert_eq!(rows.rows.len(), 3);
+    for row in rows.rows {
+        let name = row.record.host.split(':').next();
+        assert_eq!(name, Some(NAME), "{}", row.record.path);
+        assert_eq!(row.remote_ip, "127.0.0.1", "{}", row.record.path);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_override_needs_what_a_request_to_its_address_needs() -> TestResult {
+    let (addr, log) = plain(OK).await?;
+    let url = format!("http://{NAME}:{}/", addr.port());
+    let named = |more: &[&str], lab| {
+        let hosts = [&[NAME], more].concat();
+        ScopePolicy::new(
+            hosts.iter().map(|h| (*h).to_string()).collect(),
+            vec![],
+            lab,
+        )
+    };
+    let metadata = "it is a cloud metadata address";
+    let refused = "the host override to";
+    for (to, why, policy) in [
+        ("127.0.0.1", refused, named(&[], true).for_operator()),
+        ("127.0.0.1", refused, named(&["127.0.0.1"], false)),
+        ("10.0.0.5", refused, named(&[], true).for_operator()),
+        (
+            "10.0.0.5",
+            refused,
+            named(&["10.0.0.5"], true).for_automatic(),
+        ),
+        (
+            "169.254.169.254",
+            metadata,
+            named(&["169.254.169.254"], true),
+        ),
+        // Nor for a person, who may send to any private address of an empty scope.
+        (
+            "169.254.169.254",
+            metadata,
+            ScopePolicy::new(vec![], vec![], true).for_operator(),
+        ),
+        (
+            "203.0.114.9",
+            refused,
+            ScopePolicy::new(
+                vec![NAME.to_string()],
+                vec!["203.0.114.9".to_string()],
+                true,
+            ),
+        ),
+        // The name itself is out of scope, whatever the address.
+        (
+            "127.0.0.1",
+            NAME,
+            ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true),
+        ),
+    ] {
+        let (store, _) = saved(&overridden(to))?;
+        let sent =
+            replay_with_options(&get(url.clone()), &policy, &store, ReplayOptions::default()).await;
+        let said = sent.err().ok_or("sent")?.to_string();
+        assert!(said.contains(why), "{to}: {said}");
+    }
+    assert!(logged(&log).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_workspaces_own_listener_is_handed_an_overridden_name() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
+    let upstream = overridden("127.0.0.1").save(&store, SecretChanges::default())?;
+    let options = ProxyStartOptions::default().with_announce_in(dir.path().to_path_buf());
+    let running = proxy_with(&store, scope(), options).await?;
+    let other = TcpListener::bind("127.0.0.1:0").await?;
+    let resolver = PinnedResolver::from_system()?;
+    let behind = async |at: SocketAddr| {
+        let url = format!("http://{at}");
+        let risk = ActionRisk::Passive;
+        proxy::pin_target_behind(&scope(), &resolver, &upstream, &url, NAME, 8080, risk).await
+    };
+    assert_eq!(behind(running.addr).await?, ["127.0.0.1:8080".parse()?]);
+    let refused = behind(other.local_addr()?).await;
+    let why = refused.err().ok_or("handed over")?.to_string();
+    assert!(why.contains("not this workspace's own"), "{why}");
+    running.shutdown().await;
+    Ok(())
+}
+
+/// An upstream proxy that answers a tunnel, and then every request on any connection. Each
+/// entry of its log starts with the number of the connection.
+async fn answering_proxy() -> std::io::Result<(SocketAddr, Log)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let log: Log = Arc::default();
+    let seen = Arc::clone(&log);
+    tokio::spawn(async move {
+        let mut number = 0;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            number += 1;
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok(head) = head(&mut sock).await {
+                    let answer: &[u8] = if head.starts_with("CONNECT ") {
+                        b"HTTP/1.1 200 Connection Established\r\n\r\n"
+                    } else {
+                        OK
+                    };
+                    if let Ok(mut seen) = seen.lock() {
+                        seen.push(format!("{number} {head}"));
+                    }
+                    if sock.write_all(answer).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    Ok((addr, log))
+}
+
+#[tokio::test]
+async fn a_tunnel_made_for_an_override_never_carries_the_proxys_own_sign_in() -> TestResult {
+    for sender in ["repeater", "listener"] {
+        let (via, log) = answering_proxy().await?;
+        let mut settings = overridden("127.0.0.1");
+        settings.upstream_rules = vec![UpstreamRuleSetting {
+            id: "corp".to_string(),
+            enabled: true,
+            destination: "*".to_string(),
+            kind: UpstreamKind::Http,
+            proxy_host: "127.0.0.1".to_string(),
+            proxy_port: via.port(),
+            username: "me".to_string(),
+            proxy_ca: String::new(),
+        }];
+        let dir = tempfile::tempdir()?;
+        let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
+        let password = SecretChanges {
+            passwords: [("corp".to_string(), "not-for-targets".to_string())].into(),
+            ..SecretChanges::default()
+        };
+        settings.save(&store, password)?;
+        let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+        let slot = ConnectionSlot::default();
+        let mut client = TcpStream::connect(running.addr).await?;
+        for on in [true, false] {
+            settings.host_overrides[0].enabled = on;
+            running.update_upstream(settings.save(&store, SecretChanges::default())?)?;
+            if sender == "repeater" {
+                let options = ReplayOptions {
+                    connection: Some(&slot),
+                    ..ReplayOptions::default()
+                };
+                let url = format!("http://{NAME}:8080/");
+                replay_with_options(&get(url), &scope(), &store, options).await?;
+            } else {
+                let asked =
+                    format!("GET http://{NAME}:8080/ HTTP/1.1\r\nHost: {NAME}:8080\r\n\r\n");
+                client.write_all(asked.as_bytes()).await?;
+                assert!(head(&mut client).await?.starts_with("HTTP/1.1 200"));
+                client.read_exact(&mut [0_u8; 2]).await?;
+            }
+        }
+        let seen = logged(&log);
+        assert_eq!(seen.len(), 3, "{sender}: {seen:#?}");
+        assert!(
+            seen[0].starts_with("1 CONNECT 127.0.0.1:8080 "),
+            "{seen:#?}"
+        );
+        assert!(seen[1].starts_with("1 GET / "), "{sender}: {seen:#?}");
+        let in_tunnel = seen[1].to_ascii_lowercase();
+        assert!(!in_tunnel.contains("proxy-authorization"), "{seen:#?}");
+        let named = format!("2 GET http://{NAME}:8080/ ");
+        assert!(seen[2].starts_with(&named), "{sender}: {seen:#?}");
+        running.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_crawl_says_why_it_read_nothing() -> TestResult {
+    let (silent, _) = plain(b"").await?;
+    let mut refusing = overridden("127.0.0.1");
+    refusing.upstream_rules = vec![UpstreamRuleSetting {
+        id: "corp".to_string(),
+        enabled: true,
+        destination: "*".to_string(),
+        kind: UpstreamKind::Http,
+        proxy_host: "127.0.0.1".to_string(),
+        proxy_port: 9,
+        username: String::new(),
+        proxy_ca: String::new(),
+    }];
+    let slow = limits(|t| t.first_byte = Some(1));
+    for (settings, why) in [(slow, "longer than the time limit"), (refusing, "override")] {
+        let (_, upstream) = saved(&settings)?;
+        let config = CrawlConfig {
+            respect_robots_txt: false,
+            parse_sitemap_xml: false,
+            ..CrawlConfig::default()
+        };
+        let report = proxy::crawl_targets(
+            &[format!("http://{NAME}:{}/", silent.port())],
+            &scope(),
+            &upstream,
+            &config,
+            &CrawlOptions::default(),
+        )
+        .await?;
+        assert_eq!(report.pages_crawled, 0);
+        let said: Vec<&str> = report.not_visited.iter().map(|n| n.why.as_str()).collect();
+        assert!(
+            matches!(said.as_slice(), [one] if one.contains(why)),
+            "{why}: {said:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_override_does_not_reach_pentas_own_listener_or_metadata_through_the_proxy() -> TestResult
+{
+    let (store, _) = saved(&overridden("127.0.0.1"))?;
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let authority = format!("{NAME}:{}", running.addr.port());
+    let own = ask(
+        running.addr,
+        &format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+    )
+    .await?;
+    assert!(own.starts_with("HTTP/1.1 403"), "{own}");
+    assert!(own.contains("Penta's own proxy"), "{own}");
+
+    // Out of scope and passed through: the address is still checked.
+    let (store, _) = saved(&overridden("169.254.169.254"))?;
+    let elsewhere = ScopePolicy::new(vec!["example.test".to_string()], vec![], true);
+    let options = ProxyStartOptions::default().with_passthrough_out_of_scope(true);
+    let running = proxy_with(&store, elsewhere, options).await?;
+    let tunnel = format!("CONNECT {NAME}:80 HTTP/1.1\r\nHost: {NAME}:80\r\n\r\n");
+    let refused = ask(running.addr, &tunnel).await?;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    Ok(())
+}
+
+// ---- Time limits --------------------------------------------------------------------------
+
+fn limits(change: impl FnOnce(&mut TargetTimeouts)) -> ListenerSettings {
+    let mut settings = overridden("127.0.0.1");
+    change(&mut settings.timeouts);
+    settings
+}
+
+#[tokio::test]
+async fn the_connection_limit_ends_a_handshake_nobody_answers() -> TestResult {
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let port = silent.local_addr()?.port();
+    let (store, _) = saved(&limits(|t| t.connect = Some(1)))?;
+    let started = Instant::now();
+    let sent = replay_with_options(
+        &get(format!("https://{NAME}:{port}/")),
+        &scope(),
+        &store,
+        ReplayOptions::default(),
+    )
+    .await;
+    assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    let why = sent.err().ok_or("sent")?.to_string();
+    assert!(why.contains("no TLS handshake within 1 s"), "{why}");
+
+    let (proxy, _) = listener("silent", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let started = Instant::now();
+    let (status, _) = H1::open(&proxy, port).await?.get("/").await?;
+    assert_eq!(status, 502);
+    assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_first_answer_limit_ends_a_request_nobody_answers() -> TestResult {
+    let (addr, log) = plain(b"").await?;
+    let (store, _) = saved(&limits(|t| t.first_byte = Some(1)))?;
+    for sender in ["replay", "verbatim", "group"] {
+        let started = Instant::now();
+        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        assert!(
+            started.elapsed() < SOON,
+            "{sender}: {:?}",
+            started.elapsed()
+        );
+    }
+    // A group on one connection ends with it.
+    assert_eq!(logged(&log).len(), 3, "each was sent once");
+
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let mut client = TcpStream::connect(running.addr).await?;
+    client
+        .write_all(
+            format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let answer = tokio::time::timeout(SOON, head(&mut client)).await??;
+    assert!(
+        answer.starts_with("HTTP/1.1 502") || answer.starts_with("HTTP/1.1 504"),
+        "{answer}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_silence_limit_ends_a_body_that_stops() -> TestResult {
+    let (addr, _) = plain(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf").await?;
+    let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+    for sender in ["replay", "verbatim"] {
+        let started = Instant::now();
+        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        let took = started.elapsed();
+        assert!(took < SOON, "{sender}: {took:?}");
+        assert!(took > Duration::from_millis(900), "{sender}: {took:?}");
+    }
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let mut client = TcpStream::connect(running.addr).await?;
+    client
+        .write_all(
+            format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(SOON, client.read_to_end(&mut answer)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_that_broke_off_is_never_recorded_as_whole() -> TestResult {
+    // No length: only the close would end it, and it never comes.
+    let (addr, _) = plain(b"HTTP/1.1 200 OK\r\n\r\nhalf").await?;
+    for sender in ["replay", "verbatim", "last byte race", "listener http"] {
+        let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        let rows = store.list_traffic(10)?;
+        assert!(!rows.is_empty(), "{sender}");
+        for row in rows {
+            assert_ne!(row.state, TrafficState::Complete, "{sender}");
+            if matches!(sender, "verbatim" | "last byte race") {
+                assert!(
+                    row.state_reason.starts_with(CUT_BODY_REASON),
+                    "{sender}: {}",
+                    row.state_reason
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The messages of the one WebSocket connection in `store`, once it is closed.
+async fn closed_websocket(store: &WorkspaceStore) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    let deadline = Instant::now() + SOON;
+    while Instant::now() < deadline {
+        let connections = store.list_ws_connections(10)?;
+        if let Some(one) = connections.iter().find(|c| c.closed_ms.is_some()) {
+            return Ok(store
+                .list_ws_connection_frames(one.id, None, 100)?
+                .into_iter()
+                .map(|f| (f.opcode, f.payload_preview))
+                .collect());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("the WebSocket stays open".into())
+}
+
+#[tokio::test]
+async fn a_held_message_is_no_silence_and_a_close_by_the_limit_is_said() -> TestResult {
+    let (addr, _) = plain(OK).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let closed_by_penta = |frame: Option<&(String, String)>| {
+        frame.is_some_and(|(opcode, text)| {
+            opcode == "notice" && text.starts_with("Penta closed this connection")
+        })
+    };
+
+    let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    running
+        .ws
+        .set_intercept(proxy::WsDirection::ClientToServer, true);
+    let mut client = TcpStream::connect(running.addr).await?;
+    client.write_all(websocket(&authority).as_bytes()).await?;
+    assert!(head(&mut client).await?.starts_with("HTTP/1.1 101"));
+    let message = proxy::encode_ws_frame(true, 0, 1, Some([1, 2, 3, 4]), b"held");
+    client.write_all(&message).await?;
+    // Longer than the limit, with the message waiting for its owner.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let held = running.ws.held();
+    assert_eq!(held.len(), 1);
+    assert!(running.ws.forward(held[0].id, None));
+    let frames = closed_websocket(&store).await?;
+    assert_eq!(frames[0], ("text".to_string(), "held".to_string()));
+    assert!(closed_by_penta(frames.get(1)), "{frames:?}");
+    running.shutdown().await;
+
+    let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+    let dir = tempfile::tempdir()?;
+    let _session = proxy::open_ws_repeater(
+        &WsRepeaterTarget {
+            url: format!("ws://{authority}/ws"),
+            headers: HeaderList::new(),
+            connect_timeout_ms: 2_000,
+        },
+        &scope(),
+        &PinnedResolver::from_system()?,
+        WsRepeaterRecorder {
+            store: store.clone(),
+            blobs: BlobStore::open(dir.path().join("blobs"))?,
+            bus: EventBus::new(),
+            source_connection_id: None,
+        },
+    )
+    .await?;
+    let frames = closed_websocket(&store).await?;
+    assert!(closed_by_penta(frames.last()), "{frames:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_silence_limit_closes_tunnels_and_websockets() -> TestResult {
+    let (addr, _) = plain(OK).await?;
+    let mut settings = limits(|t| t.idle = Some(1));
+    settings.tls_passthrough = vec![NAME.to_string()];
+    let (store, upstream) = saved(&settings)?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let tunnel = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    for (asked, opened) in [
+        (tunnel, "HTTP/1.1 200"),
+        (websocket(&authority), "HTTP/1.1 101"),
+    ] {
+        let mut client = TcpStream::connect(running.addr).await?;
+        client.write_all(asked.as_bytes()).await?;
+        let answer = head(&mut client).await?;
+        assert!(answer.starts_with(opened), "{answer}");
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(SOON, client.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "{opened} stays open");
+    }
+    let mut socks_listener =
+        proxy::start_socks5_proxy("127.0.0.1:0", Arc::new(scope()), upstream, EventBus::new())
+            .await?;
+    let (reply, mut client) = socks(socks_listener.listen_addr, addr.port()).await?;
+    assert_eq!(reply, 0);
+    let ended = tokio::time::timeout(SOON, client.read(&mut [0_u8; 1])).await;
+    assert!(ended.is_ok(), "the SOCKS5 tunnel stays open");
+    socks_listener.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn a_limit_out_of_bounds_and_a_bad_override_are_not_saved() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let mut refused = vec![
+        limits(|t| t.connect = Some(0)),
+        limits(|t| t.first_byte = Some(601)),
+        limits(|t| t.idle = Some(3601)),
+        overridden("app.example"),
+        overridden("127.0.0.1:80"),
+    ];
+    for host in ["*", "127.0.0.1", "0x7f.1", "a b"] {
+        let mut settings = overridden("127.0.0.1");
+        settings.host_overrides[0].host = host.to_string();
+        refused.push(settings);
+    }
+    for settings in refused {
+        assert!(
+            settings.save(&store, SecretChanges::default()).is_err(),
+            "{settings:?}"
+        );
+    }
+    Ok(())
+}
+
+// ---- TLS versions and reuse ---------------------------------------------------------------
+
+/// A TLS origin that logs the version each connection settled on.
+async fn versioned(alpn: &'static [u8]) -> Result<(SocketAddr, Log), Box<dyn Error>> {
+    let log: Log = Arc::default();
+    let seen = Arc::clone(&log);
+    let (addr, _) = origin(alpn, move |mut stream, _| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let version = match stream.get_ref().1.protocol_version() {
+                Some(ProtocolVersion::TLSv1_2) => "1.2",
+                Some(ProtocolVersion::TLSv1_3) => "1.3",
+                _ => "?",
+            };
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(version.to_string());
+            }
+            while read_request(&mut stream).await.is_some() {
+                let _ = stream.write_all(OK).await;
+            }
+        }
+    })
+    .await?;
+    Ok((addr, log))
+}
+
+#[tokio::test]
+async fn the_tls_range_holds_for_the_listener_and_repeater_and_ends_reuse() -> TestResult {
+    let (addr, log) = versioned(b"http/1.1").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _) = listener("tls-range", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let mut client = H1::open(&proxy, addr.port()).await?;
+    let slot = ConnectionSlot::default();
+    let url = format!("https://localhost:{}/", addr.port());
+    for versions in [TlsVersions::All, TlsVersions::Tls12, TlsVersions::Tls13] {
+        let settings = ListenerSettings {
+            tls_versions: versions,
+            ..ListenerSettings::default()
+        };
+        proxy.update_upstream(settings.save(&store, SecretChanges::default())?)?;
+        for _ in 0..2 {
+            assert_eq!(client.get("/").await?.0, 200);
+        }
+        for _ in 0..2 {
+            let options = ReplayOptions {
+                connection: Some(&slot),
+                ..ReplayOptions::default()
+            };
+            replay_with_options(&get(url.clone()), &scope(), &store, options).await?;
+        }
+    }
+    assert_eq!(
+        logged(&log),
+        ["1.3", "1.3", "1.2", "1.2", "1.3", "1.3"],
+        "one connection for the listener and one for Repeater under each setting"
+    );
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kept_connection_is_not_used_after_its_override_or_limits_change() -> TestResult {
+    // The same port on both loopback addresses tells where a send went.
+    let (addr, seen4, seen6) = loop {
+        let (addr, seen4) = plain(OK).await?;
+        if let Ok((_, seen6)) = plain_at(&format!("[::1]:{}", addr.port()), OK).await {
+            break (addr, seen4, seen6);
+        }
+    };
+    let (store, upstream) = saved(&overridden("127.0.0.1"))?;
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    running.update_upstream(upstream)?;
+    let slot = ConnectionSlot::default();
+    let mut client = TcpStream::connect(running.addr).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let asked = format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    for to in ["127.0.0.1", "::1"] {
+        let upstream = overridden(to).save(&store, SecretChanges::default())?;
+        running.update_upstream(upstream)?;
+        client.write_all(asked.as_bytes()).await?;
+        assert!(head(&mut client).await?.starts_with("HTTP/1.1 200"));
+        client.read_exact(&mut [0_u8; 2]).await?;
+        let options = ReplayOptions {
+            connection: Some(&slot),
+            ..ReplayOptions::default()
+        };
+        replay_with_options(
+            &get(format!("http://{authority}/")),
+            &scope(),
+            &store,
+            options,
+        )
+        .await?;
+    }
+    assert_eq!((logged(&seen4).len(), logged(&seen6).len()), (2, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_limit_opens_a_new_repeater_connection() -> TestResult {
+    let (addr, connections) = origin(b"http/1.1", |mut stream, _| async move {
+        while read_request(&mut stream).await.is_some() {
+            let _ = stream.write_all(OK).await;
+        }
+    })
+    .await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let slot = ConnectionSlot::default();
+    for (idle, opened) in [(None, 1), (None, 1), (Some(60), 2)] {
+        let mut settings = ListenerSettings::default();
+        settings.timeouts.idle = idle;
+        settings.save(&store, SecretChanges::default())?;
+        let options = ReplayOptions {
+            connection: Some(&slot),
+            ..ReplayOptions::default()
+        };
+        let url = format!("https://localhost:{}/", addr.port());
+        replay_with_options(&get(url), &scope(), &store, options).await?;
+        assert_eq!(connections.load(Ordering::SeqCst), opened, "{idle:?}");
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 //! How a workspace reaches its targets: the upstream proxy rules, client certificates, TLS
-//! passthrough hosts and upstream certificate checking saved in the workspace.
+//! passthrough hosts, upstream certificate checking, host overrides, time limits and TLS versions
+//! saved in the workspace.
 //!
 //! It also carries the hosts and addresses the person blocked, so that no sender reaches them.
 //!
@@ -24,6 +25,7 @@ use crate::secret_file::{
 use serde::{Deserialize, Serialize};
 
 use crate::ca::ClientIdentity;
+use crate::reach::{HostOverrideSetting, TargetTimeouts, TlsVersions};
 use crate::routing::{
     DEFAULT_INVISIBLE_TLS_PORT, HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy,
     UpstreamProxyKind, UpstreamRule,
@@ -160,6 +162,10 @@ pub struct ListenerSettings {
     pub client_certs: Vec<ClientCertSetting>,
     pub verify_upstream_tls: bool,
     pub invisible_tls_port: u16,
+    /// The enabled one that names a host most exactly wins.
+    pub host_overrides: Vec<HostOverrideSetting>,
+    pub timeouts: TargetTimeouts,
+    pub tls_versions: TlsVersions,
 }
 
 impl Default for ListenerSettings {
@@ -172,6 +178,9 @@ impl Default for ListenerSettings {
             client_certs: Vec::new(),
             verify_upstream_tls: false,
             invisible_tls_port: DEFAULT_INVISIBLE_TLS_PORT,
+            host_overrides: Vec::new(),
+            timeouts: TargetTimeouts::default(),
+            tls_versions: TlsVersions::default(),
         }
     }
 }
@@ -300,6 +309,10 @@ impl ListenerSettings {
         for cert in &self.client_certs {
             HostPattern::parse(&cert.destination)?;
         }
+        check_ids(self.host_overrides.iter().map(|o| o.id.as_str()))?;
+        for host in &self.host_overrides {
+            host.parse().map_err(|e| e.to_string())?;
+        }
 
         // Refused before any secret is touched. Rules and certificates that are off are not in
         // `self`, so their secrets are not taken for leftovers while any part is off.
@@ -368,6 +381,7 @@ impl ListenerSettings {
         )?;
         let upstream = Upstream {
             host_rules: saved_host_rules(store)?,
+            workspace: store.folder(),
             ..upstream
         };
 
@@ -535,6 +549,16 @@ impl ListenerSettings {
                 _ => upstream.client_certs.push((pattern, identity)),
             }
         }
+        for host in self.host_overrides.iter().filter(|o| o.enabled) {
+            let parsed = host.parse().map_err(|e| format!("host override: {e}"))?;
+            upstream.host_overrides.push(parsed);
+        }
+        upstream
+            .host_overrides
+            .sort_by_key(|(names, _)| names.breadth());
+        self.timeouts.check()?;
+        upstream.timeouts = self.timeouts;
+        upstream.tls_versions = self.tls_versions;
         self.check_listener(self.listen_addr()?)?;
         Ok(upstream)
     }
@@ -550,6 +574,12 @@ pub struct Upstream {
     strict_tls: bool,
     /// Hosts and addresses nothing is sent to.
     pub(crate) host_rules: Vec<AssetInterceptRule>,
+    /// The most exact first.
+    host_overrides: Vec<(HostPattern, IpAddr)>,
+    pub(crate) timeouts: TargetTimeouts,
+    pub(crate) tls_versions: TlsVersions,
+    /// The workspace these are from, when it is in a folder.
+    workspace: Option<std::path::PathBuf>,
 }
 
 /// The host rules the workspace has on.
@@ -639,8 +669,32 @@ impl Upstream {
         )?;
         Ok(Self {
             host_rules,
+            workspace: store.folder(),
             ..upstream
         })
+    }
+
+    /// These settings for what Penta fetches for itself: the same way out, and nothing of what
+    /// the workspace says about its targets.
+    #[must_use]
+    pub fn for_own_traffic(mut self) -> Self {
+        self.host_overrides.clear();
+        self.timeouts = TargetTimeouts::default();
+        self.tls_versions = TlsVersions::default();
+        self
+    }
+
+    /// The workspace's time limits for targets.
+    #[must_use]
+    pub const fn timeouts(&self) -> TargetTimeouts {
+        self.timeouts
+    }
+
+    /// Whether `proxy_url` is a listener of the workspace these settings are from.
+    pub(crate) fn is_own_listener(&self, proxy_url: &str) -> bool {
+        self.workspace
+            .as_deref()
+            .is_some_and(|workspace| is_own_listener(workspace, proxy_url))
     }
 
     /// Whether a send may go to, or name, `host`, reached at `ip` when that is known.
@@ -691,6 +745,19 @@ impl Upstream {
             Some((_, Ok(identity))) => Ok(Some(identity)),
             Some((_, Err(reason))) => Err(reason),
         }
+    }
+
+    /// The address the workspace sends the name `host` to instead of resolving it. An address is
+    /// never sent to another.
+    pub(crate) fn host_override(&self, host: &str, port: u16) -> Option<IpAddr> {
+        let (_, ip) = self
+            .host_overrides
+            .iter()
+            .find(|(names, _)| names.matches(host, port))?;
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_err()
+            .then_some(*ip)
     }
 
     #[must_use]

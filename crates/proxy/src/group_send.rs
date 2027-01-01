@@ -385,10 +385,7 @@ async fn exchange(
         .await
     {
         Ok(resp) => resp,
-        Err(e) => {
-            let e = ReplayError::Transport(e.to_string());
-            return (Err(lost(e)), ConnAfter::Closed { sent: true });
-        }
+        Err(e) => return (Err(lost(e.into())), ConnAfter::Closed { sent: true }),
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut withheld = String::new();

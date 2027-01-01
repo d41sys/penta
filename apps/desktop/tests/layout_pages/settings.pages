@@ -60,9 +60,23 @@ tick 300
 press settings-upstream-cert-add
 tick 300
 settle
-== proxy-end
+== proxy-reach
 key Escape
 tick 300
+scroll settings-scroll 700
+focus settings-reach-idle:input
+tick 300
+settle
+== proxy-reach-invalid
+type 9999
+focus settings-reach-host:input
+type *.shop.example
+focus settings-reach-address:input
+type shop
+press settings-reach-add
+tick 300
+settle
+== proxy-end
 scroll-to-end settings-scroll
 tick 100
 settle

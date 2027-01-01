@@ -854,7 +854,7 @@ async fn check_erasure(
         let resp = match replay_request(&probe, policy, store, blobs, bus).await {
             Ok(resp) => resp,
             // The erasure request is out: what the other surfaces say must not be lost.
-            Err(ReplayError::Transport(reason)) => {
+            Err(ReplayError::Transport(reason) | ReplayError::TimedOut(reason)) => {
                 status.result = Some(DsarSurfaceResult::Unconfirmed);
                 status.reason = format!("no whole answer: {reason}");
                 continue;
@@ -980,7 +980,9 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
         }
         ReplayError::PolicyDenied(reason) => PrivacyAuditError::PolicyDenied(reason),
         ReplayError::Dns(reason) => PrivacyAuditError::DnsBlocked(reason),
-        ReplayError::Transport(reason) => PrivacyAuditError::Transport(reason),
+        ReplayError::Transport(reason) | ReplayError::TimedOut(reason) => {
+            PrivacyAuditError::Transport(reason)
+        }
         err @ ReplayError::Http2(_) => PrivacyAuditError::Transport(err.to_string()),
         ReplayError::Store(reason) => PrivacyAuditError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => PrivacyAuditError::Store(err.to_string()),

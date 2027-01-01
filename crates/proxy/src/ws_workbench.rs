@@ -38,9 +38,11 @@ use crate::audit_config::validate_custom_header_name;
 use crate::dial::{self, RouteError};
 use crate::egress::validate_request_target_path;
 use crate::group_send::{NO_VAULT, holds_handle};
+use crate::reach::{TimedStream, WaitedTooLong};
 use crate::upstream::Upstream;
 use crate::websocket::{
-    ParsedWsFrame, WsCompressedSize, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
+    ParsedWsFrame, WsCompressedSize, WsDecodeError, WsFrameDecoder, WsFrameOwner, closed_by_limit,
+    record_ws_frame, record_ws_notice,
 };
 use crate::ws_deflate::MessageInflater;
 
@@ -1274,7 +1276,7 @@ async fn dial_ws_upgrade(
     };
 
     let (mut stream, cert_error): (Box<dyn WsIo>, _) = if use_tls {
-        let tls = tokio::time::timeout_at(deadline, route.tls(tcp, &[]))
+        let tls = tokio::time::timeout_at(deadline, route.tls(tcp, &[], None))
             .await
             .map_err(|_| WsWorkbenchError::Timeout {
                 url: sanitized_url.clone(),
@@ -1332,11 +1334,15 @@ async fn dial_ws_upgrade(
     )
     .await?;
 
+    let timeouts = route.timeouts();
+    let answer_by = timeouts.first_byte().map_or(deadline, |limit| {
+        deadline.min(tokio::time::Instant::now() + limit)
+    });
     let (handshake_status, handshake_headers, leftover) =
-        read_and_verify_handshake(&mut stream, &expected_accept, deadline, &sanitized_url).await?;
+        read_and_verify_handshake(&mut stream, &expected_accept, answer_by, &sanitized_url).await?;
 
     Ok(WsUpgraded {
-        stream,
+        stream: Box::new(TimedStream::new(stream, timeouts)),
         sanitized_url,
         sent_headers,
         handshake_status,
@@ -1450,7 +1456,8 @@ async fn run_ws_exchange(
                 if !received_frames.is_empty()
                     && matches!(
                         err.kind(),
-                        std::io::ErrorKind::UnexpectedEof
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::UnexpectedEof
                             | std::io::ErrorKind::ConnectionReset
                             | std::io::ErrorKind::BrokenPipe
                     )
@@ -1663,12 +1670,12 @@ async fn open_ws_repeater_now(
             .connect_timeout_ms
             .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
     );
-    let deadline = tokio::time::Instant::now() + timeout;
     let upstream =
         Upstream::load(&recorder.store).map_err(|reason| WsWorkbenchError::Transport {
             url: target.url.clone(),
             reason: format!("cannot apply the saved upstream settings: {reason}"),
         })?;
+    let deadline = tokio::time::Instant::now() + upstream.timeouts().opening(timeout);
     let upgraded = dial_ws_upgrade(
         &WsDialTarget {
             raw_url: &target.url,
@@ -1694,7 +1701,7 @@ async fn open_ws_repeater_now(
         })
         .map_err(|err| WsWorkbenchError::ProtocolError(format!("could not record: {err}")))?;
     if let Some(err) = &upgraded.cert_error {
-        crate::websocket::record_ws_notice(
+        record_ws_notice(
             &recorder.store,
             &recorder.blobs,
             &recorder.bus,
@@ -1810,7 +1817,20 @@ async fn run_repeater(
                 }
             },
             read = reader.read(&mut read_buf) => match read {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(err) => {
+                    if let Some(late) = WaitedTooLong::behind(&err) {
+                        record_ws_notice(
+                            &recorder.store,
+                            &recorder.blobs,
+                            &recorder.bus,
+                            owner,
+                            WsDirection::ServerToClient.as_str(),
+                            &closed_by_limit(late),
+                        );
+                    }
+                    break;
+                }
                 Ok(n) => pending.extend_from_slice(&read_buf[..n]),
             },
         }

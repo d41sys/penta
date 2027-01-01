@@ -375,7 +375,7 @@ async fn run_abuse_control_test_with_pacer_now(
         let resp = match replay_request(&probe_req, policy, store, blobs, None).await {
             Ok(resp) => resp,
             Err(err) => {
-                if matches!(err, ReplayError::Transport(_)) {
+                if matches!(err, ReplayError::Transport(_) | ReplayError::TimedOut(_)) {
                     pacer.record_outcome(&validated.host_port, 503, 0);
                 }
                 return Err(map_replay_error(err));
@@ -649,7 +649,9 @@ fn map_replay_error(err: ReplayError) -> AceError {
         }
         ReplayError::PolicyDenied(reason) => AceError::PolicyDenied(reason),
         ReplayError::Dns(reason) => AceError::DnsBlocked(reason),
-        ReplayError::Transport(reason) => AceError::Transport(reason),
+        ReplayError::Transport(reason) | ReplayError::TimedOut(reason) => {
+            AceError::Transport(reason)
+        }
         err @ ReplayError::Http2(_) => AceError::Transport(err.to_string()),
         ReplayError::Store(reason) => AceError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),

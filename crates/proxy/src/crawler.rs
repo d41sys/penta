@@ -185,7 +185,7 @@ pub struct CrawlReport {
     /// A crawl as an account that could not stay signed in: it ended there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_out: Option<SignedOut>,
-    /// Addresses a crawl as an account did not read, the first [`MAX_LISTED_ADDRESSES`].
+    /// Addresses the crawl meant to read and did not, the first [`MAX_LISTED_ADDRESSES`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_visited: Vec<NotVisited>,
     #[serde(default)]
@@ -490,6 +490,8 @@ pub async fn crawl_targets(
             continue;
         }
 
+        // What the robots and sitemap of the site left.
+        state.unread = None;
         match state.fetch_with_redirects(&url, None).await {
             FetchOutcome::Response(resp) => {
                 state.pages_crawled = state.pages_crawled.saturating_add(1);
@@ -502,6 +504,9 @@ pub async fn crawl_targets(
             }
             FetchOutcome::RedirectBlocked | FetchOutcome::Failed | FetchOutcome::TimedOut => {
                 state.miss_if_ended(&url);
+                if let Some(why) = state.unread.take() {
+                    state.miss(&url, &why);
+                }
             }
         }
     }
@@ -547,6 +552,8 @@ struct CrawlState<'a> {
     history_failed: Option<String>,
     not_visited: Vec<NotVisited>,
     not_visited_urls: HashSet<String>,
+    /// Why the last address asked for gave nothing to read.
+    unread: Option<String>,
     left_out: Vec<LeftOut>,
     left_out_urls: HashSet<String>,
 }
@@ -586,6 +593,7 @@ impl<'a> CrawlState<'a> {
             history_failed: None,
             not_visited: Vec::new(),
             not_visited_urls: HashSet::new(),
+            unread: None,
             left_out: Vec::new(),
             left_out_urls: HashSet::new(),
         }
@@ -1000,13 +1008,19 @@ impl<'a> CrawlState<'a> {
         .await;
         let route = match routed {
             Ok(route) => route,
-            Err(RouteError::Target(
-                DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. },
-            )) => {
+            Err(
+                err @ RouteError::Target(
+                    DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. },
+                ),
+            ) => {
+                self.unread = Some(err.to_string());
                 self.record_out_of_scope(current_url.as_str());
                 return FetchOutcome::RedirectBlocked;
             }
-            Err(_) => return FetchOutcome::Failed,
+            Err(err) => {
+                self.unread = Some(err.to_string());
+                return FetchOutcome::Failed;
+            }
         };
 
         let _slot = match (&self.options.pacer, &self.options.control) {
@@ -1050,8 +1064,13 @@ impl<'a> CrawlState<'a> {
         } = match sent {
             Ok(fetched) => fetched,
             Err(Missed::TimedOut) => {
+                self.unread = Some("it took longer than the time limit".to_string());
                 self.record_host_timeout(&host_key);
                 return FetchOutcome::TimedOut;
+            }
+            Err(Missed::Refused(why)) => {
+                self.unread = Some(why);
+                return FetchOutcome::Failed;
             }
             Err(Missed::Failed) => return FetchOutcome::Failed,
         };
@@ -1100,18 +1119,19 @@ impl<'a> CrawlState<'a> {
         req_headers: &HeaderList,
         timeout: Duration,
     ) -> Result<Fetched, Missed> {
-        let Ok(Ok(client)) = route
+        let client = route
             .http_client()
-            .map(|client| client.timeout(timeout).build())
-        else {
-            return Err(Missed::Failed);
-        };
+            .map_err(Missed::Refused)?
+            .timeout(timeout)
+            .build()
+            .map_err(|err| Missed::Refused(err.to_string()))?;
 
         let mut req_builder = client.get(url.as_str());
         for (k, v) in req_headers {
             req_builder = req_builder.header(k, v);
         }
 
+        let limits = route.timeouts();
         let deadline = tokio::time::Instant::now() + timeout;
         let control = self.options.control.clone();
         let stopped = async {
@@ -1123,18 +1143,18 @@ impl<'a> CrawlState<'a> {
         let send_result = tokio::select! {
             biased;
             () = stopped => return Err(Missed::Failed),
-            sent = tokio::time::timeout_at(deadline, req_builder.send()) => sent,
+            sent = tokio::time::timeout_at(deadline, limits.answer(req_builder.send())) => sent,
         };
 
         let mut resp = match send_result {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) if err.is_timeout() => {
+            Ok(Ok(Ok(r))) => r,
+            Ok(Ok(Err(err))) if err.is_timeout() => {
                 return Err(Missed::TimedOut);
             }
-            Err(_) => {
+            Err(_) | Ok(Err(_)) => {
                 return Err(Missed::TimedOut);
             }
-            Ok(Err(_)) => return Err(Missed::Failed),
+            Ok(Ok(Err(err))) => return Err(Missed::Refused(err.to_string())),
         };
 
         let status_code = resp.status().as_u16();
@@ -1143,8 +1163,8 @@ impl<'a> CrawlState<'a> {
         let mut body = Vec::new();
         let mut body_truncated = false;
         loop {
-            match tokio::time::timeout_at(deadline, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
+            match tokio::time::timeout_at(deadline, limits.more(resp.chunk())).await {
+                Ok(Ok(Ok(Some(chunk)))) => {
                     let remaining = self.cfg.max_body_bytes.saturating_sub(body.len());
                     if remaining == 0 {
                         body_truncated = true;
@@ -1157,17 +1177,19 @@ impl<'a> CrawlState<'a> {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) if err.is_timeout() => {
+                Ok(Ok(Ok(None))) => break,
+                Ok(Ok(Err(err))) if err.is_timeout() => {
                     return Err(Missed::TimedOut);
                 }
-                Err(_) => {
+                Err(_) | Ok(Err(_)) => {
                     return Err(Missed::TimedOut);
                 }
-                Ok(Err(_)) => {
+                Ok(Ok(Err(err))) => {
                     if body.is_empty() {
-                        return Err(Missed::Failed);
+                        return Err(Missed::Refused(err.to_string()));
                     }
+                    // What came of it is still read for links.
+                    body_truncated = true;
                     break;
                 }
             }
@@ -1229,7 +1251,6 @@ impl<'a> CrawlState<'a> {
                 None => std::future::pending().await,
             }
         };
-        let started = Instant::now();
         let answer = tokio::select! {
             biased;
             () = stopped => return Err(Missed::Failed),
@@ -1249,10 +1270,8 @@ impl<'a> CrawlState<'a> {
                 self.miss(url, &why);
                 return Err(Missed::Failed);
             }
-            Err(ReplayError::Transport(_)) if started.elapsed() >= timeout => {
-                return Err(Missed::TimedOut);
-            }
-            Err(_) => return Err(Missed::Failed),
+            Err(ReplayError::TimedOut(_)) => return Err(Missed::TimedOut),
+            Err(err) => return Err(Missed::Refused(err.to_string())),
         };
         // An answer from a session that is gone, or may be, is not a page of the account's.
         match answer.standing {
@@ -1273,7 +1292,7 @@ impl<'a> CrawlState<'a> {
         }
         let response = answer.response;
         let mut body = response.body_utf8.into_bytes();
-        let body_truncated = body.len() > self.cfg.max_body_bytes;
+        let body_truncated = response.withheld.is_some() || body.len() > self.cfg.max_body_bytes;
         body.truncate(self.cfg.max_body_bytes);
         Ok(Fetched {
             status_code: response.status_code,
@@ -1395,6 +1414,9 @@ struct Fetched {
 /// Why a hop has no answer to read.
 enum Missed {
     TimedOut,
+    /// It was not sent, or the connection failed.
+    Refused(String),
+    /// The crawl was stopped, or the reason is in the report already.
     Failed,
 }
 

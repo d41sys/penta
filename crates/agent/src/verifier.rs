@@ -824,15 +824,22 @@ async fn send_limited_now(
 
     let resolver =
         PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+    // A proxy it is sent through keeps the limits by itself; only the time for all of it grows.
+    let mut limits = proxy::TargetTimeouts::default();
+    let total = match via {
+        SendVia::Direct(saved) | SendVia::Proxy(_, Some(saved)) => saved.timeouts(),
+        SendVia::Proxy(_, None) => limits,
+    }
+    .total(REQUEST_TIMEOUT);
     let builder = match via {
         SendVia::Direct(upstream) => {
-            proxy::route(policy, &resolver, None, upstream, host, port, risk)
+            let route = proxy::route(policy, &resolver, None, upstream, host, port, risk)
                 .await
-                .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?
-                .http_client()
-                .map_err(VerifyError::ProxyInvalid)?
+                .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+            limits = route.timeouts();
+            route.http_client().map_err(VerifyError::ProxyInvalid)?
         }
-        SendVia::Proxy(proxy, saved) => {
+        SendVia::Proxy(through, saved) => {
             let blocked = |name: &str, ip| {
                 saved
                     .map_or(Ok(()), |s| s.check_host(name, ip))
@@ -846,7 +853,14 @@ async fn send_limited_now(
             }
             // The target is resolved and checked here too: a proxy must not be asked to reach
             // what Penta may not.
-            match resolver.resolve_and_pin(policy, host, port, risk).await {
+            let pinned = match saved {
+                Some(saved) => {
+                    proxy::pin_target_behind(policy, &resolver, saved, through, host, port, risk)
+                        .await
+                }
+                None => resolver.resolve_and_pin(policy, host, port, risk).await,
+            };
+            match pinned {
                 Ok(addrs) => {
                     for addr in addrs {
                         blocked(host, Some(addr.ip()))?;
@@ -858,10 +872,10 @@ async fn send_limited_now(
                     if proxy::proxy_may_resolve(host) => {}
                 Err(e) => return Err(VerifyError::PolicyDenied(e.to_string())),
             }
-            validate_upstream_proxy_url(proxy).map_err(VerifyError::ProxyInvalid)?;
-            let proxy = proxy.trim();
+            validate_upstream_proxy_url(through).map_err(VerifyError::ProxyInvalid)?;
+            let through = through.trim();
             let endpoint =
-                Url::parse(proxy).map_err(|e| VerifyError::ProxyInvalid(e.to_string()))?;
+                Url::parse(through).map_err(|e| VerifyError::ProxyInvalid(e.to_string()))?;
             let (Some(proxy_host), Some(proxy_port)) = (endpoint.host_str(), endpoint.port())
             else {
                 return Err(VerifyError::ProxyInvalid(
@@ -876,7 +890,7 @@ async fn send_limited_now(
             #[allow(clippy::disallowed_methods)]
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .proxy(reqwest::Proxy::all(proxy)?);
+                .proxy(reqwest::Proxy::all(through)?);
             if proxy_host
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
@@ -887,7 +901,7 @@ async fn send_limited_now(
             builder
         }
     };
-    let builder = builder.timeout(REQUEST_TIMEOUT);
+    let builder = builder.timeout(total);
 
     let client = builder.build()?;
     let mut request = client.request(method, &req.url);
@@ -908,7 +922,11 @@ async fn send_limited_now(
     };
 
     let started = Instant::now();
-    let mut resp = client.execute(request).await?;
+    let late = |e: proxy::reach::WaitedTooLong| VerifyError::Replay(e.to_string());
+    let mut resp = limits
+        .answer(client.execute(request))
+        .await
+        .map_err(late)??;
     let status = resp.status().as_u16();
     if let Some(controls) = &controls {
         let retry_after = resp.headers().get("retry-after");
@@ -936,7 +954,7 @@ async fn send_limited_now(
         });
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = limits.more(resp.chunk()).await.map_err(late)?? {
         if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(VerifyError::ResponseTooLarge {
                 limit_bytes: max_bytes,

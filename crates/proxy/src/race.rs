@@ -544,9 +544,9 @@ async fn run_last_byte_race_now(
     let targets: Vec<&RawTarget> = prepared.iter().map(|(t, _)| t).collect();
     if !options.race_over_http1
         && let Some((planned, dropped)) = race_h2::plan(requests, &targets)
-        && let Some((io, cert_error)) = targets[0].connect_h2().await?
+        && let Some(link) = targets[0].connect_h2().await?
     {
-        let released = race_h2::run(io, cert_error, planned, timeout).await?;
+        let released = race_h2::run(link, planned, timeout).await?;
         over_h2 = Some((
             released.answers,
             RaceRelease::Http2 {
@@ -611,7 +611,7 @@ async fn run_last_byte_race_now(
                     String::new(),
                 );
                 let (traffic_id, error) = match recorded {
-                    Ok(id) => (Some(id), None),
+                    Ok(id) => (Some(id), resp.cut),
                     Err(err) => (err.traffic_id(), Some(err.to_string())),
                 };
                 LastByteOutcome {
@@ -677,7 +677,7 @@ async fn release_last_bytes(
             |((conn, at), req)| async move {
                 let head_only = req.method.eq_ignore_ascii_case("HEAD");
                 let resp = conn
-                    .read_response(timeout, head_only)
+                    .read_answer(timeout, head_only)
                     .await
                     .map_err(|err| match err {
                         RawReadError::Timeout => "no response before the timeout".into(),
