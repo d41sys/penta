@@ -33,6 +33,7 @@ pub mod model_visible;
 pub mod pam;
 pub mod pki;
 pub mod privacy_lineage;
+mod review;
 pub mod scanner;
 pub mod screenshot;
 pub mod sweeper;
@@ -65,6 +66,7 @@ pub use privacy_lineage::{
     SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage, find_pii_matches,
     parse_privacy_lineage_input_json, sanitize_mermaid_label,
 };
+pub use review::{safe_review_findings, safe_review_sarif};
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,
