@@ -1434,7 +1434,7 @@
   "settings.general.profile_deleted": "Deleted the profile of {account}.",
   "settings.general.profile_not_deleted": "The profile was not deleted: {e}",
   "settings.general.profiles_not_listed": "Account profiles could not be listed: {e}",
-  "settings.network.mac_proxy_help": "Records apps that use the macOS proxy settings. HTTPS needs the certificate (steps below). Your old settings return when it is off; after a force quit, when Penta opens again.",
+  "settings.network.mac_proxy_help": "Records apps that use the macOS proxy settings. HTTPS needs the certificate (steps below). After a force quit, open Penta to get your old settings back.",
   "settings.network.this_mac": "This Mac",
   "settings.network.mac_keychain": "For Safari, Chrome and other apps that use the Mac's own certificates.",
   "settings.network.mac_open_file": "Press “Show certificate file” above and open the file to add it to your login keychain.",

@@ -1771,7 +1771,7 @@
   "settings.general.profile_deleted": "Đã xoá hồ sơ của {account}.",
   "settings.general.profile_not_deleted": "Chưa xoá được hồ sơ: {e}",
   "settings.general.profiles_not_listed": "Không liệt kê được hồ sơ theo tài khoản: {e}",
-  "settings.network.mac_proxy_help": "Ghi lại các app dùng cài đặt proxy của macOS. HTTPS cần chứng chỉ (các bước bên dưới). Cài đặt cũ trở lại khi tắt; nếu bị buộc thoát thì khi mở lại Penta.",
+  "settings.network.mac_proxy_help": "Ghi lại các app dùng cài đặt proxy của macOS. HTTPS cần chứng chỉ (các bước bên dưới). Nếu bị buộc thoát, hãy mở lại Penta để có lại cài đặt cũ.",
   "settings.network.this_mac": "Máy Mac này",
   "settings.network.mac_keychain": "Cho Safari, Chrome và các app khác dùng chứng chỉ của máy Mac.",
   "settings.network.mac_open_file": "Nhấn “Hiện tệp chứng chỉ” ở trên rồi mở tệp để thêm vào keychain đăng nhập.",
