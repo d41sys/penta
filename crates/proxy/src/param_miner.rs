@@ -174,8 +174,8 @@ struct Left {
     only: Option<Vec<String>>,
     /// Why another of its places was not tested, which is said once it is worked through.
     missed: Option<UntestedReason>,
-    /// The status it was last answered with as it is, without a name added.
-    status: Option<u16>,
+    /// What it was last answered with as it is, without a name added.
+    plain: Option<Nothing>,
     /// The login's session was dead for what came after this.
     signed_out: bool,
     /// It could not be read for this part of the run.
@@ -694,7 +694,7 @@ pub async fn resume_param_miner(
                 names: 0,
                 only: None,
                 missed: None,
-                status: None,
+                plain: None,
                 signed_out: false,
                 unread: false,
             })
@@ -719,9 +719,9 @@ pub async fn resume_param_miner(
     };
     let mut discovered = Vec::new();
     let mut unheard = false;
-    // A name was due, and the requests the server turns away with any name and without.
+    // A name was due, and the requests that get another page than before the run went on.
     let mut named = false;
-    let mut barred = BTreeSet::new();
+    let mut changed = BTreeSet::new();
     // What waits for the run to go on: names without an answer, and every request to a server
     // that gave none.
     let mut waiting: VecDeque<Left> = VecDeque::new();
@@ -779,8 +779,9 @@ pub async fn resume_param_miner(
                 block: &mut state.block,
                 tally: &mut state.tally,
                 done: &mut left.names,
-                status: &mut left.status,
+                plain: &mut left.plain,
                 barred: false,
+                changed: false,
                 nothing: Vec::new(),
                 learned_at: 0,
                 repeats: false,
@@ -795,6 +796,8 @@ pub async fn resume_param_miner(
                     ..left.clone()
                 });
             }
+            let refused =
+                (mined.barred && mined.found.is_empty()).then_some(UntestedReason::Refused);
             for param in mined.found {
                 on_event(ParamMinerEvent::Found {
                     param: param.clone(),
@@ -814,15 +817,15 @@ pub async fn resume_param_miner(
             }
             dead = mined.dead;
             named |= mined.named;
-            if mined.barred {
-                barred.insert(left.request);
+            if resumed && mined.changed {
+                changed.insert(left.request);
             }
             let missed = scan.missed.take();
             if dead || scan.over().is_some() {
                 break;
             }
             let unstable = mined.unstable.then_some(UntestedReason::Unstable);
-            left.missed = left.missed.or(missed).or(unstable);
+            left.missed = left.missed.or(missed).or(unstable).or(refused);
             if left.only.is_some() {
                 break;
             }
@@ -892,11 +895,11 @@ pub async fn resume_param_miner(
         }),
         (unread > 0)
             .then(|| format!("{unread} request(s) left to try could not be read from History")),
-        (!barred.is_empty()).then(|| {
+        (!changed.is_empty()).then(|| {
             format!(
-                "The server turned {} request(s) away with any name and without, so hidden \
-                 parameters may be missed",
-                barred.len()
+                "{} request(s) get another page than before the run stopped; if the server \
+                 blocks them now, hidden parameters were missed",
+                changed.len()
             )
         }),
         no_names.then(|| "The wordlist has no names to try".to_string()),
@@ -1050,10 +1053,12 @@ struct Mining<'m, 'a, 'c> {
     tally: &'m mut Tally,
     /// How many names were done, here and by a run before this one.
     done: &'m mut usize,
-    /// The status the request was last answered with as it is.
-    status: &'m mut Option<u16>,
+    /// What the request was last answered with as it is.
+    plain: &'m mut Option<Nothing>,
     /// The server turns the request away, whatever the name and also without one.
     barred: bool,
+    /// As it is, the request is answered otherwise than `plain` was.
+    changed: bool,
     /// What the response is with names that cannot exist.
     nothing: Vec<Nothing>,
     /// Where `nothing` stands in `learned`.
@@ -1076,6 +1081,8 @@ struct Mined {
     named: bool,
     /// As [`Mining::barred`].
     barred: bool,
+    /// As [`Mining::changed`].
+    changed: bool,
 }
 
 /// Adds `param` unless its batch, which was tried again, gave it already.
@@ -1216,7 +1223,13 @@ impl Mining<'_, '_, '_> {
         // What a limit or a dead session answers says nothing about the request.
         let heard = !throttled(&plain) && !self.scan.dead;
         if heard {
-            *self.status = Some(plain.status);
+            self.changed = self.plain.as_ref().is_some_and(|was| !was.matches(&as_is));
+            *self.plain = Nothing::of(std::slice::from_ref(&as_is)).pop();
+            // It answers again, so that page is no sign of a block any more: a request may
+            // always be refused with it.
+            if !turns_away(plain.status) {
+                self.block.clear();
+            }
         }
         let whole = loop {
             match self.ask_junk(batch).await {
@@ -1241,7 +1254,11 @@ impl Mining<'_, '_, '_> {
         match nothing.iter_mut().find(|n| n.matches(&as_is)) {
             Some(known) => {
                 known.absorb(&as_is);
-                self.barred = heard && turns_away(plain.status);
+                if heard {
+                    // It knows by more answers what changes from one to the next.
+                    *self.plain = Some(known.clone());
+                    self.barred = turns_away(plain.status);
+                }
             }
             // An unknown name changes the response by itself: beside one, no other shows.
             None => batch = 1,
@@ -1256,7 +1273,10 @@ impl Mining<'_, '_, '_> {
         turns_away(plain.status)
             && !throttled(plain)
             && !self.scan.dead
-            && self.status.is_some_and(|before| before != plain.status)
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|before| before.status() != plain.status)
     }
 
     /// The names that do something, from the `done`th on.
@@ -1301,7 +1321,7 @@ impl Mining<'_, '_, '_> {
             mined.dead = self.is_dead();
             return mined;
         };
-        mined.barred = self.barred;
+        (mined.barred, mined.changed) = (self.barred, self.changed);
         let mut relearned = 0;
         loop {
             let found_before = mined.found.len();

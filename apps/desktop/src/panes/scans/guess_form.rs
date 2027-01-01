@@ -335,8 +335,13 @@ pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
             .discovery
             .max_requests
             .saturating_mul(spec.seeds.len().max(1));
+        let question = if spec.discovery.hosts.is_some() {
+            "scans.agree.hosts"
+        } else {
+            "scans.agree.names"
+        };
         cx.format(
-            "scans.agree.names",
+            question,
             &[("method", &spec.discovery.method), ("limit", &limit)],
         )
     };

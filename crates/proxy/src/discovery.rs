@@ -379,8 +379,6 @@ struct Entry {
     learned: Learned,
     /// Compared with answers; off once the run learns the place anew.
     live: bool,
-    /// The run ended because the server answered everything so.
-    block: bool,
 }
 
 /// What was learned about names that cannot exist.
@@ -398,12 +396,14 @@ impl Book {
         self.missing.contains(key) || self.of_key(key).next().is_some()
     }
 
-    /// Whether one of `looks`, got for names of `key`, is known for names of any kind there or
-    /// in a folder above.
+    /// Whether one of `looks`, got for names of `key`, is known for this kind of name or for
+    /// plain ones, there or in a folder above. What another kind gets says nothing: a server
+    /// often refuses a few names with the page it blocks with.
     fn explains(&self, key: &Key, looks: &[Look]) -> bool {
         self.entries
             .iter()
-            .filter(|e| e.live && !e.block && key.place.starts_with(&e.key.place))
+            .filter(|e| e.live && key.place.starts_with(&e.key.place))
+            .filter(|e| e.key.kind == key.kind || e.key.kind == NameKind::Plain)
             .any(|e| looks.iter().any(|look| e.nothing.matches(look)))
     }
 
@@ -418,16 +418,15 @@ impl Book {
             self.missing.remove(key);
         }
         for nothing in learned {
-            self.learn(key, nothing, false);
+            self.learn(key, nothing);
         }
     }
 
     /// What `look` is like of what was learned about this kind of name, in its place or in a
-    /// folder above it. Never a block page: it says nothing about the name.
+    /// folder above it.
     fn find(&mut self, key: &Key, look: &Look) -> Option<&mut Entry> {
         self.entries.iter_mut().rev().find(|e| {
             e.live
-                && !e.block
                 && e.key.kind == key.kind
                 && key.place.starts_with(&e.key.place)
                 && e.nothing.matches(look)
@@ -442,18 +441,16 @@ impl Book {
     }
 
     fn of_key(&self, key: &Key) -> impl Iterator<Item = &Entry> {
-        self.entries
-            .iter()
-            .filter(move |e| e.live && !e.block && e.key == *key)
+        self.entries.iter().filter(move |e| e.live && e.key == *key)
     }
 
-    fn learn(&mut self, key: &Key, nothing: Nothing, block: bool) {
+    fn learn(&mut self, key: &Key, nothing: Nothing) {
         // A list of many folders does not keep them all: what is above this one stays.
         if self.entries.len() >= MAX_LEARNED
             && let Some(at) = self
                 .entries
                 .iter()
-                .position(|e| !e.block && !key.place.starts_with(&e.key.place))
+                .position(|e| !key.place.starts_with(&e.key.place))
         {
             self.entries.remove(at);
         }
@@ -462,7 +459,6 @@ impl Book {
             key: key.clone(),
             nothing,
             live: true,
-            block,
         });
     }
 
@@ -470,7 +466,7 @@ impl Book {
     fn learned(&self) -> Vec<Learned> {
         self.entries
             .iter()
-            .filter(|e| !e.block && (e.live || e.learned.hidden > 0))
+            .filter(|e| e.live || e.learned.hidden > 0)
             .map(|e| Learned {
                 hidden: e.learned.hidden,
                 ..e.nothing
@@ -980,13 +976,26 @@ impl<'a> Run<'a> {
                 kind,
             };
             let (mut looks, mut answered, mut silent) = (Vec::new(), false, false);
+            // The last answer was no 404 any more, after one that was.
+            let mut changed = false;
             for size in 0..probes {
                 match self.probe(&key, size).await {
-                    Probed::Look(look) => looks.push(look),
-                    Probed::Missing => answered = true,
+                    Probed::Look(look) => {
+                        looks.push(look);
+                        changed = answered;
+                    }
+                    Probed::Missing => (answered, changed) = (true, false),
                     Probed::Unknown => silent = true,
                     Probed::Refused => {}
                     Probed::Over => return true,
+                }
+            }
+            // A rule for long names, or a server that began to answer all so: a short one tells.
+            if changed {
+                match self.probe(&key, 0).await {
+                    Probed::Look(look) => looks.push(look),
+                    Probed::Over => return true,
+                    Probed::Missing | Probed::Unknown | Probed::Refused => changed = false,
                 }
             }
             if looks.is_empty() && !answered {
@@ -1012,24 +1021,14 @@ impl<'a> Run<'a> {
                 }
                 return false;
             }
-            let blocked = lock(&self.book)
-                .entries
-                .iter()
-                .filter(|e| e.block && e.key.kind == key.kind)
-                .find(|e| looks.iter().any(|look| e.nothing.matches(look)))
-                .map(|e| e.nothing.status());
-            if let Some(status) = blocked {
-                self.end(Halt::Blocked { status });
-                return true;
-            }
             let learned = Nothing::of(&looks);
             // An answer not seen before may be a rule of this folder, or the server turning the
             // run away since: what is known here says which, or else the folder it began with.
             let compared_in = {
                 let book = lock(&self.book);
-                if answered || book.explains(&key, &looks) {
+                if (answered && !changed) || book.explains(&key, &looks) {
                     None
-                } else if book.knows(&key) {
+                } else if changed || book.knows(&key) {
                     Some(folder)
                 } else {
                     book.knows(&self.plain(&root)).then_some(&root)
@@ -1039,7 +1038,7 @@ impl<'a> Run<'a> {
                 match self.turned_away(&key, &learned, known).await {
                     Turned::Over => return true,
                     Turned::Away => {
-                        self.blocked(learned, folder);
+                        self.blocked(&learned);
                         return true;
                     }
                     // Not learned, so that each name is compared and none is hidden by it.
@@ -1069,14 +1068,11 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// Ends the run: the server answers everything in `folder` as `learned`, and did not before.
-    fn blocked(&self, learned: Vec<Nothing>, folder: &Folder) {
+    /// Ends the run: the server answers everything as `learned`, and did not before. That page
+    /// is not kept: a run that goes on is told again by what was known before it, and a folder
+    /// may refuse its own names with the same page.
+    fn blocked(&self, learned: &[Nothing]) {
         let status = learned.first().map_or(0, Nothing::status);
-        let plain = self.plain(folder);
-        let mut book = lock(&self.book);
-        for nothing in learned {
-            book.learn(&plain, nothing, true);
-        }
         self.end(Halt::Blocked { status });
     }
 
@@ -1091,7 +1087,8 @@ impl<'a> Run<'a> {
             tally.nothing > 0 && tally.nothing + tally.refused + tally.unusable == tally.tried;
         if !all_hidden
             || self.cfg.hosts.is_some()
-            || self.sent.load(Ordering::Relaxed) >= self.budget
+            // Its tries must not be what spends the budget of a run that is done.
+            || self.sent.load(Ordering::Relaxed) + THROTTLED_TRIES > self.budget
         {
             return None;
         }
@@ -1180,7 +1177,7 @@ impl<'a> Run<'a> {
                     };
                 }
                 Turned::Away => {
-                    self.blocked(learned, folder);
+                    self.blocked(&learned);
                     return Judged::Over;
                 }
                 Turned::No => {}
@@ -1198,7 +1195,7 @@ impl<'a> Run<'a> {
         }
         let mut book = lock(&self.book);
         for nothing in learned {
-            book.learn(key, nothing, false);
+            book.learn(key, nothing);
         }
         judged(&mut book)
     }
@@ -1802,24 +1799,17 @@ mod tests {
         };
         let look = |body: &str| Look::of(200, None, body, body.len(), &[]);
         let mut book = Book::default();
-        let learn = |book: &mut Book, place: &str, body: &str, block| {
+        let learn = |book: &mut Book, place: &str, body: &str| {
             for nothing in Nothing::of(&[look(body)]) {
-                book.learn(&key(place), nothing, block);
+                book.learn(&key(place), nothing);
             }
         };
-        learn(&mut book, "", "nobody lives here", false);
-        learn(&mut book, "", "you are blocked by us", true);
+        learn(&mut book, "", "nobody lives here");
         for i in 0..2 * MAX_LEARNED {
-            learn(
-                &mut book,
-                &format!("f{i}/"),
-                "an empty folder of files",
-                false,
-            );
+            learn(&mut book, &format!("f{i}/"), "an empty folder of files");
         }
         assert_eq!(book.entries.len(), MAX_LEARNED);
         assert!(book.hides(&key("x/y/"), &look("nobody lives here")));
-        assert!(!book.hides(&key(""), &look("you are blocked by us")));
         assert!(!book.hides(&key("f0/"), &look("an empty folder of files")));
         assert!(book.hides(&key("f399/"), &look("an empty folder of files")));
         assert!(!book.hides(&key("f3/"), &look("an empty folder of files")));

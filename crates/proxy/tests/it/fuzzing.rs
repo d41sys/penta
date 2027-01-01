@@ -828,6 +828,8 @@ async fn a_folder_that_refuses_all_is_told_from_a_server_that_starts_to() -> Tes
             }
             match asked.target.as_str() {
                 "/dir" => to("/dir/"),
+                // The page it blocks with is also what it refuses such names with.
+                path if path.starts_with("/.ht") => page(403, "Forbidden"),
                 _ => page(404, "not found"),
             }
         })
@@ -835,20 +837,149 @@ async fn a_folder_that_refuses_all_is_told_from_a_server_that_starts_to() -> Tes
         let report = lab
             .discover(&DiscoveryConfig {
                 max_depth: 1,
-                ..lab.paths(&["dir", "one", "two"])
+                ..lab.paths(&[".htaccess", "dir", "one", "two"])
             })
             .await;
         assert_eq!(found(&report), ["/dir"]);
         if server_wide {
             assert_eq!(report.halt, Some(Halt::Blocked { status: 403 }));
-            assert_eq!(report.tally.nothing, 0);
+            assert_eq!(report.tally.nothing, 1);
             assert!(report.checkpoint.is_some());
         } else {
             assert_eq!(report.halt, None);
-            assert_eq!(report.tally.nothing, 3);
+            assert_eq!(report.tally.nothing, 5);
             assert!(report.checkpoint.is_none());
         }
     }
+    Ok(())
+}
+
+/// What a server does to everything, which a test changes as it goes.
+#[derive(Clone, Default)]
+struct Ban(Arc<AtomicUsize>);
+
+impl Ban {
+    const NONE: usize = 0;
+    const LIMITED: usize = 1;
+    const BLOCKED: usize = 2;
+    /// What was `BLOCKED` is lifted and does not come back.
+    const LIFTED: usize = 3;
+
+    fn set(&self, now: usize) {
+        self.0.store(now, Ordering::SeqCst);
+    }
+
+    /// Goes over to `now` unless something was done already.
+    fn start(&self, now: usize) {
+        let _ = self
+            .0
+            .compare_exchange(Self::NONE, now, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn page(&self) -> Option<Page> {
+        match self.0.load(Ordering::SeqCst) {
+            Self::LIMITED => Some(page(429, "slow down")),
+            Self::BLOCKED => Some(page(403, "Forbidden")),
+            _ => None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_page_known_for_other_names_does_not_hide_a_block_when_going_on() -> TestResult {
+    let ban = Ban::default();
+    let held = ban.clone();
+    let lab = Lab::start(move |asked| {
+        if asked.target == "/docs/one" {
+            held.start(Ban::LIMITED);
+        }
+        if let Some(page) = held.page() {
+            return page;
+        }
+        match asked.target.as_str() {
+            "/docs" => to("/docs/"),
+            path if path.starts_with("/.ht") => page(403, "Forbidden"),
+            _ => page(404, "not found"),
+        }
+    })
+    .await?;
+    let cfg = DiscoveryConfig {
+        max_depth: 1,
+        ..lab.paths(&[".htaccess", "docs", "one", "two"])
+    };
+    let first = lab.discover(&cfg).await;
+    assert_eq!(first.halt, Some(Halt::RateLimited));
+
+    ban.set(Ban::BLOCKED);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let again = resume_content_discovery(&cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(again.halt, Some(Halt::Blocked { status: 403 }));
+    assert_eq!(again.tally.tried, first.tally.tried);
+
+    ban.set(Ban::LIFTED);
+    let from = again.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_content_discovery(&cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!((rest.halt, rest.tally.tried), (None, 8));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_refused_with_the_page_of_a_lifted_block_does_not_end_the_run() -> TestResult {
+    let ban = Ban::default();
+    let held = ban.clone();
+    let lab = Lab::start(move |asked| {
+        if asked.target == "/one" {
+            held.start(Ban::BLOCKED);
+        }
+        if let Some(page) = held.page() {
+            return page;
+        }
+        match asked.target.as_str() {
+            "/admin" => to("/admin/"),
+            "/last" => to("/last/"),
+            "/last/two" => page(200, "the second page"),
+            path if path.starts_with("/admin/") => page(403, "Forbidden"),
+            _ => page(404, "not found"),
+        }
+    })
+    .await?;
+    let cfg = DiscoveryConfig {
+        max_depth: 1,
+        ..lab.paths(&["admin", "last", "one", "two"])
+    };
+    let first = lab.discover(&cfg).await;
+    assert_eq!(first.halt, Some(Halt::Blocked { status: 403 }));
+
+    ban.set(Ban::LIFTED);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_content_discovery(&cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!((rest.halt, rest.tally.tried), (None, 12));
+    assert_eq!(found(&rest), ["/last/two"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_starts_while_a_folder_is_learned_ends_the_run() -> TestResult {
+    let lab = Lab::start(|asked| match asked.before {
+        0 => page(404, "not found"),
+        _ => page(403, "Forbidden"),
+    })
+    .await?;
+    let report = lab.discover(&lab.paths(&["one", "two"])).await;
+    assert_eq!(report.halt, Some(Halt::Blocked { status: 403 }));
+    assert_eq!(report.tally.tried, 0);
+    assert!(report.checkpoint.is_some());
+
+    // A rule for long names is none.
+    let lab = Lab::start(|asked| match asked.target.len() {
+        ..12 => page(404, "not found"),
+        _ => page(403, "Forbidden"),
+    })
+    .await?;
+    let report = lab.discover(&lab.paths(&["one", "two"])).await;
+    assert_eq!((report.halt, report.tally.nothing), (None, 2));
     Ok(())
 }
 
@@ -881,8 +1012,8 @@ async fn a_run_that_could_tell_nothing_says_so() -> TestResult {
     let report = lab
         .mine(&[get(lab.url("/closed?a=1"))], &query_of(&["one"]))
         .await;
-    assert_eq!(report.items_done, 1);
-    assert!(says(report.warning, "turned 1 request(s) away"));
+    assert_eq!(report.items_done, 0);
+    assert_eq!(report.untested.count(UntestedReason::Refused), 1);
     Ok(())
 }
 
@@ -1582,6 +1713,101 @@ async fn mining_that_goes_on_against_a_block_keeps_its_place() -> TestResult {
     assert_eq!(rest.ending, ScanEnding::Completed);
     assert_eq!(named(&rest), [("w70", "status")]);
     assert_eq!(rest.items_done, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_always_refused_is_not_tested_and_ends_nothing() -> TestResult {
+    let ban = Ban::default();
+    let held = ban.clone();
+    let lab = Lab::start(move |asked| {
+        if query(asked).contains_key("two") {
+            held.start(Ban::BLOCKED);
+        }
+        if let Some(page) = held.page() {
+            return page;
+        }
+        if asked.target.starts_with("/closed") {
+            page(403, "Forbidden")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let requests = ["/a?x=1", "/closed?x=1", "/b?x=1"].map(|path| get(lab.url(path)));
+    let cfg = query_of(&["one", "two"]);
+    let first = lab.mine(&requests, &cfg).await;
+    let blocked = ScanEnding::Halted {
+        halt: Halt::Blocked { status: 403 },
+    };
+    assert_eq!(first.ending, blocked);
+
+    ban.set(Ban::LIFTED);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(rest.ending, ScanEnding::Completed);
+    assert_eq!(rest.items_done, 2);
+    assert_eq!(rest.untested.count(UntestedReason::Refused), 1);
+    assert_eq!(rest.warning, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mining_limited_from_the_start_and_then_blocked_has_tested_nothing() -> TestResult {
+    let ban = Ban::default();
+    ban.set(Ban::LIMITED);
+    let held = ban.clone();
+    let lab = Lab::start(move |_| held.page().unwrap_or_else(|| page(200, "items"))).await?;
+    let (requests, cfg) = ([get(lab.url("/items?a=1"))], query_of(&["one", "two"]));
+    let first = lab.mine(&requests, &cfg).await;
+    let limited = ScanEnding::Halted {
+        halt: Halt::RateLimited,
+    };
+    assert_eq!(first.ending, limited);
+
+    ban.set(Ban::BLOCKED);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(rest.items_done, 0);
+    assert_eq!(rest.untested.count(UntestedReason::Refused), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mining_that_goes_on_to_another_page_says_so() -> TestResult {
+    for other in [false, true] {
+        let mood = Mood::default();
+        let (held, now) = (mood.clone(), Arc::new(AtomicBool::new(false)));
+        let challenged = Arc::clone(&now);
+        let lab = Lab::start(move |asked| {
+            if challenged.load(Ordering::SeqCst) {
+                page(200, "<h1>Prove that you are human</h1>")
+            } else if held.is_bad(asked) {
+                page(429, "slow down")
+            } else {
+                page(200, "items")
+            }
+        })
+        .await?;
+        let words: Vec<String> = (0..80).map(|i| format!("w{i}")).collect();
+        let cfg = ParamMinerConfig {
+            batch_size: 8,
+            ..query_of(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let requests = [get(lab.url("/items?a=1"))];
+        mood.from(8);
+        let first = lab.mine(&requests, &cfg).await;
+        mood.from(0);
+        now.store(other, Ordering::SeqCst);
+        let control = AttackControl::default();
+        let from = first.checkpoint.ok_or("the run cannot go on")?;
+        let rest =
+            resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+        let warned = rest.warning.is_some_and(|w| w.contains("another page"));
+        assert_eq!(warned, other);
+    }
     Ok(())
 }
 
