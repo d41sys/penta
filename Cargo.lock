@@ -5055,7 +5055,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
- "tokio",
  "url",
  "x509-parser 0.18.1",
  "zeroize",

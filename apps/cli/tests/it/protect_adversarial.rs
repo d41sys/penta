@@ -222,39 +222,10 @@ async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
 }
 
 #[tokio::test]
-async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
--> Result<(), Box<dyn std::error::Error>> {
-    use protect::{InfisicalSyncConfig, sync_from_infisical};
+async fn live_mitm_proxy_enforces_agent_vault() -> Result<(), Box<dyn std::error::Error>> {
     use proxy::{ProxyConfig, start_proxy_with_vault};
 
-    // 1. Mock local Infisical server (Universal Auth login + raw secrets endpoint)
-    let inf_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let inf_addr = inf_listener.local_addr()?;
-    let inf_secret = "INFISICAL_SYNCED_API_TOKEN_554433";
-    let inf_secret_clone = inf_secret.to_string();
-
-    let inf_srv = tokio::spawn(async move {
-        for _ in 0..2 {
-            if let Ok((mut stream, _)) = inf_listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                if let Ok(n) = stream.read(&mut buf).await {
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains("/universal-auth/login") {
-                        r#"{"accessToken":"inf-ephemeral-jwt"}"#.to_string()
-                    } else {
-                        format!(
-                            r#"{{"secrets":[{{"secretKey":"stripe_prod","secretValue":"{inf_secret_clone}"}}]}}"#
-                        )
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                }
-            }
-        }
-    });
+    let secret = "VAULTED_API_TOKEN_554433";
 
     // Upstream target server that echoes Authorization header back in response body
     let tgt_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -294,31 +265,13 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
-    // Sync secret live from mock Infisical server into Penta's AES-256-GCM SecretVault!
     let mut vault = SecretVault::generate_ephemeral();
     let bundle = AccessBundle::for_http(
         vec![tgt_addr.to_string()],
         vec!["GET".to_string()],
         vec!["/v1/".to_string()],
     );
-    let sync_cfg = InfisicalSyncConfig {
-        base_url: format!("http://{inf_addr}"),
-        project_id: "proj-demo".to_string(),
-        environment: "prod".to_string(),
-        secret_path: "/payments".to_string(),
-    };
-    let synced = sync_from_infisical(
-        &sync_cfg,
-        "client-id-demo",
-        "client-secret-demo",
-        &policy,
-        &mut vault,
-        &bundle,
-    )
-    .await?;
-    inf_srv.await?;
-    assert_eq!(synced.synced_count, 1);
-    assert_eq!(synced.synced_keys, vec!["prod/payments/stripe_prod"]);
+    vault.put_secret("prod", "payments", "stripe_prod", secret, bundle)?;
 
     // Boot LIVE MITM Proxy wired with AgentVaultBroker!
     let broker = AgentVaultBroker::new(vault);
@@ -350,14 +303,14 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
     proxy.shutdown().await;
 
     let resp_str = String::from_utf8_lossy(&proxy_resp);
-    // Upstream server received the real Infisical-synced secret injected on the wire
+    // Upstream server received the real secret injected on the wire
     let seen = observed_hdr.lock().map_err(|_| "lock poisoned")?.clone();
-    assert!(seen.contains(inf_secret));
+    assert!(seen.contains(secret));
     // Yet the client & SQLite FTS5 got ONLY the redacted response!
     assert!(resp_str.contains("200 OK"));
     assert!(resp_str.contains("[REDACTED_VAULT_SECRET]"));
-    assert!(!resp_str.contains(inf_secret));
-    assert!(store.search_traffic_fts(inf_secret, 10)?.is_empty());
+    assert!(!resp_str.contains(secret));
+    assert!(store.search_traffic_fts(secret, 10)?.is_empty());
 
     let _ = std::fs::remove_dir_all(&ws_dir);
     Ok(())

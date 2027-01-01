@@ -13,7 +13,7 @@
 //! - [`LocalKms`]: Pure-Rust envelope encryption (KEK/DEK rotation) and Ed25519 signing/verification.
 //! - [`PrivatePkiCa`]: Pure-Rust internal Private Root CA, X.509 issuance, expiry alerts, and CRL.
 //! - [`PamAndLeaseBroker`]: Machine Identities (Universal Auth), TTL Dynamic Leases, and JIT PAM.
-//! - [`map_secret_blast_radius`] & [`build_infisical_sync_plan`]: Blast-radius topology & Infisical sync.
+//! - [`map_secret_blast_radius`]: Blast-radius topology.
 //! - [`LeaseExpirySweeper`], [`CanaryTripwireCorrelator`], & [`CrossWorkspaceExposureAuditor`]:
 //!   Zero-Trust lease expiry sweeper, constant-time canary tripwire correlator, and symlink-safe
 //!   cross-workspace secret exposure auditor.
@@ -79,11 +79,7 @@ pub use sweeper::{
     correlate_canary_callbacks, ct_eq_bytes, fingerprint_canary_token, fingerprint_vault_secret,
     sweep_leases,
 };
-pub use topology::{
-    BlastRadiusNode, InfisicalSyncConfig, InfisicalSyncError, InfisicalSyncOutcome,
-    InfisicalSyncPlan, SecretTopologyReport, build_infisical_sync_plan, map_secret_blast_radius,
-    sync_from_infisical,
-};
+pub use topology::{BlastRadiusNode, SecretTopologyReport, map_secret_blast_radius};
 pub use vault::{
     AccessBundle, ProtectVaultError, SealedSecretRecord, SealedSecretVersion, SealedVaultSnapshot,
     SecretMetadataSummary, SecretVault, host_matches_pattern,
