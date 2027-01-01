@@ -1122,6 +1122,10 @@ pub struct BrowserCrawlReport {
     /// How many more there were.
     #[serde(default)]
     pub marked_requests_unlisted: usize,
+    /// How many pages were opened a second time, with a marker in the storage and cookies they
+    /// read.
+    #[serde(default)]
+    pub second_visits: usize,
     pub skipped_out_of_scope: usize,
     /// The page limit stopped the crawl.
     pub truncated: bool,
@@ -1609,6 +1613,7 @@ impl Crawl<'_> {
         // With the planted fragment again the browser would only scroll, not load the page.
         let url = url.split('#').next().unwrap_or(url);
         self.tainted = true;
+        self.report.second_visits += 1;
         self.tainted_loads = 0;
         self.second_visit = None;
         self.navigate(url, timeout, on_event).await
@@ -2271,9 +2276,13 @@ fn marked_address(url: &str, canary: &str) -> String {
     for param in params.by_ref().take(MAX_MARKED_PARAMS) {
         out.push(before);
         before = '&';
-        // One without a `=` is a value.
-        if let Some((name, _)) = param.split_once('=') {
-            let hidden = name.contains(canary) || name.chars().count() > MAX_MARKED_PARAM_NAME;
+        // One without a `=` is a value, and so is one with its Base64 padding before the canary.
+        // A single `=` there may as well follow a name.
+        if let Some((name, value)) = param.split_once('=') {
+            let padding =
+                value.starts_with('=') && value.trim_start_matches('=').starts_with(canary);
+            let hidden =
+                padding || name.contains(canary) || name.chars().count() > MAX_MARKED_PARAM_NAME;
             out.push_str(if hidden { "…" } else { name });
             out.push('=');
         }
@@ -2834,6 +2843,10 @@ mod tests {
                 "https://a.test/p?action=…&…=…&v=…&…",
             ),
             ("https://a.test?s3cretpnt0000abcdl", "https://a.test?…"),
+            (
+                "https://a.test/t?czNjcmV0MQ==pnt0000abcdl&id==1",
+                "https://a.test/t?…=…&id=…",
+            ),
             (
                 "https://a.test/t/s3cretpnt0000abcdl%3C%3E/end",
                 "https://a.test/t/…/end",

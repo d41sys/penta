@@ -1282,6 +1282,7 @@ async fn requests_that_carry_the_marker_on_a_second_visit_are_listed() -> TestRe
         ]
     );
     assert_eq!(saves.marked_requests_unlisted, 0);
+    assert_eq!(saves.second_visits, 1);
     // They are no targets of a scan; the call of the first visit still is.
     let calls: Vec<&str> = saves
         .script_requests

@@ -1473,6 +1473,7 @@ mod tests {
                 marked("PUT", "http://t/upload", true),
             ],
             marked_requests_unlisted: 7,
+            second_visits: 2,
             ..BrowserCrawlReport::default()
         };
         let lines = |report: &BrowserCrawlReport| {
@@ -1481,12 +1482,20 @@ mod tests {
             reg.get(id).unwrap().log.split_off(before)
         };
         let said = lines(&report);
-        assert!(said[1].message.ends_with("POST http://t/save"), "{said:?}");
+        assert!(said[2].message.ends_with("POST http://t/save"), "{said:?}");
         assert!(
-            said[2].message.contains("PUT http://t/upload (not sure"),
+            said[3].message.contains("PUT http://t/upload (not sure"),
             "{said:?}"
         );
-        assert!(said[3].message.contains("7 more"), "{said:?}");
+        assert!(said[4].message.contains("7 more"), "{said:?}");
+        // What cannot be seen is said when nothing was.
+        let unseen = lines(&BrowserCrawlReport {
+            second_visits: 2,
+            ..BrowserCrawlReport::default()
+        });
+        assert_eq!(unseen.len(), 1);
+        assert_eq!(unseen[0].message, said[0].message);
+        assert!(unseen[0].message.contains("WebSocket"), "{unseen:?}");
         // What may have been saved is no request for the audit to send again.
         assert!(
             requests_from_browser_crawl(&report, &[])

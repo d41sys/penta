@@ -364,14 +364,26 @@ fn log_held_as_destructive(entry: &mut TaskEntry, held_back: &Untested) {
 
 /// Say which requests may have left the crawl's test value on the server.
 pub(crate) fn log_marked_requests(entry: &mut TaskEntry, report: &BrowserCrawlReport) {
+    if report.second_visits == 0 {
+        return;
+    }
+    entry.log(
+        "info",
+        format!(
+            "Pages opened a second time, with a test value in the storage and cookies they read: \
+             {}. What they sent over a WebSocket, from workers, from other windows or sites' \
+             frames, or while they were left is not seen, so it is not listed.",
+            report.second_visits
+        ),
+    );
     let marked = &report.marked_requests;
     if marked.is_empty() {
         return;
     }
     entry.log(
         "warn",
-        "Pages opened a second time sent the crawl's test value, or may have, and the server may \
-         have saved it. Check what these requests changed:",
+        "They sent the test value, or may have, and the server may have saved it. Check what \
+         these requests changed:",
     );
     for request in marked {
         let unsure = if request.body_unread {
