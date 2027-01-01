@@ -634,8 +634,9 @@ fn xml_body(slots: &mut Slots, body: &[u8]) {
         if !slots.room() {
             return;
         }
+        // `#` starts no element's name, so this is never the path of a `<text>` beside it.
         let nth = if element.texts > 1 {
-            format!("/text[{}]", element.texts)
+            format!("/#text[{}]", element.texts)
         } else {
             String::new()
         };

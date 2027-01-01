@@ -613,7 +613,8 @@ impl BinaryBody {
 
 /// Load `msg` into this tool and show it (`panes::message::send`): its origin becomes the
 /// target and its request the template, with positions auto-marked (query, cookie and body
-/// values) as Auto § does. A body the template cannot hold as text is refused with a toast.
+/// values) as Auto § does, which also says what it left unmarked. A body the template cannot hold as
+/// text is refused with a toast.
 pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     let request = match editable_request(msg) {
         Ok(r) => r,
@@ -634,10 +635,12 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     if let Ok(origin) = parse_target_origin(&s.target) {
         s.target_origin = origin;
     }
-    s.raw = auto_markers(&request).0;
+    let (marked, left_out, coded) = auto_markers(&request);
+    s.raw = marked;
     s.tab = Tab::Positions;
     s.refresh_preview();
     app.open_pane(act, Pane::Intruder);
+    positions::say_unmarked(app, left_out, coded);
 }
 
 /// The least width of the request template beside the positions tree.
@@ -1680,6 +1683,38 @@ mod tests {
         assert_eq!(s.position_count(), 7);
         assert_eq!(s.preview.as_ref().unwrap().positions.len(), 7);
         assert_eq!(s.marker_note.as_deref(), Some("7 values marked"));
+    }
+
+    #[test]
+    fn a_request_sent_here_says_what_is_left_unmarked() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&temp);
+        let said = |app: &App, words: &str| {
+            let logs = &app.shell.app_logs;
+            logs.query(domain::AppLogLevel::Info, words, 10).len()
+        };
+        let send = |app: &mut App, head: &str, body: &str| {
+            let msg = Message {
+                url: "http://shop.test/a".into(),
+                host: "shop.test".into(),
+                request: format!("POST /a HTTP/1.1\nHost: shop.test\n{head}\n\n{body}"),
+                ..Message::default()
+            };
+            receive(app, &mut Act::default(), &msg);
+        };
+        let coded = app.text("intruder.toast.coded_body");
+        send(&mut app, "Content-Type: text/plain", "x");
+        assert_eq!(said(&app, &coded), 0);
+        send(&mut app, "Content-Encoding: zstd", "x=1");
+        assert_eq!(said(&app, &coded), 1);
+
+        let many: Vec<String> = (0..20_000).map(|i| format!("p{i}=1")).collect();
+        let form = "Content-Type: application/x-www-form-urlencoded";
+        send(&mut app, form, &many.join("&"));
+        let left = auto_markers(&app.intruder.raw).1;
+        assert!(left > 0, "more than one request's limit");
+        let words = app.format("intruder.toast.left_out", &[("n", &left)]);
+        assert_eq!(said(&app, &words), 1, "{words}");
     }
 
     #[test]

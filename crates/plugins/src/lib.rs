@@ -12,6 +12,7 @@ pub mod lenses;
 pub mod luau;
 mod luau_run;
 pub mod luau_runtime;
+mod luau_search;
 pub mod manifest;
 pub mod mcp;
 pub mod mcp_http;

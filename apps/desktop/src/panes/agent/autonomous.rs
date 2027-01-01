@@ -99,7 +99,11 @@ pub struct AutonomousState {
     pub chats_open: bool,
     /// The share of the pane the chat list takes, when it is beside the conversation.
     pub chats_split: ui::SplitState,
+    /// The words in the composer, of the open chat or of the new one.
     pub prompt_text: String,
+    /// Those left unsent in the other chats (`None` for the new one): words may speak of what
+    /// is attached to their chat, so they stay with it.
+    unsent: HashMap<Option<ChatId>, String>,
     pub skills: Vec<PlaybookSkill>,
     pub skills_loaded: bool,
     pub redirect_inputs: HashMap<String, String>,
@@ -122,6 +126,7 @@ impl Default for AutonomousState {
             chats_open: true,
             chats_split: ui::SplitState::new(0.26),
             prompt_text: String::new(),
+            unsent: HashMap::new(),
             skills: Vec::new(),
             skills_loaded: false,
             redirect_inputs: HashMap::new(),
@@ -137,6 +142,19 @@ impl AutonomousState {
     /// The setup of the open chat, or the draft a new chat starts from.
     pub fn setup(&self) -> &Setup {
         self.open.as_ref().map_or(&self.draft, |c| &c.setup)
+    }
+
+    /// Opens the chat `id`, or the new one, with the words left unsent in it.
+    fn show(&mut self, id: Option<ChatId>) {
+        if self.selected_id == id {
+            return;
+        }
+        let words = std::mem::take(&mut self.prompt_text);
+        if !words.trim().is_empty() {
+            self.unsent.insert(self.selected_id, words);
+        }
+        self.selected_id = id;
+        self.prompt_text = self.unsent.remove(&id).unwrap_or_default();
     }
 }
 
@@ -197,7 +215,8 @@ pub fn sync(app: &mut App) {
     if let Some(sel) = a.selected_id
         && !a.rows.iter().any(|r| r.meta.id == sel)
     {
-        a.selected_id = None;
+        a.show(None);
+        a.unsent.remove(&Some(sel));
     }
     a.open = a.selected_id.and_then(|id| a.registry.view(id));
     side::follow_chat(app);
@@ -318,7 +337,12 @@ pub fn persist(app: &mut App, id: ChatId) {
 /// Starts a new chat: the next message creates it, set up as the open one is.
 pub fn new_chat(app: &mut App) {
     let a = &mut app.agent.autonomous;
-    if let Some(open) = &a.open {
+    if a.selected_id.is_none() {
+        a.prompt_text.clear();
+    }
+    // A new chat left with words in it comes back as it was, with what they speak of.
+    let kept = a.unsent.contains_key(&None);
+    if let Some(open) = a.open.as_ref().filter(|_| !kept) {
         a.draft = Setup {
             mode: open.setup.mode,
             backend: open.setup.backend.clone(),
@@ -327,14 +351,13 @@ pub fn new_chat(app: &mut App) {
             ..Setup::default()
         };
     }
-    a.selected_id = None;
-    a.prompt_text.clear();
+    a.show(None);
     sync(app);
     meter::refresh(app);
 }
 
 pub fn select_chat(app: &mut App, id: ChatId) {
-    app.agent.autonomous.selected_id = Some(id);
+    app.agent.autonomous.show(Some(id));
     app.agent.autonomous.composer.reset_panels();
     sync(app);
     meter::refresh(app);
@@ -342,6 +365,7 @@ pub fn select_chat(app: &mut App, id: ChatId) {
 
 pub fn delete_chat(app: &mut App, id: ChatId) {
     app.agent.autonomous.registry.delete(id);
+    app.agent.autonomous.unsent.remove(&Some(id));
     if app.agent.acp.chat_id == Some(id) {
         acp::stop_session(app);
     }

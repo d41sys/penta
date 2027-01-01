@@ -68,17 +68,39 @@ const ACTION_PARAMS: &[&str] = &[
     "mode",
 ];
 
-fn signs_out_or_destroys(word: &str) -> bool {
-    let word = normalized_name(word);
-    DESTROYS.contains(&word.as_str()) || SIGN_OUT.iter().any(|out| word.starts_with(out))
+/// Whether `word` starts with one of [`SIGN_OUT`]; the `off` of `log-offset`, `log-offer` and
+/// `log-official` is no `off`.
+fn signs_out(word: &str) -> bool {
+    SIGN_OUT.iter().any(|out| {
+        word.strip_prefix(out).is_some_and(|rest| {
+            !(out.ends_with("off") && ["set", "er", "ic"].iter().any(|end| rest.starts_with(end)))
+        })
+    })
 }
 
-/// Whether a path segment, or a part of it between `-`, `_` and `.`, is such a word.
+/// Whether one of `words` signs out, or two that follow each other, as in `log off`.
+fn words_sign_out(words: &[String]) -> bool {
+    words.iter().any(|word| signs_out(word)) || words.windows(2).any(|two| signs_out(&two.concat()))
+}
+
+fn signs_out_or_destroys(word: &str) -> bool {
+    let word = normalized_name(word);
+    DESTROYS.contains(&word.as_str()) || signs_out(&word)
+}
+
+/// Whether a path segment, or a part of it between `-`, `_` and `.`, is such a word, or signs
+/// out by two of its words (`user-log-off`, `doSignOut`). The two are just the sign-out: a
+/// path may well name a `build-log-output`.
 fn segment_signs_out_or_destroys(segment: &str) -> bool {
+    let words = value_words(segment);
     signs_out_or_destroys(segment.split(['.', ';']).next().unwrap_or_default())
         || segment
             .split(['-', '_', '.', ';'])
             .any(signs_out_or_destroys)
+        || words.iter().any(|word| signs_out(word))
+        || words
+            .windows(2)
+            .any(|two| SIGN_OUT.contains(&two.concat().as_str()))
 }
 
 fn is_static_file(segment: &str) -> bool {
@@ -115,12 +137,11 @@ fn value_words(value: &str) -> Vec<String> {
 /// count as a part.
 fn action_signs_out_or_destroys(value: &str) -> bool {
     let words = value_words(value);
-    let signs_out = |word: &str| SIGN_OUT.iter().any(|out| word.starts_with(out));
     signs_out_or_destroys(value)
         || words
             .iter()
-            .any(|word| DESTROYS_IN_PART.contains(&word.as_str()) || signs_out(word))
-        || words.windows(2).any(|two| signs_out(&two.concat()))
+            .any(|word| DESTROYS_IN_PART.contains(&word.as_str()))
+        || words_sign_out(&words)
 }
 
 fn names_the_action(name: &str, value: &str) -> bool {
@@ -199,6 +220,10 @@ pub(crate) const DESTRUCTIVE_WORDS: &[&str] = &[
     "log out",
     "signout",
     "sign out",
+    "logoff",
+    "log off",
+    "signoff",
+    "sign off",
     "xóa",
     "xoá",
     "hủy tài khoản",
@@ -283,7 +308,6 @@ fn field_signs_out_or_destroys(name: &str, value: &str) -> bool {
 /// Whether a parameter's name says it by itself: `?logout`, `delete=5`.
 fn name_signs_out_or_destroys(name: &str) -> bool {
     let words = value_words(name);
-    let signs_out = |word: &str| SIGN_OUT.iter().any(|out| word.starts_with(out));
     ["delete", "destroy"].contains(&normalized_name(name).as_str())
         || words.last().is_some_and(|word| signs_out(word))
         || words
@@ -323,10 +347,7 @@ fn field_starts_as_command(field: &str) -> bool {
     };
     signs_out_or_destroys(first)
         || DESTRUCTIVE_WORDS.contains(&first.as_str()) && !drops_nothing(&words, 0)
-        || words.get(..2).is_some_and(|two| {
-            let two = two.concat();
-            SIGN_OUT.iter().any(|out| two.starts_with(out))
-        })
+        || words.get(..2).is_some_and(|two| signs_out(&two.concat()))
 }
 
 /// Whether a GraphQL document holds a mutation named, or asking for a field named, after
@@ -499,6 +520,11 @@ mod tests {
             ("GET", "/delete-account", ""),
             ("GET", "/account_remove", ""),
             ("POST", "/users/password.reset", ""),
+            ("GET", "/account/log-off", ""),
+            ("GET", "/user-log-off", ""),
+            ("GET", "/users/account_sign_off", ""),
+            ("GET", "/doLogoff", ""),
+            ("GET", "/doSignOut.action", ""),
             ("GET", "/items?_method=delete", ""),
             ("GET", "/items?cmd=destroy", ""),
             ("POST", "/items/5", "_method=delete"),
@@ -507,6 +533,7 @@ mod tests {
             ("GET", "/items?op=deleteUser", ""),
             ("GET", "/items?action=user_revoke", ""),
             ("GET", "/items?action=user-log-out", ""),
+            ("GET", "/items?action=user_log_outs", ""),
             ("POST", "/items", "cmd=userSignOut"),
             ("GET", "/items?do=user:logout", ""),
             ("POST", "/static/delete.png", ""),
@@ -519,12 +546,29 @@ mod tests {
             ("GET", "/img/delete.png", ""),
             ("GET", "/reports/deleted-items", ""),
             ("POST", "/notes", "title=delete"),
+            ("GET", "/jobs/build-log-output", ""),
+            ("GET", "/log-offset", ""),
+            ("GET", "/kafka/logOffsets", ""),
+            ("GET", "/blog-offers", ""),
+            ("GET", "/catalog-official", ""),
+            ("GET", "/log-official", ""),
+            ("GET", "/sign/official", ""),
             ("GET", "/items?op=remove-filter", ""),
             ("GET", "/items?action=resetPage", ""),
             ("GET", "/items?mode=disable_preview", ""),
             ("GET", "/items?action=undelete", ""),
         ] {
             assert!(!unsafe_to(method, path, body), "{method} {path} {body}");
+        }
+    }
+
+    #[test]
+    fn a_button_that_says_log_off_or_sign_off_is_not_pressed() {
+        for label in ["Log off", "Sign off", "LOGOFF", "Yes, log off now"] {
+            assert!(says_destructive(label), "{label}");
+        }
+        for label in ["Log offset", "Special offers", "Turn off"] {
+            assert!(!says_destructive(label), "{label}");
         }
     }
 

@@ -13,7 +13,7 @@ use protocol::{DEFAULT_FRAME_CREDITS, PluginCapability, UiLimits, UiNode};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::luau::register_penta_stdlib;
+use crate::luau::sandboxed_lua;
 
 /// Default per-plugin Luau worker memory ceiling (16 MiB).
 pub const WORKER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
@@ -192,25 +192,7 @@ impl Drop for LuauPluginWorker {
 }
 
 fn init_worker_vm(source: &str, ticks: Arc<AtomicU64>) -> Result<Lua, PluginWorkerError> {
-    let lua = Lua::new();
-    let globals = lua.globals();
-    for forbidden in [
-        "require",
-        "io",
-        "debug",
-        "loadstring",
-        "dofile",
-        "loadfile",
-        "collectgarbage",
-    ] {
-        globals
-            .set(forbidden, LuaValue::Nil)
-            .map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
-    }
-    register_penta_stdlib(&lua).map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
-    lua.sandbox(true)
-        .map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
-    lua.set_memory_limit(WORKER_MEMORY_LIMIT)
+    let lua = sandboxed_lua(WORKER_MEMORY_LIMIT, |_| Ok(()))
         .map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
     let ticks_hook = Arc::clone(&ticks);
     lua.set_interrupt(move |_| {

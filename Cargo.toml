@@ -73,6 +73,8 @@ portable-pty = "0.9"
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
+# Substring search in linear time, for scripts (Unlicense or MIT).
+memchr = "2"
 regex-automata = "0.4"
 # Built-in code review rules: intra-function taint on JS/TS and Python syntax trees (MIT).
 tree-sitter = "0.25"

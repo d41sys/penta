@@ -115,7 +115,7 @@ impl Host {
                     found
                         .endpoints
                         .iter()
-                        .map(|e| (e.method.as_str(), e.url.as_str())),
+                        .map(|e| (e.method.as_str(), e.url.as_str(), e.shown.as_str())),
                 );
                 Ok((found, outside))
             })
