@@ -148,6 +148,7 @@ key Enter
 tick 200
 settle
 == ingest-kubernetes
+focus graph-dsl-query:input
 key a cmd
 key Backspace
 key Enter
@@ -175,6 +176,7 @@ settle
 press graph-tabs:0
 tick 300
 focus graph-dsl-query:input
+key a cmd
 type id=k8s
 key Enter
 tick 300

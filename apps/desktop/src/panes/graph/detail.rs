@@ -254,13 +254,13 @@ fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
                 cx,
                 "graph-path-clear",
                 cx.text("graph.path.clear"),
-                Kind::Ghost,
+                Kind::Quiet,
             )
             .on_press(|app: &mut App, _| actions::clear_path(app))
             .build(cx),
         );
     }
-    let mut lines = vec![choices];
+    let mut lines = Vec::new();
     let name = |id: &str| {
         g.asset
             .nodes
@@ -282,9 +282,13 @@ fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
     if matches!(route.found, Some(None)) {
         lines.push(role::body(t, cx.text("graph.path.none")).w_full());
     }
+    let mut choices = vec![choices];
+    if !lines.is_empty() {
+        choices.push(col().w_full().gap(space::XS).children(lines));
+    }
     let mut content = col()
         .w_full()
-        .child(on_inset(cx, "graph-path-choices", lines));
+        .child(on_inset(cx, "graph-path-choices", choices).gap(space::MD));
     let mut count = None;
     if let Some(hops) = route.hops() {
         let steps = hops.len().saturating_sub(1);

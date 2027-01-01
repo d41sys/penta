@@ -491,6 +491,10 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("authz_results", Err("results")),
     ("bench.runs", Err("results")),
     (
+        "blue_crypto.coverage.v1",
+        Err("results, and outcomes the person set"),
+    ),
+    (
         "blue_crypto.detection.v1",
         Err("saved detection settings, run by the person"),
     ),
@@ -539,6 +543,10 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("weft_profile", Err("which panes show")),
     ("weft_tabs", Err("layout")),
     ("weft_tabs_unread", Err("layout")),
+    (
+        "workflows.regression.baseline",
+        Err("results later runs are compared with"),
+    ),
     ("workflows.regression.runs", Err("results")),
     (
         "workspace_sessions_v1",

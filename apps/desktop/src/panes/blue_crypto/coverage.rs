@@ -43,7 +43,7 @@ pub(super) struct State {
     stub: Option<Arc<str>>,
     /// Counts reads so a result older than the newest is dropped.
     generation: u64,
-    busy: bool,
+    pub(super) busy: bool,
     error: Option<String>,
     split: ui::SplitState,
     /// The Add dialog: the technique id as typed, and the verdict on it.
@@ -55,7 +55,7 @@ impl State {
         self.rows.as_ref().map_or(&[], |r| r.as_slice())
     }
 
-    fn chosen(&self) -> Option<&TechniqueCoverage> {
+    pub(super) fn chosen(&self) -> Option<&TechniqueCoverage> {
         let id = self.chosen.as_deref()?;
         self.rows().iter().find(|r| r.id == id)
     }
@@ -288,7 +288,7 @@ fn why(cx: &Cx, row: &TechniqueCoverage) -> String {
 
 fn cols<'a>(cx: &'a Cx) -> [Col<'a>; 5] {
     [
-        Col::text(cx.text("blue_crypto.cov.technique"), 88.0),
+        Col::text(cx.text("blue_crypto.cov.technique"), 104.0),
         Col::fill(cx.text("blue_crypto.cov.name"), 140.0),
         Col::text(cx.text("blue_crypto.cov.outcome"), 92.0),
         Col::fill(cx.text("blue_crypto.cov.decided_by"), 120.0).drops(1),
@@ -341,60 +341,45 @@ fn row_of(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
 fn table_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.blue_crypto.coverage;
     let count = st.shown.len();
-    let of = |o| st.rows().iter().filter(|r| r.outcome == o).count();
-    let summary = cx.format(
-        "blue_crypto.cov.summary",
-        &[
-            ("detected", &of(DetectionOutcome::Detected)),
-            ("logged", &of(DetectionOutcome::Logged)),
-            ("blind", &of(DetectionOutcome::BlindSpot)),
-        ],
+    let part = ui::part("blue-crypto-cov-table");
+    if count == 0 {
+        return part
+            .body([ui::empty_state(
+                cx,
+                "blue-crypto-cov-none",
+                cx.text("blue_crypto.cov.no_blind_spots"),
+                Some(cx.text("blue_crypto.cov.no_blind_spots_help")),
+                None,
+            )])
+            .build(cx.theme());
+    }
+    let chosen = st
+        .shown
+        .iter()
+        .position(|&i| Some(st.rows()[i].id.as_str()) == st.chosen.as_deref());
+    let body = grid(
+        cx,
+        Grid {
+            key: "blue-crypto-cov-grid",
+            row_key: "blue-crypto-cov-row-",
+            label: cx.text("blue_crypto.cov.techniques"),
+            on: ui::Surface::Island,
+            count,
+            columns: cols(cx).len(),
+            head: None,
+            row: Rc::new(move |a, c, r| row_of(a, c, width, r)),
+            chosen,
+            choose: Some(choose_at),
+        },
     );
-    let body = if count == 0 {
-        ui::empty_state(
-            cx,
-            "blue-crypto-cov-none",
-            cx.text("blue_crypto.cov.no_blind_spots"),
-            Some(cx.text("blue_crypto.cov.no_blind_spots_help")),
-            None,
-        )
-    } else {
-        let chosen = st
-            .shown
-            .iter()
-            .position(|&i| Some(st.rows()[i].id.as_str()) == st.chosen.as_deref());
-        grid(
-            cx,
-            Grid {
-                key: "blue-crypto-cov-grid",
-                row_key: "blue-crypto-cov-row-",
-                label: cx.text("blue_crypto.cov.techniques"),
-                on: ui::Surface::Island,
-                count,
-                columns: cols(cx).len(),
-                head: Some(Rc::new(move |_: &App, cx: &Cx| {
-                    Table::new(&Ink::of(cx.theme()), &cols(cx))
-                        .inset_end()
-                        .fit(width)
-                        .head()
-                })),
-                row: Rc::new(move |a, c, r| row_of(a, c, width, r)),
-                chosen,
-                choose: Some(choose_at),
-            },
-        )
-    };
-    ui::part("blue-crypto-cov-table")
-        .bar(ui::part::title_strip(
-            cx.theme(),
-            "blue-crypto-cov-table-strip",
-            Some(cx.text("blue_crypto.cov.techniques")),
-            Some(&summary),
-            None,
-            Vec::<El<App>>::new(),
-        ))
-        .body([body])
-        .build(cx.theme())
+    part.bar(
+        Table::new(&Ink::of(cx.theme()), &cols(cx))
+            .inset_end()
+            .fit(width)
+            .strip(cx.theme(), "blue-crypto-cov-columns"),
+    )
+    .body([body])
+    .build(cx.theme())
 }
 
 /// The chosen technique: the person's verdict, why it stands as it does, what counters it, and
@@ -457,14 +442,10 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
     .build(cx);
 
     let fact = |label: &str, value: String| form::fact(t, cx.text(label), value);
-    let mut facts = ui::strip(cx, "blue-crypto-cov-facts")
-        .gap(space::SM)
-        .child(verdict)
-        .child(fact("blue_crypto.cov.why", why(cx, row)))
-        .child(fact(
-            "blue_crypto.cov.decided_by",
-            decided_by(cx, &row.basis),
-        ));
+    let mut facts = col().w_full().gap(space::SM);
+    if let Basis::Rule { rule, .. } | Basis::Unproven { rule } = &row.basis {
+        facts = facts.child(fact("blue_crypto.cov.rule", rule.clone()));
+    }
     if let Some(finding) = &row.finding {
         facts = facts.child(fact(
             "blue_crypto.cov.seen_in",
@@ -485,8 +466,17 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
     for (id, name) in &row.d3fend {
         facts = facts.child(form::fact(t, id, (*name).to_string()));
     }
+    let mut content = ui::strip(cx, "blue-crypto-cov-facts")
+        .gap(space::MD)
+        .child(verdict)
+        .child(
+            ui::text::body(t, why(cx, row))
+                .key("blue-crypto-cov-why")
+                .w_full(),
+        )
+        .child(facts);
     if let Some(stub) = &st.stub {
-        facts = facts.child(
+        content = content.child(
             ui::code_view(
                 "blue-crypto-cov-stub",
                 Arc::clone(stub),
@@ -510,7 +500,7 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "blue-crypto-cov-detail-scroll", ui::Surface::Island)
-        .child(facts)])
+        .child(content)])
     .build(t)
 }
 
@@ -543,7 +533,16 @@ pub(super) fn header_tools(
     })
     .chrome()
     .build(cx);
+    let of = |o| st.rows().iter().filter(|r| r.outcome == o).count();
     tools
+        .count(cx.format(
+            "blue_crypto.cov.summary",
+            &[
+                ("detected", &of(DetectionOutcome::Detected)),
+                ("logged", &of(DetectionOutcome::Logged)),
+                ("blind", &of(DetectionOutcome::BlindSpot)),
+            ],
+        ))
         .control(show, width)
         .tool(
             "blue-crypto-cov-add",
@@ -580,8 +579,8 @@ fn add_dialog(cx: &Cx, text: &str, outcome: DetectionOutcome) -> Vec<El<App>> {
         cx.text("blue_crypto.cov.verdict"),
     );
     let known = attack_id(text).is_some();
-    let mut dialog = ui::dialog("blue-crypto-cov-dialog", cx.text("blue_crypto.cov.add"))
-        .field(form::field(
+    let mut dialog =
+        ui::dialog("blue-crypto-cov-dialog", cx.text("blue_crypto.cov.add")).field(form::field(
             cx,
             "blue-crypto-cov-id-field",
             technique,
@@ -593,7 +592,15 @@ fn add_dialog(cx: &Cx, text: &str, outcome: DetectionOutcome) -> Vec<El<App>> {
                     }
                 })
                 .build(cx),
-        ))
+        ));
+    if !known && !text.trim().is_empty() {
+        dialog = dialog.field(form::error(
+            cx.theme(),
+            "blue-crypto-cov-id-error",
+            cx.text("blue_crypto.cov.bad_id"),
+        ));
+    }
+    dialog
         .field(form::field(
             cx,
             "blue-crypto-cov-new-field",
@@ -614,15 +621,7 @@ fn add_dialog(cx: &Cx, text: &str, outcome: DetectionOutcome) -> Vec<El<App>> {
             .build(cx),
         ))
         .focus("blue-crypto-cov-id:input")
-        .on_dismiss(|app: &mut App, _| app.blue_crypto.coverage.adding = None);
-    if !known && !text.trim().is_empty() {
-        dialog = dialog.field(form::error(
-            cx.theme(),
-            "blue-crypto-cov-id-error",
-            cx.text("blue_crypto.cov.bad_id"),
-        ));
-    }
-    dialog
+        .on_dismiss(|app: &mut App, _| app.blue_crypto.coverage.adding = None)
         .primary(cx.text("ui.add"), |app: &mut App, _| add(app))
         .primary_enabled(known)
         .build(cx)
