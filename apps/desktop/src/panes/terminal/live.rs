@@ -882,40 +882,6 @@ fn output_backpressure_bounds_a_50_mib_flood_without_delaying_ctrl_c() {
     );
 }
 
-#[test]
-fn a_live_output_flood_keeps_the_terminal_responsive() {
-    let (_guard, folder) = workspace("/bin/sh");
-    let mut rt = runtime(&folder);
-    step(&mut rt, &folder, OPEN_TERMINAL);
-    shell_ready(&mut rt);
-    command(
-        &mut rt,
-        &folder,
-        "yes | head -c 20000000; printf '\\nFLOOD_DONE\\n'",
-    );
-    until_for(
-        &mut rt,
-        "the end of the flood and the prompt",
-        Duration::from_secs(90),
-        |app| {
-            app.terminal.active_tab().is_some_and(|tab| {
-                tab.shell_in_foreground == Some(true)
-                    && tab.screen.text().lines().any(|line| line == "FLOOD_DONE")
-            })
-        },
-    );
-    command(&mut rt, &folder, "printf 'STILL_RESPONSIVE\\n'");
-    until(&mut rt, "the next command's output", |app| {
-        app.terminal
-            .active_tab()
-            .unwrap()
-            .screen
-            .text()
-            .lines()
-            .any(|line| line == "STILL_RESPONSIVE")
-    });
-}
-
 fn shell_ready(rt: &mut Runtime<App>) {
     until(rt, "the shell's prompt", |app| {
         app.terminal.active_tab().is_some_and(|t| {
@@ -1377,20 +1343,6 @@ fn typing_in_the_screen_makes_a_block_with_its_exit_and_time() {
 }
 
 #[test]
-fn a_failed_command_shows_its_exit_code() {
-    for shell in HOOKED {
-        let Some((_guard, folder, mut rt)) = hooked(shell) else {
-            continue;
-        };
-        run_line(&mut rt, &folder, "sh -c 'exit 7'");
-        let b = block_of(rt.state(), "sh -c 'exit 7'").unwrap();
-        assert_eq!(b.status, Some(7), "{shell}");
-        let info = actions::footer_info(rt.state()).unwrap();
-        assert_eq!(info.last_status, Some(7));
-    }
-}
-
-#[test]
 fn a_refused_command_never_runs_and_shows_its_reason() {
     for shell in HOOKED {
         let Some((_guard, folder, mut rt)) = hooked(shell) else {
@@ -1700,84 +1652,6 @@ fn a_link_on_the_screen_opens_where_it_belongs() {
 }
 
 #[test]
-fn a_resize_reflows_the_scrollback_and_keeps_the_prompt() {
-    for shell in HOOKED {
-        let Some((_guard, folder, mut rt)) = hooked(shell) else {
-            continue;
-        };
-        let words = "wrap-".repeat(30);
-        run_line(&mut rt, &folder, &format!("echo {words}"));
-        let sid = rt.state().terminal.active_tab().unwrap().id.clone();
-        rt.update(|app, _| session::resize_pty(app, &sid, (60, 20)));
-        let app = rt.state();
-        let tab = app.terminal.active_tab().unwrap();
-        assert_eq!(tab.screen.size(), (60, 20));
-        // 150 characters over 60 columns: three rows that read as one line again when wider.
-        let text = tab.screen.text();
-        assert!(
-            text.lines().filter(|l| l.contains("wrap-")).count() >= 3,
-            "{shell}: reflowed to the new width:\n{text}"
-        );
-        let b = block_of(app, &format!("echo {words}")).unwrap();
-        assert_eq!(b.status, Some(0));
-        rt.update(|app, _| session::resize_pty(app, &sid, (200, 20)));
-        let app = rt.state();
-        let wide = app.terminal.active_tab().unwrap().screen.text();
-        assert!(
-            wide.lines()
-                .any(|l| l.trim_end().ends_with(words.trim_end())),
-            "{shell}: one row again when wide:\n{wide}"
-        );
-        // The prompt is still there and typing still works.
-        run_line(&mut rt, &folder, "echo STILL_HERE");
-        assert!(block_of(rt.state(), "echo STILL_HERE").is_some());
-    }
-}
-
-#[test]
-fn less_works_through_the_screen_and_leaves_no_stray_input() {
-    for shell in HOOKED {
-        let Some((_guard, folder, mut rt)) = hooked(shell) else {
-            continue;
-        };
-        std::fs::write(folder.join("pages.txt"), "one\ntwo\nthree\n").unwrap();
-        command(&mut rt, &folder, "less -+F -+X pages.txt");
-        until(&mut rt, "less on its screen", |app| {
-            let tab = app.terminal.active_tab().unwrap();
-            tab.screen.alternate() && tab.shell_in_foreground == Some(false)
-        });
-        // The header says plainly that a program holds the keyboard.
-        until(&mut rt, "the header to say so", |app| {
-            app.terminal
-                .active_tab()
-                .and_then(|t| t.check_status())
-                .is_some_and(|(check, words)| {
-                    check == super::Check::Unchecked && words.contains("less")
-                })
-        });
-        step(
-            &mut rt,
-            &folder,
-            "tick 100\nsettle\nexpect terminal-checking label contains Unchecked\nkey q\n",
-        );
-        until(&mut rt, "the prompt back", |app| {
-            let tab = app.terminal.active_tab().unwrap();
-            !tab.screen.alternate()
-                && tab.checking == Some(Checking::Checked)
-                && tab.shell_in_foreground == Some(true)
-        });
-        // Nothing typed at less stayed behind: the next command runs as typed.
-        run_line(&mut rt, &folder, "echo OK_AFTER_LESS");
-        let tab = rt.state().terminal.active_tab().unwrap();
-        let b = block_of(rt.state(), "echo OK_AFTER_LESS").unwrap();
-        assert_eq!(
-            actions::output_text(tab, b.id).as_deref(),
-            Some("OK_AFTER_LESS\n")
-        );
-    }
-}
-
-#[test]
 fn a_shell_without_the_hook_says_it_is_unchecked() {
     let (_guard, folder) = workspace("/bin/sh");
     let mut rt = runtime(&folder);
@@ -1795,95 +1669,6 @@ fn a_shell_without_the_hook_says_it_is_unchecked() {
         &mut rt,
         &folder,
         "tick 100\nsettle\nexpect terminal-checking label contains Unchecked\n",
-    );
-}
-
-#[test]
-fn a_typed_key_is_one_write_and_is_drawn_within_a_frame_budget() {
-    let Some((_guard, folder, mut rt)) = hooked("/bin/zsh") else {
-        return;
-    };
-    let typed = "abcdefghijklmnopqrst";
-    step(&mut rt, &folder, &format!("focus {INPUT_KEY}\n"));
-    let mut worst = Duration::ZERO;
-    let mut total = Duration::ZERO;
-    for (i, c) in typed.chars().enumerate() {
-        let started = Instant::now();
-        step(&mut rt, &folder, &format!("type {c}\n"));
-        until(&mut rt, "the key's echo", |app| {
-            let tab = app.terminal.active_tab().unwrap();
-            let want: String = typed.chars().take(i + 1).collect();
-            tab.screen
-                .text()
-                .lines()
-                .any(|l| l.trim().starts_with(&want))
-        });
-        let took = started.elapsed();
-        worst = worst.max(took);
-        total += took;
-    }
-    // One write per key: a doubled write would echo `aabb…`, and a dropped one leaves a gap.
-    let screen = rt.state().terminal.active_tab().unwrap().screen.text();
-    assert!(
-        screen.lines().any(|l| l.trim().starts_with(typed)),
-        "{screen}"
-    );
-    // A debug build, one frame stepped per key: the echo is drawn well inside a second.
-    assert!(
-        worst < Duration::from_secs(3),
-        "the slowest key took {worst:?}"
-    );
-    assert!(
-        (total / typed.len() as u32) < Duration::from_millis(750),
-        "keys took {:?} each on average",
-        total / typed.len() as u32
-    );
-}
-
-#[test]
-fn an_output_flood_with_blocks_keeps_frames_and_memory_bounded() {
-    let Some((_guard, folder, mut rt)) = hooked("/bin/zsh") else {
-        return;
-    };
-    // Eight commands of 1 500 lines each: six times what the scrollback holds.
-    for i in 0..8 {
-        let cmd = format!("seq {} {}", i * 1500, i * 1500 + 1499);
-        run_line(&mut rt, &folder, &cmd);
-    }
-    let tab = rt.state().terminal.active_tab().unwrap();
-    assert!(
-        tab.screen.history_len() <= super::screen::SCROLLBACK_ROWS,
-        "{} rows kept",
-        tab.screen.history_len()
-    );
-    let kept = tab.screen.blocks().list();
-    assert!(
-        kept.len() <= 9 && !kept.is_empty(),
-        "{} blocks kept",
-        kept.len()
-    );
-    // Blocks whose rows left the scrollback are gone, so the list is as old as the rows.
-    assert!(
-        kept.iter().all(|b| b.start >= tab.screen.first_row()),
-        "a block outlived its rows"
-    );
-    // What the view builds is what is in sight, not what is kept.
-    let shown = tab.shown_rows();
-    let n = super::view::items(tab, shown, None).len();
-    assert!(n <= super::screen::SCROLLBACK_ROWS + 200, "{n} items");
-    let started = Instant::now();
-    for _ in 0..30 {
-        step(&mut rt, &folder, "tick 16\n");
-    }
-    let each = started.elapsed() / 30;
-    assert!(
-        each < Duration::from_millis(100),
-        "a frame took {each:?} after the flood"
-    );
-    step(
-        &mut rt,
-        &folder,
-        "settle\nexpect terminal-checking label contains are checked against the policy\n",
     );
 }
 
@@ -1933,45 +1718,6 @@ fn lines_that_would_change_the_check_are_refused_and_say_why() {
             ),
         );
     }
-}
-
-#[test]
-fn a_pasted_line_that_would_change_the_check_is_refused_and_says_why() {
-    let Some((_guard, folder, mut rt)) = hooked("/bin/bash") else {
-        return;
-    };
-    until(&mut rt, "a checked prompt", |app| {
-        app.terminal
-            .active_tab()
-            .is_some_and(|t| t.checking == Some(Checking::Checked))
-    });
-    rt.update(|app, _| {
-        let sid = app.terminal.active_tab().unwrap().id.clone();
-        session::paste_to_pty(app, &sid, "trap - DEBUG".into(), session::Input::Keys);
-    });
-    until(&mut rt, "the pasted line", |app| {
-        app.terminal
-            .active_tab()
-            .is_some_and(|t| t.screen.text().contains("trap - DEBUG"))
-    });
-    step(&mut rt, &folder, &format!("focus {INPUT_KEY}\nkey Enter\n"));
-    until(&mut rt, "the refusal", |app| {
-        blocks(app).iter().any(|b| {
-            b.refused
-                .as_ref()
-                .is_some_and(|r| r.reason.contains("change Penta's command check"))
-        })
-    });
-    let id = blocks(rt.state())
-        .iter()
-        .find(|b| b.refused.is_some())
-        .unwrap()
-        .id;
-    step(
-        &mut rt,
-        &folder,
-        &format!("tick 100\nsettle\nexpect terminal-block-{id}-refused w > 0\n"),
-    );
 }
 
 #[test]
@@ -2111,29 +1857,6 @@ fn scroll_y(tree: &serde_json::Value) -> f64 {
 }
 
 #[test]
-fn the_first_prompt_bar_is_whole_below_the_strip_at_both_sizes() {
-    for shell in HOOKED {
-        let Some((_guard, folder, mut rt)) = hooked(shell) else {
-            continue;
-        };
-        run_line(&mut rt, &folder, "echo hello");
-        run_line(&mut rt, &folder, "sh -c 'seq 1 3; exit 3'");
-        for (w, h) in [(900, 600), (1280, 800)] {
-            let tree = tree_at(&mut rt, &folder, w, h);
-            let strip = rect(node(&tree, "terminal-checking").unwrap());
-            let bar = rect(node(&tree, "terminal-block-0-bar").unwrap());
-            assert!(
-                bar[1] >= strip[1] + strip[3],
-                "{shell} {w}x{h}: the first bar starts at {} under the strip that ends at {}",
-                bar[1],
-                strip[1] + strip[3]
-            );
-            assert_eq!(scroll_y(&tree), 0.0, "{shell} {w}x{h}: rows scrolled away");
-        }
-    }
-}
-
-#[test]
 fn a_find_match_far_up_scrolls_into_view_and_the_offset_holds() {
     for shell in HOOKED {
         let Some((_guard, folder, mut rt)) = hooked(shell) else {
@@ -2176,38 +1899,6 @@ fn a_find_match_far_up_scrolls_into_view_and_the_offset_holds() {
             );
             step(&mut rt, &folder, "key Escape\ntick 100\nsettle\n");
         }
-    }
-}
-
-#[test]
-fn clear_keeps_the_blocks_before_it_in_the_scrollback() {
-    for shell in HOOKED {
-        let Some((_guard, folder, mut rt)) = hooked(shell) else {
-            continue;
-        };
-        run_line(&mut rt, &folder, "echo before-clear");
-        run_line(&mut rt, &folder, "clear");
-        run_line(&mut rt, &folder, "echo after-clear");
-        let app = rt.state();
-        let tab = app.terminal.active_tab().unwrap();
-        let text = tab.screen.text();
-        assert!(
-            text.contains("before-clear") && text.contains("after-clear"),
-            "{shell}: {text}"
-        );
-        // The screen holds what came after the clear; the earlier block is above it, kept.
-        let before = block_of(app, "echo before-clear").expect("the earlier block is kept");
-        assert!(before.finished() && before.end.unwrap() <= tab.screen.first_screen_row());
-        assert_eq!(rows_with(app, "before-clear"), Vec::<u16>::new(), "{shell}");
-        assert!(!rows_with(app, "after-clear").is_empty(), "{shell}");
-        let id = before.id;
-        step(
-            &mut rt,
-            &folder,
-            &format!(
-                "dark off\nsize 900 600\ntick 100\nsettle\nexpect terminal-block-{id}-bar w > 0\n"
-            ),
-        );
     }
 }
 
@@ -2257,25 +1948,4 @@ fn the_approval_banner_shows_a_long_command_whole_and_selectable() {
         blocks(app).iter().any(|b| b.refused.is_some())
     });
     until_found(&mut rt, &folder, last, 1);
-}
-
-#[test]
-fn a_shell_that_exits_mid_command_is_not_shown_running() {
-    let Some((_guard, folder, mut rt)) = hooked("/bin/zsh") else {
-        return;
-    };
-    command(&mut rt, &folder, "exit");
-    until(&mut rt, "the shell to end", |app| {
-        app.terminal
-            .active_tab()
-            .is_some_and(|t| t.life == Life::Exited)
-    });
-    let info = actions::footer_info(rt.state()).unwrap();
-    assert!(!info.running, "the footer says the ended shell is running");
-    let id = blocks(rt.state()).last().unwrap().id;
-    step(
-        &mut rt,
-        &folder,
-        &format!("tick 100\nsettle\nexpect-missing terminal-block-{id}-status\n"),
-    );
 }

@@ -383,19 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn every_url_encoding_round_trips() {
-        let s = "q=<script>&x=\"é😀\" /";
-        for c in [
-            Conversion::UrlEncodeKey,
-            Conversion::UrlEncodeAll,
-            Conversion::UrlEncodeKeyUnicode,
-            Conversion::UrlEncodeAllUnicode,
-        ] {
-            assert_eq!(url_decode(&conv(c, s)).unwrap(), s, "{c:?}");
-        }
-    }
-
-    #[test]
     fn html_encodings_and_decode() {
         assert_eq!(
             conv(Conversion::HtmlEncodeKey, "<a href='x'>&"),

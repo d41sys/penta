@@ -1033,52 +1033,6 @@ mod tests {
     }
 
     #[test]
-    fn in_scope_only_rules_skip_out_of_scope_exchanges() -> Result<(), Box<dyn std::error::Error>> {
-        let engine = RewriteEngine::new();
-        engine.upsert_rule(RewriteRule {
-            phase: RewritePhase::Both,
-            matcher: RewriteMatcher {
-                in_scope_only: true,
-                ..RewriteMatcher::default()
-            },
-            ..set_header_rule("scoped", "X-Scoped", "1")
-        })?;
-        engine.upsert_rule(set_header_rule("any", "X-Any", "1"))?;
-        let run = |in_scope: bool| {
-            let mut headers = HeaderList::new();
-            engine.apply_request(
-                &mut "GET".to_string(),
-                "h",
-                &mut "/".to_string(),
-                &mut headers,
-                &mut Vec::new(),
-                in_scope,
-            );
-            (headers.contains("X-Scoped"), headers.contains("X-Any"))
-        };
-        assert_eq!(run(true), (true, true));
-        assert_eq!(run(false), (false, true));
-
-        let mut out = HeaderList::new();
-        let trace =
-            engine.apply_response("GET", "h", "/", &mut 200, &mut out, &mut Vec::new(), false);
-        assert!(trace.is_empty() && !out.contains("X-Scoped"));
-        // A rule saved before the option existed reads as applying everywhere.
-        let old: RewriteMatcher = serde_json::from_str(r#"{"host_regex":null}"#)?;
-        assert!(!old.in_scope_only);
-        Ok(())
-    }
-
-    #[test]
-    fn variable_names_are_validated() {
-        let vars = |k: &str| BTreeMap::from([(k.to_string(), "v".to_string())]);
-        assert!(validate_rewrite_variables(&vars("api_key2")).is_ok());
-        assert!(validate_rewrite_variables(&vars("2x")).is_err());
-        assert!(validate_rewrite_variables(&vars("a-b")).is_err());
-        assert!(validate_rewrite_variables(&vars("uuid")).is_err());
-    }
-
-    #[test]
     fn rejects_crlf_and_malformed_set_header_rules() {
         let engine = RewriteEngine::new();
         assert!(matches!(

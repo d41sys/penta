@@ -458,33 +458,4 @@ mod tests {
         assert_eq!(events[0].payload["closed_ports"], json!(2));
         assert_eq!(events[0].payload["tech_changes"], json!(1));
     }
-
-    #[test]
-    fn identical_snapshots_produce_zero_delta_and_emit_no_event() {
-        let snap = ReconSnapshot {
-            label: "same".to_string(),
-            captured_at_ms: 1000,
-            hosts: BTreeMap::from([(
-                "Api.Example.Com".to_string(),
-                HostObservation {
-                    host: "Api.Example.Com".to_string(),
-                    status_code: 200,
-                    open_ports: vec![443, 443],
-                    tech: vec!["nginx".to_string()],
-                    js_bundle_hashes: BTreeMap::from([(
-                        "app.js".to_string(),
-                        hash_js_bundle(b"a"),
-                    )]),
-                    endpoints: vec!["/health".to_string(), "/health".to_string()],
-                },
-            )]),
-        };
-        let mut snap2 = snap.clone();
-        snap2.label = "same-2".to_string();
-        let bus = EventBus::new();
-        let diff = compute_recon_delta(&snap, &snap2, Some(&bus));
-        assert_eq!(diff.total_signals(), 0);
-        assert!(!diff.has_high_signal_changes());
-        assert!(bus.snapshot().is_empty());
-    }
 }

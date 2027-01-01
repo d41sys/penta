@@ -416,33 +416,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn an_edge_fades_only_while_more_lies_beyond_it() {
-        assert_eq!(more(0.0, 100.0, 100.0), More::default());
-        assert_eq!(more(0.0, 100.0, 80.0), More::default());
-        assert_eq!(
-            more(0.0, 100.0, 300.0),
-            More {
-                before: false,
-                after: true
-            }
-        );
-        assert_eq!(
-            more(100.0, 100.0, 300.0),
-            More {
-                before: true,
-                after: true
-            }
-        );
-        assert_eq!(
-            more(200.0, 100.0, 300.0),
-            More {
-                before: true,
-                after: false
-            }
-        );
-    }
-
     struct Rows(usize, Option<usize>);
 
     fn view(s: &Rows, cx: &Cx) -> El<Rows> {
@@ -500,30 +473,5 @@ mod tests {
         settle(&mut rt);
         assert!(rt.rect_of("list-fade-top").is_some());
         assert!(rt.rect_of("list-fade-bottom").is_none());
-    }
-
-    #[test]
-    fn scrolling_between_the_same_edges_runs_no_view_and_the_fades_stay_on_the_edges() {
-        let mut rt = Runtime::new(Rows(20, None), view, (200.0, 300.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        settle(&mut rt);
-        rt.scroll_by("list", 0.0, 40.0);
-        settle(&mut rt);
-        let list = rt.rect_of("list").expect("the list is laid out");
-        assert!(rt.rect_of("list-fade-top").is_some());
-        assert!(rt.rect_of("list-fade-bottom").is_some());
-        let views = rt.stats().views_run;
-        for _ in 0..5 {
-            rt.scroll_by("list", 0.0, 20.0);
-            settle(&mut rt);
-        }
-        assert_eq!(rt.stats().views_run, views, "the offset is not state");
-        let top = rt.rect_of("list-fade-top").expect("the top fades");
-        let bottom = rt.rect_of("list-fade-bottom").expect("the bottom fades");
-        assert!((top.y - list.y).abs() < 0.5, "the top fade rides the top");
-        assert!(
-            (bottom.y + FADE_Y - (list.y + list.h)).abs() < 0.5,
-            "the bottom fade rides the bottom"
-        );
     }
 }

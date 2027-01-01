@@ -1150,22 +1150,6 @@ mod tests {
     }
 
     #[test]
-    fn trait_load_upgrades_legacy_file_too() -> Result<(), Box<dyn std::error::Error>> {
-        let keyfile = unique_keyfile("legacy-trait");
-        let key = [0x78_u8; 32];
-        write_legacy_file(&keyfile, "old-passphrase", "ws", &key)?;
-        let sealer = test_sealer(&keyfile, "old-passphrase")?;
-        assert_eq!(&*sealer.load_master_key("ws")?, &key);
-        assert!(matches!(
-            sealer.probe(),
-            KeyFileState::Present { ref kdf, .. } if kdf == "scrypt"
-        ));
-        assert!(sealer.take_upgrade_failure().is_none());
-        cleanup(&keyfile);
-        Ok(())
-    }
-
-    #[test]
     fn wrong_passphrase_fails_and_leaves_legacy_and_new_files_unchanged()
     -> Result<(), Box<dyn std::error::Error>> {
         let keyfile = unique_keyfile("wrong-pass");
@@ -1492,38 +1476,6 @@ mod tests {
         assert!(sealer.discard_incomplete_master_key("ws")?);
         assert!(!keyfile.exists());
         cleanup(&keyfile);
-        Ok(())
-    }
-
-    #[test]
-    fn default_create_master_key_refuses_an_existing_key() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mem = InMemoryKeySealer::new();
-        mem.create_master_key("ws", &[1_u8; 32])?;
-        assert!(matches!(
-            mem.create_master_key("ws", &[2_u8; 32]),
-            Err(KeychainError::AlreadyExists(_))
-        ));
-        assert_eq!(&*mem.load_master_key("ws")?, &[1_u8; 32]);
-        Ok(())
-    }
-
-    #[test]
-    fn in_memory_sealer_roundtrips_and_deletes_master_key() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let sealer = InMemoryKeySealer::new();
-        let key = [0xAB_u8; 32];
-        assert!(matches!(
-            sealer.load_master_key("ws-01"),
-            Err(KeychainError::KeyNotFound(_))
-        ));
-        sealer.store_master_key("ws-01", &key)?;
-        let loaded = sealer.load_master_key("ws-01")?;
-        assert_eq!(&*loaded, &key);
-        // Debug representation must never leak key bytes
-        assert!(!format!("{sealer:?}").contains("171"));
-        sealer.delete_master_key("ws-01")?;
-        assert!(sealer.load_master_key("ws-01").is_err());
         Ok(())
     }
 

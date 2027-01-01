@@ -98,9 +98,15 @@ fn form(app: &App) -> &Form {
     app.repeater.prove.as_ref().expect("the dialog is open")
 }
 
+/// Ask for the dialog with `ask` and wait until it shows.
+fn opened(rt: &mut Runtime<App>, ask: impl FnOnce(&mut App)) {
+    rt.update(|app, _| ask(app));
+    until(rt, "the dialog", |app| app.repeater.prove.is_some());
+}
+
 fn fill(rt: &mut Runtime<App>, change: impl FnOnce(&mut Form)) {
+    opened(rt, |app| open(app, "results.tpl failed"));
     rt.update(|app, _| {
-        open(app, "results.tpl failed");
         let form = app.repeater.prove.as_mut().unwrap();
         form.title = "Template error leaks paths".to_string();
         form.cwe = "CWE-209".to_string();
@@ -328,7 +334,7 @@ fn a_selection_outside_the_body_asks_about_its_header_or_is_refused() {
         ("worker", HEADER, "X-Debug-Trace: worker"),
         ("X-Debug-Trace", HEADER, "X-Debug-Trace: worker \\(7\\)"),
     ] {
-        rt.update(|app, _| from_selection(app, selected));
+        opened(&mut rt, |app| from_selection(app, selected));
         let form = form(rt.state());
         assert_eq!(
             (form.shows, form.value.as_str()),
@@ -339,6 +345,7 @@ fn a_selection_outside_the_body_asks_about_its_header_or_is_refused() {
     }
     for refused in ["HTTP/1.1 200 OK", "first line\nsecond line"] {
         rt.update(|app, _| from_selection(app, refused));
+        rt.run_proxied();
         assert!(rt.state().repeater.prove.is_none(), "{refused}");
     }
 }
@@ -368,8 +375,16 @@ fn the_sender_is_filled_in_from_the_tabs_own_saved_sign_in() {
             .unwrap();
         let tab = &mut app.repeater.tabs[0];
         tab.text = tab.text.replacen("\n\n", "\nCookie: sid=bob\n\n", 1);
-        open(app, "");
+        app.inline = false;
     });
+    // A run reads the scope meanwhile: the window does not wait for it, and bob is still found.
+    let scope = Arc::clone(&rt.state().host.as_ref().unwrap().scope);
+    let reading = scope.try_lock_owned().unwrap();
+    rt.update(|app, _| open(app, ""));
+    rt.run_proxied();
+    assert!(rt.state().repeater.prove.is_none());
+    drop(reading);
+    until(&mut rt, "the dialog", |app| app.repeater.prove.is_some());
     let form = form(rt.state());
     assert_eq!(form.roles[form.attacker - 2], "bob");
 }

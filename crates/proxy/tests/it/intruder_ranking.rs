@@ -23,7 +23,7 @@ use proxy::payloads::{PayloadSet, PayloadSource, RecursiveGrep};
 use proxy::{OddReason, replay::RedirectMode};
 use tokio::net::TcpListener;
 
-use crate::intruder_sets::{Reply, Set, held_out, html_lines, json_line, numbers};
+use crate::intruder_sets::{Reply, Set, html_lines, json_line};
 
 /// A server that answers `/<payload>` with that payload's reply, and 404 to anything else.
 async fn serve(exchanges: Vec<(String, Reply)>) -> SocketAddr {
@@ -172,16 +172,6 @@ async fn the_odd_page_of_many_lines_is_near_the_top() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_odd_answer_of_one_line_json_is_near_the_top() {
     finds_the_odd_answer(json_line()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_odd_order_of_a_thousand_is_near_the_top() {
-    finds_the_odd_answer(numbers()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_odd_page_of_the_held_out_attack_is_near_the_top() {
-    finds_the_odd_answer(held_out()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

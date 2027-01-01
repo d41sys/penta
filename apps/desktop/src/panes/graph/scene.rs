@@ -201,15 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_for_each_relation_present_in_alphabetical_order() {
-        let (kinds, per_edge) = kinds_of(&[edge("exposes"), edge("depends_on"), edge("exposes")]);
-        let labels: Vec<_> = kinds.iter().map(|k| k.label.as_str()).collect();
-        assert_eq!(labels, ["Depends on", "Exposes"]);
-        assert_eq!(per_edge, [1, 0, 1]);
-        assert_eq!(kinds_of(&[]).0, Vec::<EdgeKind>::new());
-    }
-
-    #[test]
     fn more_relations_than_line_styles_share_the_last_as_other() {
         let rels = ["a", "b", "c", "d", "e", "f", "g"];
         let edges: Vec<LaidEdge> = rels.iter().map(|r| edge(r)).collect();

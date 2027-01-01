@@ -312,7 +312,7 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
 }
 
 /// A colon-separated fingerprint on two lines of equal length.
-pub(super) fn two_lines(print: &str) -> String {
+fn two_lines(print: &str) -> String {
     let pairs: Vec<&str> = print.split(':').collect();
     let (first, rest) = pairs.split_at(pairs.len().div_ceil(2));
     match rest {

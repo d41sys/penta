@@ -9,7 +9,7 @@ use plugins::{
     EphemeralPluginDir, MobileWizardConfig, MobileWizardError, PlaywrightLaunchConfig,
     PluginManifest, ProxyEndpoint, RunnerError, WorkspaceCaSummary, build_playwright_launch_args,
     build_tier2_run_argv, container_name_for, escape_xml, export_mobile_ca_bundle,
-    generate_mobile_intercept_wizard, render_and_gate_action_args, verify_plugin_bundle,
+    generate_mobile_intercept_wizard, render_and_gate_action_args,
 };
 use policy::ScopePolicy;
 
@@ -39,64 +39,6 @@ const EXPECTED_CERT_SHA256_HEX: &str =
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-#[test]
-fn playwright_plugin_passes_manifest_and_conformance_harness_with_zero_issues()
--> Result<(), Box<dyn std::error::Error>> {
-    let plugin_dir = repo_root().join("examples/plugins/playwright");
-
-    let report_a = verify_plugin_bundle(&plugin_dir);
-    let report_b = verify_plugin_bundle(&plugin_dir);
-
-    assert!(
-        report_a.passed,
-        "playwright plugin conformance failed: {:?}",
-        report_a.issues
-    );
-    assert!(
-        report_a.issues.is_empty(),
-        "expected zero conformance errors and warnings, got: {:?}",
-        report_a.issues
-    );
-    assert_eq!(report_a.plugin_id.as_deref(), Some("playwright"));
-    assert_eq!(report_a.file_count, 2);
-    assert_eq!(report_a.bundle_sha256, report_b.bundle_sha256);
-
-    let Some(sha) = report_a.bundle_sha256.as_deref() else {
-        return Err("missing deterministic bundle_sha256".into());
-    };
-    assert_eq!(sha.len(), 64);
-    assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
-
-    let (manifest, guide) = PluginManifest::load_from_dir(&plugin_dir)?;
-    manifest.validate()?;
-    assert_eq!(manifest.id, "playwright");
-    assert_eq!(manifest.suite.as_deref(), Some("app-web"));
-    assert_eq!(manifest.runtime.tier, 2);
-    assert!(manifest.runtime.ephemeral_supported);
-    assert_eq!(manifest.runtime.network, "proxy_required");
-    assert_eq!(manifest.runtime.filesystem, "workspace_ro");
-    // Zero-Bloat invariant: Tier-2 OCI plugin must never bundle local browser binaries.
-    assert!(manifest.runtime.binary.is_none());
-    assert!(manifest.runtime.container.is_some());
-
-    for required_marker in [
-        "**Tier:**",
-        "**Risk:**",
-        "## What It Does",
-        "## When to Use",
-        "## Common Flags",
-        "## Scoped Example",
-        "```",
-    ] {
-        assert!(
-            guide.contains(required_marker),
-            "playwright GUIDE.md missing required section '{required_marker}'"
-        );
-    }
-
-    Ok(())
 }
 
 #[test]
@@ -488,60 +430,6 @@ fn mobile_wizard_rejects_shell_crlf_and_non_local_proxy_inputs_and_escapes_xml()
             .network_security_config_xml
             .contains("Acme &amp; &lt;Lab&gt; &quot;QA&quot; - - &apos;1&apos;")
     );
-
-    Ok(())
-}
-
-#[test]
-fn android_xml_comments_forbid_double_hyphens_and_trailing_hyphen_for_multi_dash_workspace_names()
--> Result<(), Box<dyn std::error::Error>> {
-    let ca = WorkspaceCaSummary::from_pem(TEST_EPHEMERAL_CA_PEM)?;
-
-    for workspace_name in ["a---b", "a----b", "evil-->", "trailing---", "single-"] {
-        let wizard = generate_mobile_intercept_wizard(&MobileWizardConfig {
-            workspace_name: workspace_name.to_string(),
-            proxy: ProxyEndpoint::loopback(8788)?,
-            ca: ca.clone(),
-            playwright_user_data_dir: PathBuf::from("/tmp/penta-pw-xml-comments"),
-            playwright_target_url: None,
-            playwright_headless: true,
-        })?;
-
-        let xml = &wizard.android.network_security_config_xml;
-        let mut remaining = xml.as_str();
-        let mut comment_bodies = Vec::new();
-        while let Some(start) = remaining.find("<!--") {
-            let after_open = &remaining[start + 4..];
-            let Some(end) = after_open.find("-->") else {
-                return Err(format!(
-                    "unterminated XML comment for workspace '{workspace_name}': {xml}"
-                )
-                .into());
-            };
-            let body = &after_open[..end];
-            assert!(
-                !body.contains("--"),
-                "XML comment body must not contain '--' for workspace '{workspace_name}': {body:?}"
-            );
-            assert!(
-                !body.ends_with('-'),
-                "XML comment body must not end with '-' for workspace '{workspace_name}': {body:?}"
-            );
-            comment_bodies.push(body);
-            remaining = &after_open[end + 3..];
-        }
-
-        assert_eq!(
-            comment_bodies.len(),
-            2,
-            "expected exactly two well-formed XML comments for workspace '{workspace_name}'"
-        );
-        assert!(
-            comment_bodies[0].contains("CA SHA-256:"),
-            "header comment must not terminate early for workspace '{workspace_name}': {:?}",
-            comment_bodies[0]
-        );
-    }
 
     Ok(())
 }

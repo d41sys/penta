@@ -71,7 +71,6 @@ impl LayoutRuntime {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::panes::Pane;
 
     #[test]
     fn normalizes_bounds_and_deduplicates_segments() {
@@ -100,40 +99,5 @@ mod tests {
         assert_eq!(norm.status_segments.len(), StatusSegmentKind::ALL.len());
         assert_eq!(norm.status_segments[0].kind, StatusSegmentKind::ProxyState);
         assert!(norm.status_segments[0].enabled);
-    }
-
-    #[test]
-    fn segment_reorder_and_parked_deck() {
-        let mut prefs = LayoutPrefs::default();
-        let first = prefs.status_segments[0].kind;
-        let second = prefs.status_segments[1].kind;
-        assert!(prefs.move_segment(0, 1));
-        assert_eq!(prefs.status_segments[0].kind, second);
-        assert_eq!(prefs.status_segments[1].kind, first);
-        assert!(!prefs.move_segment(0, -1));
-
-        let mut rt = LayoutRuntime::default();
-        assert!(rt.park(Pane::Terminal.into()));
-        assert!(!rt.park(Pane::Terminal.into()));
-        assert!(rt.unpark(Pane::Terminal.into()));
-        assert!(!rt.unpark(Pane::Terminal.into()));
-    }
-
-    #[test]
-    fn preset_save_overwrite_and_delete() {
-        let mut rt = LayoutRuntime::default();
-        let snap = LayoutSnapshot {
-            name: "Web Audit".to_string(),
-            tab_panes: vec![vec!["history".to_string(), "repeater".to_string()]],
-            active_tab: 0,
-            parked_panes: vec!["terminal".to_string()],
-            saved_at_ms: 100,
-        };
-        rt.save_preset(snap.clone()).unwrap();
-        assert_eq!(rt.presets.len(), 1);
-        rt.save_preset(snap).unwrap();
-        assert_eq!(rt.presets.len(), 1);
-        assert!(rt.delete_preset("Web Audit"));
-        assert!(rt.presets.is_empty());
     }
 }

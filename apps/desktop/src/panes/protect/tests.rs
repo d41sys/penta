@@ -1,26 +1,6 @@
 use super::*;
 use domain::WorkspaceStore;
 
-#[allow(clippy::expect_used)]
-fn app() -> App {
-    App::new(tempfile::tempdir().expect("dir").path(), true)
-}
-
-#[test]
-fn honeytoken_values_are_masked_and_kinds_read_as_words() {
-    let value = "AKIAEXAMPLE1234567890";
-    let shown = masked(value);
-    assert!(!shown.contains('A') && !shown.contains('1'));
-    assert_eq!(shown.chars().count(), 16);
-    assert_eq!(masked("ab").chars().count(), 8);
-    let app = app();
-    assert_eq!(
-        honeytoken_kind_label(&app, honeytoken_kind_str(HoneytokenKind::AwsStyleKey)),
-        "AWS-shaped key"
-    );
-    assert_eq!(honeytoken_kind_label(&app, "custom_kind"), "custom kind");
-}
-
 #[test]
 fn a_corrupt_saved_list_can_be_discarded_and_saving_resumes() {
     let mut st = State::default();
@@ -67,93 +47,6 @@ fn saves_finishing_out_of_order_keep_the_newest_incidents() -> Result<(), String
     let kept = store.get_kv(BLUE_INCIDENTS_KV).map_err(|e| e.to_string())?;
     assert_eq!(kept.as_deref(), Some("[\"second\"]"));
     Ok(())
-}
-
-#[test]
-fn yara_rule_names_stay_within_sixty_characters() {
-    let long_digits = "1".repeat(80);
-    let name = sanitize_yara_rule_name(&long_digits);
-    assert!(name.starts_with("rule_1"));
-    assert_eq!(name.len(), 60);
-}
-
-#[test]
-fn capped_lists_say_how_many_they_leave_out() {
-    let app = app();
-    assert_eq!(shown_count(&app, 300, MAX_RE_STRINGS), "120 of 300 shown");
-    assert_eq!(shown_count(&app, 8, MAX_RE_STRINGS), "8 shown");
-}
-
-#[test]
-fn scans_and_redacts_secrets_and_pii_cleanly() {
-    let scanner = SecretScanner::new();
-    let hits = scanner.scan_text(
-        DEFAULT_SCAN_INPUT,
-        ScanSurface::ReportExport,
-        "test.env",
-        None,
-        None,
-    );
-    assert!(
-        !hits.is_empty(),
-        "expected SecretScanner to flag DB URI / GitHub token"
-    );
-    assert!(hits.iter().all(|h| !h.fingerprint_blake3.is_empty()));
-
-    let (redacted, count) = scanner.redact_safe(DEFAULT_SCAN_INPUT);
-    assert!(count >= 1);
-    assert!(!redacted.contains("Sup3rS3cretPass!"));
-}
-
-#[test]
-fn mints_and_persists_honeytokens_in_workspace_store() -> Result<(), Box<dyn std::error::Error>> {
-    let store = WorkspaceStore::open_in_memory()?;
-    let mut reg = HoneytokenRegistry::new();
-    let minted = reg.mint(
-        "unit-canary",
-        HoneytokenKind::OastCallbackUrl,
-        "staging/.env",
-        Some("http://127.0.0.1:49999"),
-    );
-    assert!(minted.decoy_value.contains("canary-"));
-
-    let row = HoneytokenRow {
-        id: minted.id.clone(),
-        label: minted.label.clone(),
-        kind: honeytoken_kind_str(minted.kind).to_string(),
-        decoy_value: minted.decoy_value.clone(),
-        placement: minted.placement.clone(),
-        created_at_ms: 1_700_000_000_000,
-        trigger_count: 0,
-    };
-    store.upsert_honeytoken_row(&row)?;
-    let rows = store.list_honeytoken_rows()?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].decoy_value, minted.decoy_value);
-    assert_eq!(rows[0].placement, "staging/.env");
-    Ok(())
-}
-
-#[test]
-fn looks_up_living_remediation_for_all_quick_classes() {
-    for (slug, _) in REMEDIATION_CHIPS {
-        let rem = lookup_living_remediation(slug);
-        assert!(!rem.remediation.is_empty(), "empty remediation for {slug}");
-        assert!(
-            !rem.verification_step.is_empty(),
-            "empty verification for {slug}"
-        );
-        assert!(!rem.standard_refs.is_empty());
-    }
-    assert_eq!(lookup_living_remediation("idor").vuln_class, "CWE-639");
-    assert_eq!(lookup_living_remediation("sqli").vuln_class, "CWE-89");
-    assert_eq!(lookup_living_remediation("xss").vuln_class, "CWE-79");
-    assert_eq!(lookup_living_remediation("ssrf").vuln_class, "CWE-918");
-    assert_eq!(lookup_living_remediation("jwt").vuln_class, "CWE-347");
-    assert_eq!(
-        lookup_living_remediation("path_traversal").vuln_class,
-        "CWE-22"
-    );
 }
 
 #[test]

@@ -167,9 +167,25 @@ fn open_with(app: &mut App, shows: usize, value: String) {
         return;
     }
     let Some(host) = app.host.clone() else { return };
+    let Some(tab) = app.repeater.tab() else {
+        return;
+    };
+    let id = tab.id.clone();
+    let roles = host.proof_roles(request_of(tab.draft()).ok().map(|(request, _)| request));
+    app.spawn(roles, move |app, _, read| {
+        let (roles, held) = read.unwrap_or_default();
+        // Only where it was asked for, and never over a dialog the person already fills in.
+        let r = &app.repeater;
+        if r.busy.is_none() && r.prove.is_none() && r.tab().is_some_and(|tab| tab.id == id) {
+            show(app, shows, value, roles, held);
+        }
+    });
+}
+
+/// Show the dialog for the active tab; `held` is the one of `roles` its own credential is of.
+fn show(app: &mut App, shows: usize, value: String, roles: Vec<String>, held: Option<String>) {
     let r = &app.repeater;
     let Some(tab) = r.tab() else { return };
-    let roles = host.proof_roles();
     let controls: Vec<Control> = r
         .tabs
         .iter()
@@ -186,10 +202,7 @@ fn open_with(app: &mut App, shows: usize, value: String) {
         .chain(roles.iter().cloned().map(Control::Role))
         .collect();
     let control = first_control(&r.tabs, tab, &controls);
-    // A saved account the tab's own credential is one of.
-    let attacker = request_of(tab.draft())
-        .ok()
-        .and_then(|(request, _)| host.proof_account(&roles, &request))
+    let attacker = held
         .and_then(|name| roles.iter().position(|role| *role == name))
         .map_or(0, |at| at + 2);
     let form = Form {

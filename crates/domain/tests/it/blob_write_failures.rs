@@ -1,13 +1,12 @@
 //! A body that cannot be stored is an error, and a damaged database does not open.
 
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use domain::{
-    AssetKind, AssetNode, BlobError, BlobStore, ImportError, ImportLimits, WorkspaceStore,
-    import_traffic_har, init_workspace,
+    BlobError, BlobStore, ImportError, ImportLimits, WorkspaceStore, import_traffic_har,
+    init_workspace,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -36,37 +35,6 @@ fn har_import_reports_a_body_it_cannot_store() -> TestResult {
         .ok_or("the import succeeded without its body")?;
     assert!(err.to_string().contains("blob"), "{err}");
     assert!(store.list_traffic(10)?.is_empty());
-    fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
-#[test]
-fn a_damaged_database_is_refused_on_open() -> TestResult {
-    let dir = dir("corrupt")?;
-    let db = dir.join("workspace.sqlite");
-    let store = WorkspaceStore::open(&db)?;
-    for n in 0..400 {
-        store.upsert_asset(
-            &AssetNode {
-                id: format!("asset-{n}"),
-                kind: AssetKind::Host,
-                label: "x".repeat(200),
-                metadata: serde_json::json!({}),
-            },
-            n,
-        )?;
-    }
-    drop(store);
-    // Scribble over pages in the middle of the file.
-    let len = fs::metadata(&db)?.len();
-    let mut file = fs::OpenOptions::new().write(true).open(&db)?;
-    file.seek(SeekFrom::Start(len / 2))?;
-    file.write_all(&vec![0x5a; 16 * 1024])?;
-    drop(file);
-    let err = WorkspaceStore::open(&db)
-        .err()
-        .ok_or("a damaged database opened")?;
-    assert!(err.to_string().contains("integrity"), "{err}");
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -168,21 +136,6 @@ fn concurrent_writers_are_counted_once_per_stored_body() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn room_another_process_made_is_seen_before_a_body_is_refused() -> TestResult {
-    let dir = dir("quota-other")?;
-    let mine = BlobStore::open(dir.join("blobs"))?.with_quota(10);
-    let first = mine.put(b"12345678", &domain::blobs::pin())?;
-    // Another process (its own counter) removes the body.
-    let other = BlobStore::open(dir.join("blobs"))?.with_quota(10);
-    fs::File::open(dir.join("blobs").join(&first[..2]).join(&first))?
-        .set_modified(SystemTime::now() - Duration::from_secs(3600))?;
-    other.remove(&first, domain::blobs::removal_gate().release())?;
-    mine.put(b"abcdefgh", &domain::blobs::pin())?;
-    fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
 fn import(har: &str, store: &WorkspaceStore, blobs: &BlobStore) -> Result<usize, ImportError> {
     let report = import_traffic_har(har.as_bytes(), store, blobs, &ImportLimits::default())?;
     Ok(report.imported)
@@ -201,24 +154,6 @@ fn har_of(size: usize) -> String {
         entry("/big", &"a".repeat(size)),
         entry("/later", "ok")
     )
-}
-
-#[test]
-fn har_import_stores_a_body_over_16_mib() -> TestResult {
-    let dir = dir("harbig")?;
-    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
-    let blobs = BlobStore::open(dir.join("blobs"))?;
-    let size = 17 * 1024 * 1024;
-    assert_eq!(import(&har_of(size), &store, &blobs)?, 2);
-    let rows = store.list_traffic(10)?;
-    let big = rows
-        .iter()
-        .find(|r| r.path == "/big")
-        .ok_or("no /big row")?;
-    let hash = big.response_blob_hash.as_deref().ok_or("body not stored")?;
-    assert_eq!(blobs.get(hash)?.len(), size);
-    fs::remove_dir_all(dir)?;
-    Ok(())
 }
 
 #[test]

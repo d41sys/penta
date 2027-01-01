@@ -97,7 +97,7 @@ impl<'a> PageScriptSource<'a> {
             .history
             .store
             .newest_page_as_sent(url.scheme(), host, port, path, |headers| {
-                proxy::asks_for_host(headers, host, port)
+                proxy::asks_for_host(headers, host, port) && asks_as_a_browser(headers)
             })
             .map_err(|e| unreadable(&e))?
         else {
@@ -133,6 +133,47 @@ impl<'a> PageScriptSource<'a> {
             .collect();
         Ok(Some((row.id, RecordedScript { headers, body })))
     }
+}
+
+/// Whether a request holds only headers a browser sends with a script's address. Any other may
+/// be a probe's, such as `X-Forwarded-Host`, and a site may write its value into the answer.
+fn asks_as_a_browser(headers: &HeaderList) -> bool {
+    const SENT: &[&str] = &[
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "authorization",
+        "cache-control",
+        "connection",
+        "cookie",
+        "device-memory",
+        "dnt",
+        "downlink",
+        "dpr",
+        "ect",
+        "host",
+        "if-modified-since",
+        "if-none-match",
+        "origin",
+        "pragma",
+        "priority",
+        "proxy-connection",
+        "purpose",
+        "referer",
+        "rtt",
+        "save-data",
+        "service-worker",
+        "te",
+        "upgrade-insecure-requests",
+        "user-agent",
+        "viewport-width",
+        "width",
+        "x-requested-with",
+    ];
+    headers.iter().all(|(name, _)| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("sec-") || SENT.contains(&name.as_str())
+    })
 }
 
 /// Whether an answer at a script's address is a page or data: a sign-in page or an error sent
@@ -227,6 +268,55 @@ mod tests {
             let script = source.script(&format!("https://a.test{path}"))?;
             assert_eq!(script.is_some(), runs, "{path}");
         }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A site may write what a probe asked with into the script it answers with.
+    #[test]
+    fn the_answer_to_a_probe_is_passed_over_for_what_a_visitor_got()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-script-probe-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["a.test".to_string()], vec![], true);
+        let record = |path: &str, asked: &str| {
+            store.record_traffic(&domain::TrafficRecord {
+                method: "GET".to_string(),
+                host: "a.test".to_string(),
+                path: path.to_string(),
+                scheme: domain::store::TrafficScheme::Https,
+                tool: domain::TrafficTool::Repeater,
+                status_code: 200,
+                request_headers_json: asked.to_string(),
+                response_headers_json: r#"[["content-type","text/javascript"]]"#.to_string(),
+                response_blob_hash: Some(blobs.put(b"run()", &domain::blobs::pin())?),
+                ..domain::TrafficRecord::default()
+            })?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let visitor = r#"[["Host","a.test"],["User-Agent","Mozilla/5.0"],["Accept","*/*"],
+            ["sec-ch-ua-platform","\"macOS\""],["Sec-Fetch-Dest","script"],["Cookie","s=1"],
+            ["Referer","https://a.test/"],["If-None-Match","\"1\""],
+            ["X-Requested-With","XMLHttpRequest"],["DPR","2"]]"#;
+        let probe = r#"[["Host","a.test"],["X-Forwarded-Host","evil.example"]]"#;
+        record("/app.js", visitor)?;
+        record("/app.js", probe)?;
+        record("/only-probed.js", probe)?;
+
+        let history = ScriptHistory {
+            store: &store,
+            blobs: &blobs,
+        };
+        let source = PageScriptSource::new(history, &policy);
+        assert!(source.script("https://a.test/app.js")?.is_some());
+        assert!(source.script("https://a.test/only-probed.js")?.is_none());
+        let asked = source.into_asked();
+        assert_eq!(asked.served.len(), 1);
+        assert_eq!(
+            asked.served[0].traffic_id, 1,
+            "the visitor's, not the newest"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

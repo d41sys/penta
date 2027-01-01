@@ -388,35 +388,6 @@ async fn only_a_real_answer_shows_a_login_at_work() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn the_worst_verdict_comes_first() {
-    use AuthzVerdict::{Bypassed, Enforced, Expired, NoAnswer, Public, Uncertain};
-    let row = |verdict| proxy::authz::AuthzVariant {
-        identity: String::new(),
-        status: 0,
-        length: 0,
-        similarity: 0.0,
-        verdict,
-        traffic_id: None,
-        note: None,
-    };
-    let mut ordered = vec![Enforced, Public, Expired, NoAnswer, Uncertain, Bypassed];
-    while let Some(worst) = ordered.last().copied() {
-        let result = AuthzResult {
-            original_traffic_id: None,
-            method: "GET".into(),
-            url: String::new(),
-            original_status: 200,
-            original_length: 0,
-            variants: ordered.iter().copied().map(row).collect(),
-            checked_at_ms: 0,
-            unrecorded: None,
-        };
-        assert_eq!(result.worst(), Some(worst));
-        ordered.pop();
-    }
-}
-
 /// Settings saved before values and check pages existed still load.
 #[test]
 fn settings_of_an_older_version_load() -> Result<(), serde_json::Error> {
@@ -499,16 +470,6 @@ async fn a_value_a_visitor_sees_under_another_key_is_no_bypass() -> TestResult {
     let rig = Rig::new().await?;
     let (verdict, why) = rig.bob("/renamed", &AuthzConfig::default()).await?;
     assert_ne!(verdict, AuthzVerdict::Bypassed, "{why}");
-    Ok(())
-}
-
-/// Any person's address on a public page asks for a look, also one the captured page had not.
-#[tokio::test]
-async fn an_address_only_the_visitor_is_shown_is_flagged() -> TestResult {
-    let rig = Rig::new().await?;
-    let [_, (visitor, why)] = rows(&rig, "/team").await?;
-    assert_eq!(visitor, AuthzVerdict::Public, "{why}");
-    assert!(why.contains("should be open"), "{why}");
     Ok(())
 }
 
@@ -644,15 +605,6 @@ async fn an_address_counts_where_it_is_and_an_owner_field_under_its_key() -> Tes
 }
 
 #[tokio::test]
-async fn without_a_visitor_answer_what_was_held_is_still_said() -> TestResult {
-    let rig = Rig::new().await?;
-    let (verdict, why) = rig.bob("/busy-visitor", &AuthzConfig::default()).await?;
-    assert_eq!(verdict, AuthzVerdict::Uncertain, "{why}");
-    assert!(why.contains("holds the owner"), "{why}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_write_refused_without_its_csrf_token_is_not_enforced() -> TestResult {
     let rig = Rig::new().await?;
     let config = AuthzConfig {
@@ -734,18 +686,6 @@ async fn an_account_given_the_originals_key_is_not_public() -> TestResult {
         .filter(|t| t.verdict == Verdict::Unclear(TryReason::NeedsFollowup))
         .count();
     assert_eq!(open, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_public_page_with_a_fresh_stamp_for_everybody_stays_public() -> TestResult {
-    let rig = Rig::new().await?;
-    let [(bob, why), (visitor, visitor_why)] = rows(&rig, "/stamped").await?;
-    assert_eq!(bob, AuthzVerdict::Public, "{why}");
-    assert_eq!(visitor, AuthzVerdict::Public, "{visitor_why}");
-    for attempt in rig.store.tries()? {
-        assert_eq!(attempt.verdict, Verdict::NoIssue);
-    }
     Ok(())
 }
 

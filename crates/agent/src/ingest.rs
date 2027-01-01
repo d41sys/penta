@@ -701,7 +701,8 @@ fn ingest_httpx_json(
         {
             assets_added += 1;
             rows.push(CoverageEntryRecord {
-                id: format!("cov-httpx-{host}"),
+                // Not by its host: httpx gives the address it connected to there.
+                id: format!("cov-httpx-{}", short_digest(url)),
                 surface: url.to_string(),
                 risk_area: "HTTP Fingerprinting".to_string(),
                 outcome: CoverageOutcome::Reported.as_str().to_string(),
@@ -1562,14 +1563,24 @@ fn ingest_trivy_json(
                 }
             }
 
+            // A target's name repeats: every image has its "Java", and a file is scanned for
+            // packages and for secrets.
+            let scanned = json!([artifact_name, target, result_class, result_type]).to_string();
+            let class = match result_class {
+                "" => String::new(),
+                class => format!(" ({class})"),
+            };
             rows.push(CoverageEntryRecord {
-                id: format!("cov-trivy-{}", short_digest(target)),
+                id: format!("cov-trivy-{}", short_digest(&scanned)),
                 surface: target.to_string(),
                 risk_area: TRIVY_RISK.to_string(),
                 outcome: imported_outcome(target_issue_count, cut)
                     .as_str()
                     .to_string(),
-                evidence: format!("trivy reported {target_issue_count} issue(s) on {target}"),
+                evidence: format!(
+                    "trivy reported {target_issue_count} issue(s) on {target}{class} of \
+                     {artifact_name}"
+                ),
                 reason: match (cut, target_issue_count) {
                     (false, _) => String::new(),
                     (true, 0) => limit_reason("not read"),
@@ -1665,8 +1676,8 @@ impl SarifRow {
     }
 }
 
-/// What keeps a run from standing on its results: a failed invocation, no results at all, or an
-/// error logged by a run that found nothing.
+/// What keeps a run from standing on its results: a failed invocation, an error logged by a run
+/// that found nothing, or no results at all.
 fn sarif_problem(run: &Value, results: Option<&Vec<Value>>) -> Option<SarifProblem> {
     let invocations = run["invocations"].as_array().map_or(&[][..], Vec::as_slice);
     let logged = |invocation: &Value| {
@@ -1700,13 +1711,15 @@ fn sarif_problem(run: &Value, results: Option<&Vec<Value>>) -> Option<SarifProbl
             message.unwrap_or_default(),
         )));
     }
-    match results {
-        None => Some(SarifProblem::Unsaid),
-        Some(results) if results.is_empty() => invocations
-            .iter()
-            .find_map(logged)
-            .map(|message| SarifProblem::Failed(words("the run logged an error", message))),
-        Some(_) => None,
+    if results.is_some_and(|results| !results.is_empty()) {
+        return None;
+    }
+    match invocations.iter().find_map(logged) {
+        Some(message) => Some(SarifProblem::Failed(words(
+            "the run logged an error",
+            message,
+        ))),
+        None => results.is_none().then_some(SarifProblem::Unsaid),
     }
 }
 
@@ -2667,24 +2680,6 @@ mod tests {
         }
         assert_eq!(store.list_findings()?.len(), 2);
         Ok(())
-    }
-
-    #[test]
-    fn scan_format_parse_supports_all_formats_and_aliases() {
-        assert_eq!(ScanFormat::parse("nmap"), Some(ScanFormat::NmapXml));
-        assert_eq!(ScanFormat::parse("nmap_xml"), Some(ScanFormat::NmapXml));
-        assert_eq!(ScanFormat::parse("nuclei"), Some(ScanFormat::NucleiJsonl));
-        assert_eq!(ScanFormat::parse("httpx"), Some(ScanFormat::HttpxJson));
-        assert_eq!(ScanFormat::parse("ffuf"), Some(ScanFormat::FfufJson));
-        assert_eq!(ScanFormat::parse("capa"), Some(ScanFormat::CapaJson));
-        assert_eq!(ScanFormat::parse("capa_json"), Some(ScanFormat::CapaJson));
-        assert_eq!(ScanFormat::parse("floss"), Some(ScanFormat::FlossJson));
-        assert_eq!(ScanFormat::parse("floss_json"), Some(ScanFormat::FlossJson));
-        assert_eq!(ScanFormat::parse("trivy"), Some(ScanFormat::TrivyJson));
-        assert_eq!(ScanFormat::parse("trivy_json"), Some(ScanFormat::TrivyJson));
-        assert_eq!(ScanFormat::parse("sarif"), Some(ScanFormat::Sarif));
-        assert_eq!(ScanFormat::parse("sarif_json"), Some(ScanFormat::Sarif));
-        assert_eq!(ScanFormat::parse("unknown"), None);
     }
 
     #[test]

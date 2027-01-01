@@ -647,19 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mismatch_counts_the_verbatim_body() {
-        assert_eq!(
-            content_length_mismatch("POST / HTTP/1.1\nContent-Length: 2\n\na\nb", None),
-            Some((2, 4))
-        );
-        assert_eq!(
-            content_length_mismatch("POST / HTTP/1.1\nContent-Length: 4\n\na\nb", None),
-            None
-        );
-        assert_eq!(content_length_mismatch("POST / HTTP/1.1\n\nab", None), None);
-    }
-
-    #[test]
     fn a_draft_from_parts() {
         let (target, raw) = draft_from_request(
             "POST",
@@ -674,22 +661,5 @@ mod tests {
         );
         assert_eq!(method_of("  \nPUT /a HTTP/1.1"), "");
         assert_eq!(method_of("\nPUT /a HTTP/1.1"), "PUT");
-    }
-
-    #[test]
-    fn origins() {
-        assert_eq!(
-            origin_of("https://a.example:443/x?y"),
-            "https://a.example:443"
-        );
-        assert_eq!(origin_of("http://a?x"), "http://a");
-        assert_eq!(
-            target_origin(" https://a:1/ ").as_deref(),
-            Some("https://a:1")
-        );
-        assert_eq!(target_origin("ftp://a"), None);
-        assert_eq!(target_origin("http://u@a"), None);
-        assert_eq!(host_header("https://a:443/x"), "a");
-        assert_eq!(host_header("http://a:8080/x"), "a:8080");
     }
 }

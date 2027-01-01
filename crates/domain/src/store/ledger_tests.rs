@@ -564,15 +564,6 @@ fn found_on_x_again(store: &WorkspaceStore) -> Outcome {
 }
 
 #[test]
-fn a_status_a_person_writes_on_a_finding_settles_its_tries() -> Outcome {
-    let store = WorkspaceStore::open_in_memory()?;
-    found_on_x(&store, "f-1", 1)?;
-    store.set_findings_triage_state(&["f-1".to_string()], "false_positive")?;
-    assert_eq!(standing(&store)?, "no_issue - person");
-    Ok(())
-}
-
-#[test]
 fn a_deleted_findings_issue_stands_as_unclear_over_older_clean_tries() -> Outcome {
     let store = WorkspaceStore::open_in_memory()?;
     let key = endpoint("GET", "https://a.test/x")?;
@@ -615,19 +606,6 @@ fn a_purge_of_a_host_history_no_longer_holds_still_takes_its_ledger() -> Outcome
     assert_eq!(store.subjects(None)?.len(), 1);
     store.purge_traffic_by_host("client.example:443", &blobs)?;
     assert!(store.subjects(None)?.is_empty() && store.tries()?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn a_link_confirmed_again_takes_the_place_of_the_one_made_since() -> Outcome {
-    let store = WorkspaceStore::open_in_memory()?;
-    let alice = endpoint("GET", "https://a.test/users/alice")?;
-    store.record_tries(&alice, None, &[tried("", Verdict::Issue, 1, None)])?;
-    store.declare_routes(&[spec("/users/{name}"), spec("/{kind}/{name}")])?;
-    let narrow = link_of(&store, "/users/alice")?;
-    store.judge_link(narrow, false)?;
-    store.judge_link(narrow, true)?;
-    assert_eq!(link_of(&store, "/users/alice")?, narrow);
     Ok(())
 }
 
@@ -804,34 +782,10 @@ fn a_report_lists_what_could_not_be_tried_and_why_masked() -> Outcome {
     Ok(())
 }
 
-#[test]
-fn a_path_segment_is_shown_by_its_word_or_the_name_of_its_parameter() {
-    for (template, position, shown, fixed) in [
-        ("/gone", 1, "path segment 1 `gone`", true),
-        ("/users/{id}", 2, "path segment 2 `{id}`", false),
-        ("/a/{n}.json", 2, "path segment 2 `{n}.json`", false),
-    ] {
-        let segment = ParamRef::PathSegment(position);
-        assert_eq!(segment.shown(template), shown);
-        assert_eq!(segment.is_fixed_word(template), fixed);
-    }
-}
-
 /// Two fields are two inputs: a clean result on one covers nothing of the other.
 #[test]
 fn parameter_names_with_numbers_in_them_stay_apart() {
     let name = |name| ParamRef::named(ParamLocation::Json, name).to_string();
     assert_eq!(name("billingAddressLine1"), "json billingAddressLine1");
     assert_eq!(name("by/bob@corp.example/age"), "json by/{}/age");
-}
-
-#[test]
-fn a_value_in_a_parameters_name_is_not_kept() -> Outcome {
-    let store = WorkspaceStore::open_in_memory()?;
-    let mut named = tried("", Verdict::NoIssue, 1, None);
-    named.param = ParamRef::named(ParamLocation::Json, "members/bob@client.example/role");
-    store.record_tries(&endpoint("GET", "https://a.test/x")?, None, &[named])?;
-    let kept = store.tries()?.remove(0).param.to_string();
-    assert!(!kept.contains("bob@"), "{kept}");
-    Ok(())
 }

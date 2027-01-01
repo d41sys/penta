@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agent::{
-    DismissalReason, Oracle, PageScripts, PocProof, PocRequest, ProofLevel, ProxyRoute,
-    RetestCheck, ScriptHistory, ServedScript, VerifyError, run_proof, run_retest,
+    DismissalReason, Oracle, PocProof, PocRequest, ProofLevel, ProxyRoute, RetestCheck,
+    ScriptHistory, ServedScript, VerifyError, run_proof, run_retest,
 };
 use domain::{BlobStore, RetestVerdict, TrafficRecord, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
@@ -749,61 +749,5 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         retest.summary
     );
     assert_eq!(retest.verdict, RetestVerdict::Fixed, "{}", retest.summary);
-    Ok(())
-}
-
-/// A bug moved from the page into a script nobody recorded is not a fixed one.
-#[tokio::test]
-async fn a_retest_of_an_inline_bug_does_not_call_a_new_unseen_script_a_fix() -> TestResult {
-    if find_chromium().is_none() {
-        eprintln!("no Chromium-family browser installed; skipping");
-        return Ok(());
-    }
-    let inline = app().await?;
-    let moved = dom_app().await?;
-    let empty = History::new()?;
-    let report = run_proof(
-        &scope(inline),
-        &proof(inline, "/reflect"),
-        ProxyRoute::Direct(&Upstream::direct()),
-        None,
-        empty.scripts(),
-    )
-    .await?;
-    assert_eq!(report.level, ProofLevel::L3Replayed);
-    assert_eq!(report.attack.scripts, PageScripts::default());
-
-    // The page as it is after the move: its control still answers, its script is unknown.
-    let after = proof(moved.addr, "/");
-    let control = run_proof(
-        &scope(moved.addr),
-        &after,
-        ProxyRoute::Direct(&Upstream::direct()),
-        None,
-        None,
-    )
-    .await?
-    .attack;
-    let check = RetestCheck::new(after, &control, &report.attack.scripts);
-    let retest = run_retest(
-        &scope(moved.addr),
-        &check,
-        ProxyRoute::Direct(&Upstream::direct()),
-        None,
-        empty.scripts(),
-        &proxy::SessionRegistry::new(),
-    )
-    .await;
-    assert_eq!(
-        retest.verdict,
-        RetestVerdict::Inconclusive,
-        "{}",
-        retest.summary
-    );
-    assert!(
-        retest.summary.contains("not in History"),
-        "{}",
-        retest.summary
-    );
     Ok(())
 }

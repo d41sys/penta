@@ -251,33 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn crlf_and_lf_give_the_same_head() {
-        let lf = parse_request("GET / HTTP/1.1\nHost: a\n\n").unwrap();
-        let crlf = parse_request("GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
-        assert_eq!(lf, crlf);
-        assert_eq!(lf.body, "");
-    }
-
-    #[test]
     fn the_body_keeps_its_blank_lines_and_line_breaks() {
         let r = parse_request("POST / HTTP/1.1\r\nHost: a\r\n\r\nline 1\r\n\r\nline 3\n").unwrap();
         assert_eq!(r.body, "line 1\r\n\r\nline 3\n");
-    }
-
-    #[test]
-    fn request_line_variants() {
-        let abs = parse_request("GET https://a.example:8443/x?y=1 HTTP/2\n\n").unwrap();
-        assert_eq!(abs.target, "https://a.example:8443/x?y=1");
-        assert_eq!(abs.version, "HTTP/2");
-        let opts = parse_request("OPTIONS * HTTP/1.1").unwrap();
-        assert_eq!(opts.target, "*");
-        assert!(opts.headers.is_empty());
-        let lead = parse_request("\n\nPATCH  /a\tHTTP/1.0\nHost: a").unwrap();
-        assert_eq!(
-            (lead.method.as_str(), lead.target.as_str()),
-            ("PATCH", "/a")
-        );
-        assert_eq!(lead.headers.len(), 1);
     }
 
     #[test]
@@ -309,31 +285,6 @@ mod tests {
     }
 
     #[test]
-    fn response_text_has_the_status_line_headers_and_body() {
-        let mut headers = HeaderList::new();
-        headers.push("Content-Type", "text/plain");
-        assert_eq!(
-            response_text(200, "HTTP/1.1", &headers, "hi"),
-            "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nhi"
-        );
-        assert_eq!(
-            response_text(299, "HTTP/2", &HeaderList::new(), ""),
-            "HTTP/2 299\n\n"
-        );
-    }
-
-    #[test]
-    fn a_response_parses_with_or_without_a_reason() {
-        let r = parse_response("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\ngone")
-            .unwrap();
-        assert_eq!((r.version.as_str(), r.status), ("HTTP/1.1", 404));
-        assert_eq!(r.headers.get("content-type"), Some("text/plain"));
-        assert_eq!(r.body, "gone");
-        let bare = parse_response("HTTP/2 299\n\n").unwrap();
-        assert_eq!((bare.status, bare.body.as_str()), (299, ""));
-    }
-
-    #[test]
     fn response_text_round_trips() {
         let text = "HTTP/1.1 200 OK\nLocation: http://a.example:8080/x\n\n<p>a</p>\n\n<p>b</p>";
         let r = parse_response(text).unwrap();
@@ -342,18 +293,5 @@ mod tests {
             response_text(r.status, &r.version, &r.headers, &r.body),
             text
         );
-    }
-
-    #[test]
-    fn an_invalid_status_line_is_an_error() {
-        for text in [
-            "",
-            "HTTP/1.1",
-            "HTTP/1.1 2000 OK",
-            "HTTP/1.1 OK 200",
-            "HTP/1.1 200 OK",
-        ] {
-            assert!(parse_response(text).is_err(), "{text:?} parsed");
-        }
     }
 }

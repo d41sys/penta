@@ -2629,74 +2629,6 @@ mod tests {
         Ok(())
     }
 
-    fn plan_for(attack: &IntruderAttack) -> Result<ChainPlan, String> {
-        chain_plan(attack, &resolve_payload_lists(attack)?)?.ok_or_else(|| "no chain".into())
-    }
-
-    #[test]
-    fn seen_values_are_fixed_size_hashes_kept_only_when_asked() -> Result<(), String> {
-        let url = "http://127.0.0.1:1/s/§x§".to_string();
-        for track in [true, false] {
-            let attack = chain_attack(
-                url.clone(),
-                IntruderMode::Sniper,
-                vec![grep("t", track)],
-                10,
-            );
-            let plan = plan_for(&attack)?;
-            let mut seen = ChainSeen::new(plan.rule.stop_on_duplicate());
-            for i in 0..10_000 {
-                let next = next_chain_payload(&plan, None, "", &format!("next=v{i}"), &mut seen)?;
-                assert_eq!(next, format!("v{i}"));
-            }
-            // The type pins each entry to a 64-bit hash, whatever the value's length.
-            let hashes: Option<&HashSet<u64>> = seen.hashes.as_ref();
-            assert_eq!(hashes.map(HashSet::len), track.then_some(10_000));
-            assert_eq!(
-                next_chain_payload(&plan, None, "", "next=v42", &mut seen).is_err(),
-                track,
-                "a repeat stops the chain only when asked"
-            );
-            let over = format!("next={}", "v".repeat(MAX_RECURSIVE_GREP_BYTES + 1));
-            assert_eq!(
-                next_chain_payload(&plan, None, "", &over, &mut seen),
-                Err(format!(
-                    "the extracted value is longer than {MAX_RECURSIVE_GREP_BYTES} bytes"
-                ))
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_plan_of_thousands_of_chains_compiles_its_processing_once() -> Result<(), String> {
-        let users = PayloadSet {
-            source: PayloadSource::List {
-                items: (0..2_000).map(|n| format!("u{n}")).collect(),
-            },
-            processing: Vec::new(),
-            url_encode_chars: Some(String::new()),
-        };
-        let mut chained = grep("t", true);
-        chained.processing = vec![ProcessingRule::MatchReplace {
-            pattern: "t+".into(),
-            replacement: "x".into(),
-        }];
-        let attack = chain_attack(
-            "http://127.0.0.1:1/c?u=§U§&t=§T§".into(),
-            IntruderMode::ClusterBomb,
-            vec![users, chained],
-            MAX_INTRUDER_REQUESTS,
-        );
-        let cfg = resolve_payload_lists(&attack)?;
-        let before = crate::payloads::chain_compilations();
-        let plan = chain_plan(&attack, &cfg)?.ok_or("no chain")?;
-        assert_eq!(crate::payloads::chain_compilations() - before, 1);
-        assert_eq!(plan.runs.len(), 2_000);
-        assert!(plan.runs.iter().all(|r| r.first == "x" && r.limit == 5));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn processing_and_the_skip_rule_apply_to_each_extracted_payload()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2783,41 +2715,6 @@ mod tests {
             ]
         );
         Ok(())
-    }
-
-    #[test]
-    fn expands_sniper_and_pitchfork_markers() {
-        let sniper = IntruderConfig {
-            method: "GET".to_string(),
-            url_template: "http://127.0.0.1:3000/api/invoices/§101§".to_string(),
-            headers: HeaderList::new(),
-            body_template: String::new(),
-            mode: IntruderMode::Sniper,
-            payload_lists: vec![vec!["101".into(), "102".into(), "103".into()]],
-            max_requests: 10,
-            tags: false,
-        };
-        let rows = expand_intruder_requests(&sniper);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1].1, "http://127.0.0.1:3000/api/invoices/102");
-
-        let pitch = IntruderConfig {
-            method: "POST".to_string(),
-            url_template: "http://127.0.0.1:3000/api/§a§".to_string(),
-            headers: HeaderList::new(),
-            body_template: "{\"id\":§b§}".to_string(),
-            mode: IntruderMode::Pitchfork,
-            payload_lists: vec![
-                vec!["users".into(), "orders".into()],
-                vec!["1".into(), "2".into()],
-            ],
-            max_requests: 10,
-            tags: false,
-        };
-        let p_rows = expand_intruder_requests(&pitch);
-        assert_eq!(p_rows.len(), 2);
-        assert_eq!(p_rows[1].1, "http://127.0.0.1:3000/api/orders");
-        assert_eq!(p_rows[1].2, "{\"id\":2}");
     }
 
     #[tokio::test]

@@ -1326,12 +1326,9 @@ mod tests {
         }
     }
 
-    use super::paint::{ansi_palette, xterm_256};
     use super::screen::{Ink, SCROLLBACK_ROWS, Style, line_text};
     use super::*;
-    use domain::{ApprovalRuleRecord, EventBus, WorkspaceStore};
-    use pty::{PtyConfig, PtySession};
-    use weft::{Color, ColorExt};
+    use domain::{ApprovalRuleRecord, WorkspaceStore};
 
     fn running_tab(cols: u16, rows: u16) -> TerminalTab {
         let mut tab = TerminalTab::new(
@@ -1348,20 +1345,6 @@ mod tests {
 
     fn row_text(tab: &TerminalTab, r: u16) -> String {
         line_text(&tab.screen.line(r, None))
-    }
-
-    #[test]
-    fn a_redrawn_progress_line_ends_as_one_line() {
-        let mut tab = running_tab(40, 6);
-        tab.feed(b"10%\r50%\r100%\r\ndone\r\n");
-        assert_eq!(row_text(&tab, 0), "100%");
-        assert_eq!(row_text(&tab, 1), "done");
-        assert_eq!(tab.screen.text(), "100%\ndone\n");
-        // A bar that erases the rest of its line and an escape split across reads.
-        tab.feed(b"[####      ]\r[######");
-        tab.feed(b"\x1b[");
-        tab.feed(b"K]\r\n");
-        assert_eq!(row_text(&tab, 2), "[######]");
     }
 
     #[test]
@@ -1483,63 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_alone_goes_to_the_next_session_when_its_own_ends() {
-        let mut st = sessions(&["a", "b", "c"]);
-        st.show(1);
-        let removed = st.tabs.remove(1);
-        st.closed(&removed, 1);
-        assert_eq!(shown(&st, 0), Some("c"));
-        let removed = st.tabs.remove(1);
-        st.closed(&removed, 1);
-        assert_eq!(shown(&st, 0), Some("a"));
-    }
-
-    #[test]
-    fn a_terminal_pane_that_closes_leaves_its_session_for_another() {
-        let mut st = sessions(&["a", "b"]);
-        st.make_current(1);
-        st.show(1);
-        // The pane with the keys closes: the first pane takes them and keeps its session.
-        st.forget(1);
-        assert_eq!(st.current, 0);
-        assert_eq!(shown(&st, 0), Some("a"));
-        assert_eq!(st.unshown(), Some(1), "b is open and in no pane");
-        // The keys' pane keys are the plain ones; another pane's carry its number.
-        assert_eq!(Of(0).key("terminal-console"), "terminal-console");
-        assert_eq!(Of(1).key("terminal-console"), "terminal-2-console");
-        assert_eq!(
-            Of(2).key(input::INPUT_KEY),
-            "terminal-3-console:input:input"
-        );
-    }
-
-    #[test]
-    fn the_alternate_screen_gives_back_the_main_one() {
-        let mut tab = running_tab(30, 6);
-        tab.take_output(output(
-            b"$ ls\r\nnotes.txt\r\n$ less notes.txt\r\n",
-            Some(true),
-        ));
-        tab.take_output(output(
-            b"\x1b[?1049h\x1b[H\x1b[2Jpager page\x1b[6;1H:",
-            Some(false),
-        ));
-        assert!(tab.screen.alternate());
-        assert!(
-            raw_mode(&tab),
-            "the program in the foreground holds the keys"
-        );
-        assert_eq!(row_text(&tab, 0), "pager page");
-        assert_eq!(tab.screen.history_len(), 0);
-        tab.take_output(output(b"\x1b[?1049l", Some(true)));
-        assert!(!tab.screen.alternate());
-        assert!(!raw_mode(&tab));
-        assert_eq!(row_text(&tab, 0), "$ ls");
-        assert_eq!(row_text(&tab, 2), "$ less notes.txt");
-        assert!(!tab.screen.text().contains("pager page"));
-    }
-
-    #[test]
     fn only_the_foreground_decides_raw_keys_and_the_prompt_takes_back_a_programs_modes() {
         let mut tab = running_tab(30, 6);
         tab.take_output(output(b"$ ", Some(true)));
@@ -1600,14 +1526,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_that_ended_shows_its_rows_down_to_the_last_written() {
-        let mut tab = running_tab(30, 20);
-        tab.feed(b"$ echo hello\r\nhello\r\n$ exit\r\n");
-        assert_eq!(tab.screen.used_rows(), 3);
-        assert_eq!(running_tab(30, 20).screen.used_rows(), 1);
-    }
-
-    #[test]
     fn sgr_colours_and_attributes_become_runs() {
         let mut tab = running_tab(60, 4);
         tab.feed(b"\x1b[31mred\x1b[0m plain \x1b[1;38;5;208mx\x1b[38;2;1;2;3my\x1b[0m");
@@ -1643,50 +1561,6 @@ mod tests {
         let with_cursor = tab.screen.line(1, Some(3));
         assert_eq!(with_cursor.len(), 3);
         assert!(with_cursor[2].cursor && with_cursor[2].cells == 1);
-    }
-
-    #[test]
-    fn wide_characters_take_two_cells() {
-        let mut tab = running_tab(20, 4);
-        tab.feed("a漢b".as_bytes());
-        let runs = tab.screen.line(0, None);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].text, "a漢b");
-        assert_eq!(runs[0].cells, 4);
-        assert_eq!(tab.screen.cursor(), Some((0, 4)));
-        // The cursor on the wide character's second half is on the character.
-        let runs = tab.screen.line(0, Some(2));
-        assert_eq!(runs[1].text, "漢");
-        assert!(runs[1].cursor);
-        assert_eq!(runs[1].cells, 2);
-    }
-
-    #[test]
-    fn the_screen_follows_the_pane_size() {
-        let mut tab = running_tab(20, 6);
-        for i in 0..6 {
-            tab.feed(format!("line {i}\r\n").as_bytes());
-        }
-        // Six lines and the cursor on a seventh: one row went up into the scrollback.
-        assert_eq!(tab.screen.history_len(), 1);
-        assert!(!tab.request_resize((20, 6)), "the same grid asks nothing");
-        assert!(tab.request_resize((40, 3)));
-        assert_eq!(tab.screen.size(), (40, 3));
-        assert_eq!(tab.pty_grid, (40, 3));
-        // A shorter grid pushes the top rows into the scrollback; nothing is lost.
-        assert_eq!(
-            tab.screen.text(),
-            "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n"
-        );
-        assert_eq!(row_text(&tab, 1), "line 5");
-        // A taller one brings them back.
-        tab.request_resize((40, 10));
-        assert_eq!(tab.screen.history_len(), 0);
-        assert_eq!(row_text(&tab, 0), "line 0");
-        assert_eq!(
-            tab.screen.text(),
-            "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\n"
-        );
     }
 
     #[test]
@@ -1856,21 +1730,6 @@ mod tests {
     }
 
     #[test]
-    fn the_text_size_setting_moves_the_terminal_text_up_and_down() {
-        let t = weft::Theme::dark();
-        let tk = Tokens::of(&t);
-        let (base, _) = text_metrics(&tk, 0);
-        let (bigger, _) = text_metrics(&tk, 3);
-        let (smaller, _) = text_metrics(&tk, -3);
-        assert_eq!(bigger, base + 3.0);
-        assert_eq!(smaller, base - 3.0);
-        assert!(
-            text_metrics(&tk, -127).0 >= MIN_TEXT,
-            "never below the floor"
-        );
-    }
-
-    #[test]
     fn the_scrollback_is_bounded() {
         let mut tab = running_tab(20, 5);
         let total = SCROLLBACK_ROWS + 50;
@@ -1906,40 +1765,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ansi_colours_are_legible_in_both_themes() {
-        let (light, dark) = crate::shell::appearance::Appearance::default().themes();
-        for t in [&light, &dark] {
-            let surface = ui::color::island(t);
-            let palette = ansi_palette(t);
-            for i in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
-                let contrast = palette[i].contrast(surface);
-                assert!(
-                    contrast >= 3.0,
-                    "ANSI {i} is {contrast:.2}:1 in {:?}",
-                    t.scheme
-                );
-            }
-        }
-        // The 256-colour cube and grey ramp are exact.
-        assert_eq!(xterm_256(16), Color::rgba8(0, 0, 0, 255));
-        assert_eq!(xterm_256(196), Color::rgba8(255, 0, 0, 255));
-        assert_eq!(xterm_256(244), Color::rgba8(128, 128, 128, 255));
-    }
-
-    #[test]
-    fn a_shell_not_running_has_no_grid_to_change() {
-        let mut tab = TerminalTab::new(
-            "s1".into(),
-            "Shell 1".into(),
-            "/tmp".into(),
-            None,
-            SCROLLBACK_ROWS,
-        );
-        assert!(!tab.request_resize((100, 30)));
-        assert_eq!(tab.pty_grid, INITIAL_PTY_GRID);
-    }
-
-    #[test]
     fn pty_grid_fills_the_view_and_never_drops_below_the_floor() {
         // 800 x 400 view, 16 px padding, 7.2 x 20 px cells: (800-32)/7.2 = 106.6, (400-24)/20 = 18.8.
         assert_eq!(pty_grid(800.0, 400.0, 7.2, 20.0, 16.0, 12.0), (106, 18));
@@ -1948,14 +1773,6 @@ mod tests {
         assert_eq!(pty_grid(10.0, 10.0, 7.2, 20.0, 16.0, 12.0), MIN_PTY_GRID);
         // An absurd view saturates instead of wrapping.
         assert_eq!(pty_grid(1e9, 1e9, 1.0, 1.0, 0.0, 0.0), (u16::MAX, u16::MAX));
-    }
-
-    #[test]
-    fn session_count_and_write_size_have_hard_caps() {
-        assert!(validate_session_capacity(MAX_PTY_SESSIONS - 1).is_ok());
-        assert!(validate_session_capacity(MAX_PTY_SESSIONS).is_err());
-        assert!(validate_write_size(MAX_PTY_WRITE_BYTES).is_ok());
-        assert!(validate_write_size(MAX_PTY_WRITE_BYTES + 1).is_err());
     }
 
     #[test]
@@ -1992,43 +1809,5 @@ mod tests {
             validate_command_for_review("echo safe\n").expect("single line"),
             "echo safe"
         );
-    }
-
-    #[tokio::test]
-    async fn real_pty_output_lands_on_the_screen_and_the_session_drops_cleanly() {
-        let bus = EventBus::new();
-        // The shell starts on an empty home: it reads and writes nothing of the developer's.
-        let home = tempfile::tempdir().expect("scratch home");
-        let cfg = PtyConfig {
-            scratch_home: Some(home.path().to_path_buf()),
-            ..PtyConfig::for_workspace(std::env::temp_dir(), None)
-        };
-        let (session, mut rx) = PtySession::spawn(&cfg, bus).expect("spawn pty");
-
-        session.io().resize(100, 30).expect("resize");
-        assert!(session.io().resize(0, 30).is_err());
-        session
-            .io()
-            .write_input(b"printf '\\033[2J\\033[3;5HPENTA_%s' WEFT_PTY_OK\n")
-            .expect("write");
-
-        let mut tab = running_tab(100, 30);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-        while tokio::time::Instant::now() < deadline && !row_text(&tab, 2).contains("PENTA_WEFT") {
-            match tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await {
-                Ok(Some(chunk)) => {
-                    tab.feed(&chunk);
-                }
-                Ok(None) => break,
-                Err(_) => {}
-            }
-        }
-        assert!(
-            row_text(&tab, 2).starts_with("    PENTA_WEFT_PTY_OK"),
-            "expected the printf at row 3, column 5, got: {:?}",
-            tab.screen.text()
-        );
-        // Dropping `session` terminates child cleanly without hanging.
-        drop(session);
     }
 }

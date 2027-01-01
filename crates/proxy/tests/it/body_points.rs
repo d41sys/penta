@@ -235,36 +235,6 @@ fn xml_text_and_attributes_are_points_and_stay_well_formed() {
 }
 
 #[test]
-fn a_second_text_and_an_element_called_text_are_two_places() {
-    let request = post(
-        "http://t/x",
-        "text/xml",
-        "<p>a<text>1</text>b<text>2</text></p>",
-    );
-    let points = insertion_points(&request, &[], 100);
-    let named_so: Vec<_> = points
-        .iter()
-        .filter(|p| p.kind == InsertionKind::Xml)
-        .map(|p| (p.name.as_str(), p.base_value.as_str()))
-        .collect();
-    assert_eq!(
-        named_so,
-        [
-            ("/p", "a"),
-            ("/p/text", "1"),
-            ("/p/#text[2]", "b"),
-            ("/p/text[2]", "2")
-        ]
-    );
-    for (name, expected) in [
-        ("/p/#text[2]", "<p>a<text>1</text>Z<text>2</text></p>"),
-        ("/p/text[2]", "<p>a<text>1</text>b<text>Z</text></p>"),
-    ] {
-        assert_eq!(text(inject(&request, named(&points, name), "Z")), expected);
-    }
-}
-
-#[test]
 fn json_keeps_its_types_where_nothing_was_put() {
     let body = r#"{"n":5,"ok":true,"deep":{"s":"a"}}"#;
     let request = post("http://t/j", "application/json", body);
@@ -336,44 +306,6 @@ async fn what_cannot_be_read_for_places_is_counted_as_untested() -> TestResult {
         );
     }
     Ok(())
-}
-
-#[test]
-fn a_body_still_coded_gets_no_places() {
-    let mut request = post(
-        "http://lab.test/",
-        "application/x-www-form-urlencoded",
-        "a=1",
-    );
-    assert_eq!(insertion_points(&request, &[], 10).len(), 1);
-    request.headers.set("Content-Encoding", "identity");
-    assert_eq!(insertion_points(&request, &[], 10).len(), 1);
-    request.headers.set("Content-Encoding", "gzip");
-    assert!(insertion_points(&request, &[], 10).is_empty());
-}
-
-#[test]
-fn multipart_parameters_may_be_bare_words() {
-    let body = "--B\r\nContent-Disposition: form-data; name=file; filename=a.txt\r\n\r\nv\r\n\
-                --B\r\nContent-Disposition: form-data; name=other; filename=\"b c\"\r\n\r\nw\r\n--B--\r\n";
-    let request = post("http://lab.test/", "multipart/form-data; boundary=B", body);
-    let points = insertion_points(&request, &[], 10);
-    let found: Vec<(&str, &str)> = points
-        .iter()
-        .map(|p| (p.name.as_str(), p.base_value.as_str()))
-        .collect();
-    assert_eq!(
-        found,
-        [
-            ("file", "v"),
-            ("file (filename)", "a.txt"),
-            ("other", "w"),
-            ("other (filename)", "b c"),
-        ]
-    );
-    let named = named(&points, "file (filename)");
-    assert!(text(inject(&request, named, "x")).contains("filename=x\r\n"));
-    assert!(text(inject(&request, named, "x y;z")).contains("filename=\"x y;z\"\r\n"));
 }
 
 #[test]

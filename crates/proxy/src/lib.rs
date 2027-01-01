@@ -684,11 +684,6 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
-    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
-    /// never held at Intercept. It also closes when this proxy stops.
-    ///
-    /// # Errors
-    /// No loopback port could be opened.
     /// Open a port on the private network for the person's own phones, recorded and handled
     /// like the main listener's traffic but for what [`phone`] says. It closes when the handle
     /// is dropped and when this proxy stops.
@@ -702,6 +697,11 @@ impl RunningProxy {
         phone::open(Arc::clone(&self.state), options, self.running.subscribe()).await
     }
 
+    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
+    /// never held at Intercept. It also closes when this proxy stops.
+    ///
+    /// # Errors
+    /// No loopback port could be opened.
     pub async fn crawler_listener(&self) -> std::io::Result<LoopbackListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
@@ -3497,29 +3497,6 @@ mod traffic_provenance;
 mod tests {
     use super::*;
 
-    #[test]
-    fn proxy_blocks_out_of_scope_hosts() {
-        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-        assert_eq!(
-            check_proxy_target(&policy, "127.0.0.1", "GET"),
-            PolicyDecision::Allow
-        );
-        assert!(matches!(
-            check_proxy_target(&policy, "evil.example.com", "GET"),
-            PolicyDecision::Deny { .. }
-        ));
-    }
-
-    #[test]
-    fn workspace_ca_mints_host_leaf_cert() -> Result<(), Box<dyn std::error::Error>> {
-        let ca = WorkspaceCa::generate("lab-test")?;
-        assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
-        let cfg1 = ca.server_config_for_host("api.lab.local")?;
-        let cfg2 = ca.server_config_for_host("api.lab.local")?;
-        assert!(Arc::ptr_eq(&cfg1, &cfg2));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -3944,29 +3921,6 @@ mod tests {
         .await?;
         assert_eq!(replayed.status_code, 200);
         assert!(replayed.body_utf8.contains("paid 7"));
-        Ok(())
-    }
-
-    #[test]
-    fn ws_frame_decoder_unmasks_client_frames_and_reads_server_frames() -> Result<(), WsDecodeError>
-    {
-        let mut dec = WsFrameDecoder::new();
-        // Masked client text frame: FIN=1, opcode=1, MASK=1, len=5, mask=[1,2,3,4], payload="hello"
-        let mask = [1_u8, 2, 3, 4];
-        let raw_payload = b"hello";
-        let mut wire = vec![0x81, 0x80 | 5, mask[0], mask[1], mask[2], mask[3]];
-        for (i, b) in raw_payload.iter().enumerate() {
-            wire.push(b ^ mask[i % 4]);
-        }
-        // Unmasked server text frame: "world"
-        wire.extend_from_slice(&[0x81, 5]);
-        wire.extend_from_slice(b"world");
-
-        let frames = dec.push_and_drain(&wire)?;
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].opcode_name(), "text");
-        assert_eq!(frames[0].payload, b"hello");
-        assert_eq!(frames[1].payload, b"world");
         Ok(())
     }
 

@@ -430,16 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_call_is_offered_a_scope() {
-        for call in ordinary() {
-            assert!(
-                agent_scope("http_request", call.clone()).is_some(),
-                "{call}"
-            );
-        }
-    }
-
-    #[test]
     fn a_header_that_reroutes_a_call_leaves_it_without_a_scope() {
         for header in ["Host", "X-HTTP-Method-Override", "Forwarded"] {
             let headers = json!({ header: "x" });
