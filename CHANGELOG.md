@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Fixed
+
+- **Ctrl-C no longer hangs a bash terminal.** In macOS's bash 3.2, a Ctrl-C that came while bash drew its prompt or what was typed could leave the tab dead, with no way out but to close it. One that came while Penta checked a line or made the prompt could switch the check off. Penta now holds the key until bash is ready for it, a second at most. This does not cover a bash started inside another shell.
+
 ## 0.1.1 - 2027-01-01
 
 For macOS 13 or later on Apple silicon.

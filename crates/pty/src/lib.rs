@@ -305,6 +305,9 @@ pub struct PtyIo {
     child_pid: Option<u32>,
     /// The shell runs Penta's prompt hook (see [`PtyIo::has_prompt_hook`]).
     hooked: bool,
+    /// The terminal's output, when the shell is a bash that an interrupt can break (see
+    /// [`PtyIo::wait_for_bash`]).
+    bash: Option<Arc<std::fs::File>>,
     /// Where the hook's exchange with Penta stands (see [`PtyIo::checking`]).
     gate: Arc<session::GateShared>,
 }
@@ -390,11 +393,13 @@ impl PtySession {
 
         let (tx, rx) = output_pipe(MAX_PENDING_OUTPUT);
         let gate_shared = Arc::new(session::GateShared::new(hooked));
+        let bash = bash_output(&shell, pair.master.as_ref());
         let io = PtyIo {
             master: Arc::new(Mutex::new(pair.master)),
             writer: Arc::new(Mutex::new(writer)),
             child_pid,
             hooked,
+            bash,
             gate: Arc::clone(&gate_shared),
         };
         let stopping = io.clone();
@@ -658,6 +663,47 @@ impl Drop for PtyOutput {
         self.shared.lock().unread = true;
         self.shared.room.notify_all();
     }
+}
+
+/// The interrupt key, Ctrl-C.
+const INTERRUPT: u8 = 3;
+
+/// The longest an interrupt waits for bash: the user's own prompt command or completion may be
+/// what it is meant for.
+const BASH_READY: Duration = Duration::from_secs(1);
+
+/// The output of a terminal whose `shell` is macOS's bash 3.2 or may be (see
+/// [`PtyIo::wait_for_bash`]): `sh` is one too.
+#[cfg(target_os = "macos")]
+fn bash_output(shell: &str, master: &(dyn MasterPty + Send)) -> Option<Arc<std::fs::File>> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::fd::AsRawFd;
+    if !matches!(shell.rsplit('/').next(), Some("bash" | "sh")) {
+        return None;
+    }
+    let output = std::fs::File::open(format!("/dev/fd/{}", master.as_raw_fd()?)).ok()?;
+    // No other shell may inherit it: this one would outlive its tab.
+    fcntl(output.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).ok()?;
+    Some(Arc::new(output))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bash_output(_: &str, _: &(dyn MasterPty + Send)) -> Option<Arc<std::fs::File>> {
+    None
+}
+
+/// Whether the terminal printed something that Penta has not read.
+#[cfg(unix)]
+fn has_unread(output: &std::fs::File) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let mut fds = [PollFd::new(output.as_fd(), PollFlags::POLLIN)];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready > 0)
+}
+
+#[cfg(not(unix))]
+const fn has_unread(_: &std::fs::File) -> bool {
+    false
 }
 
 /// How long no job comes before a stop takes the shell as working on the line by itself.
@@ -976,6 +1022,10 @@ impl PtyIo {
             let mut watch = LINE_GOES_ON_AFTER_THE_FIRST;
             loop {
                 if io.shell_group() == Some(group) {
+                    io.wait_for_bash();
+                    if io.line_is_over() {
+                        break;
+                    }
                     // As Ctrl-C would. An interactive shell drops its line and lives on.
                     let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT);
                 } else {
@@ -1040,8 +1090,69 @@ impl PtyIo {
     #[cfg(not(unix))]
     fn end_foreground_job(&self) {}
 
-    /// Write raw bytes (e.g., keystrokes from `xterm.js`) to the terminal.
+    /// Writes keys to the terminal. A Ctrl-C may wait a moment for bash, so this is for a thread
+    /// that may wait.
     pub fn write_input(&self, data: &[u8]) -> Result<(), PtyError> {
+        let mut rest = data;
+        while self.bash.is_some()
+            && let Some(at) = rest.iter().position(|b| *b == INTERRUPT)
+        {
+            self.write_now(&rest[..at])?;
+            self.wait_for_bash();
+            self.write_now(&[INTERRUPT])?;
+            rest = &rest[at + 1..];
+        }
+        self.write_now(rest)
+    }
+
+    /// Waits until bash can take an interrupt: it waits for a key, or a line of the user's runs.
+    ///
+    /// One that hits macOS's bash 3.2 while it draws the line leaves the lock of its output held
+    /// for good. The next `$(…)`, often the prompt's own, waits for that lock in a child that the
+    /// shell waits for, deaf to any interrupt: the terminal hangs. That the terminal is silent does
+    /// not tell that the line is drawn, as a busy machine stops bash in the middle.
+    ///
+    /// One that hits Penta's hook can end its `DEBUG` trap for good, and with it the check.
+    fn wait_for_bash(&self) {
+        let Some(output) = &self.bash else {
+            return;
+        };
+        let give_up = std::time::Instant::now() + BASH_READY;
+        let (mut hook_ran, mut waits) = (false, 0);
+        // An interrupt for a program in front of the shell does not reach the shell.
+        while std::time::Instant::now() < give_up && self.shell_in_foreground() == Some(true) {
+            match self.foreground_in_line_mode() {
+                Some(true) if self.gate.no_line_started() => hook_ran = true,
+                // With output unread, it may wait for room to draw the rest.
+                Some(false) if self.shell_is_running() || has_unread(output) => waits = 0,
+                // It also waits for an instant while it draws, for the terminal's own lock.
+                Some(false) if waits < 5 => waits += 1,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        if hook_ran {
+            // It says that the line starts just before it returns.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the shell has something to do, also while the system lets it wait for its turn.
+    fn shell_is_running(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use proc_pidinfo::{Pid, ProcTaskInfo, proc_pidinfo};
+            self.child_pid
+                .and_then(|pid| proc_pidinfo::<ProcTaskInfo>(Pid(pid)).ok().flatten())
+                .is_some_and(|task| task.pti_numrunning > 0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn write_now(&self, data: &[u8]) -> Result<(), PtyError> {
         let mut w = self
             .writer
             .lock()
