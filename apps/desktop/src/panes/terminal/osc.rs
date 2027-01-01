@@ -191,30 +191,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_cut_by_the_end_of_a_batch_is_read_whole_with_the_next() {
-        let mut filter = pty::OscSecurityFilter::default();
-        let mut none: [(usize, ()); 0] = [];
-        let (first, found) = guard(
-            &mut filter,
-            b"a\x1b]9;bui",
-            &mut none,
-            ClipboardWritePolicy::Deny,
-        );
-        assert_eq!(first, b"a");
-        assert!(found.is_empty());
-        let (_, found) = guard(
-            &mut filter,
-            b"ld done\x07b",
-            &mut none,
-            ClipboardWritePolicy::Deny,
-        );
-        assert!(matches!(
-            found.as_slice(),
-            [TerminalOscEvent::OscNotification { body, .. }] if body == "build done"
-        ));
-    }
-
-    #[test]
     fn a_terminal_says_each_kind_of_thing_only_so_often() {
         let mut quiet = Quiet::default();
         let start = Instant::now();

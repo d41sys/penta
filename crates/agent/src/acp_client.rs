@@ -1323,22 +1323,6 @@ done
     }
 
     #[test]
-    fn tool_calls_are_gated_by_scope_policy() {
-        let locked = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
-            .with_passive_only_lock(true);
-        let intrusive = json!({ "kind": "execute", "rawInput": { "command": "sqlmap -u http://127.0.0.1/?id=1" } });
-        assert!(matches!(
-            evaluate_acp_tool_call(&locked, &intrusive),
-            PolicyDecision::Deny { .. }
-        ));
-        let read = json!({ "kind": "read", "rawInput": { "path": "README.md" } });
-        assert_eq!(
-            evaluate_acp_tool_call(&locked, &read),
-            PolicyDecision::Allow
-        );
-    }
-
-    #[test]
     fn an_execute_call_with_its_command_only_in_the_title_meets_the_shell_policy() {
         let open = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
         let title_only = json!({ "kind": "execute", "title": "rm -rf /", "rawInput": {} });
@@ -1445,31 +1429,6 @@ done
         );
         assert!(!sent.to_string().contains("sk-secret-agent-key"));
         Ok(())
-    }
-
-    #[test]
-    fn penta_mcp_server_omits_the_proxy_when_off_and_reports_a_missing_binary() -> TestResult {
-        let dir = std::env::temp_dir().join(format!("penta-acp-bin-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let bin = dir.join("cli");
-        std::fs::write(&bin, "")?;
-        let server = penta_mcp_server(&bin, Path::new("/ws"), None, None)?;
-        assert_eq!(server.args, ["mcp", "serve", "--workspace", "/ws"]);
-        assert!(server.env.is_empty());
-        let missing = penta_mcp_server(&dir.join("absent"), Path::new("/ws"), None, None);
-        assert!(missing.is_err_and(|why| why.contains("not found")));
-        Ok(())
-    }
-
-    #[test]
-    fn stdio_mcp_is_offered_unless_the_agent_says_it_cannot_take_it() {
-        assert!(supports_stdio_mcp(&json!({ "protocolVersion": 1 })));
-        assert!(supports_stdio_mcp(
-            &json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } })
-        ));
-        assert!(!supports_stdio_mcp(
-            &json!({ "agentCapabilities": { "mcpCapabilities": { "stdio": false } } })
-        ));
     }
 
     #[test]

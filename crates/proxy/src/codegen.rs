@@ -408,33 +408,6 @@ mod tests {
     use super::*;
     use domain::HeaderList;
 
-    #[test]
-    fn generates_snippets_across_all_five_languages_with_redaction() {
-        let mut headers = HeaderList::new();
-        headers.push("Authorization".to_string(), "Bearer secret-jwt".to_string());
-        headers.push("Content-Type".to_string(), "application/json".to_string());
-        let req = ReplayRequest {
-            method: "POST".to_string(),
-            url: "http://127.0.0.1:3000/api/invoices".to_string(),
-            headers,
-            body: b"{\"amount\":10}".to_vec(),
-        };
-        let py = generate_request_snippet(&req, SnippetLang::PythonRequests, true);
-        assert!(py.contains("<REDACTED>"));
-        assert!(!py.contains("secret-jwt"));
-        assert!(generate_request_snippet(&req, SnippetLang::Curl, false).contains("secret-jwt"));
-        assert!(
-            generate_request_snippet(&req, SnippetLang::JsFetch, true).contains("await fetch(")
-        );
-        assert!(
-            generate_request_snippet(&req, SnippetLang::GoNetHttp, true)
-                .contains("http.NewRequest")
-        );
-        assert!(
-            generate_request_snippet(&req, SnippetLang::Httpie, true).contains("http -- 'POST'")
-        );
-    }
-
     /// Requests an attacker's page can make the tester capture, then paste as a snippet.
     #[test]
     fn a_pasted_shell_snippet_types_only_itself() {

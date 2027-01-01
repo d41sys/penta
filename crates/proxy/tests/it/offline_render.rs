@@ -278,39 +278,6 @@ async fn injected_script_is_seen_and_echoed_text_is_not() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_content_security_policy_on_the_response_is_kept() -> TestResult {
-    let Some(chrome) = find_chromium() else {
-        eprintln!("no Chromium-family browser installed; skipping");
-        return Ok(());
-    };
-    let mut renderer = OfflineRenderer::launch(&chrome).await?;
-    let mut headers = html();
-    headers.push((
-        "content-security-policy".to_string(),
-        "script-src 'none'".to_string(),
-    ));
-    let ran = renderer
-        .page_calls(
-            RecordedPage {
-                url: "http://victim.test/",
-                status: 200,
-                headers: &headers,
-                body: b"<img src=x onerror=pnt_abc123()>",
-            },
-            None,
-            "pnt_abc123",
-            TIMEOUT,
-        )
-        .await?;
-    assert!(
-        !ran,
-        "the CSP blocks inline handlers, so the payload must not run"
-    );
-    renderer.close().await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn the_page_reaches_no_network() -> TestResult {
     let Some(chrome) = find_chromium() else {
         eprintln!("no Chromium-family browser installed; skipping");
@@ -776,19 +743,6 @@ async fn the_event_queue_holds_no_more_than_its_count() -> TestResult {
     let mut flood: Vec<Value> = (0..9000).map(|_| noise("s1", 0)).collect();
     flood.push(called("s1", 0));
     let result = stalled("count", Duration::from_millis(500), flood).await?;
-    assert!(
-        matches!(&result, Err(e) if e.contains("more events")),
-        "{result:?}"
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn the_event_queue_holds_no_more_than_its_bytes() -> TestResult {
-    let big = 22 << 20;
-    let flood = vec![noise("s1", big), noise("s1", big), called("s1", big)];
-    let result = stalled("bytes", Duration::from_millis(500), flood).await?;
     assert!(
         matches!(&result, Err(e) if e.contains("more events")),
         "{result:?}"

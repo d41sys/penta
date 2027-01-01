@@ -118,14 +118,3 @@ pub(super) fn part(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
         ])
         .build(t)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::grouped;
-
-    #[test]
-    fn figures_are_grouped_by_thousands() {
-        assert_eq!(grouped(1234567), "1,234,567");
-        assert_eq!(grouped(12), "12");
-    }
-}

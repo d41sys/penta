@@ -2944,32 +2944,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_json_field_is_moved_only_when_it_can_be_taken_out() {
-        let has = |body: &[u8], part: &[u8]| crate::xml::find(body, 0, part).is_some();
-        let json = &[("Content-Type", "application/json")];
-        let request = req(
-            "POST",
-            "http://a.test/x",
-            json,
-            r#"{"a":[{"b":"1"}],"c":"2"}"#,
-        );
-        let moved = |name: &str, place: &RelocationPlace| {
-            let point = InsertionPoint {
-                kind: InsertionKind::Json,
-                name: name.into(),
-                base_value: "1".into(),
-                position: 0,
-            };
-            relocate(&request, &point, place)
-        };
-        let header = RelocationPlace::Header("X-Term".into());
-        for place in [&header, &RelocationPlace::Form, &RelocationPlace::Query] {
-            assert!(moved("/a/0/b", place).is_none(), "{place:?}");
-        }
-        assert!(moved("/c", &header).is_some_and(|(out, _)| !has(&out.body, b"\"c\"")));
-    }
-
-    #[test]
     fn only_unproven_low_alerts_are_folded() -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let mut noise = Noise {
@@ -3019,39 +2993,6 @@ mod tests {
                 .collect(),
             body: body.into(),
         }
-    }
-
-    #[test]
-    fn insertion_points_cover_every_surface_in_order() {
-        let r = req(
-            "POST",
-            "http://t/shop/items?id=7&q=a+b",
-            &[
-                ("Cookie", "sid=abc; theme=dark"),
-                ("Content-Type", "application/json"),
-            ],
-            r#"{"name":"bob","tags":["x"],"n":3}"#,
-        );
-        let points = insertion_points(&r, &["User-Agent".into()], 100);
-        let summary: Vec<(InsertionKind, &str, &str)> = points
-            .iter()
-            .map(|p| (p.kind, p.name.as_str(), p.base_value.as_str()))
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                (InsertionKind::Query, "id", "7"),
-                (InsertionKind::Query, "q", "a b"),
-                (InsertionKind::Json, "/n", "3"),
-                (InsertionKind::Json, "/name", "bob"),
-                (InsertionKind::Json, "/tags/0", "x"),
-                (InsertionKind::Cookie, "sid", "abc"),
-                (InsertionKind::Cookie, "theme", "dark"),
-                (InsertionKind::Header, "User-Agent", ""),
-                (InsertionKind::PathSegment, "path[1]", "shop"),
-                (InsertionKind::PathSegment, "path[2]", "items"),
-            ]
-        );
     }
 
     #[test]

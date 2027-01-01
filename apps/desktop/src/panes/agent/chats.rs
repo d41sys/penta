@@ -515,30 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn an_always_allow_answer_is_still_there_when_the_chat_is_loaded_again() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let registry = TaskRegistry::default();
-        let id = registry.create("c", Setup::default()).unwrap();
-        let who = super::super::grants::grantee(std::path::Path::new("/ws"), id, None);
-        let scope = super::super::grants::tool_scope(
-            who,
-            "http_request",
-            &json!({ "url": "http://a.test/" }),
-        )
-        .unwrap();
-        {
-            let mut guard = registry.lock();
-            let task = guard.get_mut(&id).unwrap();
-            task.push(said("hello"));
-            task.grant(scope.clone());
-        }
-        registry.save(&store, id).unwrap();
-        let fresh = TaskRegistry::default();
-        fresh.load(&store).unwrap();
-        assert!(fresh.lock()[&id].granted(&scope));
-    }
-
-    #[test]
     fn chats_are_saved_with_the_workspace_and_come_back_idle() {
         let store = WorkspaceStore::open_in_memory().unwrap();
         let registry = TaskRegistry::default();

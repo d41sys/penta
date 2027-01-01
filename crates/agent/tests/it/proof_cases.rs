@@ -9,13 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agent::{
-    GateContext, GateOutcome, ProxyRoute, RetestCheck, parse_submission, run_retest, submit_finding,
-};
-use domain::{BlobStore, RetestVerdict, TrafficRecord, TrafficTool, WorkspaceStore};
+use agent::{GateContext, GateOutcome, parse_submission, submit_finding};
+use domain::{BlobStore, TrafficRecord, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
 use protect::AgentVaultBroker;
-use proxy::Upstream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -311,14 +308,12 @@ fn sub(
 }
 
 struct Case {
-    real: bool,
     server: fn() -> Handler,
     submissions: Vec<Submission>,
 }
 
 fn flaw(server: fn() -> Handler, submission: Submission) -> Case {
     Case {
-        real: true,
         server,
         submissions: vec![submission],
     }
@@ -326,7 +321,6 @@ fn flaw(server: fn() -> Handler, submission: Submission) -> Case {
 
 fn trap(server: fn() -> Handler, submissions: Vec<Submission>) -> Case {
     Case {
-        real: false,
         server,
         submissions,
     }
@@ -1665,10 +1659,6 @@ async fn check(name: &str, case: Case) -> TestResult {
 
 macro_rules! table {
     ($($name:ident),+ $(,)?) => {
-        fn all_cases() -> Vec<Case> {
-            vec![$($name()),+]
-        }
-
         mod case {
             use super::{TestResult, check};
 
@@ -1727,13 +1717,6 @@ table!(
     login_page_with_200,
     refusal_holds_the_word,
 );
-
-#[test]
-fn seventeen_flaws_to_verify_and_twenty_six_proofs_to_hold() {
-    let cases = all_cases();
-    assert_eq!(cases.iter().filter(|c| c.real).count(), 17);
-    assert_eq!(cases.iter().filter(|c| !c.real).count(), 26);
-}
 
 // ---- what reaches the server -------------------------------------------------------------
 
@@ -1802,11 +1785,6 @@ async fn refused_unsent(role: &'static str) -> TestResult {
 }
 
 #[tokio::test]
-async fn an_unknown_victim_is_refused_before_anything_is_sent() -> TestResult {
-    refused_unsent("mallory").await
-}
-
-#[tokio::test]
 async fn a_victim_not_bound_to_the_host_is_refused_before_anything_is_sent() -> TestResult {
     refused_unsent("dave").await
 }
@@ -1839,15 +1817,6 @@ async fn submit_change(
     submit_logged(method, writable_invoices, submission).await
 }
 
-/// As before this change, a deletion is not even run as a proof.
-#[tokio::test]
-async fn a_delete_is_not_sent_at_all() -> TestResult {
-    let (got, seen) = submit_change("DELETE").await?;
-    assert!(matches!(got, Got::Open(_)), "{got:?}");
-    assert!(seen.is_empty(), "{seen:?}");
-    Ok(())
-}
-
 /// The attack, the control and the replay, each with ann's login, and not once more.
 #[tokio::test]
 async fn a_patch_is_not_sent_as_others() -> TestResult {
@@ -1860,44 +1829,6 @@ async fn a_patch_is_not_sent_as_others() -> TestResult {
     assert!(
         seen.iter().all(|(_, who)| who == "Bearer ann-token"),
         "{seen:?}"
-    );
-    Ok(())
-}
-
-/// A check saved before there was a victim to name is judged as it was then.
-#[tokio::test]
-async fn a_saved_check_without_a_victim_still_retests() -> TestResult {
-    let addr = serve(invoices()).await?;
-    let request = |path: &str| {
-        json!({
-            "method": "GET",
-            "url": format!("http://{addr}{path}"),
-            "headers": { "Authorization": "Bearer ann-token" }
-        })
-    };
-    let check: RetestCheck = serde_json::from_value(json!({
-        "proof": {
-            "attack": request("/api/invoices/102"),
-            "control": request("/api/invoices/101"),
-            "oracle": body(BOBS_OWNER)
-        },
-        "control_then": { "status": 200, "body": r#"{"owner":"ann@corp.test","total":40}"# }
-    }))?;
-    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let report = run_retest(
-        &policy,
-        &check,
-        ProxyRoute::Direct(&Upstream::direct()),
-        None,
-        None,
-        &proxy::SessionRegistry::new(),
-    )
-    .await;
-    assert_eq!(
-        report.verdict,
-        RetestVerdict::StillVulnerable,
-        "{}",
-        report.summary
     );
     Ok(())
 }

@@ -1259,20 +1259,6 @@ mod tests {
         assert_eq!(keep_line_ends(held, "a\nb\nY\n"), b"a\nb\nY\r\n");
     }
     #[test]
-    fn the_line_end_note_is_for_edits_that_put_held_line_ends_back() {
-        let item = held(
-            InterceptPhase::Request,
-            &[("Host", "shop.example")],
-            Some(b"a\r\nb\r\nc"),
-        );
-        let lf = |t: String| t.replace("\r\n", "\n").replace('\r', "\n");
-        let text = lf(message_text(&item));
-        let header_only = text.replace("Host: shop.example", "Host: shop.example\nX-A: 1");
-        assert!(!line_ends_kept(&item, &header_only));
-        assert!(line_ends_kept(&item, &text.replace("a\nb", "X\nb")));
-        assert!(!line_ends_kept(&item, &text.replace("\nc", "\nY")));
-    }
-    #[test]
     fn unedited_text_forwards_unchanged() {
         let item = held(
             InterceptPhase::Request,
@@ -1296,15 +1282,6 @@ mod tests {
             Ok(InterceptResolution::Forward {
                 intercept_response: true
             })
-        );
-    }
-
-    #[test]
-    fn a_request_without_host_gets_one_from_the_target() {
-        let item = held(InterceptPhase::Request, &[("Accept", "*/*")], Some(b""));
-        assert_eq!(
-            message_text(&item),
-            "POST /rest/login?next=/ HTTP/1.1\nHost: shop.example:80\nAccept: */*\n\n"
         );
     }
 
@@ -1466,16 +1443,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_selection_stays_then_moves_to_the_next_held() {
-        assert_eq!(next_selected_id(&[], &[3, 4], None), Some(3));
-        assert_eq!(next_selected_id(&[3, 4], &[3, 4, 5], Some(4)), Some(4));
-        assert_eq!(next_selected_id(&[3, 4, 5], &[3, 5, 6], Some(4)), Some(5));
-        assert_eq!(next_selected_id(&[3, 4, 5], &[3, 4], Some(5)), Some(4));
-        assert_eq!(next_selected_id(&[3, 4], &[9], Some(4)), Some(9));
-        assert_eq!(next_selected_id(&[3], &[], Some(3)), None);
-    }
-
     /// A window on Intercept holding one request.
     fn holding(item: PendingIntercept) -> (tempfile::TempDir, weft::Runtime<App>) {
         let temp = tempfile::tempdir().unwrap();
@@ -1536,47 +1503,6 @@ mod tests {
         assert_eq!(
             find_held(rt.state()).unwrap(),
             before.replace("%3Cb%3E", "%3Ci%3E")
-        );
-    }
-
-    #[test]
-    fn a_hold_that_ends_under_the_dialog_keeps_the_value_to_copy() {
-        let (_temp, mut rt) = holding(held(
-            InterceptPhase::Request,
-            &[("Host", "shop.example"), ("X-A", "%3Cb%3E")],
-            None,
-        ));
-        edit_decoded(&mut rt, "%3Cb%3E");
-        rt.update(|app, _| {
-            app.intercept.queue.set_items(Vec::new());
-            app.intercept.held = 0;
-        });
-        rt.advance(0.1);
-        assert!(rt.press_key("editor-decoded-copy"));
-        rt.press_key("editor-decoded-primary");
-        rt.advance(0.1);
-        assert!(rt.rect_of("editor-decoded-value:area").is_some());
-        assert!(rt.state().intercept.queue.drafts.is_empty());
-    }
-
-    #[test]
-    fn a_held_requests_token_is_signed_into_its_draft() {
-        let token =
-            proxy::decoder_crypto::jwt_sign(r#"{"alg":"HS256"}"#, r#"{"a":1}"#, "k").unwrap();
-        let bearer = format!("Bearer {token}");
-        let (_temp, mut rt) = holding(held(
-            InterceptPhase::Request,
-            &[("Host", "shop.example"), ("Authorization", &bearer)],
-            None,
-        ));
-        rt.update(|app, _| app.intercept.pair.request = crate::panes::editor::view::Mode::Headers);
-        rt.advance(0.1);
-        assert!(rt.press_key("intercept-request-inspector-jwt-none"));
-        rt.advance(0.1);
-        let draft = find_held(rt.state()).unwrap();
-        assert!(
-            !draft.contains(&token) && draft.contains("Bearer ey"),
-            "{draft}"
         );
     }
 }

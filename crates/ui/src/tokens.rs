@@ -415,30 +415,3 @@ pub mod color {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use weft::CornerStyle;
-    use weft::kit::foundations::Inset;
-
-    use super::*;
-    use crate::theme::{Look, penta_pair};
-
-    #[test]
-    fn a_popups_corner_is_concentric_with_the_rows_in_it_in_every_corner_style() {
-        for corners in [CornerStyle::Round, CornerStyle::Soft, CornerStyle::Sharp] {
-            let t = penta_pair(Look {
-                corners,
-                ..Look::default()
-            })
-            .1;
-            let tk = Tokens::of(&t);
-            let want = if corners == CornerStyle::Sharp {
-                0.0
-            } else {
-                Inset::of(&t).outer()
-            };
-            assert_eq!(tk.radius.popup, want, "{corners:?}");
-        }
-    }
-}

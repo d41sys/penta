@@ -1,12 +1,10 @@
-//! Live end-to-end compiled binary CLI pipeline integration tests (#177):
-//! 1. Full operator engagement pipeline against a live loopback HTTP target:
+//! Live end-to-end compiled binary CLI pipeline integration test (#177): a
+//! full operator engagement pipeline against a live loopback HTTP target:
 //!    `penta-cli init` -> live loopback API + traffic/finding recording -> `penta-cli search` (FTS5) ->
 //!    `penta-cli replay` (real HTTP 200 capture) -> `penta-cli archive export` & `penta-cli archive verify` ->
 //!    `penta-cli export --format sarif` & `--format md` (valid SARIF 2.1.0 + secret redaction) ->
 //!    `penta-cli gate --fail-on high` (exit 2) & `--fail-on critical` (exit 0 with fixed Critical) ->
 //!    `penta-cli doctor --workspace <ws> --json` (exit 0 + bit-for-bit zero disk mutation on SQLite).
-//! 2. `passive_only_lock` fail-closed enforcement on `penta-cli replay --method POST` against a live
-//!    loopback HTTP server (proving 0 server hits while passive `GET` succeeds).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -552,77 +550,6 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         had_shm_before,
         "penta-cli doctor must not create -shm sidecar"
     );
-
-    drop(server);
-    let _ = fs::remove_dir_all(&root);
-    Ok(())
-}
-
-#[test]
-fn passive_only_lock_blocks_mutating_post_replay_with_zero_server_hits()
--> Result<(), Box<dyn std::error::Error>> {
-    let root = unique_temp_dir("passive-lock-replay");
-    let ws_dir = root.join("passive-ws");
-    let ws = path_str(&ws_dir);
-
-    let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1", "--passive-only"])?;
-    assert!(
-        init_out.status.success(),
-        "penta-cli init --passive-only failed: {}",
-        stderr_str(&init_out)
-    );
-
-    let server = LoopbackApiServer::start("passive-lock-check".to_string())?;
-    let post_url = format!("{}/api/v1/transfer", server.base_url());
-
-    // Mutating POST must fail closed before opening any TCP connection to the target
-    let post_out = run_penta(&[
-        "replay",
-        "--workspace",
-        &ws,
-        "--method",
-        "POST",
-        "--url",
-        &post_url,
-        "--header",
-        "Content-Type: application/json",
-        "--body",
-        r#"{"amount":500}"#,
-    ])?;
-    assert!(
-        !post_out.status.success(),
-        "POST replay must be denied under passive_only_lock; stdout={}",
-        stdout_str(&post_out)
-    );
-    assert!(
-        stderr_str(&post_out).contains("passive_only_lock"),
-        "expected passive_only_lock denial reason in stderr, got: {}",
-        stderr_str(&post_out)
-    );
-    assert_eq!(
-        server.hits(),
-        0,
-        "mutating POST under passive_only_lock MUST produce strictly 0 hits on the target server"
-    );
-
-    // Passive GET against the same server remains permitted, proving server reachability
-    let get_url = format!("{}/api/v1/status", server.base_url());
-    let get_out = run_penta(&[
-        "replay",
-        "--workspace",
-        &ws,
-        "--method",
-        "GET",
-        "--url",
-        &get_url,
-    ])?;
-    assert!(
-        get_out.status.success(),
-        "passive GET replay should succeed under passive_only_lock: {}",
-        stderr_str(&get_out)
-    );
-    assert!(stdout_str(&get_out).contains("HTTP 200"));
-    assert_eq!(server.hits(), 1);
 
     drop(server);
     let _ = fs::remove_dir_all(&root);

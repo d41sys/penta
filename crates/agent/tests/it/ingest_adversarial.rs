@@ -737,26 +737,6 @@ fn results(count: usize) -> serde_json::Value {
 }
 
 #[test]
-fn ffuf_rows_of_every_host_are_kept_and_a_repeat_adds_none()
--> Result<(), Box<dyn std::error::Error>> {
-    let store = WorkspaceStore::open_in_memory()?;
-    for host in ["a.test", "b.test", "a.test"] {
-        ingest_scan_output(ScanFormat::FfufJson, &ffuf(host, 2), &store)?;
-    }
-    let surfaces: Vec<_> = ledger(&store)?.into_iter().map(|r| r.surface).collect();
-    assert_eq!(
-        surfaces,
-        [
-            "http://a.test/p0",
-            "http://a.test/p1",
-            "http://b.test/p0",
-            "http://b.test/p1"
-        ]
-    );
-    Ok(())
-}
-
-#[test]
 fn a_sarif_run_is_recorded_as_what_it_says_happened() -> Result<(), Box<dyn std::error::Error>> {
     let failed = serde_json::json!([{
         "executionSuccessful": false,

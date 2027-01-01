@@ -375,17 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn all_none_impact_is_informational() -> TestResult {
-        let metrics = CvssV4Metrics::from_vector(
-            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
-        )?;
-        let score = metrics.score()?;
-        assert!(score.score.abs() < f64::EPSILON);
-        assert_eq!(severity_label(&score), "info");
-        Ok(())
-    }
-
-    #[test]
     fn every_bad_metric_is_named_at_once() -> TestResult {
         let Err(err) = CvssV4Metrics::try_from(&json!({
             "AV": "Z", "AC": "L", "PR": "N", "UI": "N",

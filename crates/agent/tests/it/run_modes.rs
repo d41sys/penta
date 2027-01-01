@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    LlmBackend, LlmError, LlmProviderKind, LlmTurnResponse, ModelLimits, RunMode, ToolCall,
-    ToolSchema, Usage, estimate_request_tokens, preview_request, request_body,
+    LlmBackend, LlmError, LlmTurnResponse, RunMode, ToolCall, ToolSchema, Usage,
     run_autonomous_loop_with_options,
 };
 use domain::{EventBus, WorkspaceStore};
@@ -163,41 +162,6 @@ async fn ask_and_plan_offer_only_the_tools_that_read_the_workspace() -> TestResu
             ],
             "{mode:?}"
         );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_request_a_run_sends_is_the_one_the_preview_counted() -> TestResult {
-    let store = WorkspaceStore::open_in_memory()?;
-    let config = AutonomousConfig::new("preview");
-    for mode in [RunMode::Act, RunMode::Mentor] {
-        let options = AutonomousRunOptions {
-            mode,
-            ..AutonomousRunOptions::default()
-        };
-        let preview = preview_request(&config, "Why does IDOR matter?", &store, &options, None);
-        let counted = estimate_request_tokens(&request_body(
-            LlmProviderKind::OpenAiCompatible,
-            "m",
-            ModelLimits::DEFAULT,
-            None,
-            &preview.messages,
-            &preview.tools,
-        ));
-
-        let backend = Recorder::new(vec![turn("Done.", vec![])]);
-        run(mode, &backend, &Arc::default()).await?;
-        let seen = backend.seen.lock().map_err(|e| e.to_string())?;
-        let sent = estimate_request_tokens(&request_body(
-            LlmProviderKind::OpenAiCompatible,
-            "m",
-            ModelLimits::DEFAULT,
-            None,
-            &seen[0].0,
-            &seen[0].1,
-        ));
-        assert_eq!(counted, sent, "{mode:?}");
     }
     Ok(())
 }

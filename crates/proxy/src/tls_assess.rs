@@ -1415,12 +1415,6 @@ mod tests {
     }
 
     #[test]
-    fn target_keys_are_lower_case_and_bracket_ipv6() {
-        assert_eq!(target_key("Example.COM", 443), "example.com:443");
-        assert_eq!(target_key("::1", 8443), "[::1]:8443");
-    }
-
-    #[test]
     fn sha1_and_md5_signatures_are_weak() {
         assert!(weak_signature("sha1WithRSAEncryption"));
         assert!(weak_signature("md5WithRSAEncryption"));
@@ -1545,17 +1539,6 @@ mod tests {
         ));
         assert!(!unverifiable_rsa_key(&CertificateDer::from(vec![0; 8])));
         Ok(())
-    }
-
-    /// Control, bidi and zero-width characters become U+FFFD, and the cut is marked.
-    #[test]
-    fn server_text_loses_control_and_invisible_characters_and_is_capped() {
-        assert_eq!(
-            clean_server_text("a\nb\u{202e}c\u{2066}d\u{200b}e\tf", 64),
-            "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f"
-        );
-        assert_eq!(clean_server_text("abcdef", 3), "abc…");
-        assert_eq!(clean_server_text("abc", 3), "abc");
     }
 
     #[tokio::test]

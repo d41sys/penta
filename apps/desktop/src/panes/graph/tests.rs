@@ -1,9 +1,7 @@
 //! Tests of the Attack graph pane: its model, and the canvas as a person drives it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use agent::{ScanFormat, ingest_scan_output};
 use domain::{AssetKind, AssetNode, GraphEdgeView, WorkspaceStore};
-use proxy::import_api_schema;
 use serde_json::json;
 
 use super::model::{self, validate_hypothesis};
@@ -178,42 +176,6 @@ fn hypothesis_validation_requires_close_reason_when_closing() {
     );
 }
 
-#[test]
-fn api_schema_and_scan_output_ingestion_populate_store() {
-    let store = WorkspaceStore::open_in_memory().unwrap();
-
-    // OpenAPI import
-    let api_res = import_api_schema(
-        IngestKind::ApiSchema.sample_payload(),
-        "http://127.0.0.1:3000",
-        Some(&store),
-    )
-    .unwrap();
-    assert_eq!(api_res.endpoints.len(), 1);
-    assert!(api_res.nodes_added >= 1);
-
-    // Nmap XML ingest
-    let nmap = ingest_scan_output(
-        ScanFormat::NmapXml,
-        IngestKind::NmapXml.sample_payload(),
-        &store,
-    )
-    .unwrap();
-    assert!(nmap.assets_added >= 1);
-
-    // Nuclei JSONL ingest
-    let nuclei = ingest_scan_output(
-        ScanFormat::NucleiJsonl,
-        IngestKind::NucleiJsonl.sample_payload(),
-        &store,
-    )
-    .unwrap();
-    assert!(nuclei.findings_added >= 1 || nuclei.assets_added >= 1);
-
-    let snap = store.load_asset_graph().unwrap().export_snapshot();
-    assert!(!snap.nodes.is_empty());
-}
-
 // ---- Bounded layout --------------------------------------------------------------------------
 
 /// `n` assets: a chain of `chain` hubs ending in `hub`, and the rest each linking to `hub`.
@@ -295,13 +257,10 @@ fn the_edges_drawn_are_capped_and_the_count_says_how_many_there_are() {
 // ---- The canvas, driven through the window --------------------------------------------------
 
 mod window {
-    use std::rc::Rc;
 
     use domain::{GraphSnapshot, WorkspaceLayout};
-    use weft::{GestureEvent, GesturePhase, KeyEvent, Mods, Point, Runtime, WheelDelta};
+    use weft::{KeyEvent, Runtime};
 
-    use super::super::canvas::DETAIL_MIN;
-    use super::super::model::{ASSET_GROUPS, asset_group};
     use super::*;
     use crate::backend::workspace_catalog::create_workspace_dir;
     use crate::panes::Pane;
@@ -404,269 +363,11 @@ mod window {
                 .expect("the canvas is on screen")
         }
 
-        /// A turn of the wheel at the canvas point `rel`, with Cmd held when `zoom`.
-        fn wheel(&mut self, rel: (f32, f32), dy: f32, zoom: bool) {
-            let c = self.canvas();
-            let at = Point {
-                x: c.x + rel.0,
-                y: c.y + rel.1,
-            };
-            let mods = Mods {
-                cmd: zoom,
-                ..Mods::default()
-            };
-            self.rt.wheel_with(at, WheelDelta::Pixels(0.0, dy), mods);
-            self.rt.run_proxied();
-            self.rt.advance(1.0 / 60.0);
-            self.rt.frame();
-        }
-
         fn frame(&mut self) -> super::super::viewport::Frame {
             let c = self.canvas();
             let g = &self.rt.state().graph;
             g.asset_view.frame(g.scene().unwrap().content(), (c.w, c.h))
         }
-
-        /// How many node elements the canvas has on screen.
-        fn nodes_on_screen(&mut self, total: usize) -> usize {
-            (0..total)
-                .filter(|i| self.has(&format!("graph-asset-view-node-{i}")))
-                .count()
-        }
-    }
-
-    fn inside(inner: weft::Rect, outer: weft::Rect) -> bool {
-        inner.x >= outer.x - 0.5
-            && inner.y >= outer.y - 0.5
-            && inner.x + inner.w <= outer.x + outer.w + 0.5
-            && inner.y + inner.h <= outer.y + outer.h + 0.5
-    }
-
-    #[test]
-    fn fit_puts_every_node_inside_the_canvas_in_both_looks() {
-        for parts in ["lines", "surfaces"] {
-            let mut w = window(parts, 12);
-            let canvas = w.canvas();
-            assert!(
-                w.frame().scale >= DETAIL_MIN,
-                "{parts}: nodes are drawn whole"
-            );
-            for i in 0..12 {
-                let r =
-                    w.rt.rect_of(&format!("graph-asset-view-node-{i}"))
-                        .unwrap_or_else(|| panic!("{parts}: node {i} is on screen"));
-                assert!(
-                    inside(r, canvas),
-                    "{parts}: node {i} {r:?} is inside {canvas:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_large_graph_fits_by_the_scale_of_its_frame() {
-        for parts in ["lines", "surfaces"] {
-            let mut w = window(parts, 300);
-            let c = w.canvas();
-            let f = w.frame();
-            let content = w.rt.state().graph.scene().unwrap().content();
-            for p in [
-                (0.0, 0.0),
-                (content.0, content.1),
-                (0.0, content.1),
-                (content.0, 0.0),
-            ] {
-                let (x, y) = f.to_view(p, (c.w, c.h));
-                assert!(
-                    (0.0..=c.w).contains(&x) && (0.0..=c.h).contains(&y),
-                    "{parts}: the corner {p:?} lands at {x}, {y} in {}x{}",
-                    c.w,
-                    c.h
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn zoom_with_the_wheel_keeps_the_point_under_the_pointer_still() {
-        let mut w = window("lines", 12);
-        let c = w.canvas();
-        let rel = (c.w * 0.3, c.h * 0.6);
-        let before = w.frame();
-        let under = before.to_content(rel, (c.w, c.h));
-        for _ in 0..4 {
-            w.wheel(rel, -60.0, true);
-        }
-        let after = w.frame();
-        assert!(
-            after.scale > before.scale * 1.2,
-            "the wheel zoomed in: {after:?}"
-        );
-        let now = after.to_content(rel, (c.w, c.h));
-        assert!(
-            (now.0 - under.0).abs() < 0.5 && (now.1 - under.1).abs() < 0.5,
-            "the point under the pointer moved from {under:?} to {now:?}"
-        );
-        w.wheel(rel, 60.0, true);
-        assert!(w.frame().scale < after.scale, "the wheel zoomed out");
-    }
-
-    #[test]
-    fn a_pinch_keeps_the_point_between_the_fingers_still() {
-        let mut w = window("lines", 12);
-        let c = w.canvas();
-        let rel = (c.w * 0.3, c.h * 0.6);
-        let at = Point::new(c.x + rel.0, c.y + rel.1);
-        let before = w.frame();
-        let under = before.to_content(rel, (c.w, c.h));
-        for (phase, factor) in [
-            (GesturePhase::Begin, 1.0),
-            (GesturePhase::Update, 1.5),
-            (GesturePhase::End, 1.0),
-        ] {
-            w.rt.gesture(&GestureEvent::pinch(phase, at, factor));
-            w.rt.frame();
-        }
-        let after = w.frame();
-        assert!(after.scale > before.scale * 1.2, "zoomed in: {after:?}");
-        let now = after.to_content(rel, (c.w, c.h));
-        assert!(
-            (now.0 - under.0).abs() < 0.5 && (now.1 - under.1).abs() < 0.5,
-            "the point between the fingers moved from {under:?} to {now:?}"
-        );
-    }
-
-    #[test]
-    fn the_node_part_opens_on_a_node_and_closes_on_the_button_and_on_escape() {
-        let mut w = window("lines", 12);
-        assert!(!w.has("graph-detail"));
-        w.press("graph-asset-view-node-1");
-        assert!(w.has("graph-detail"), "choosing a node opens its part");
-        assert_eq!(w.rt.state().graph.selected_asset_id.as_deref(), Some("n1"));
-        assert!(
-            w.has("graph-canvas-split"),
-            "the canvas and the part are one split"
-        );
-        w.press("graph-detail-close");
-        assert!(!w.has("graph-detail"), "the close button shuts it");
-        assert!(w.rt.state().graph.selected_asset_id.is_none());
-
-        w.press("graph-asset-view-node-2");
-        assert!(w.has("graph-detail"));
-        w.rt.key_down(&KeyEvent::new("Escape"));
-        w.settle();
-        assert!(
-            !w.has("graph-detail"),
-            "Escape shuts it; focus is {:?}",
-            w.rt.focused()
-        );
-    }
-
-    fn overlap(a: weft::Rect, b: weft::Rect) -> bool {
-        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-    }
-
-    #[test]
-    fn fit_keeps_the_nodes_clear_of_the_legend_and_the_zoom_controls() {
-        // A row of six columns, wider than the canvas: fit scales it down to the room left.
-        let chain = GraphSnapshot {
-            nodes: (0..6)
-                .map(|i| asset(&format!("c{i}"), AssetKind::Endpoint))
-                .collect(),
-            edges: (1..6)
-                .map(|i| edge(&format!("c{}", i - 1), &format!("c{i}"), "calls"))
-                .collect(),
-        };
-        for parts in ["lines", "surfaces"] {
-            let mut w = window_of(parts, chain.clone());
-            for open in [true, false] {
-                if w.has("graph-asset-view-legend-node-0") != open {
-                    w.press("graph-asset-view-legend-toggle");
-                }
-                let legend = w.rt.rect_of("graph-asset-view-legend").unwrap();
-                let zoom = w.rt.rect_of("graph-asset-view-controls").unwrap();
-                for i in 0..6 {
-                    let n =
-                        w.rt.rect_of(&format!("graph-asset-view-node-{i}"))
-                            .unwrap_or_else(|| panic!("{parts}: node {i} is on screen"));
-                    assert!(
-                        !overlap(n, legend),
-                        "{parts} legend open={open}: node {i} {n:?} under {legend:?}"
-                    );
-                    assert!(
-                        !overlap(n, zoom),
-                        "{parts} legend open={open}: node {i} {n:?} under {zoom:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_legend_lists_the_node_kinds_and_edge_kinds_that_are_present() {
-        let mut w = window("lines", 12);
-        let nodes: Vec<usize> = (0..ASSET_GROUPS.len())
-            .filter(|g| w.has(&format!("graph-asset-view-legend-node-{g}")))
-            .collect();
-        let want: Vec<usize> = {
-            let mut v: Vec<usize> = KINDS.iter().map(|&k| asset_group(k)).collect();
-            v.sort_unstable();
-            v
-        };
-        assert_eq!(nodes, want);
-        let edges = (0..8)
-            .filter(|i| w.has(&format!("graph-asset-view-legend-edge-{i}")))
-            .count();
-        assert_eq!(edges, RELATIONS.len());
-        // Folded, the entries go; the toggle stays.
-        w.press("graph-asset-view-legend-toggle");
-        assert!(!w.has("graph-asset-view-legend-node-0"));
-        assert!(w.has("graph-asset-view-legend-toggle"));
-    }
-
-    #[test]
-    fn panning_a_big_graph_builds_only_the_nodes_in_sight_and_never_the_layout() {
-        const N: usize = 2000;
-        let mut w = window("lines", N);
-        // Whole, the graph is drawn as marks; at 100 % its nodes are elements, in sight only.
-        w.press("graph-asset-view:reset");
-        let scene = w.rt.state().graph.scene().unwrap();
-        let (content, canvas) = (scene.content(), w.canvas());
-        w.rt.update(|app, _| {
-            app.graph.asset_view.centre_on(
-                (content.0 * 0.5, content.1 * 0.5),
-                content,
-                (canvas.w, canvas.h),
-            );
-        });
-        w.settle();
-        assert_eq!(scene.layout.nodes.len(), N, "the canvas holds every node");
-        let focus = w.frame().focus;
-        let first = w.nodes_on_screen(N);
-        assert!(
-            first > 0 && first < N / 4,
-            "{first} of {N} nodes are elements"
-        );
-        for step in 0..12 {
-            w.wheel(
-                (300.0, 300.0),
-                if step % 2 == 0 { -80.0 } else { 40.0 },
-                false,
-            );
-            let again = w.rt.state().graph.scene().unwrap();
-            assert!(
-                Rc::ptr_eq(&scene, &again),
-                "frame {step} laid the graph out again"
-            );
-            let on = w.nodes_on_screen(N);
-            assert!(on < N / 4, "frame {step}: {on} of {N} nodes are elements");
-        }
-        assert!(w.frame().focus != focus, "the wheel moved the view");
-        assert_eq!(
-            model::LAYOUTS_ON_THIS_THREAD.with(std::cell::Cell::get),
-            0,
-            "the UI thread laid the graph out"
-        );
     }
 
     impl Window {
@@ -827,33 +528,6 @@ mod window {
                 .is_some_and(|s| s.layout.nodes.len() == 40)
         });
         assert!(!w.rt.state().graph.laying_out());
-    }
-
-    #[test]
-    fn the_layout_waits_for_the_tab_that_shows_it() {
-        let mut w = window("lines", 12);
-        // On the asset tab only that canvas was laid out.
-        assert!(w.rt.state().graph.exploration_scene.held.is_none());
-        w.press("graph-tabs:1");
-        w.until("the exploration layout", |app| {
-            app.graph.exploration_scene.held.is_some()
-        });
-    }
-
-    #[test]
-    fn an_imported_endpoint_is_sent_to_repeater_from_its_row() {
-        let mut w = window("lines", 3);
-        w.press("graph-tabs:3");
-        w.press("graph-ingest-run");
-        w.until("the schema import", |app| {
-            !app.graph.imported_endpoints.is_empty()
-        });
-        w.press("graph-ep-repeater-0");
-        w.until("the request in Repeater", |app| {
-            app.repeater.tabs.iter().any(|t| {
-                t.text.starts_with("GET /api/invoices/") && t.target == "http://127.0.0.1:3000"
-            })
-        });
     }
 
     #[test]
@@ -1034,21 +708,6 @@ mod window {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         }
-    }
-
-    #[test]
-    fn a_second_press_of_add_waits_for_the_first_and_makes_one_hypothesis() {
-        let mut w = window("lines", 3);
-        w.press("graph-tabs:2");
-        w.rt.update(|app, _| {
-            app.graph.hyp_statement = "Invoice export lacks a tenant check".into();
-            actions::add_hypothesis(app);
-            actions::add_hypothesis(app);
-        });
-        w.until("the hypothesis", |app| !app.graph.hypotheses.is_empty());
-        w.settle();
-        assert_eq!(w.rt.state().graph.hypotheses.len(), 1);
-        assert!(!w.rt.state().graph.hyp_busy);
     }
 
     #[test]

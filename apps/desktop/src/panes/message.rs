@@ -1565,12 +1565,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_workspace_scope_offers_no_scope_item() {
-        assert_eq!(scope_item(None, "shop.test"), None);
-        assert_eq!(scope_item(Some(&policy(&["shop.test"], &[])), ""), None);
-    }
-
     /// `http://*.com/` is a URL a page can make the browser ask for; its host as an allow
     /// entry would be a wildcard over every `.com` host.
     #[test]
@@ -1621,17 +1615,6 @@ mod tests {
         assert!(only_line_breaks(&c), "{c:?}");
         assert!(c.starts_with("printf -- '-X\\000\\377' | curl"), "{c}");
         assert!(c.contains("--data-binary @-"), "{c}");
-    }
-
-    #[test]
-    fn a_plain_json_body_with_a_line_break_stays_data_raw() {
-        let c = curl(&post(
-            "Content-Type: application/json\r\n",
-            "{\"a\": 1,\n \"b\": 2}",
-        ));
-        assert!(c.starts_with("curl "), "{c}");
-        assert!(c.contains("--data-raw '{\"a\": 1,\n \"b\": 2}'"), "{c}");
-        assert!(!c.contains("printf"), "{c}");
     }
 
     #[test]

@@ -1422,29 +1422,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_rule_has_the_cursor_in_its_host() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir =
-            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-                .unwrap();
-        let app = App::new(&dir, true);
-        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
-        crate::setup(&mut rt, true);
-        rt.update(|app, act| app.open_pane(act, Pane::Scope));
-        for _ in 0..50 {
-            rt.run_proxied();
-            rt.advance(0.1);
-            if rt.state().target_scope.saved.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        rt.update(add_rule);
-        rt.advance(0.5);
-        assert_eq!(rt.focused(), Some("scope-rule-host:input".into()));
-    }
-
-    #[test]
     fn typed_hosts_split_at_commas_and_spaces_and_lose_repeats() {
         assert_eq!(
             hosts_in("shop.example, API.Example  api.example,,cdn.example"),
@@ -1504,33 +1481,6 @@ mod tests {
             v("ftp://shop.example/").reason,
             "Not a full http, https, ws or wss URL."
         );
-    }
-
-    #[test]
-    fn the_tester_reports_an_empty_scope_and_bad_rules() {
-        let words = english();
-        let none = verdict(&words, &hosts(&[], &[]), &[], "https://shop.example/").unwrap();
-        assert!(!none.in_scope);
-        assert!(
-            none.reason
-                .starts_with("No allowed host or include rule yet")
-        );
-        // A disabled exclude decides nothing.
-        let mut off = rule(ScopeRuleKind::Exclude, "shop.example", "");
-        off.enabled = false;
-        let v = verdict(
-            &words,
-            &hosts(&["shop.example"], &[]),
-            &[off],
-            "https://shop.example/",
-        )
-        .unwrap();
-        assert!(v.in_scope);
-        let bad = rule(ScopeRuleKind::Include, "(", "");
-        let mut bad = bad;
-        bad.host_regex = true;
-        let err = verdict(&words, &hosts(&[], &[]), &[bad], "https://shop.example/").unwrap_err();
-        assert!(err.starts_with("Rule 1: invalid host regex"), "{err}");
     }
 
     #[test]

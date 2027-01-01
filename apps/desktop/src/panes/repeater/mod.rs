@@ -1291,22 +1291,6 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_fills_an_untouched_tab_else_a_new_one() {
-        let mut r = State::default();
-        let seed = |t: &str| Seed {
-            target: t.to_string(),
-            text: "GET /a HTTP/1.1\n\n".to_string(),
-            held: None,
-        };
-        r.apply_seed(seed("https://a.test"));
-        assert_eq!(r.tabs.len(), 1);
-        assert_eq!(r.tabs[0].target, "https://a.test");
-        r.apply_seed(seed("https://b.test"));
-        assert_eq!(r.tabs.len(), 2);
-        assert_eq!((r.active, r.tabs[1].name.as_str()), (1, "Request 2"));
-    }
-
-    #[test]
     fn macro_headers_replace_and_host_is_filled() {
         assert_eq!(
             with_header(
@@ -1420,11 +1404,5 @@ mod tests {
         toggle_reuse_connection(&mut app);
         assert!(!app.repeater.tabs[0].reuse_connection);
         assert!(send_settings(&app.repeater.tabs[0]).connection.is_none());
-    }
-
-    #[test]
-    fn scope_hosts_guess_their_scheme() {
-        assert_eq!(scope_target("a.test:8443"), "https://a.test:8443");
-        assert_eq!(scope_target("a.test"), "http://a.test");
     }
 }

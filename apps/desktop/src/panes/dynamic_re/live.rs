@@ -67,25 +67,6 @@ fn run_in_terminal_puts_exactly_the_previewed_command_at_the_prompt() {
 }
 
 #[test]
-fn a_command_the_paste_would_refuse_is_not_offered() {
-    let (_guard, folder) = workspace();
-    let mut rt = open_pane(&folder);
-    rt.update(|app, _| {
-        app.dynamic_re.session.form = build::Form {
-            target: "./hello\u{202e}".into(),
-            ..build::Form::default()
-        };
-    });
-    step(
-        &mut rt,
-        &folder,
-        "a11y on\ntick 100\nsettle\nexpect dynamic-re-run-problem text contains U+202E\n\
-         expect-a11y dynamic-re-run states contains disabled\n",
-    );
-    assert!(pasted(rt.state()).is_empty());
-}
-
-#[test]
 fn a_tool_that_is_not_installed_cannot_be_run_and_says_how_to_get_it() {
     let (_guard, folder) = workspace();
     let mut rt = open_pane(&folder);

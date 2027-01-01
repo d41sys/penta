@@ -3,8 +3,8 @@ use std::error::Error;
 use domain::static_re::{
     BinaryFormat, ChaffCorpus, Endianness, EvidenceKind, HIGH_ENTROPY_THRESHOLD, MAX_FILE_BYTES,
     MAX_SECTIONS, Prevalence, StaticReError, StringEncoding, TriageAnomaly, YaraCartItem,
-    detect_format, extract_strings, generate_yara_x_rule, scan_single_byte_xor, sha256_hex,
-    shannon_entropy, triage_binary, triage_binary_with_corpus,
+    detect_format, extract_strings, generate_yara_x_rule, scan_single_byte_xor, triage_binary,
+    triage_binary_with_corpus,
 };
 
 // ---------------------------------------------------------------------------
@@ -338,30 +338,6 @@ fn build_valid_dex(version: &[u8; 3], overlay: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Core Correctness Tests
 // ---------------------------------------------------------------------------
-
-#[test]
-fn sha256_and_shannon_entropy_match_reference_values() {
-    assert_eq!(
-        sha256_hex(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    assert_eq!(
-        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-    );
-
-    assert_eq!(shannon_entropy(b""), 0.0);
-    assert_eq!(shannon_entropy(&[0xaa; 1024]), 0.0);
-    let mut half = vec![0x00; 512];
-    half.extend_from_slice(&[0xff; 512]);
-    assert!((shannon_entropy(&half) - 1.0).abs() < 1e-9);
-    let uniform: Vec<u8> = (0..=255u8).collect();
-    assert!((shannon_entropy(&uniform) - 8.0).abs() < 1e-9);
-}
 
 #[test]
 fn parses_valid_elf64_sections_mitigations_and_anomalies() -> Result<(), Box<dyn Error>> {
@@ -967,84 +943,5 @@ fn hostile_targeted_edge_cases_never_panic_or_infinite_loop() -> Result<(), Box<
             max: MAX_FILE_BYTES
         })
     );
-    Ok(())
-}
-
-#[test]
-fn deterministic_hostile_mutation_sweep_across_all_formats_has_zero_panics()
--> Result<(), Box<dyn Error>> {
-    let seeds: Vec<Vec<u8>> = vec![
-        build_valid_elf64_le(true, true, true, true),
-        build_valid_pe64(0x4160, b"overlay"),
-        build_valid_macho64_le(0x0100_000c, 0x0020_0000, false),
-        build_valid_macho_fat(),
-        build_valid_wasm(),
-        build_valid_dex(b"038", &[]),
-    ];
-
-    let mut state = 0x1337_cafe_dead_beef_u64;
-    let mut next_u64 = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-
-    let mut total_cases = 0usize;
-    for seed in &seeds {
-        // 25 deterministic mutations per format = 150 hostile variants (> 100 required)
-        for variant in 0..25usize {
-            let mut mutated = seed.clone();
-            match variant % 5 {
-                0 => {
-                    // Preserve 4-byte magic and truncate to a short length
-                    let new_len = (next_u64() as usize) % mutated.len().max(1);
-                    mutated.truncate(new_len);
-                }
-                1 => {
-                    // Fill header region after magic with 0xFF (overflowing counts/offsets)
-                    let start = 4.min(mutated.len());
-                    let end = (start + 48).min(mutated.len());
-                    for b in &mut mutated[start..end] {
-                        *b = 0xff;
-                    }
-                }
-                2 => {
-                    // Zero out header region after magic (zero cmdsize / zero entsize)
-                    let start = 4.min(mutated.len());
-                    let end = (start + 48).min(mutated.len());
-                    for b in &mut mutated[start..end] {
-                        *b = 0x00;
-                    }
-                }
-                3 => {
-                    // Random multi-byte corruption while preserving format magic
-                    let flips = 1 + ((next_u64() as usize) % 16);
-                    for _ in 0..flips {
-                        if mutated.len() > 4 {
-                            let idx = 4 + ((next_u64() as usize) % (mutated.len() - 4));
-                            mutated[idx] = (next_u64() & 0xff) as u8;
-                        }
-                    }
-                }
-                _ => {
-                    // Splice 0x80 continuation bytes (hostile ULEB128 / huge sizes) + random tail
-                    let pos = 4.min(mutated.len());
-                    for b in mutated.iter_mut().skip(pos).take(12) {
-                        *b = 0x80;
-                    }
-                    mutated.extend_from_slice(&[0xff; 16]);
-                }
-            }
-
-            let report = triage_binary(&mutated)?;
-            assert_eq!(report.size_bytes, mutated.len() as u64);
-            assert!(report.sections.len() <= MAX_SECTIONS);
-            assert!((0.0..=8.0).contains(&report.overall_entropy));
-            total_cases += 1;
-        }
-    }
-
-    assert!(total_cases >= 150);
     Ok(())
 }

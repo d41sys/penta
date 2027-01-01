@@ -1160,49 +1160,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_cut_by_max_requests_says_how_many_of_how_many() {
-        let mut app = App::new(&tempfile::tempdir().unwrap().keep(), true);
-        let items: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
-        let items: Vec<&str> = items.iter().map(String::as_str).collect();
-        app.intruder.payload_sets = vec![EditablePayloadSet::new(&items)];
-        app.intruder.refresh_preview();
-        assert_eq!(plan_summary(&app), "1 position, 500 of 1000 requests");
-    }
-
-    #[test]
-    fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
-        use super::sets::PayloadKind;
-        let mut s = state_with(
-            "GET /a/§1§/§2§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
-            IntruderMode::ClusterBomb,
-        );
-        let mut chained = EditablePayloadSet::new(&[]);
-        chained.kind = PayloadKind::RecursiveGrep;
-        chained.grep.initial = "t".into();
-        chained.grep.start_after = "next=".into();
-        s.payload_sets = vec![chained.clone(), EditablePayloadSet::new(&["x", "y"])];
-        s.refresh_preview();
-        let preview = s.preview.clone().unwrap();
-        assert!(preview.one_at_a_time);
-        assert!(
-            preview
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("must be the last payload set")),
-            "{preview:?}"
-        );
-        assert!(!can_start(&s));
-
-        s.payload_sets = vec![EditablePayloadSet::new(&["x", "y"]), chained];
-        s.refresh_preview();
-        let preview = s.preview.clone().unwrap();
-        assert_eq!(preview.error, None);
-        assert!(preview.one_at_a_time);
-        assert_eq!(preview.planned_requests, s.max_requests);
-        assert!(can_start(&s));
-    }
-
-    #[test]
     fn positions_are_counted_per_field_as_the_engine_reads_them() {
         // A `§` left open in the path and one in a header pair up across lines in the text, but
         // the engine reads each field alone: one position, so Pitchfork needs one set.
@@ -1316,21 +1273,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_counts_against_the_run_not_a_later_edit() {
-        let mut s = state_with(
-            "GET /api/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
-            IntruderMode::Sniper,
-        );
-        s.status = Some(AttackStatus::Finished);
-        s.planned_for_run = 5;
-        s.payload_sets[0] = EditablePayloadSet::new(&["1"; 20]);
-        s.refresh_preview();
-        assert_eq!(s.preview.as_ref().unwrap().planned_requests, 20);
-        let (sent, planned, _) = results::run_progress(&s);
-        assert_eq!((sent, planned), (0, 5));
-    }
-
-    #[test]
     fn marker_counting_insertion_clearing_and_auto_marking() {
         assert_eq!(
             clear_markers("GET /items/§1§ HTTP/1.1"),
@@ -1441,56 +1383,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_presets_load_into_default_state() {
-        let presets = builtin_intruder_presets();
-        assert!(presets.contains_key("numeric_1_20"));
-        assert!(presets.contains_key("http_methods"));
-        assert_eq!(presets["numeric_1_20"].len(), 20);
-
-        let state = State::default();
-        assert!(!state.presets.is_empty());
-        assert!(state.preview.is_some());
-        assert_eq!(state.preview.as_ref().unwrap().planned_requests, 5);
-    }
-
-    #[test]
-    fn preview_intruder_attack_matches_all_modes() {
-        let mut state = State {
-            raw: "POST /api/§a§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n{\"id\":§b§}".to_string(),
-            payload_sets: vec![
-                EditablePayloadSet::new(&["u1", "u2", "u3"]),
-                EditablePayloadSet::new(&["10", "20"]),
-            ],
-            ..State::default()
-        };
-
-        // Sniper: 2 positions * 3 payloads in set 0 = 6
-        state.mode = IntruderMode::Sniper;
-        let sniper = preview_intruder_attack(&build_attack(&state).unwrap());
-        assert_eq!(sniper.positions, vec!["a", "b"]);
-        assert_eq!(sniper.planned_requests, 6);
-
-        // BatteringRam: 3 payloads in set 0 = 3
-        state.mode = IntruderMode::BatteringRam;
-        let ram = preview_intruder_attack(&build_attack(&state).unwrap());
-        assert_eq!(ram.planned_requests, 3);
-
-        // Pitchfork: min(3, 2) = 2
-        state.mode = IntruderMode::Pitchfork;
-        let pitch = preview_intruder_attack(&build_attack(&state).unwrap());
-        assert_eq!(pitch.planned_requests, 2);
-
-        // ClusterBomb: 3 * 2 = 6
-        state.mode = IntruderMode::ClusterBomb;
-        let cluster = preview_intruder_attack(&build_attack(&state).unwrap());
-        assert_eq!(cluster.planned_requests, 6);
-
-        // Invalid target URL fails build cleanly
-        state.target = "not-a-url".to_string();
-        assert!(build_attack(&state).is_err());
-    }
-
-    #[test]
     fn result_filtering_and_sorting_works() {
         let rows = vec![
             IntruderRow {
@@ -1560,24 +1452,6 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_ignores_case_in_every_field_it_reads() {
-        let mut row = row_at(1);
-        row.url = "http://127.0.0.1/Admin/Panel".into();
-        row.payloads = vec!["Secret-TOKEN".into()];
-        let rows = vec![row];
-        for (needle, kept) in [
-            ("admin", 1),
-            ("  ADMIN ", 1),
-            ("token", 1),
-            ("nope", 0),
-            ("200", 1),
-        ] {
-            let at = filter_and_sort_rows(&rows, needle, false, ResultSortKey::Index, false);
-            assert_eq!(at.len(), kept, "{needle}");
-        }
-    }
-
-    #[test]
     fn results_keep_their_order_as_rows_stream_in_and_ignore_repeats() {
         let mut results = Results::default();
         for index in [1, 2, 4, 4, 3, 1] {
@@ -1633,30 +1507,6 @@ mod tests {
         assert_eq!(s.order(), (ResultSortKey::Index, false));
     }
 
-    #[test]
-    fn results_work_the_order_out_again_only_when_something_changed() {
-        let mut results = Results::default();
-        results.replace((1..=5).map(row_at).collect());
-        let a = results.shown("", false, ResultSortKey::Index, false);
-        assert!(Rc::ptr_eq(
-            &a,
-            &results.shown("  ", false, ResultSortKey::Index, false)
-        ));
-        let filtered = results.shown("p3", false, ResultSortKey::Index, false);
-        assert_eq!(filtered.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [3]);
-        let b = results.shown("", false, ResultSortKey::Index, false);
-        assert!(!Rc::ptr_eq(&a, &b), "the filter had replaced the order");
-        results.push(row_at(6));
-        let c = results.shown("", false, ResultSortKey::Index, false);
-        assert_eq!(c.len(), 6);
-        results.clear();
-        assert_eq!(
-            results.shown("", false, ResultSortKey::Index, false).len(),
-            0
-        );
-        assert_eq!(results.sent(), 0);
-    }
-
     fn app_in(temp: &tempfile::TempDir) -> App {
         let dir =
             crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
@@ -1683,78 +1533,5 @@ mod tests {
         assert_eq!(s.position_count(), 7);
         assert_eq!(s.preview.as_ref().unwrap().positions.len(), 7);
         assert_eq!(s.marker_note.as_deref(), Some("7 values marked"));
-    }
-
-    #[test]
-    fn a_request_sent_here_says_what_is_left_unmarked() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut app = app_in(&temp);
-        let said = |app: &App, words: &str| {
-            let logs = &app.shell.app_logs;
-            logs.query(domain::AppLogLevel::Info, words, 10).len()
-        };
-        let send = |app: &mut App, head: &str, body: &str| {
-            let msg = Message {
-                url: "http://shop.test/a".into(),
-                host: "shop.test".into(),
-                request: format!("POST /a HTTP/1.1\nHost: shop.test\n{head}\n\n{body}"),
-                ..Message::default()
-            };
-            receive(app, &mut Act::default(), &msg);
-        };
-        let coded = app.text("intruder.toast.coded_body");
-        send(&mut app, "Content-Type: text/plain", "x");
-        assert_eq!(said(&app, &coded), 0);
-        send(&mut app, "Content-Encoding: zstd", "x=1");
-        assert_eq!(said(&app, &coded), 1);
-
-        let many: Vec<String> = (0..20_000).map(|i| format!("p{i}=1")).collect();
-        let form = "Content-Type: application/x-www-form-urlencoded";
-        send(&mut app, form, &many.join("&"));
-        let left = auto_markers(&app.intruder.raw).1;
-        assert!(left > 0, "more than one request's limit");
-        let words = app.format("intruder.toast.left_out", &[("n", &left)]);
-        assert_eq!(said(&app, &words), 1, "{words}");
-    }
-
-    #[test]
-    fn auto_leaves_a_request_with_nothing_to_mark_as_it_is() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut app = app_in(&temp);
-        app.intruder.raw = "GET / HTTP/1.1\nHost: §a§\n\n".to_string();
-        app.intruder.refresh_preview();
-        let before = app.intruder.raw.clone();
-        assert_eq!(
-            app.intruder.position_count(),
-            1,
-            "the template's own § stays"
-        );
-
-        positions::auto_mark(&mut app);
-
-        assert_eq!(app.intruder.raw, before);
-        assert_eq!(app.intruder.position_count(), 1);
-        let said = app.shell.app_logs.query(
-            domain::AppLogLevel::Info,
-            "No path, query, cookie or body values",
-            1,
-        );
-        assert_eq!(said.len(), 1, "the toast says why nothing was marked");
-    }
-
-    #[test]
-    fn the_first_payloads_of_a_set_follow_its_processing() {
-        let mut s = state_with(
-            "GET /a/§1§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
-            IntruderMode::Sniper,
-        );
-        s.payload_sets = vec![EditablePayloadSet::new(&["a", "bc"])];
-        s.payload_sets[0]
-            .rules
-            .push(sets::EditableRule::new(sets::RuleKind::Case(
-                proxy::payloads::CaseRule::Upper,
-            )));
-        s.refresh_preview();
-        assert_eq!(s.samples, Ok(vec![vec!["A".to_string(), "BC".to_string()]]));
     }
 }

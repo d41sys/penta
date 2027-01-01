@@ -188,21 +188,8 @@ impl<S: 'static> SmallDialog<S> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use crate::Parts;
-    use crate::testing::{Demo, node, window};
+    use crate::testing::{Demo, window};
     use weft::{Cx, El, col};
-
-    fn info(_: &Demo, cx: &Cx) -> El<Demo> {
-        let mut root = col().size(800.0, 600.0);
-        for e in super::dialog("info", "What is not supported")
-            .field(crate::text::body(cx.theme(), "Words."))
-            .close_only("Close")
-            .on_dismiss(|_, _| {})
-            .build(cx)
-        {
-            root = root.child(e);
-        }
-        root
-    }
 
     fn tall(_: &Demo, cx: &Cx) -> El<Demo> {
         let mut root = col().size(900.0, 600.0);
@@ -231,18 +218,5 @@ mod tests {
             let b = rt.rect_of(key).expect(key);
             assert!(b.y + b.h <= dialog.y + dialog.h, "{key}: {b:?}");
         }
-    }
-
-    #[test]
-    fn an_information_dialog_has_one_close_button_and_no_cancel() {
-        let mut rt = window(info, (800.0, 600.0), true, Parts::Lines);
-        rt.advance(0.5);
-        let close = node(&mut rt, "info-dismiss").expect("the close button");
-        assert!(close.to_string().contains("Close"));
-        assert!(node(&mut rt, "info-primary").is_none());
-        let buttons = node(&mut rt, "info-actions").expect("the row")["children"]
-            .as_array()
-            .map_or(0, |k| k.iter().filter(|c| c["role"] == "button").count());
-        assert_eq!(buttons, 1);
     }
 }

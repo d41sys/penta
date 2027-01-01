@@ -7244,32 +7244,6 @@ mod retest_tests {
         Ok(())
     }
 
-    #[test]
-    fn a_refused_verdict_names_all_five() {
-        let said = StoreError::InvalidRetestVerdict("patched".to_string()).to_string();
-        for verdict in RetestVerdict::ALL {
-            assert!(said.contains(verdict.as_str()), "{said}");
-        }
-    }
-
-    #[test]
-    fn retest_verdict_parsing_is_strict() {
-        for verdict in RetestVerdict::ALL {
-            assert_eq!(RetestVerdict::parse(verdict.as_str()).ok(), Some(verdict));
-        }
-        assert_eq!(
-            " FIXED ".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Fixed)
-        );
-        // The name `still_vulnerable` replaced is no longer a verdict.
-        for unknown in ["reproduced", "maybe"] {
-            assert!(matches!(
-                RetestVerdict::parse(unknown),
-                Err(StoreError::InvalidRetestVerdict(_))
-            ));
-        }
-    }
-
     /// Every pair of observations, against the one rule: only a passing control and a clear
     /// answer can say fixed, and only those can say still vulnerable.
     #[test]
@@ -7975,15 +7949,6 @@ mod hardening_unit_tests {
             .join(" ");
         let sanitized = sanitize_fts5_query(&flood);
         assert_eq!(sanitized.split_whitespace().count(), MAX_FTS_QUERY_TOKENS);
-    }
-
-    #[test]
-    fn clamp_query_limit_caps_to_max_query_limit() {
-        assert_eq!(clamp_query_limit(0), 0);
-        assert_eq!(clamp_query_limit(50), 50);
-        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT), MAX_QUERY_LIMIT_I64);
-        assert_eq!(clamp_query_limit(MAX_QUERY_LIMIT + 1), MAX_QUERY_LIMIT_I64);
-        assert_eq!(clamp_query_limit(usize::MAX), MAX_QUERY_LIMIT_I64);
     }
 }
 

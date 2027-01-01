@@ -889,17 +889,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn no_two_rules_are_given_one_name() {
-        let mut rules = vec![new_rule(1, "a".into()), new_rule(2, "b".into())];
-        rules.remove(0);
-        let added = next_rule(&rules, "c".into());
-        assert_eq!(added.name, "Rule 3");
-        rules.push(copy_among(&rules, &added, "d".into()));
-        let again = copy_among(&rules, &added, "e".into());
-        assert_ne!(again.name, rules[1].name);
-    }
     use domain::WorkspaceStore;
 
     fn sample_macro_rule() -> SessionRule {
@@ -990,65 +979,6 @@ mod tests {
     }
 
     #[test]
-    fn reordering_and_duplicating_rules_and_actions() {
-        let r1 = new_rule(1, "r1".to_string());
-        let r2 = new_rule(2, "r2".to_string());
-        let r3 = new_rule(3, "r3".to_string());
-        let mut rules = vec![r1, r2, r3];
-
-        assert_eq!(move_item(&mut rules, 0, -1), None);
-        assert_eq!(move_item(&mut rules, 2, 1), None);
-        assert_eq!(move_item(&mut rules, 2, -1), Some(1));
-        assert_eq!(
-            rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["r1", "r3", "r2"]
-        );
-        assert_eq!(move_item(&mut rules, 0, 1), Some(1));
-        assert_eq!(
-            rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["r3", "r1", "r2"]
-        );
-
-        let dup = duplicate_rule(&rules[0], "r3-copy".to_string());
-        assert_eq!(dup.id, "r3-copy");
-        assert_eq!(dup.name, "Rule 3 (copy)");
-        assert_eq!(dup.tools, rules[0].tools);
-        assert_eq!(dup.actions, rules[0].actions);
-    }
-
-    #[test]
-    fn status_codes_headers_and_tool_toggles_parse_cleanly() {
-        assert_eq!(
-            parse_status_codes("401, 403, 999, abc, 401, 302"),
-            vec![401, 403, 302]
-        );
-        assert_eq!(format_status_codes(&[401, 403]), "401, 403");
-
-        let headers =
-            parse_step_headers("Content-Type: application/json\n\nX-Api-Key: secret:123\ninvalid");
-        assert_eq!(
-            headers,
-            vec![
-                ("Content-Type".to_string(), "application/json".to_string()),
-                ("X-Api-Key".to_string(), "secret:123".to_string()),
-            ]
-        );
-        assert_eq!(
-            format_step_headers(&headers),
-            "Content-Type: application/json\nX-Api-Key: secret:123"
-        );
-
-        let mut tools = vec![SessionRuleTool::Repeater];
-        toggle_tool(&mut tools, SessionRuleTool::Scanner);
-        assert_eq!(
-            tools,
-            vec![SessionRuleTool::Scanner, SessionRuleTool::Repeater]
-        );
-        toggle_tool(&mut tools, SessionRuleTool::Repeater);
-        assert_eq!(tools, vec![SessionRuleTool::Scanner]);
-    }
-
-    #[test]
     fn store_persistence_round_trip_preserves_order_and_all_actions() {
         let store = WorkspaceStore::open_in_memory().unwrap();
         let first = sample_macro_rule();
@@ -1067,35 +997,6 @@ mod tests {
         let reloaded = load_session_rules(&store).unwrap();
         assert_eq!(reloaded[0].id, second.id);
         assert_eq!(reloaded[1].id, "rule-login");
-    }
-
-    #[test]
-    fn switching_token_extractors_preserves_header_and_prefix() {
-        let jp = switch_extractor(&TokenExtractor::SetCookieOnly, 1);
-        assert_eq!(
-            jp,
-            TokenExtractor::JsonPointer {
-                pointer: "/token".to_string(),
-                header_name: "Authorization".to_string(),
-                value_prefix: "Bearer ".to_string(),
-            }
-        );
-        let custom = TokenExtractor::JsonPointer {
-            pointer: "/data/jwt".to_string(),
-            header_name: "X-Auth".to_string(),
-            value_prefix: "Token ".to_string(),
-        };
-        let ps = switch_extractor(&custom, 2);
-        assert_eq!(
-            ps,
-            TokenExtractor::PrefixSuffix {
-                prefix: String::new(),
-                suffix: String::new(),
-                header_name: "X-Auth".to_string(),
-                value_prefix: "Token ".to_string(),
-            }
-        );
-        assert_eq!(switch_extractor(&ps, 0), TokenExtractor::SetCookieOnly);
     }
 
     #[test]

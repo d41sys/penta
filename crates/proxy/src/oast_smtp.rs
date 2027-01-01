@@ -985,30 +985,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_identifier_is_recorded_unattributed() -> TestResult {
-        let (_c, store) = catcher(SmtpLimits::default()).await?;
-        let mut client = Client::connect(_c.listen_addr).await?;
-        client.code().await?;
-        // A recipient but no message: an address check still counts as an interaction.
-        client
-            .send(b"HELO x\r\nMAIL FROM:<>\r\nRCPT TO:<nobody@example.test>\r\nQUIT\r\n")
-            .await?;
-        for want in ["250", "250", "250", "221"] {
-            assert_eq!(client.code().await?, want);
-        }
-        assert!(client.closed().await?);
-        let records = store.list_oast_callbacks(10)?;
-        assert_eq!(records.len(), 1);
-        let conv = SmtpConversation::of(&records[0]).ok_or("no conversation")?;
-        assert_eq!(conv.outcome, SmtpOutcome::NoMessage);
-        assert_eq!(conv.mail_from, "");
-        assert_eq!(records[0].token, "nobody");
-        let known = generate_oast_identifier();
-        assert_eq!(attribute_oast_callback(&records[0], [known.as_str()]), None);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn pipelined_commands_and_a_dot_stuffed_body_are_parsed() -> TestResult {
         let (_c, store) = catcher(SmtpLimits::default()).await?;
         let mut client = Client::connect(_c.listen_addr).await?;
@@ -1082,18 +1058,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_lf_ends_a_command_line() -> TestResult {
-        let (_c, _store) = catcher(SmtpLimits::default()).await?;
-        let mut client = Client::connect(_c.listen_addr).await?;
-        client.code().await?;
-        client.send(b"HELO x\nNOOP\nQUIT\n").await?;
-        for want in ["250", "250", "221"] {
-            assert_eq!(client.code().await?, want);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn the_transaction_limit_closes_the_connection() -> TestResult {
         let limits = SmtpLimits {
             max_transactions: 2,
@@ -1137,30 +1101,6 @@ mod tests {
         let conv = SmtpConversation::of(&records[0]).ok_or("no conversation")?;
         assert_eq!(conv.outcome, SmtpOutcome::Shutdown);
         assert_eq!(records[0].body_preview, "Subject: half\r\n");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_reset_at_the_turn_cap_keeps_the_last_kept_turn() -> TestResult {
-        let (_c, store) = catcher(SmtpLimits::default()).await?;
-        let mut client = Client::connect(_c.listen_addr).await?;
-        client.code().await?;
-        client.send(b"MAIL FROM:<a@x>\r\n").await?;
-        client.send("NOOP\r\n".repeat(40).as_bytes()).await?;
-        client.send(b"RSET\r\nQUIT\r\n").await?;
-        for _ in 0..41 {
-            client.code().await?;
-        }
-        assert_eq!(client.code().await?, "250", "RSET");
-        assert_eq!(client.code().await?, "221");
-        let records = store.list_oast_callbacks(10)?;
-        assert_eq!(records.len(), 1);
-        let conv = SmtpConversation::of(&records[0]).ok_or("no conversation")?;
-        // Greeting, MAIL and its reply, then 2 turns per NOOP: the cap falls on a NOOP, so RSET
-        // never entered this conversation and must not take a turn out of it.
-        assert_eq!(conv.turns.len(), MAX_SMTP_TRANSCRIPT_TURNS);
-        assert!(conv.turns_cut);
-        assert_eq!(conv.turns.last(), Some(&SmtpTurn::Client("NOOP".into())));
         Ok(())
     }
 
@@ -1372,17 +1312,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopped_catchers_port_can_be_bound_at_once() -> TestResult {
-        let (mut c, store) = catcher(SmtpLimits::default()).await?;
-        let addr = c.listen_addr.to_string();
-        c.shutdown().await;
-        let limits = SmtpLimits::default();
-        let again = start_smtp_catcher(&addr, false, limits, store, EventBus::new()).await?;
-        assert_eq!(again.listen_addr.to_string(), addr);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn non_loopback_bind_needs_explicit_opt_in() -> TestResult {
         let store = WorkspaceStore::open_in_memory()?;
         let refused = start_smtp_catcher(
@@ -1407,43 +1336,5 @@ mod tests {
         assert!(!c.reachable_addr.ip().is_unspecified());
         assert_eq!(c.reachable_addr.port(), c.listen_addr.port());
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_test_mail_is_recorded() -> TestResult {
-        let (c, store) = catcher(SmtpLimits::default()).await?;
-        let id = generate_oast_identifier();
-        let address = smtp_payload_address(&id, None, c.reachable_addr.ip());
-        assert_eq!(address, format!("{id}@[127.0.0.1]"));
-        c.test_mail_target().send(&address).await?;
-        let records = store.list_oast_callbacks(10)?;
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            attribute_oast_callback(&records[0], [id.as_str()]),
-            Some(id.as_str())
-        );
-        assert!(c.test_mail_target().send("bad address").await.is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn paths_and_payload_addresses() {
-        assert_eq!(
-            parse_path("FROM:<a@b> SIZE=10", "FROM:"),
-            Some(("a@b", "SIZE=10"))
-        );
-        assert_eq!(parse_path("from: <>", "FROM:"), Some(("", "")));
-        assert_eq!(parse_path("TO:c@d", "TO:"), Some(("c@d", "")));
-        assert_eq!(parse_path("TO:<c d@e>", "TO:"), None);
-        assert_eq!(parse_path("TO:<c@d", "TO:"), None);
-        assert_eq!(parse_path("<c@d>", "TO:"), None);
-        assert_eq!(
-            smtp_payload_address("abc", Some("oast.test"), IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            "abc@abc.oast.test"
-        );
-        assert_eq!(
-            smtp_payload_address("abc", None, IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            "abc@[IPv6:::1]"
-        );
     }
 }

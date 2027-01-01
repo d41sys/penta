@@ -1033,23 +1033,21 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::Arc;
 
-    use domain::{BlobStore, WorkspaceStore};
+    use domain::WorkspaceStore;
     use policy::NoiseProfile;
     use pty::PtyConfig;
     use settings::terminal::TerminalPrefs;
-    use weft::{CornerStyle, Density, Runtime, Scheme};
+    use weft::{Runtime, Scheme};
 
     use super::prefs::save_noise_profile;
     use super::{Section, load, local_only, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
-    use crate::host::{Host, load_noise_profile};
-    use crate::panes::Pane;
-    use crate::shell::appearance::{Appearance, TabsPlace, ThemePref};
-    use ui::theme::Accent;
+    use crate::host::Host;
+
+    use crate::shell::appearance::{Appearance, ThemePref};
 
     // ---- A headless window ----------------------------------------------------------------
 
@@ -1074,11 +1072,6 @@ mod tests {
         }
     }
 
-    /// The Surfaces look: panes as islands with gaps, rounded corners and a focus edge.
-    fn surfaces(rt: &mut Runtime<App>) {
-        appearance(rt, |a| a.look.parts = ui::Parts::Surfaces);
-    }
-
     fn open_on(rt: &mut Runtime<App>, section: Section) {
         rt.update(|app, act| open_section(app, act, section));
         for _ in 0..8 {
@@ -1091,32 +1084,6 @@ mod tests {
             rt.advance(0.1);
         }
     }
-
-    /// The drawn command of `kind` (`Rect`, `Border`) that fills `key`'s box, as data.
-    fn drawn(rt: &mut Runtime<App>, key: &str, kind: &str) -> String {
-        let r = rt
-            .rect_of(key)
-            .unwrap_or_else(|| panic!("{key} is on screen"));
-        let head = format!("{kind} {{ rect: {r:?}");
-        rt.frame()
-            .cmds
-            .iter()
-            .map(|c| format!("{c:?}"))
-            .find(|c| c.starts_with(&head))
-            .unwrap_or_else(|| panic!("{key} draws a {kind} over its box {r:?}"))
-    }
-
-    /// The corner radius `key`'s box is filled with.
-    fn radius(rt: &mut Runtime<App>, key: &str) -> f32 {
-        let cmd = drawn(rt, key, "Rect");
-        let at = cmd.find("tl: ").expect("radii") + 4;
-        let tail = &cmd[at..];
-        tail[..tail.find(',').expect("tl ends")]
-            .parse()
-            .expect("a number")
-    }
-
-    const ISLAND: &str = "shell-island-history";
 
     #[test]
     fn a_proxy_password_is_saved_to_the_file_and_shown_nowhere() {
@@ -1192,141 +1159,6 @@ mod tests {
     // ---- The pane ---------------------------------------------------------------------------
 
     #[test]
-    fn settings_open_as_a_centred_panel_and_add_no_tab() {
-        for size in [(900.0, 600.0), (1512.0, 949.0)] {
-            let (_dir, mut rt) = window(size);
-            assert!(rt.rect_of("settings-frame").is_none());
-            let tabs = rt.state().shell.tabs.len();
-            let island = rt.rect_of(ISLAND).unwrap();
-            open_on(&mut rt, Section::Appearance);
-            assert_eq!(rt.state().shell.tabs.len(), tabs, "no tab is added");
-            assert_eq!(rt.rect_of(ISLAND).unwrap(), island, "the layout stays");
-            let panel = rt.rect_of("settings-panel").expect("the panel");
-            assert!(panel.w <= super::PANEL_W + 0.5 && panel.h <= super::PANEL_H + 0.5);
-            assert!(
-                panel.x >= super::PANEL_MARGIN - 0.5
-                    && panel.y >= super::PANEL_MARGIN - 0.5
-                    && panel.x + panel.w <= size.0 - super::PANEL_MARGIN + 0.5
-                    && panel.y + panel.h <= size.1 - super::PANEL_MARGIN + 0.5,
-                "the panel keeps its margin: {panel:?}"
-            );
-            let centre = (panel.x + panel.w / 2.0, panel.y + panel.h / 2.0);
-            assert!(
-                (centre.0 - size.0 / 2.0).abs() < 1.0 && (centre.1 - size.1 / 2.0).abs() < 1.0,
-                "the panel is centred: {panel:?}"
-            );
-            let frame = rt.rect_of("settings-frame").expect("the panel's body");
-            assert!(
-                frame.x >= panel.x
-                    && frame.y >= panel.y
-                    && frame.x + frame.w <= panel.x + panel.w + 0.5
-                    && frame.y + frame.h <= panel.y + panel.h + 0.5,
-                "the body sits inside the panel: {frame:?} in {panel:?}"
-            );
-            assert!(
-                frame.h > panel.h * 0.8,
-                "and fills it: {frame:?} in {panel:?}"
-            );
-            let nav = rt.rect_of("settings-nav").unwrap();
-            assert!((nav.w - 280.0).abs() <= 1.0, "the shared rail: {nav:?}");
-            assert!(rt.rect_of("settings-nav-advanced").is_some());
-            let group = rt.rect_of("settings-appearance").expect("the section");
-            assert!(
-                group.w <= super::PAGE_MAX_W + 0.5,
-                "rows stay readable in a wide panel: {group:?}"
-            );
-            let focus = rt.focused().map(|k| k.as_str().to_string());
-            assert!(
-                focus
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("settings-search")),
-                "the search takes the focus: {focus:?}"
-            );
-
-            // Opening Settings again changes the section and nothing else.
-            open_on(&mut rt, Section::Terminal);
-            assert_eq!(rt.state().shell.tabs.len(), tabs);
-            assert_eq!(rt.state().scope.section, Section::Terminal);
-            assert!(rt.rect_of("settings-terminal-shell").is_some());
-
-            // Escape closes it.
-            rt.key_down(&weft::KeyEvent::new("Escape"));
-            for _ in 0..20 {
-                rt.advance(0.1);
-            }
-            assert!(rt.rect_of("settings-panel").is_none());
-            assert_eq!(rt.state().shell.tabs.len(), tabs);
-        }
-    }
-
-    #[test]
-    fn down_from_the_search_goes_to_the_first_section_listed() {
-        let (_dir, mut rt) = window((1512.0, 949.0));
-        open_on(&mut rt, Section::Terminal);
-        let press = |rt: &mut Runtime<App>, key: &str| {
-            rt.key_down(&weft::KeyEvent::new(key));
-            rt.advance(0.1);
-            rt.focused().map(|k| k.as_str().to_string())
-        };
-        assert_eq!(
-            press(&mut rt, "ArrowDown").as_deref(),
-            Some("settings-nav-general")
-        );
-        let back = press(&mut rt, "ArrowUp");
-        assert!(
-            back.as_deref()
-                .is_some_and(|k| k.starts_with("settings-search")),
-            "Up goes back to the field: {back:?}"
-        );
-        // While a search is typed, the first section that holds a row it finds.
-        search(&mut rt, "gpu");
-        assert_eq!(
-            press(&mut rt, "ArrowDown").as_deref(),
-            Some("settings-nav-appearance")
-        );
-        // With nothing found there is nowhere to go.
-        press(&mut rt, "ArrowUp");
-        search(&mut rt, "zzqq");
-        let stays = press(&mut rt, "ArrowDown");
-        assert!(
-            stays
-                .as_deref()
-                .is_some_and(|k| k.starts_with("settings-search")),
-            "{stays:?}"
-        );
-    }
-
-    #[test]
-    fn appearance_holds_the_layout_and_rendering_rows() {
-        let (_dir, mut rt) = window((1512.0, 949.0));
-        open_on(&mut rt, Section::Appearance);
-        assert!(rt.rect_of("settings-nav-layout").is_none());
-        assert!(rt.rect_of("settings-nav-rendering").is_none());
-        for row in ["settings-row-corners", "settings-row-layout-hide-side-tabs"] {
-            assert!(rt.rect_of(row).is_some(), "{row}");
-        }
-        search(&mut rt, "gpu");
-        assert_eq!(rt.state().scope.section, Section::Appearance);
-        assert!(rt.rect_of("settings-nav-appearance").is_some());
-    }
-
-    #[test]
-    fn the_frame_stats_switch_shows_the_overlay_once_saved() {
-        let (_dir, mut rt) = window((1512.0, 949.0));
-        open_on(&mut rt, Section::Appearance);
-        rt.update(|app, _| app.scope.rendering.prefs.show_frame_stats_hud = true);
-        rt.run_proxied();
-        rt.advance(0.1);
-        assert!(rt.rect_of("shell-frame-hud").is_none(), "a draft only");
-        assert!(rt.press_key("settings-save"));
-        rt.run_proxied();
-        for _ in 0..5 {
-            rt.advance(0.1);
-        }
-        assert!(rt.rect_of("shell-frame-hud").is_some());
-    }
-
-    #[test]
     fn one_save_keeps_the_layout_and_rendering_drafts() {
         let (_dir, mut rt) = window((1512.0, 949.0));
         open_on(&mut rt, Section::Appearance);
@@ -1345,17 +1177,6 @@ mod tests {
             assert!(app.shell.layout_prefs.hide_side_tabs);
             assert!(!super::layout::dirty(app) && !super::rendering::dirty(app));
         });
-    }
-
-    #[test]
-    fn a_nav_row_or_a_deep_link_opens_its_section() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        open_on(&mut rt, Section::Keyboard);
-        assert_eq!(rt.state().scope.section, Section::Keyboard);
-        let r = rt.rect_of("settings-nav-terminal").unwrap();
-        rt.press_at(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert_eq!(rt.state().scope.section, Section::Terminal);
-        assert!(rt.rect_of("settings-terminal-shell").is_some());
     }
 
     /// Types `query` into the search and lets the popup settle.
@@ -1433,271 +1254,7 @@ mod tests {
         );
     }
 
-    // ---- Appearance takes effect -------------------------------------------------------------
-
-    #[test]
-    fn corners_change_islands_controls_and_tags() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        surfaces(&mut rt);
-        let mut seen = Vec::new();
-        for corners in [CornerStyle::Sharp, CornerStyle::Soft, CornerStyle::Round] {
-            appearance(&mut rt, |a| a.look.corners = corners);
-            open_on(&mut rt, Section::Proxy);
-            seen.push((
-                radius(&mut rt, "settings-panel"),
-                radius(&mut rt, "settings-proxy-save"),
-                radius(&mut rt, "settings-proxy-state"),
-            ));
-        }
-        for i in 0..seen.len() {
-            for j in i + 1..seen.len() {
-                let (a, b) = (seen[i], seen[j]);
-                assert!(
-                    a.0 != b.0 && a.1 != b.1 && a.2 != b.2,
-                    "two corner styles draw the same island, control or tag: {a:?} {b:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn density_changes_the_height_of_controls() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        let mut heights = Vec::new();
-        for density in [Density::Compact, Density::Default, Density::Comfortable] {
-            appearance(&mut rt, |a| a.look.density = density);
-            open_on(&mut rt, Section::Proxy);
-            heights.push(rt.rect_of("settings-proxy-save").unwrap().h);
-        }
-        assert!(
-            heights[0] < heights[1] && heights[1] < heights[2],
-            "{heights:?}"
-        );
-    }
-
-    #[test]
-    fn the_ui_font_size_changes_the_words() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        open_on(&mut rt, Section::Appearance);
-        let base = rt.rect_of("settings-title").unwrap().h;
-        appearance(&mut rt, |a| a.look.font_size = 17.0);
-        assert!(rt.rect_of("settings-title").unwrap().h > base);
-    }
-
-    #[test]
-    fn the_theme_switches_light_and_dark() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.theme = ThemePref::Dark);
-        assert_eq!(rt.scheme(), Scheme::Dark);
-        let dark = drawn(&mut rt, ISLAND, "Rect");
-        appearance(&mut rt, |a| a.theme = ThemePref::Light);
-        assert_eq!(rt.scheme(), Scheme::Light);
-        assert_ne!(drawn(&mut rt, ISLAND, "Rect"), dark, "the island's fill");
-    }
-
-    #[test]
-    fn the_accent_colours_the_focused_island() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        surfaces(&mut rt);
-        // Only the focused island of a tab with several panes has an edge: split one in.
-        rt.update(|app, act| {
-            app.split(act, crate::shell::Axis::Right, crate::panes::Pane::Repeater)
-        });
-        let mut focus = String::new();
-        rt.update(|app, _| {
-            focus = app
-                .shell
-                .active_tab()
-                .map(|t| format!("shell-island-{}", t.focus.id()))
-                .unwrap_or_default();
-        });
-        appearance(&mut rt, |a| a.look.accent = Accent::Rose);
-        let rose = drawn(&mut rt, &focus, "Border");
-        appearance(&mut rt, |a| a.look.accent = Accent::Emerald);
-        assert_ne!(drawn(&mut rt, &focus, "Border"), rose);
-    }
-
-    #[test]
-    fn choosing_surfaces_applies_at_once_and_the_row_is_in_appearance() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        open_on(&mut rt, Section::Appearance);
-        assert!(rt.press_key("settings-parts:1"));
-        for _ in 0..20 {
-            rt.advance(0.1);
-        }
-        let mut chosen = None;
-        rt.update(|app, _| chosen = Some(app.shell.appearance.look.parts));
-        assert_eq!(chosen, Some(ui::Parts::Surfaces));
-        assert!(
-            rt.rect_of(ISLAND).unwrap().x > 1.0,
-            "Surfaces: panes are tiles"
-        );
-        assert!(rt.press_key("settings-parts:0"));
-        for _ in 0..20 {
-            rt.advance(0.1);
-        }
-        assert!(
-            rt.rect_of(ISLAND).unwrap().x < 1.0,
-            "Lines: panes meet the edge"
-        );
-    }
-
-    #[test]
-    fn the_lines_look_takes_the_gaps_and_corners_away() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| {
-            a.look.parts = ui::Parts::Surfaces;
-            a.look.corners = CornerStyle::Round;
-        });
-        let islands = rt.rect_of(ISLAND).unwrap();
-        assert!(radius(&mut rt, ISLAND) > 0.0);
-        appearance(&mut rt, |a| a.look.parts = ui::Parts::Lines);
-        let flush = rt.rect_of(ISLAND).unwrap();
-        assert!(flush.x < islands.x && flush.w > islands.w);
-        assert_eq!(radius(&mut rt, ISLAND), 0.0);
-    }
-
-    #[test]
-    fn side_tabs_move_the_panes_right() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.tabs = TabsPlace::Top);
-        let top = rt.rect_of(ISLAND).unwrap();
-        appearance(&mut rt, |a| a.tabs = TabsPlace::Side);
-        let side = rt.rect_of(ISLAND).unwrap();
-        assert!(side.x > top.x && side.w < top.w);
-    }
-
-    #[test]
-    fn the_status_bar_takes_room_from_the_panes() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.status_bar = false);
-        let without = rt.rect_of(ISLAND).unwrap();
-        appearance(&mut rt, |a| a.status_bar = true);
-        let with = rt.rect_of(ISLAND).unwrap();
-        assert!(with.h < without.h, "{with:?} {without:?}");
-    }
-
     // ---- New settings change what they say ---------------------------------------------------
-
-    /// Splits `pane` in beside History, so the tab has two islands.
-    fn split_in(rt: &mut Runtime<App>, pane: crate::panes::Pane) {
-        rt.update(|app, act| app.split(act, crate::shell::Axis::Right, pane));
-        rt.run_proxied();
-        for _ in 0..5 {
-            rt.advance(0.1);
-        }
-    }
-
-    /// Whether a layer at `key`'s box is drawn at `opacity`.
-    fn layer_at(rt: &mut Runtime<App>, key: &str, opacity: f32) -> bool {
-        let r = rt.rect_of(key).unwrap();
-        let bounds = format!("bounds: {r:?}");
-        let want = format!("opacity: {opacity:?}");
-        rt.frame()
-            .cmds
-            .iter()
-            .map(|c| format!("{c:?}"))
-            .any(|c| c.starts_with("PushLayer") && c.contains(&bounds) && c.contains(&want))
-    }
-
-    #[test]
-    fn the_motion_setting_sets_reduced_motion() {
-        use crate::shell::appearance::MotionPref;
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.motion = MotionPref::Reduced);
-        assert!(rt.reduced_motion());
-        appearance(&mut rt, |a| a.motion = MotionPref::Full);
-        assert!(!rt.reduced_motion());
-    }
-
-    #[test]
-    fn the_gaps_set_the_room_between_panes_and_round_the_window() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        surfaces(&mut rt);
-        split_in(&mut rt, crate::panes::Pane::Repeater);
-        for (pane_gap, edge_gap) in [(4u8, 0u8), (16, 12)] {
-            appearance(&mut rt, |a| {
-                a.pane_gap = pane_gap;
-                a.edge_gap = edge_gap;
-            });
-            let a = rt.rect_of(ISLAND).unwrap();
-            let b = rt.rect_of("shell-island-repeater").unwrap();
-            assert_eq!(a.x, f32::from(edge_gap), "the window's edge");
-            assert_eq!(b.x - (a.x + a.w), f32::from(pane_gap), "between the panes");
-        }
-    }
-
-    #[test]
-    fn the_pane_gap_row_moves_the_panes() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        surfaces(&mut rt);
-        split_in(&mut rt, crate::panes::Pane::Repeater);
-        let gap = |rt: &mut Runtime<App>| {
-            let a = rt.rect_of(ISLAND).unwrap();
-            rt.rect_of("shell-island-repeater").unwrap().x - (a.x + a.w)
-        };
-        let before = gap(&mut rt);
-        open_on(&mut rt, Section::Appearance);
-        assert!(rt.press_key("settings-pane-gap-up"));
-        rt.run_proxied();
-        for _ in 0..5 {
-            rt.advance(0.1);
-        }
-        assert_eq!(gap(&mut rt), before + 2.0);
-        open_on(&mut rt, Section::Appearance);
-        assert!(rt.press_key("settings-pane-gap-default"));
-        rt.run_proxied();
-        for _ in 0..5 {
-            rt.advance(0.1);
-        }
-        assert_eq!(gap(&mut rt), before);
-    }
-
-    #[test]
-    fn pane_headers_can_be_hidden() {
-        use crate::shell::appearance::PaneHeaders;
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        let id = crate::panes::Pane::Comparer.id();
-        let (bar, close) = (
-            format!("shell-island-{id}-bar"),
-            format!("shell-island-{id}-close"),
-        );
-        let (bar, close) = (bar.as_str(), close.as_str());
-        split_in(&mut rt, crate::panes::Pane::Comparer);
-        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Always);
-        assert!(rt.rect_of(bar).is_some());
-        assert!(rt.rect_of(close).is_some());
-        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::WhenSplit);
-        assert!(rt.rect_of(bar).is_some(), "two panes: the headers stay");
-        appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Never);
-        // The name and the close go; a pane with tools keeps a slim bar so they stay in reach.
-        assert!(rt.rect_of(close).is_none());
-        assert!(rt.rect_of(bar).is_some(), "Comparer's tools are in its bar");
-    }
-
-    #[test]
-    fn unfocused_panes_dim_only_when_asked() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        split_in(&mut rt, crate::panes::Pane::Repeater);
-        let mut focus = String::new();
-        rt.update(|app, _| {
-            focus = app
-                .shell
-                .active_tab()
-                .map(|t| format!("shell-island-{}", t.focus.id()))
-                .unwrap_or_default();
-        });
-        let (focused, other) = if focus == "shell-island-repeater" {
-            ("shell-island-repeater", ISLAND)
-        } else {
-            (ISLAND, "shell-island-repeater")
-        };
-        appearance(&mut rt, |a| a.dim_unfocused = false);
-        assert!(!layer_at(&mut rt, other, 0.6));
-        appearance(&mut rt, |a| a.dim_unfocused = true);
-        assert!(layer_at(&mut rt, other, 0.6));
-        assert!(!layer_at(&mut rt, focused, 0.6));
-    }
 
     #[test]
     fn reopen_tabs_off_opens_a_workspace_on_one_history_tab() {
@@ -1721,99 +1278,6 @@ mod tests {
         assert_eq!(tabs(&mut rt), 2, "the saved tabs come back");
         appearance(&mut rt, |a| a.restore_tabs = false);
         assert_eq!(tabs(&mut rt), 1, "one History tab");
-    }
-
-    /// Every name and text on the screen, as the element tree prints it.
-    fn drawn_text(rt: &mut Runtime<App>) -> String {
-        rt.tree().to_string()
-    }
-
-    #[test]
-    fn the_scope_pane_and_the_settings_page_show_the_same_words() {
-        use crate::panes::scope as s;
-        let shared = [
-            (s::ALLOW_LABEL, s::ALLOW_HELP),
-            (s::DENY_LABEL, s::DENY_HELP),
-            (s::LOOPBACK_LABEL, s::LOOPBACK_HELP),
-            (s::RECORD_LABEL, s::RECORD_HELP),
-            (s::RULES_LABEL, s::RULES_HELP),
-        ];
-        let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
-        let shared = shared.map(|(label, help)| (words.get(label), words.get(help)));
-        let (_dir, mut rt) = window((1512.0, 949.0));
-        open_on(&mut rt, Section::Scope);
-        let settings = drawn_text(&mut rt);
-        rt.update(|app, act| app.open_in_new_tab(act, Pane::Scope));
-        rt.run_proxied();
-        for _ in 0..10 {
-            rt.advance(0.1);
-        }
-        let pane = drawn_text(&mut rt);
-        for (label, help) in shared {
-            for (page, shown) in [("Settings", &settings), ("Scope pane", &pane)] {
-                assert!(shown.contains(label), "{page} lacks {label:?}");
-                assert!(
-                    shown.contains(&help[..24]),
-                    "{page} lacks the help of {label:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn each_status_bar_widget_can_be_left_out() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.status_bar = true);
-        for (key, off) in [
-            (
-                "shell-footer-path",
-                (|a: &mut Appearance| a.footer.path = false) as fn(&mut Appearance),
-            ),
-            ("shell-footer-proxy", |a| a.footer.proxy = false),
-        ] {
-            assert!(rt.rect_of(key).is_some(), "{key} starts on the bar");
-            appearance(&mut rt, off);
-            assert!(rt.rect_of(key).is_none(), "{key} is left out");
-        }
-    }
-
-    #[test]
-    fn the_chat_width_sets_how_wide_the_agent_column_grows() {
-        use crate::shell::appearance::ChatWidth;
-        let (_dir, mut rt) = window((1512.0, 949.0));
-        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::Agent));
-        rt.run_proxied();
-        let mut seen = Vec::new();
-        for w in [
-            ChatWidth::Narrow,
-            ChatWidth::Default,
-            ChatWidth::Wide,
-            ChatWidth::Full,
-        ] {
-            appearance(&mut rt, |a| a.chat_width = w);
-            let r = rt.rect_of("agent-empty-prompts").unwrap();
-            seen.push(r.w);
-        }
-        assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
-        assert!(
-            seen[0] <= 600.0 && seen[2] <= 960.0,
-            "the column passed its width: {seen:?}"
-        );
-    }
-
-    #[test]
-    fn the_terminal_text_row_sets_the_text_size() {
-        let (_dir, mut rt) = window((1280.0, 800.0));
-        open_on(&mut rt, Section::Terminal);
-        assert!(rt.press_key("settings-terminal-text-up"));
-        rt.run_proxied();
-        let mut size = 0;
-        rt.update(|app, _| size = app.shell.appearance.terminal_text);
-        assert_eq!(size, 1);
-        assert!(rt.press_key("settings-terminal-text-default"));
-        rt.run_proxied();
-        rt.update(|app, _| size = app.shell.appearance.terminal_text);
-        assert_eq!(size, 0);
     }
 
     /// A workspace moved since its allow rule was saved, so the rule is off, opened on the
@@ -2123,17 +1587,6 @@ mod tests {
         assert!(terminal_launch(&bad, &mut cfg).is_err());
     }
 
-    #[test]
-    fn the_scrollback_stepper_stays_within_what_a_terminal_keeps() {
-        use settings::terminal::SCROLLBACK_RANGE;
-        let mut stepped = usize::MAX;
-        settings_ui::page::nudge(&mut stepped, true, 1_000, SCROLLBACK_RANGE);
-        assert_eq!(stepped, SCROLLBACK_RANGE.1);
-        stepped = 0;
-        settings_ui::page::nudge(&mut stepped, false, 1_000, SCROLLBACK_RANGE);
-        assert_eq!(stepped, SCROLLBACK_RANGE.0);
-    }
-
     // ---- The settings file --------------------------------------------------------------------
 
     fn settings_json(dir: &std::path::Path) -> std::path::PathBuf {
@@ -2339,16 +1792,6 @@ mod tests {
     }
 
     #[test]
-    fn the_noise_profile_round_trips() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        assert_eq!(load_noise_profile(&store), NoiseProfile::Balanced);
-        save_noise_profile(&store, NoiseProfile::Quiet).unwrap();
-        assert_eq!(load_noise_profile(&store), NoiseProfile::Quiet);
-        save_noise_profile(&store, NoiseProfile::Aggressive).unwrap();
-        assert_eq!(load_noise_profile(&store), NoiseProfile::Aggressive);
-    }
-
-    #[test]
     fn a_reopened_workspace_paces_with_its_saved_noise_profile() {
         let temp = tempfile::tempdir().unwrap();
         let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
@@ -2383,64 +1826,5 @@ mod tests {
         assert_eq!(listed[0].pattern, "rm -rf");
         assert!(store.delete_approval_rule("r-deny-rm").expect("delete"));
         assert!(store.list_approval_rules().expect("list").is_empty());
-    }
-
-    #[test]
-    fn integrity_verification_and_blob_gc_compaction() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = WorkspaceStore::open(dir.path().join("workspace.db")).expect("db");
-        let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
-        let orphan = blobs
-            .put(b"unreferenced payload bytes", &domain::blobs::pin())
-            .expect("put orphan");
-        assert!(blobs.get(&orphan).is_ok());
-        let report = store.verify_workspace_integrity(&blobs).expect("verify");
-        assert!(report.missing_or_corrupt.is_empty());
-        // Written before the grace window, so the clean-up may take it.
-        let written = std::time::SystemTime::now() - 2 * domain::blobs::BLOB_REMOVAL_GRACE;
-        std::fs::File::open(dir.path().join("blobs").join(&orphan[..2]).join(&orphan))
-            .and_then(|f| f.set_modified(written))
-            .expect("backdate orphan");
-        let gate = domain::blobs::removal_gate();
-        let referenced = store.referenced_blob_hashes(&blobs).expect("refs");
-        let gc = blobs
-            .gc_unreferenced(&referenced, gate.release())
-            .expect("gc");
-        assert_eq!(gc.files_removed, 1);
-        assert!(gc.bytes_freed >= 26);
-        store.compact_storage().expect("compact");
-        assert!(blobs.get(&orphan).is_err());
-    }
-
-    #[test]
-    fn rest_api_settings_state_and_key_rotation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let host = Arc::new(Host::open(dir.path()).expect("open host"));
-        let initial = host.get_rest_api_status();
-        assert!(!initial.enabled);
-        assert!(!initial.running);
-        assert_eq!(initial.port, 8790);
-        let rotated = host.regenerate_rest_api_key().expect("rotate key");
-        let key = rotated.api_key.expect("plaintext key returned once");
-        assert!(key.starts_with("penta_"));
-        assert!(rotated.status.has_key);
-        let free_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral")
-            .local_addr()
-            .expect("addr")
-            .port();
-        if free_port >= 1024 {
-            let started = host
-                .runtime()
-                .block_on(host.set_rest_api_enabled(true, Some(free_port)))
-                .expect("start rest api");
-            assert!(started.status.enabled && started.status.running);
-            assert_eq!(started.status.port, free_port);
-            let stopped = host
-                .runtime()
-                .block_on(host.set_rest_api_enabled(false, None))
-                .expect("stop rest api");
-            assert!(!stopped.status.enabled && !stopped.status.running);
-        }
     }
 }

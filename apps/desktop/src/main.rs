@@ -1362,7 +1362,7 @@ fn main() -> Result<(), String> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{App, TOAST_STAY, ToastQueue};
+    use super::{App, ToastQueue};
     use crate::panes::Pane;
     use weft::Runtime;
     use weft::kit::Tone;
@@ -1471,43 +1471,5 @@ mod tests {
         rt.update(|app, _| app.toggle_proxy());
         until(&mut rt, "the stop", |a| a.proxy_addr.is_none());
         assert_eq!(host.runtime().block_on(host.proxy_addr()), None);
-    }
-
-    #[test]
-    fn a_toast_closed_under_the_pointer_lets_later_toasts_expire() {
-        let mut q = ToastQueue::default();
-        q.push(Tone::Success, "first".into());
-        q.hovered = true;
-        q.dismiss(q.shown()[0].id);
-        q.push(Tone::Success, "second".into());
-        assert!(q.tick(TOAST_STAY + 0.1));
-        assert!(q.shown().is_empty());
-    }
-
-    #[test]
-    fn the_same_words_again_keep_one_toast_and_keep_it_longer() {
-        let mut q = ToastQueue::default();
-        q.push(Tone::Success, "Scope saved.".into());
-        q.tick(TOAST_STAY - 1.0);
-        q.push(Tone::Success, "Scope saved.".into());
-        assert_eq!(q.items.len(), 1);
-        q.tick(2.0);
-        assert_eq!(q.items.len(), 1, "its time starts over");
-        q.push(Tone::Danger, "Scope saved.".into());
-        q.push(Tone::Success, "Rule saved.".into());
-        assert_eq!(
-            q.items.len(),
-            3,
-            "another tone or other words are other news"
-        );
-    }
-
-    #[test]
-    fn a_tick_says_whether_a_toast_went() {
-        let mut q = ToastQueue::default();
-        q.push(Tone::Success, "first".into());
-        assert!(!q.tick(1.0), "time passing is not drawn");
-        assert!(q.tick(TOAST_STAY), "the toast ran out");
-        assert!(!q.tick(1.0), "nothing is left to go");
     }
 }

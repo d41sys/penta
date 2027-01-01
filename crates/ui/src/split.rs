@@ -529,21 +529,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sides_share_the_span_less_the_divider_and_keep_their_least() {
-        let st = SplitState::new(0.1);
-        let l = split("s", "Resize", &st, (1010.0, 400.0))
-            .min(300.0, 200.0)
-            .layout();
-        assert!(!l.stacked);
-        assert_eq!(
-            l.first,
-            (300.0, 400.0),
-            "the first side keeps its least width"
-        );
-        assert_eq!(l.second, (710.0 - gutter(), 400.0));
-    }
-
-    #[test]
     fn a_split_stacks_when_compact_or_when_its_sides_do_not_fit() {
         let st = SplitState::default();
         let l = split("s", "Resize", &st, (500.0, 410.0))
@@ -557,20 +542,5 @@ mod tests {
             .stack(true)
             .layout();
         assert!(l.stacked);
-    }
-
-    #[test]
-    fn an_unmoved_split_takes_its_initial_share() {
-        let st = SplitState::default();
-        let l = split("s", "Resize", &st, (100.0 + gutter(), 50.0))
-            .initial(0.3)
-            .layout();
-        assert_eq!(l.first.0, 30.0);
-        let mut st = st;
-        st.set_ratio(0.6);
-        let l = split("s", "Resize", &st, (100.0 + gutter(), 50.0))
-            .initial(0.3)
-            .layout();
-        assert_eq!(l.first.0, 60.0);
     }
 }

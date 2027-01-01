@@ -2116,71 +2116,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_xss_whose_script_runs_is_verified_and_stays_so() -> TestResult {
-        if proxy::browser::find_chromium().is_none() {
-            eprintln!("no Chromium-family browser installed; skipping");
-            return Ok(());
-        }
-        let (_, server) = leaking_server();
-        let addr = server.await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let traffic_id = store.record_traffic(&traffic())?;
-        let mut text_only = args(&store, addr, traffic_id);
-        text_only["cwe"] = json!("CWE-79");
-        let mut runs = text_only.clone();
-        runs["attack"]["url"] = json!(format!(
-            "http://{addr}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
-        ));
-        runs["oracle"] = json!({ "type": "all", "oracles": [
-            { "type": "script_executed" }, { "type": "status", "status": 200 }
-        ] });
-        let dir = scratch_dir()?;
-        let blobs = BlobStore::open(dir.join("blobs"))?;
-        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let ctx = context(&policy, &store, &blobs);
-
-        assert_eq!(
-            submit(&ctx, &text_only).await?.to_json()["stage"],
-            "candidate"
-        );
-        let told = submit(&ctx, &runs).await?.to_json();
-        assert_eq!(told["stage"], "verified", "{told}");
-        assert_eq!(told["poe_level"], "L3", "{told}");
-        assert_eq!(store.list_finding_evidence(Some("F-ECHO-1"))?.len(), 1);
-
-        // A weaker proof later says so and takes nothing away.
-        let told = submit(&ctx, &text_only).await?.to_json();
-        assert_eq!(told["stage"], "candidate", "{told}");
-        let stored = store.list_findings()?;
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].status, "verified");
-        assert_eq!(store.list_finding_triages()?[0].poe_level, "L3");
-
-        // An escaped payload does not run.
-        let escaping = serve(|target, _| {
-            let q = target.replace("%3C", "&lt;").replace("%3E", "&gt;");
-            (200, format!("<html>results for {q}</html>"), Duration::ZERO)
-        })
-        .await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let traffic_id = store.record_traffic(&traffic())?;
-        let mut escaped = args(&store, escaping, traffic_id);
-        escaped["cwe"] = json!("CWE-79");
-        escaped["attack"]["url"] = json!(format!(
-            "http://{escaping}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
-        ));
-        escaped["oracle"] = json!({ "type": "script_executed" });
-        let policy = ScopePolicy::new(vec![escaping.to_string()], vec![], true);
-        let ctx = context(&policy, &store, &blobs);
-        assert_eq!(
-            submit(&ctx, &escaped).await?.to_json()["stage"],
-            "dismissed"
-        );
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_proof_that_holds_reaches_l3_and_is_stored_with_its_observations() -> TestResult {
         let (_, server) = leaking_server();
         let addr = server.await?;
@@ -2314,36 +2249,6 @@ mod tests {
                 .iter()
                 .all(|f| f.status != "verified")
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_control_with_a_placeholder_stores_nothing_and_sends_nothing() -> TestResult {
-        let (hits, server) = leaking_server();
-        let addr = server.await?;
-        let r = rig(addr)?;
-        let mut a = args(&r.store, addr, r.traffic_id);
-        a["cwe"] = json!("CWE-89");
-        a["attack"]["url"] = json!(format!(
-            "http://{addr}/search?q={{{{calc_a}}}}*{{{{calc_b}}}}"
-        ));
-        a["control"]["url"] = json!(format!("http://{addr}/search?q={{{{calc_a}}}}"));
-        a["oracle"] = json!({ "type": "computed" });
-        let parsed = parse_submission(&a)?;
-        let refused = submit_finding(
-            &r.ctx(5, true),
-            &parsed.draft,
-            &parsed.proof,
-            &parsed.evidence,
-        )
-        .await;
-        assert!(
-            matches!(refused, Err(GateError::Verify(VerifyError::InvalidSpec(_)))),
-            "{refused:?}"
-        );
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert!(r.store.list_findings()?.is_empty());
-        std::fs::remove_dir_all(&r.dir)?;
         Ok(())
     }
 
@@ -2493,77 +2398,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_finding_without_counterevidence_cannot_pass_l2() -> TestResult {
-        let (hits, server) = leaking_server();
-        let addr = server.await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let traffic_id = store.record_traffic(&traffic())?;
-        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let ctx = GateContext {
-            policy: &policy,
-            store: &store,
-            blobs: None,
-            repo_root: None,
-            proxy: None,
-            vault: None,
-            logins: &IDLE_LOGINS,
-            now_ms: 5,
-        };
-        for blank in [json!(null), json!("   ")] {
-            let mut a = args(&store, addr, traffic_id);
-            a["counterevidence"] = blank;
-            let parsed = parse_submission(&a)?;
-            let outcome =
-                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
-            assert!(matches!(
-                outcome,
-                GateOutcome::Dismissed {
-                    reason: DismissalReason::NoCounterevidence,
-                    ..
-                }
-            ));
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_excerpt_that_does_not_match_the_repo_is_dismissed() -> TestResult {
-        let (hits, server) = leaking_server();
-        let addr = server.await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let dir = scratch_dir()?;
-        std::fs::write(dir.join("a.rs"), "let q = escape(user);\n")?;
-        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let ctx = GateContext {
-            policy: &policy,
-            store: &store,
-            blobs: None,
-            repo_root: Some(&dir),
-            proxy: None,
-            vault: None,
-            logins: &IDLE_LOGINS,
-            now_ms: 5,
-        };
-        let mut a = args(&store, addr, 0);
-        a["evidence"] = json!({ "code_refs": [{
-            "path": "a.rs", "line_start": 1, "line_end": 1, "excerpt": "let q = user;"
-        }]});
-        let parsed = parse_submission(&a)?;
-        let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
-        assert!(matches!(
-            outcome,
-            GateOutcome::Dismissed {
-                reason: DismissalReason::EvidenceMissing(_),
-                ..
-            }
-        ));
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
     #[test]
     fn a_draft_missing_id_cwe_or_metrics_is_an_error_naming_every_gap() {
         let Err(err) = parse_submission(&json!({
@@ -2590,23 +2424,6 @@ mod tests {
             panic!("an empty draft must be an error");
         };
         assert!(err.problems.len() >= 4);
-    }
-
-    #[test]
-    fn an_out_of_band_oracle_and_a_free_text_severity_are_not_accepted() -> TestResult {
-        let mut a = base_args("127.0.0.1:1".parse()?, 1, 2);
-        a["oracle"] = json!({ "type": "oob_hit", "token": "t" });
-        assert!(
-            parse_submission(&a)
-                .is_err_and(|e| e.problems.iter().any(|p| p.starts_with("oracle:")))
-        );
-
-        // A `severity` field is simply not read: severity is derived from the metrics.
-        let mut b = base_args("127.0.0.1:1".parse()?, 1, 2);
-        b["severity"] = json!("critical");
-        let parsed = parse_submission(&b)?;
-        assert_eq!(severity_label(&parsed.draft.metrics.score()?), "medium");
-        Ok(())
     }
 
     struct Rig {

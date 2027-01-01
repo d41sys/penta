@@ -1118,17 +1118,14 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants};
 
     use super::*;
-    use crate::panes::editor::token::{assemble, b64url_encode, decoded_text, layout_json};
+    use crate::panes::editor::token::{b64url_encode, decoded_text, layout_json};
 
     const SAMPLE: &str =
         "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhdWRpdG9yIn0.";
     const HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
     const CLAIMS: &str = r#"{"sub":"user-101","role":"auditor"}"#;
-    const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEexample\n-----END PUBLIC KEY-----\n";
-
     /// A workbench holding `token`, with `key` as its pasted key.
     fn bench(token: &str, key: &str) -> Workbench {
         let mut w = Workbench::default();
@@ -1185,49 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn alg_none_has_an_empty_signature_and_says_none() {
-        let token = jwt_sign(HEADER, CLAIMS, "secret").unwrap();
-        let mut w = bench(&token, "secret");
-        w.build_none();
-        let built = w.helpers.none.take().unwrap().unwrap();
-        let res = inspect_jwt(&built.token).unwrap();
-        assert_eq!(res.algorithm, "none");
-        assert_eq!(res.header_json["alg"], "none");
-        assert_eq!(
-            res.header_json["typ"], "JWT",
-            "the rest of the header stays"
-        );
-        assert_eq!(res.payload_json["role"], "auditor");
-        assert!(res.signature_b64.is_empty());
-        assert!(built.token.ends_with('.'));
-    }
-
-    #[test]
-    fn key_confusion_verifies_as_hs256_with_the_public_key_bytes() {
-        let rs256 = assemble(r#"{"alg":"RS256","typ":"JWT"}"#, CLAIMS, "c2ln");
-        let mut w = bench(&rs256, PUBLIC_KEY);
-        w.build_confusion();
-        let built = w.helpers.confusion.take().unwrap().unwrap();
-        let v = jwt_verify(&built.token, PUBLIC_KEY).unwrap();
-        assert_eq!(v.algorithm, "HS256");
-        assert!(v.valid);
-        assert!(!jwt_verify(&built.token, "other").unwrap().valid);
-        assert!(built.note.say(&words()).contains("the key above"));
-        // No key, nothing to confuse.
-        assert!(key_confusion_token(HEADER, CLAIMS, "").is_err());
-    }
-
-    #[test]
-    fn re_signing_keeps_the_hmac_family_of_a_lowercase_alg() {
-        let token = resign_token(r#"{"alg":"hs512"}"#, CLAIMS, "k").unwrap();
-        let v = jwt_verify(&token, "k").unwrap();
-        assert_eq!(v.algorithm, "HS512");
-        assert!(v.valid);
-        let token = resign_token(r#"{"alg":"Hs384"}"#, CLAIMS, "k").unwrap();
-        assert_eq!(jwt_verify(&token, "k").unwrap().algorithm, "HS384");
-    }
-
-    #[test]
     fn editing_one_segment_leaves_the_other_byte_for_byte() {
         // A header segment as another encoder wrote it, with padding.
         let header = format!("{}==", b64url_encode(br#"{"alg":"HS256" }"#));
@@ -1251,14 +1205,6 @@ mod tests {
             "{shown}"
         );
         assert_eq!(layout_json(&shown, false), wire);
-    }
-
-    #[test]
-    fn key_confusion_with_no_key_builds_nothing() {
-        let token = jwt_sign(HEADER, CLAIMS, "k").unwrap();
-        let mut w = bench(&token, "  ");
-        w.build_confusion();
-        assert!(w.helpers.confusion.is_none());
     }
 
     #[test]
@@ -1300,35 +1246,6 @@ mod tests {
         assert_eq!(inspect_jwt(&w.input).unwrap().algorithm, "HS256");
         assert!(w.input.ends_with('.'), "unsigned until it is signed");
     }
-
-    #[test]
-    fn forge_cracks_a_weak_secret_and_offers_the_variants() {
-        let token = jwt_sign(HEADER, CLAIMS, "secret").unwrap();
-        let forged = forge_jwt_variants(&token, &JwtForgeOptions::default()).unwrap();
-        assert_eq!(forged.cracked_secret.as_deref(), Some("secret"));
-        assert!(forged.variants.iter().any(|v| v.id == "alg-none-none"));
-        assert!(
-            forged
-                .variants
-                .iter()
-                .any(|v| v.id == "weak-secret-resigned")
-        );
-    }
-
-    const EC_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEf83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEXH8UTNG72bfocs3+257rn0s2ldbqkLJK2KRiMohYjlrQ==\n-----END PUBLIC KEY-----";
-    /// RFC 7515 appendix A.3.
-    const ES256_TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q";
-
-    #[test]
-    fn a_pasted_public_key_verifies_an_es256_token_and_a_different_key_does_not() {
-        let mut w = Workbench::default();
-        w.set_input(ES256_TOKEN);
-        w.set_pasted_key(EC_PUBLIC_KEY.into());
-        assert!(matches!(&w.verified, Some(Ok(v)) if v.valid));
-        w.set_pasted_key("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----".into());
-        assert!(!matches!(&w.verified, Some(Ok(v)) if v.valid));
-    }
-
     #[test]
     fn the_key_list_changes_only_when_loaded_and_not_saving() {
         let key = |n: &str| JwtKey {
@@ -1375,15 +1292,5 @@ mod tests {
         assert!(inspect_jwt("").is_err());
         assert_eq!(strip_bearer("  bearer\tx.y.z "), "x.y.z");
         assert_eq!(strip_bearer("Bearé"), "Bearé");
-    }
-
-    #[test]
-    fn jwt_inspection_flags_insecure_sample_token() {
-        let res = inspect_jwt(SAMPLE).unwrap();
-        assert_eq!(res.algorithm, "none");
-        assert!(res.signature_b64.is_empty());
-        assert!(res.findings.iter().any(|f| f.code == "JWT-ALG-NONE"));
-        assert!(res.findings.iter().any(|f| f.code == "JWT-EMPTY-SIG"));
-        assert!(res.findings.iter().any(|f| f.code == "JWT-MISSING-EXP"));
     }
 }

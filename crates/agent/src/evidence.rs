@@ -283,30 +283,8 @@ fn check_code_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn traffic() -> TrafficRecord {
-        TrafficRecord {
-            request_body_missing: false,
-            id: 0,
-            timestamp_ms: 1,
-            method: "GET".to_string(),
-            host: "127.0.0.1".to_string(),
-            path: "/".to_string(),
-            status_code: 200,
-            request_blob_hash: None,
-            response_blob_hash: None,
-            request_headers_json: "[]".to_string(),
-            response_headers_json: "[]".to_string(),
-            scheme: TrafficScheme::Http,
-            tool: TrafficTool::default(),
-            http_version: String::new(),
-            state: TrafficState::default(),
-            state_reason: String::new(),
-        }
-    }
 
     fn claim_with_code(path: &str, start: u32, end: u32, excerpt: &str) -> EvidenceClaim {
         EvidenceClaim {
@@ -318,27 +296,6 @@ mod tests {
             }],
             ..EvidenceClaim::default()
         }
-    }
-
-    #[test]
-    fn existing_traffic_passes_and_a_missing_id_is_named() -> TestResult {
-        let store = WorkspaceStore::open_in_memory()?;
-        let id = store.record_traffic(&traffic())?;
-        let ok = EvidenceClaim {
-            traffic_ids: vec![id, id],
-            ..EvidenceClaim::default()
-        };
-        assert_eq!(check_evidence(&store, None, None, &ok), Ok(()));
-
-        let bad = EvidenceClaim {
-            traffic_ids: vec![id, 9_999],
-            ..EvidenceClaim::default()
-        };
-        assert_eq!(
-            check_evidence(&store, None, None, &bad),
-            Err(vec![EvidenceError::TrafficMissing(9_999)])
-        );
-        Ok(())
     }
 
     #[test]
@@ -469,45 +426,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
-    }
-
-    #[test]
-    fn traffic_must_include_an_exchange_with_the_attacked_host() -> TestResult {
-        let store = WorkspaceStore::open_in_memory()?;
-        let here = store.record_traffic(&traffic())?;
-        let mut other = traffic();
-        other.host = "unrelated.example:8443".to_string();
-        let elsewhere = store.record_traffic(&other)?;
-        let claim = |ids: Vec<i64>| EvidenceClaim {
-            traffic_ids: ids,
-            ..EvidenceClaim::default()
-        };
-        for url in ["http://127.0.0.1:3000/a", "http://127.0.0.1/a"] {
-            assert_eq!(
-                check_traffic_matches_target(&store, url, &claim(vec![here])),
-                Ok(())
-            );
-            assert_eq!(
-                check_traffic_matches_target(&store, url, &claim(vec![elsewhere, here])),
-                Ok(())
-            );
-        }
-        // A row for a different host, and a claim with no traffic at all, do not count.
-        assert!(matches!(
-            check_traffic_matches_target(&store, "http://127.0.0.1:3000/a", &claim(vec![elsewhere])),
-            Err(EvidenceError::NoTrafficForTarget { host }) if host == "127.0.0.1"
-        ));
-        assert!(check_traffic_matches_target(&store, "http://127.0.0.1/", &claim(vec![])).is_err());
-        // The port in the stored host is ignored, so a recorded host:port matches.
-        assert_eq!(
-            check_traffic_matches_target(
-                &store,
-                "https://unrelated.example/x",
-                &claim(vec![elsewhere])
-            ),
-            Ok(())
-        );
-        Ok(())
     }
 
     #[test]

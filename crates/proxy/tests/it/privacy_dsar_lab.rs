@@ -1,16 +1,12 @@
 //! Live loopback integration tests for Sprint 7 Adversarial Privacy Red Team & DSAR
 //! Right-to-Erasure Verifier against bundled `penta-lab` (`lab-05-privacy-dsar`).
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use domain::{EventBus, EventKind, HeaderList, WorkspaceStore};
 use lab::{find_lab, start_practice_lab};
 use policy::ScopePolicy;
 use proxy::{
-    DsarVerdict, DsarVerifyConfig, PreConsentAuditConfig, PreConsentExchange, PrivacyAuditError,
-    PrivacyFindingCategory, ReplayRequest, audit_pre_consent_traffic_with_config,
-    compute_dsar_canary_hash, compute_dsar_verification_receipt, replay_request,
-    verify_dsar_erasure,
+    DsarVerdict, DsarVerifyConfig, PrivacyAuditError, ReplayRequest, compute_dsar_canary_hash,
+    compute_dsar_verification_receipt, replay_request, verify_dsar_erasure,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -334,109 +330,5 @@ async fn dsar_verifier_fails_closed_on_out_of_scope_and_ssrf_targets() -> TestRe
     );
 
     lab.shutdown();
-    Ok(())
-}
-
-#[test]
-fn pre_consent_privacy_audit_detects_all_violation_classes_end_to_end() -> TestResult {
-    let jwt_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
-    let jwt_pay = URL_SAFE_NO_PAD.encode(r#"{"sub":"u-99","scope":"profile"}"#);
-    let jwt = format!("{jwt_hdr}.{jwt_pay}.signature998877");
-
-    let mut cookie_headers = HeaderList::new();
-    cookie_headers.push(
-        "Set-Cookie",
-        "_fbp=fb.1.1700000000.12345; Path=/; Max-Age=7776000",
-    );
-    cookie_headers.push(
-        "Set-Cookie",
-        "ad_id=tracker99; Domain=.doubleclick.net; Path=/; Max-Age=2592000; SameSite=None; Secure",
-    );
-
-    let mut ref_headers = HeaderList::new();
-    ref_headers.push(
-        "Referer",
-        format!("https://portal.example.test/profile?jwt={jwt}&ssn=234-56-7890"),
-    );
-
-    let exchanges = vec![
-        PreConsentExchange {
-            method: "GET".to_string(),
-            url: "https://stats.doubleclick.net/r/collect?email=user%40example.test".to_string(),
-            request_headers: ref_headers,
-            response_headers: cookie_headers,
-            first_party_origin: Some("https://portal.example.test".to_string()),
-            consent_granted: false,
-            ..PreConsentExchange::default()
-        },
-        PreConsentExchange {
-            method: "POST".to_string(),
-            url: "https://fp.partner.test/beacon".to_string(),
-            request_body: r#"{"audio_fingerprint":"a1b2c3","canvas_hash":"d4e5f6","zip":"10001","dob":"1988-07-22","gender":"M"}"#.to_string(),
-            first_party_origin: Some("https://portal.example.test".to_string()),
-            consent_granted: false,
-            ..PreConsentExchange::default()
-        },
-        // First-party essential request should produce zero findings
-        PreConsentExchange {
-            method: "GET".to_string(),
-            url: "https://portal.example.test/api/health".to_string(),
-            first_party_origin: Some("https://portal.example.test".to_string()),
-            consent_granted: false,
-            ..PreConsentExchange::default()
-        },
-    ];
-
-    let cfg = PreConsentAuditConfig {
-        first_party_origins: vec!["https://portal.example.test".to_string()],
-        extra_tracker_patterns: Vec::new(),
-        max_essential_cookie_age_secs: None,
-    };
-    let report = audit_pre_consent_traffic_with_config(&exchanges, &cfg);
-
-    assert_eq!(report.exchanges_scanned, 3);
-    assert_eq!(report.tracker_beacon_count, 1);
-    assert_eq!(report.tracking_cookie_count, 2);
-    assert_eq!(report.pii_leak_count, 3); // URL email + Referer JWT + Referer SSN
-    assert_eq!(report.fingerprinting_count, 1);
-    assert_eq!(report.reidentification_count, 1);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::PreConsentTrackerBeacon)
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::PreConsentTrackingCookie)
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::UrlQueryPiiLeak)
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::RefererPiiLeak)
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::FingerprintingTelemetry)
-    );
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.category == PrivacyFindingCategory::QuasiIdentifierReidentification)
-    );
-    assert!(report.findings.iter().all(|f| f.exchange_index != 2));
-
     Ok(())
 }

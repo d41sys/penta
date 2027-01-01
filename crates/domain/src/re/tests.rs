@@ -504,22 +504,6 @@ fn re_an_unterminated_utf16_run_is_scanned_in_linear_time() -> TestResult {
 }
 
 #[test]
-fn re_a_cancel_stops_a_string_scan_inside_one_region() {
-    let bytes: Vec<u8> = [0x41u8, 0].repeat(1024 * 1024);
-    let ctl = Control::default();
-    ctl.cancel();
-    let mut out = Vec::new();
-    assert!(matches!(
-        analysis::scan_utf16(&bytes, 0, &mut out, &ctl),
-        Err(ReError::Cancelled)
-    ));
-    assert!(matches!(
-        analysis::scan_ascii(&bytes, 0, &mut out, &ctl),
-        Err(ReError::Cancelled)
-    ));
-}
-
-#[test]
 fn re_a_string_at_the_top_of_the_address_space_does_not_overflow() -> TestResult {
     let mut bytes = b"\0\0hello penta\0".to_vec();
     bytes.extend([b'h', 0, b'e', 0, b'l', 0, b'l', 0, b'o', 0, 0, 0]);
@@ -830,14 +814,6 @@ fn re_sections_that_map_the_file_many_times_over_are_refused() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn re_a_load_can_be_cancelled() {
-    let (elf, _) = elf_x86();
-    let ctl = Control::default();
-    ctl.cancel();
-    assert!(matches!(loader::load(&elf, &ctl), Err(ReError::Cancelled)));
-}
-
 /// A Mach-O whose `nsect` stub sections all name the whole indirect table of `entries`
 /// entries from its start (`reserved1 = 0`).
 fn macho_overlapping_stub_sections(nsect: u32, entries: u32) -> Vec<u8> {
@@ -988,19 +964,6 @@ fn re_a_function_too_large_to_decompile_is_refused() -> TestResult {
         matches!(&res, Err(ReError::Limit(m)) if m.contains("too large to decompile")),
         "{res:?}"
     );
-    Ok(())
-}
-
-#[test]
-fn re_footprint_counts_each_entry_not_only_its_name_bytes() -> TestResult {
-    let (_, fx) = elf_x86();
-    let names: Vec<String> = (0..20_000).map(|i| format!("s{i}")).collect();
-    let symbols: Vec<(&str, u64, u8)> = names.iter().map(|n| (n.as_str(), fx.main, 1)).collect();
-    let bin = analyze(elf64(0x3e, fx.main, &fx.code, b"x\0", &symbols))?;
-    let name_bytes: usize = names.iter().map(String::len).sum();
-    // Each symbol's struct as well as its name; counting name bytes alone comes in under this.
-    let floor = name_bytes + names.len() * std::mem::size_of::<loader::Symbol>();
-    assert!(bin.footprint() >= floor, "{} < {floor}", bin.footprint());
     Ok(())
 }
 

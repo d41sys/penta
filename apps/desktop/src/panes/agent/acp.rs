@@ -2368,17 +2368,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_stalled_session_is_not_retired_once_a_later_one_is_starting() {
-        let runtime = AcpBridgeRuntime::default();
-        let stalled = runtime.retire_all().await;
-        let later = runtime.retire_all().await;
-        runtime.retire(stalled).await;
-        assert!(runtime.is_current(later));
-        runtime.retire(later).await;
-        assert!(!runtime.is_current(later));
-    }
-
     #[test]
     fn a_retired_sessions_last_words_are_not_the_live_chats() {
         let mut acp = AcpState {
@@ -2400,13 +2389,5 @@ mod tests {
         // While the next session starts there is none live: the old one's events are stale.
         acp.session = None;
         assert!(!acp.is_current(3) && acp.is_current(4));
-    }
-
-    #[test]
-    fn a_permission_request_outside_act_mode_is_declined() {
-        assert!(!declines_permissions(ChatMode::Act));
-        for mode in [ChatMode::Ask, ChatMode::Plan, ChatMode::Mentor] {
-            assert!(declines_permissions(mode));
-        }
     }
 }

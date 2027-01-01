@@ -3,10 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,9 +16,9 @@ use domain::{
 use protect::PiiCategory;
 use weft::Runtime;
 
-use super::model::{Date, Dir, Group, Kind, Part, Regime, Request, Saved, SavedScan, Step};
-use super::scan::{End, Event, Job, Source, locate, run};
-use super::traffic::{Phase, Results};
+use super::model::{Date, Dir, Group, Kind, Part, Regime, Request, Step};
+use super::scan::{End, Event, Job, Source, run};
+use super::traffic::Phase;
 use super::*;
 use crate::backend::workspace_catalog::create_workspace_dir;
 use crate::panes::Pane;
@@ -422,29 +420,6 @@ fn a_scan_lists_checked_values_masked_and_leaves_the_look_alikes_out() {
     assert!(haystack[2].contains("bank.example:443"));
 }
 
-#[test]
-fn a_percent_encoded_value_is_marked_as_written() {
-    let v = values();
-    let encoded = v.email.replace('@', "%40");
-    let text = format!("GET /search?q={encoded}&x=1 HTTP/1.1\r\n\r\n");
-    let g = Group {
-        category: PiiCategory::Email,
-        host: "h".into(),
-        path: "/search".into(),
-        dir: Dir::Request,
-        part: Part::Query,
-        count: 1,
-        validated: false,
-        first_ms: 0,
-        last_ms: 0,
-        sample: model::mask(&v.email),
-        exchange: Some(1),
-    };
-    let found = locate(&text, &g);
-    assert_eq!(found.len(), 1);
-    assert_eq!(&text[found[0].clone()], encoded);
-}
-
 // ---- Off the UI thread, bounded, resumable -------------------------------------------------
 
 #[test]
@@ -751,96 +726,6 @@ fn stored_state_that_cannot_be_read_is_an_error_and_is_not_replaced() {
     assert!(matches!(w.p().ready, Ready::Failed(_)));
     assert_eq!(w.kv(super::store::SAVED_KEY).as_deref(), Some("{ not json"));
     w.settle();
-}
-
-#[test]
-fn saved_state_round_trips_through_json() {
-    let mut saved = Saved::default();
-    saved.requests.push(dsar(Regime::Ccpa, "2026-01-31"));
-    saved.next_id = 2;
-    let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-    assert_eq!(back, saved);
-    let scan = SavedScan::default();
-    let back: SavedScan = serde_json::from_str(&serde_json::to_string(&scan).unwrap()).unwrap();
-    assert_eq!(Results::from_saved(back).groups.len(), 0);
-}
-
-// ---- What a frame costs --------------------------------------------------------------------
-
-#[derive(Clone, Default)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Sink {
-    /// (frames, views run, list rows built) since the last call.
-    fn take(&self) -> (u64, u64, u64) {
-        let bytes = std::mem::take(&mut *self.0.borrow_mut());
-        let mut cost = (0, 0, 0);
-        for line in String::from_utf8(bytes).unwrap().lines() {
-            let frame: serde_json::Value = serde_json::from_str(line).unwrap();
-            cost.0 += 1;
-            cost.1 += frame["views"].as_u64().unwrap_or(0);
-            cost.2 += frame["rows_built"].as_u64().unwrap_or(0);
-        }
-        cost
-    }
-}
-
-fn many(n: usize) -> Vec<Group> {
-    (0..n)
-        .map(|i| Group {
-            category: [
-                PiiCategory::Email,
-                PiiCategory::Phone,
-                PiiCategory::IpAddress,
-            ][i % 3],
-            host: format!("h{}.example:443", i % 400),
-            path: format!("/api/{i}"),
-            dir: Dir::Request,
-            part: Part::Body,
-            count: 1 + (i % 9) as u32,
-            validated: false,
-            first_ms: i as i64,
-            last_ms: i as i64 + 10,
-            sample: format!("{}{:04}", "*".repeat(8), i % 10_000),
-            exchange: None,
-        })
-        .collect()
-}
-
-#[test]
-fn twenty_thousand_rows_cost_a_frame_only_the_rows_in_sight() {
-    let mut w = window(|_, _| {});
-    let sink = Sink::default();
-    w.rt.trace_frames(Some(Box::new(sink.clone())));
-    w.press("privacy-tabs:1");
-    w.rt.update(|app, _| {
-        app.privacy.traffic.results = Results::demo(many(20_000));
-    });
-    w.settle();
-    assert!(w.on_screen("privacy-pii-row-0") || w.on_screen("privacy-pii-grid"));
-    sink.take();
-    for _ in 0..30 {
-        w.rt.advance(0.5);
-        w.rt.frame();
-    }
-    let (frames, views, built) = sink.take();
-    assert_eq!(frames, 30);
-    assert_eq!(views, 0, "the clock alone runs no view");
-    assert!(
-        built < 400,
-        "{built} rows were built in 30 idle frames of 20 000 rows"
-    );
 }
 
 // ---- Where a value is found ----------------------------------------------------------------

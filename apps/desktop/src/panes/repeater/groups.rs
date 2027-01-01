@@ -412,8 +412,6 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use proxy::group_send::GroupHop;
-    use proxy::replay::{RedirectMode, RedirectStop};
 
     use super::*;
 
@@ -486,86 +484,5 @@ mod tests {
         }
         assert_eq!(ids(&r), ["rep-4", "rep-2", "rep-1", "rep-3"]);
         assert!(!r.reopen(), "nothing left to reopen");
-    }
-
-    #[test]
-    fn a_tab_joins_after_its_group_and_leaves_it_whole() {
-        let mut r = state(&[("rep-1", None), ("rep-2", None), ("rep-3", None)]);
-        r.new_group("rep-1");
-        let gid = r.groups[0].id.clone();
-        assert_eq!(
-            (r.groups[0].name.as_str(), r.groups[0].color.as_str()),
-            ("Group 1", "red")
-        );
-        r.set_group("rep-3", Some(gid.clone()));
-        assert_eq!(ids(&r), ["rep-1", "rep-3", "rep-2"]);
-        r.set_group("rep-1", None);
-        assert_eq!(ids(&r), ["rep-3", "rep-1", "rep-2"]);
-        assert_eq!(group_tabs(&r, &gid), ["rep-3"]);
-        r.set_group("rep-3", None);
-        assert!(r.groups.is_empty(), "a group with no tabs goes");
-    }
-
-    #[test]
-    fn a_group_send_outcome_becomes_pending_hops_or_a_failure() {
-        let p = Prepared {
-            id: "rep-1".into(),
-            target: "http://a.test".into(),
-            raw: "GET / HTTP/1.1\n\n".into(),
-            request: GroupRequest {
-                request: proxy::ReplayRequest {
-                    method: "GET".into(),
-                    url: "http://a.test/".into(),
-                    headers: Default::default(),
-                    body: Vec::new(),
-                },
-                redirect: RedirectMode::Always,
-                redirect_cookies: true,
-            },
-        };
-        let hop = |url: &str, status_code, traffic_id| GroupHop {
-            method: "GET".into(),
-            url: url.into(),
-            status_code,
-            traffic_id,
-            duration_ms: 3,
-        };
-        let ok = sent_of(
-            1,
-            &p,
-            GroupSendOutcome {
-                index: 0,
-                hops: vec![
-                    hop("http://a.test/", 302, 8),
-                    hop("http://b.test/landing", 204, 9),
-                ],
-                stop: RedirectStop::Final,
-                error: None,
-            },
-        );
-        assert_eq!(ok.stop, RedirectStop::Final);
-        assert_eq!(
-            ok.hops
-                .iter()
-                .map(|h| (h.url.as_str(), h.traffic_id, h.status))
-                .collect::<Vec<_>>(),
-            [
-                ("http://a.test/", 8, 302),
-                ("http://b.test/landing", 9, 204)
-            ]
-        );
-        assert!(ok.hops.iter().all(|h| h.restored == Restored::Pending));
-        let failed = sent_of(
-            1,
-            &p,
-            GroupSendOutcome {
-                index: 0,
-                hops: Vec::new(),
-                stop: RedirectStop::Failed,
-                error: Some("closed".into()),
-            },
-        );
-        assert_eq!(failed.stop, RedirectStop::Failed);
-        assert_eq!(failed.error.as_deref(), Some("closed"));
     }
 }

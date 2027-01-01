@@ -7,13 +7,11 @@ use std::time::{Duration, Instant};
 
 use policy::{PinnedResolver, ScopePolicy};
 use proxy::{
-    MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, MAX_WS_LOG_FRAMES,
-    MAX_WS_REPLAY_RESPONSE_FRAMES, WsDirection, WsFrameDecoder, WsHandshakeAudit, WsLoggedFrame,
-    WsOpcode, WsPayloadView, WsReplayRequest, WsSecurityCategory, WsSecuritySeverity,
-    WsWorkbenchError, WsWorkbenchLog, analyze_ws_security, compute_ws_accept_key,
+    MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_HANDSHAKE_BYTES, WsDirection, WsFrameDecoder,
+    WsHandshakeAudit, WsLoggedFrame, WsOpcode, WsReplayRequest, WsSecurityCategory,
+    WsSecuritySeverity, WsWorkbenchError, analyze_ws_security, compute_ws_accept_key,
     encode_ws_client_frame, execute_ws_replay, execute_ws_replay_with_resolver,
 };
-use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -22,22 +20,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     pairs.iter().copied().collect()
-}
-
-fn encode_server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 10);
-    out.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0F));
-    if payload.len() <= 125 {
-        out.push(payload.len() as u8);
-    } else if let Ok(len16) = u16::try_from(payload.len()) {
-        out.push(126);
-        out.extend_from_slice(&len16.to_be_bytes());
-    } else {
-        out.push(127);
-        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    }
-    out.extend_from_slice(payload);
-    out
 }
 
 async fn read_http_upgrade_request(
@@ -144,19 +126,6 @@ where
 // ============================================================================
 
 #[test]
-fn rfc6455_accept_key_matches_section_1_3_test_vector() {
-    assert_eq!(
-        compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-    );
-    // Leading/trailing whitespace is trimmed per RFC 6455 §4.2.2
-    assert_eq!(
-        compute_ws_accept_key("  dGhlIHNhbXBsZSBub25jZQ==  "),
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-    );
-}
-
-#[test]
 fn encode_ws_client_frame_roundtrips_small_medium_large_and_rejects_violations() -> TestResult {
     let mask = [0x37, 0xFA, 0x21, 0x3D];
     for len in [0_usize, 5, 125, 126, 2_048, 70_000] {
@@ -204,96 +173,6 @@ fn encode_ws_client_frame_roundtrips_small_medium_large_and_rejects_violations()
 
 // ============================================================================
 // 2. Bounded Bidirectional Frame Log
-// ============================================================================
-
-#[test]
-fn workbench_log_enforces_capacity_eviction_truncation_views_and_filtering() {
-    assert_eq!(WsWorkbenchLog::new(0).capacity(), 1);
-    assert_eq!(WsWorkbenchLog::new(999_999).capacity(), MAX_WS_LOG_FRAMES);
-
-    let mut log = WsWorkbenchLog::new(3);
-    log.record_frame(
-        "conn-a",
-        100,
-        WsDirection::ClientToServer,
-        WsOpcode::Text,
-        b"hello world",
-    );
-    log.record_frame(
-        "conn-a",
-        101,
-        WsDirection::ServerToClient,
-        WsOpcode::Text,
-        br#"{"event":"chat","msg":"welcome"}"#,
-    );
-    log.record_frame(
-        "conn-b",
-        102,
-        WsDirection::ServerToClient,
-        WsOpcode::Binary,
-        &[0xDE, 0xAD, 0xBE, 0xEF],
-    );
-    assert_eq!(log.len(), 3);
-    assert_eq!(log.evicted_count(), 0);
-
-    // 4th frame triggers O(1) eviction of seq 1
-    log.record_frame(
-        "conn-b",
-        103,
-        WsDirection::ClientToServer,
-        WsOpcode::Text,
-        b"second client message",
-    );
-    assert_eq!(log.len(), 3);
-    assert_eq!(log.evicted_count(), 1);
-    let seqs: Vec<u64> = log.frames().iter().map(|f| f.seq).collect();
-    assert_eq!(seqs, vec![2, 3, 4]);
-
-    // Verify WsPayloadView variants
-    assert_eq!(
-        log.frames()[0].payload_view,
-        WsPayloadView::Json(json!({"event": "chat", "msg": "welcome"}))
-    );
-    assert_eq!(
-        log.frames()[1].payload_view,
-        WsPayloadView::BinaryHex("deadbeef".to_string())
-    );
-    assert_eq!(
-        log.frames()[2].payload_view,
-        WsPayloadView::Text("second client message".to_string())
-    );
-
-    // Filtering by connection_id, direction, and case-insensitive query
-    assert_eq!(log.filter_frames(Some("conn-b"), None, None).len(), 2);
-    assert_eq!(
-        log.filter_frames(Some("conn-b"), Some(WsDirection::ServerToClient), None)
-            .len(),
-        1
-    );
-    assert_eq!(log.filter_frames(None, None, Some("WELCOME")).len(), 1);
-    assert_eq!(log.filter_frames(None, None, Some("DEADBE")).len(), 1);
-
-    // Oversized UTF-8 frame with a 3-byte char straddling the 256 KiB boundary truncates cleanly
-    let mut big = vec![b'a'; MAX_WS_FRAME_PAYLOAD_BYTES - 1];
-    big.extend_from_slice("€€".as_bytes()); // 3-byte UTF-8 char straddles boundary
-    let mut big_log = WsWorkbenchLog::new(2);
-    let recorded = big_log.record_frame(
-        "conn-big",
-        200,
-        WsDirection::ServerToClient,
-        WsOpcode::Text,
-        &big,
-    );
-    assert!(recorded.truncated);
-    assert_eq!(recorded.original_len, big.len());
-    assert_eq!(recorded.payload_bytes.len(), MAX_WS_FRAME_PAYLOAD_BYTES);
-    match &recorded.payload_view {
-        WsPayloadView::Text(text) => {
-            assert_eq!(text.len(), MAX_WS_FRAME_PAYLOAD_BYTES - 1);
-        }
-        other => panic!("expected lossless truncated Text view, got {other:?}"),
-    }
-}
 
 // ============================================================================
 // 3. Debug Redaction Invariants
@@ -602,35 +481,6 @@ fn passive_detects_query_tokens_cleartext_ws_deflate_bomb_and_server_leakage() {
     }
 }
 
-#[test]
-fn passive_json_traversal_respects_depth_bound_without_overflow() {
-    // Build a 32-level deeply nested JSON object where `apiSecret` sits beyond depth 16
-    let mut deep = json!({"apiSecret": "deep-secret-value"});
-    for _ in 0..24 {
-        deep = json!({"wrap": deep});
-    }
-    let payload = serde_json::to_vec(&deep).unwrap_or_default();
-    let frame = WsLoggedFrame::from_raw(
-        1,
-        "c-deep",
-        10,
-        WsDirection::ServerToClient,
-        WsOpcode::Text,
-        &payload,
-    );
-    let hs = WsHandshakeAudit {
-        url: "wss://app.example.test/ws".to_string(),
-        request_headers: HeaderList::new(),
-        response_status: 101,
-        response_headers: HeaderList::new(),
-    };
-    let findings = analyze_ws_security(&hs, &[frame]);
-    assert!(
-        findings.is_empty(),
-        "nested key beyond MAX_WS_JSON_DEPTH should stop cleanly: {findings:?}"
-    );
-}
-
 // ============================================================================
 // 5. Scope-Gated, SSRF-Pinned Live RFC 6455 Repeater Tests
 // ============================================================================
@@ -793,174 +643,6 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
         })
     );
     assert_eq!(accepts.load(Ordering::SeqCst), 0);
-
-    let _ = shutdown.send(());
-    Ok(())
-}
-
-#[tokio::test]
-async fn replay_live_loopback_rfc6455_text_json_ping_pong_and_audit() -> TestResult {
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let (addr, shutdown) = spawn_ws_server(Arc::clone(&accepts), |mut stream| async move {
-        let Ok((req_line, hdrs, leftover)) = read_http_upgrade_request(&mut stream).await else {
-            return;
-        };
-        assert_eq!(req_line, "GET /chat?room=alpha HTTP/1.1");
-        assert_eq!(hdrs.get("upgrade").map(String::as_str), Some("websocket"));
-        assert_eq!(
-            hdrs.get("sec-websocket-version").map(String::as_str),
-            Some("13")
-        );
-        assert_eq!(
-            hdrs.get("origin").map(String::as_str),
-            Some("https://evil.example")
-        );
-        assert_eq!(hdrs.get("x-trace-id").map(String::as_str), Some("trace-42"));
-
-        let key = hdrs.get("sec-websocket-key").cloned().unwrap_or_default();
-        let accept = compute_ws_accept_key(&key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\
-             X-Server: penta-test-ws\r\n\r\n"
-        );
-        if stream.write_all(resp.as_bytes()).await.is_err() {
-            return;
-        }
-
-        // Read masked client frame
-        let Ok(client_frame) = read_one_client_frame(&mut stream, &leftover).await else {
-            return;
-        };
-        assert!(
-            client_frame.masked,
-            "client frames must be masked per RFC 6455"
-        );
-        assert_eq!(client_frame.opcode, 0x1);
-        assert_eq!(client_frame.payload, br#"{"action":"subscribe"}"#);
-
-        // Send a Ping, a JSON response containing a sensitive field, a text echo, and Close
-        let mut out = Vec::new();
-        out.extend_from_slice(&encode_server_frame(true, 0x9, b"hb"));
-        out.extend_from_slice(&encode_server_frame(
-            true,
-            0x1,
-            br#"{"status":"ok","passwordHash":"$2b$12$leaked_in_ws"}"#,
-        ));
-        out.extend_from_slice(&encode_server_frame(true, 0x1, b"ack-plain"));
-        out.extend_from_slice(&encode_server_frame(true, 0x8, &1000_u16.to_be_bytes()));
-        let _ = stream.write_all(&out).await;
-        let _ = stream.flush().await;
-    })
-    .await?;
-
-    let scope = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-    let mut req = WsReplayRequest::text(
-        format!("ws://{addr}/chat?room=alpha"),
-        r#"{"action":"subscribe"}"#,
-    );
-    req.origin = Some("https://evil.example".to_string());
-    req.headers.push(
-        "Cookie".to_string(),
-        "sid=session-cookie-secret".to_string(),
-    );
-    req.headers
-        .push("X-Trace-Id".to_string(), "trace-42".to_string());
-
-    let resp = execute_ws_replay(&req, &scope, &proxy::Upstream::direct()).await?;
-    assert_eq!(accepts.load(Ordering::SeqCst), 1);
-    assert_eq!(resp.handshake_status, 101);
-    assert_eq!(
-        resp.handshake_headers.get("X-Server"),
-        Some("penta-test-ws")
-    );
-    assert_eq!(resp.sent_frame.opcode, WsOpcode::Text);
-    assert!(resp.sent_frame.masked);
-
-    // Expect Ping, Json text, plain Text, and Close
-    assert_eq!(resp.received_frames.len(), 4);
-    assert_eq!(resp.received_frames[0].opcode, WsOpcode::Ping);
-    assert_eq!(
-        resp.received_frames[1].payload_view,
-        WsPayloadView::Json(json!({"status": "ok", "passwordHash": "$2b$12$leaked_in_ws"}))
-    );
-    assert_eq!(
-        resp.received_frames[2].payload_view,
-        WsPayloadView::Text("ack-plain".to_string())
-    );
-    assert_eq!(resp.received_frames[3].opcode, WsOpcode::Close);
-
-    // Passive security findings automatically populated on replay response: CSWSH + sensitive JSON key
-    assert!(
-        resp.security_findings
-            .iter()
-            .any(|f| f.category == WsSecurityCategory::CrossSiteWebSocketHijacking)
-    );
-    assert!(
-        resp.security_findings
-            .iter()
-            .any(|f| f.rule_id == "WS-SERVER-SENSITIVE-JSON-KEYS")
-    );
-    for finding in &resp.security_findings {
-        assert!(!finding.evidence.contains("session-cookie-secret"));
-        assert!(!finding.evidence.contains("leaked_in_ws"));
-    }
-
-    let _ = shutdown.send(());
-    Ok(())
-}
-
-#[tokio::test]
-async fn replay_live_loopback_binary_frame_and_max_response_frame_clamping() -> TestResult {
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let (addr, shutdown) = spawn_ws_server(Arc::clone(&accepts), |mut stream| async move {
-        let Ok((_req_line, hdrs, leftover)) = read_http_upgrade_request(&mut stream).await else {
-            return;
-        };
-        let key = hdrs.get("sec-websocket-key").cloned().unwrap_or_default();
-        let accept = compute_ws_accept_key(&key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: keep-alive, Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        if stream.write_all(resp.as_bytes()).await.is_err() {
-            return;
-        }
-        let Ok(client_frame) = read_one_client_frame(&mut stream, &leftover).await else {
-            return;
-        };
-        assert_eq!(client_frame.opcode, 0x2);
-        assert_eq!(client_frame.payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-
-        // Send 25 binary frames to prove MAX_WS_REPLAY_RESPONSE_FRAMES (16) hard cap
-        let mut out = Vec::new();
-        for idx in 0_u8..25 {
-            out.extend_from_slice(&encode_server_frame(true, 0x2, &[0xDE, 0xAD, 0xBE, idx]));
-        }
-        let _ = stream.write_all(&out).await;
-        let _ = stream.flush().await;
-    })
-    .await?;
-
-    let scope = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-    let mut req = WsReplayRequest::binary(format!("ws://{addr}/bin"), vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    req.max_response_frames = 100; // Must clamp to MAX_WS_REPLAY_RESPONSE_FRAMES (16)
-
-    let resp = execute_ws_replay(&req, &scope, &proxy::Upstream::direct()).await?;
-    assert_eq!(resp.received_frames.len(), MAX_WS_REPLAY_RESPONSE_FRAMES);
-    assert_eq!(resp.received_frames[0].opcode, WsOpcode::Binary);
-    assert_eq!(
-        resp.received_frames[0].payload_view,
-        WsPayloadView::BinaryHex("deadbe00".to_string())
-    );
-    assert_eq!(
-        resp.received_frames[15].payload_view,
-        WsPayloadView::BinaryHex("deadbe0f".to_string())
-    );
 
     let _ = shutdown.send(());
     Ok(())

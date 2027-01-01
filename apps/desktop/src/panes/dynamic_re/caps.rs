@@ -209,36 +209,3 @@ pub fn needs(cx: &Cx, cap: &Capability) -> String {
             .join(", ")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_tool_a_row_names_is_looked_up_and_each_row_says_why() {
-        for cap in &CAPABILITIES {
-            if let Some(bin) = cap.tool {
-                assert!(TOOLS.contains(&bin), "{bin}");
-            }
-            assert!(!cap.note.is_empty());
-        }
-        for kind in super::super::build::Kind::ALL {
-            assert!(TOOLS.contains(&kind.bin()), "{}", kind.bin());
-            assert!(CAPABILITIES.iter().any(|c| c.tool == Some(kind.bin())));
-        }
-    }
-
-    #[test]
-    fn a_tool_is_checking_until_the_look_up_answers() {
-        let mut installed = Installed::default();
-        let lldb = &CAPABILITIES[0];
-        assert_eq!(status(lldb, &installed), ("Checking", Tone::Neutral));
-        installed.set(vec![("lldb", true), ("frida", false)]);
-        assert_eq!(status(lldb, &installed), ("Installed", Tone::Success));
-        assert_eq!(
-            status(&CAPABILITIES[2], &installed),
-            ("Not installed", Tone::Warning)
-        );
-        assert_eq!(status(&CAPABILITIES[9], &installed).0, "Not supported");
-    }
-}

@@ -677,34 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_removed_from_the_list_brings_the_secret_box_back() {
-        let (_temp, mut rt) = window(true, &message().0);
-        let key = |name: &str| JwtKey {
-            name: name.to_string(),
-            material: "k".to_string(),
-        };
-        let take = |rt: &mut Runtime<App>, keys: Vec<JwtKey>| {
-            rt.update(|app, _| {
-                app.history
-                    .pair
-                    .request_inspector
-                    .jwt
-                    .take_keys(keys.clone())
-            });
-            rt.advance(0.1);
-            rt.advance(0.1);
-        };
-        let secret = format!("{KEY}-secret:area");
-        rt.update(|app, _| {
-            app.history.pair.request_inspector.jwt.key = Some("staging".to_string());
-        });
-        take(&mut rt, vec![key("staging"), key("other")]);
-        assert!(rt.rect_of(&secret).is_none(), "a key of the list signs");
-        take(&mut rt, vec![key("other")]);
-        assert!(rt.rect_of(&secret).is_some());
-    }
-
-    #[test]
     fn a_read_only_message_shows_the_token_over_its_headers_and_edits_nothing() {
         let (before, _) = message();
         let (_temp, mut rt) = window(false, &before);

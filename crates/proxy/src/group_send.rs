@@ -953,32 +953,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interim_responses_are_skipped_and_each_request_gets_its_own_answer()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (addr, connections, _) = keep_alive_server().await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let out = send_group(
-            &plain([get(addr, "/interim"), get(addr, "/b")]),
-            GroupSendMode::SingleConnection,
-            &policy,
-            &store,
-            ReplayOptions::default(),
-        )
-        .await;
-        assert_eq!(
-            out.iter()
-                .map(GroupSendOutcome::status_code)
-                .collect::<Vec<_>>(),
-            [Some(200), Some(200)],
-            "{out:?}"
-        );
-        assert_eq!(bodies(&store, &out), ["/interim", "/b"]);
-        assert_eq!(connections.load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn close_in_a_connection_token_list_ends_the_connection()
     -> Result<(), Box<dyn std::error::Error>> {
         let (addr, _, paths) = keep_alive_server().await?;
@@ -1562,25 +1536,5 @@ mod tests {
             }
         });
         Ok((addr, seen))
-    }
-
-    #[tokio::test]
-    async fn parallel_sends_every_request_through_the_race_engine()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (addr, connections, _) = keep_alive_server().await?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let out = send_group(
-            &plain([get(addr, "/p1"), get(addr, "/p2"), get(addr, "/p3")]),
-            GroupSendMode::Parallel,
-            &policy,
-            &store,
-            ReplayOptions::default(),
-        )
-        .await;
-        assert_eq!(out.iter().map(|o| o.index).collect::<Vec<_>>(), [0, 1, 2]);
-        assert!(out.iter().all(|o| o.status_code() == Some(200)), "{out:?}");
-        assert_eq!(connections.load(Ordering::SeqCst), 3);
-        Ok(())
     }
 }

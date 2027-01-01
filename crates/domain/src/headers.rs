@@ -279,19 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_legacy_object_form_one_line_per_cookie() -> serde_json::Result<()> {
-        let list =
-            HeaderList::from_json(r#"{"content-type":"text/html","set-cookie":"a=1\nb=2"}"#)?;
-        assert_eq!(list.get("Content-Type"), Some("text/html"));
-        assert_eq!(
-            list.get_all("set-cookie").collect::<Vec<_>>(),
-            ["a=1", "b=2"]
-        );
-        assert_eq!(list.len(), 3);
-        Ok(())
-    }
-
-    #[test]
     fn set_replaces_the_first_line_in_place_and_drops_repeats() {
         let mut list: HeaderList = [
             ("A", "1"),

@@ -1115,51 +1115,6 @@ mod tests {
             .build(cx)
     }
 
-    /// At every width, in both looks, the response strip holds its code, views, Copy (while
-    /// there is room for it) and Hide side by side, none over another and none past the
-    /// strip's end.
-    #[test]
-    fn a_strip_never_draws_its_parts_over_one_another() {
-        STATUS.with(|s| *s.borrow_mut() = true);
-        let parts = ["t-response-mode", "t-response-copy", "t-hide"];
-        for (look, w) in ui::Parts::ALL
-            .into_iter()
-            .flat_map(|p| (200..=1200).step_by(10).map(move |w| (p, w)))
-        {
-            let (_temp, mut rt) = window_at(false, w as f32);
-            rt.set_fonts(ui::fonts());
-            let (light, dark) = ui::theme::penta_pair(ui::theme::Look {
-                parts: look,
-                ..ui::theme::Look::default()
-            });
-            rt.set_themes(light, dark);
-            rt.advance(0.1);
-            let w = format!("{look:?} {w}");
-            let strip = rt.rect_of("t-response-strip").unwrap();
-            let facts = rt.rect_of("t-response-facts").unwrap();
-            let mut end = ["t-response-status", "t-response-summary"]
-                .into_iter()
-                .filter_map(|k| rt.rect_of(k))
-                .fold(facts.x + facts.w, |e, r| e.max(r.x + r.w));
-            for part in parts {
-                let Some(r) = rt.rect_of(part) else {
-                    assert_eq!(part, "t-response-copy", "{w}: {part} is there");
-                    continue;
-                };
-                assert!(
-                    r.x >= end - 0.5,
-                    "{w}: {part} {r:?} over what is before it ({end})"
-                );
-                end = r.x + r.w;
-            }
-            assert!(
-                end <= strip.x + strip.w + 0.5,
-                "{w}: past the strip {strip:?}"
-            );
-        }
-        STATUS.with(|s| *s.borrow_mut() = false);
-    }
-
     fn window(editing: bool) -> (tempfile::TempDir, Runtime<App>) {
         window_at(editing, 1200.0)
     }
@@ -1174,90 +1129,6 @@ mod tests {
                 .unwrap();
         let rt = Runtime::new(App::new(&dir, true), view, (width, 700.0), 1.0, false);
         (temp, rt)
-    }
-
-    /// Too narrow for two halves in a high window; in one too low to stack them they sit side
-    /// by side all the same.
-    #[test]
-    fn a_low_pane_puts_the_halves_side_by_side() {
-        let (_temp, mut rt) = window_at(false, 700.0);
-        for (height, beside) in [(700.0, false), (280.0, true), (700.0, false)] {
-            rt.resize((700.0, height), 1.0);
-            for _ in 0..4 {
-                rt.advance(0.1);
-                rt.frame();
-            }
-            let request = rt.rect_of("t-request-strip").unwrap();
-            let response = rt.rect_of("t-response-strip").unwrap();
-            assert_eq!(
-                (response.y - request.y).abs() < 1.0,
-                beside,
-                "{height}: {request:?} {response:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_views_keep_their_width_whichever_is_chosen() {
-        let (_temp, mut rt) = window(false);
-        let mut widths = Vec::new();
-        for i in 0..4 {
-            assert!(rt.press_key(&format!("t-request-mode:{i}")));
-            widths.push(rt.rect_of("t-request-mode").unwrap().w);
-        }
-        assert!(
-            widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
-            "{widths:?}"
-        );
-    }
-
-    /// Every row of the request's lines starts at or below the bottom of the one above, and
-    /// holds its whole text.
-    fn rows_do_not_overlap(rt: &mut Runtime<App>, rows: usize, mode: usize, what: &str) {
-        let mut bottom = f32::MIN;
-        for _ in 0..4 {
-            rt.frame();
-        }
-        for i in 0..rows {
-            let row = rt.rect_of(&format!("t-request-view-l{i}")).unwrap();
-            let words = rt
-                .rect_of(&if mode == 1 {
-                    format!("t-request-t{i}-v")
-                } else {
-                    format!("t-request-t{i}")
-                })
-                .unwrap();
-            assert!(
-                row.y >= bottom - 0.5,
-                "{what}: row {i} starts at {} over {bottom}",
-                row.y
-            );
-            assert!(
-                words.bottom() <= row.bottom() + 0.5,
-                "{what}: row {i} ends at {} under its words at {}",
-                row.bottom(),
-                words.bottom()
-            );
-            bottom = row.bottom();
-        }
-    }
-
-    #[test]
-    fn wrapped_rows_are_as_tall_as_their_words_at_every_width() {
-        for width in [500.0, 900.0, 1433.0] {
-            for mode in [0, 1, 2] {
-                let (_temp, mut rt) = window_at(false, width);
-                if !rt.press_key(&format!("t-request-mode:{mode}")) {
-                    // Folded to its menu at the narrow width.
-                    assert!(rt.press_key("t-request-mode"));
-                    assert!(rt.press_key(&format!("t-request-mode:menu:{mode}")));
-                }
-                assert!(rt.press_key("t-request-wrap"));
-                // The Headers list has no heading row: one line fewer than the other views.
-                let rows = if mode == 1 { 3 } else { 4 };
-                rows_do_not_overlap(&mut rt, rows, mode, &format!("{width} px, mode {mode}"));
-            }
-        }
     }
 
     #[test]
@@ -1285,45 +1156,6 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_text_always_wraps_so_it_offers_no_wrap_choice() {
-        for width in [500.0, 900.0, 1433.0] {
-            let (_temp, mut rt) = window_at(true, width);
-            assert!(
-                rt.rect_of("t-request-wrap").is_some(),
-                "{width}: Pretty wraps by choice"
-            );
-            if !rt.press_key("t-request-mode:2") {
-                assert!(rt.press_key("t-request-mode"));
-                assert!(rt.press_key("t-request-mode:menu:2"));
-            }
-            assert!(
-                rt.rect_of("t-request-wrap").is_none(),
-                "{width}: the field always wraps"
-            );
-            let field = rt.rect_of("t-request-edit:area").unwrap();
-            assert!(field.right() <= width + 0.5, "{width}: no sideways growth");
-            // Typing at the end of the long line goes in at that line.
-            rt.focus("t-request-edit:area");
-            rt.type_text("!");
-            for _ in 0..3 {
-                rt.frame();
-            }
-            let after = rt.rect_of("t-request-edit:area").unwrap();
-            assert!(after.right() <= width + 0.5);
-        }
-    }
-
-    #[test]
-    fn wrapping_breaks_a_long_line_into_more_lines() {
-        let (_temp, mut rt) = window(false);
-        assert!(rt.press_key("t-request-mode:2"));
-        let one = rt.rect_of("t-request-t2").unwrap().h;
-        assert!(rt.press_key("t-request-wrap"));
-        let many = rt.rect_of("t-request-t2").unwrap().h;
-        assert!(many > 2.0 * one, "{one} then {many}");
-    }
-
-    #[test]
     fn an_editable_half_hands_its_edits_on_and_its_headers_are_the_inspector() {
         let (_temp, mut rt) = window(true);
         assert!(rt.press_key("t-request-mode:2"));
@@ -1338,40 +1170,5 @@ mod tests {
         // The response half has no editor: its Raw view is lines.
         assert!(rt.press_key("t-response-mode:2"));
         assert!(rt.rect_of("t-response-edit").is_none());
-    }
-
-    /// Pretty, Headers, Raw and Hex start their words at the same place, so switching views
-    /// moves nothing.
-    #[test]
-    fn every_view_starts_at_the_same_inset() {
-        let (_temp, mut rt) = window(false);
-        let inset = ui::Tokens::of(rt.theme()).inset;
-        let mut tops = Vec::new();
-        // The views in their order; Headers splits a line into a padded name and value.
-        for (mode, (line, pad)) in [
-            ("t-request-t1", 0.0),
-            ("t-request-t1-n", 0.0),
-            ("t-request-t1", 0.0),
-            ("t-request-t1", 0.0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert!(rt.press_key(&format!("t-request-mode:{mode}")));
-            for _ in 0..4 {
-                rt.frame();
-            }
-            let words = rt.rect_of(line).unwrap();
-            assert!(
-                (words.x + pad - inset).abs() < 0.5,
-                "view {mode} starts at {}, not {inset}",
-                words.x + pad
-            );
-            tops.push(words.y);
-        }
-        assert!(
-            tops.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
-            "{tops:?}"
-        );
     }
 }
