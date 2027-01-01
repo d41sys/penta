@@ -153,6 +153,29 @@ async fn saved_hooks_change_the_live_request_and_response() -> TestResult {
     Ok(())
 }
 
+/// A view hook only reads what the window shows: the proxy does not run it, even when its
+/// script also defines the functions of a traffic hook.
+#[tokio::test]
+async fn the_proxy_never_runs_a_view_hook() -> TestResult {
+    let live = live(None, |store, _| {
+        hook(
+            store,
+            "view",
+            r#"function on_view() return "v" end
+               function on_request() error("ran") end
+               function on_response() error("ran") end"#,
+        )
+    })
+    .await?;
+    let answer = get(live.proxy.addr, live.origin.addr, "/a").await?;
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.ends_with("hello"),
+        "{answer}"
+    );
+    assert_eq!(live.origin.seen().len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_hook_cannot_move_a_request_out_of_scope() -> TestResult {
     let live = live(None, |store, _| {

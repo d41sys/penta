@@ -289,6 +289,43 @@ fn group_of(w: &Window, c: PiiCategory) -> Vec<(usize, &Group)> {
         .collect()
 }
 
+#[test]
+fn an_extra_view_is_not_marked_where_the_message_was() {
+    let v = values();
+    let mut w = window(|s, b| seed_values(s, b, &v));
+    w.press("privacy-tabs:1");
+    w.press("privacy-scan-empty");
+    w.scanned();
+    let cards = group_of(&w, PiiCategory::CreditCard);
+    let (at, card) = (cards[0].0, cards[0].1.clone());
+    w.rt.update(|app, _| {
+        let store = &app.host.as_ref().unwrap().store;
+        let hook = domain::LuauHookRecord {
+            id: "v".into(),
+            name: "Mine".into(),
+            phase: "view".into(),
+            enabled: false,
+            version: 1,
+            script: "function on_view() return 'seen' end".into(),
+            updated_at_ms: 1,
+        };
+        plugins::save_hook(store, &hook).unwrap();
+        plugins::switch_hook(store, "v", true).unwrap();
+        crate::panes::editor::extra::hooks_changed(app);
+    });
+    w.press(&format!("privacy-pii-row-{at}"));
+    let marks = |w: &Window| super::traffic::marks_for(w.rt.state(), Which::Request, &card, at);
+    assert!(marks(&w).is_some());
+    if w.on_screen("privacy-request-mode:4") {
+        w.press("privacy-request-mode:4");
+    } else {
+        w.press("privacy-request-mode");
+        w.press("privacy-request-mode:menu:4");
+    }
+    assert!(w.p().traffic.pair.extra_view(Which::Request).is_some());
+    assert!(marks(&w).is_none());
+}
+
 // ---- The scan, as a person runs it ---------------------------------------------------------
 
 #[test]

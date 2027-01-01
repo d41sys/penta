@@ -562,19 +562,31 @@ fn read_trust(dir: &Path) -> Result<TrustFile, String> {
 
 type Record = Arc<Result<TrustFile, String>>;
 
+/// The record file as it is on disk: when it was written, its length and its mode.
+pub type TrustStamp = Option<(SystemTime, u64, u32)>;
+
+fn stamp_of(path: &Path) -> TrustStamp {
+    let m = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+    #[cfg(not(unix))]
+    let mode = 0;
+    Some((m.modified().ok()?, m.len(), mode))
+}
+
+/// Changes when a permission is given or taken back, here or by another process: it is one
+/// `stat`, for a watcher to ask.
+#[must_use]
+pub fn trust_stamp() -> TrustStamp {
+    stamp_of(&trust_dir()?.join(TRUST_FILE))
+}
+
 /// [`read_trust`], parsing again only when the file changed: rows are filtered on paths as
 /// busy as one per proxied request.
 fn cached_trust(dir: &Path) -> Record {
-    type Stamp = Option<(SystemTime, u64, u32)>;
-    static SEEN: Mutex<Option<(PathBuf, Stamp, Record)>> = Mutex::new(None);
+    static SEEN: Mutex<Option<(PathBuf, TrustStamp, Record)>> = Mutex::new(None);
     let path = dir.join(TRUST_FILE);
-    let stamp = fs::metadata(&path).ok().and_then(|m| {
-        #[cfg(unix)]
-        let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
-        #[cfg(not(unix))]
-        let mode = 0;
-        Some((m.modified().ok()?, m.len(), mode))
-    });
+    let stamp = stamp_of(&path);
     let mut seen = SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

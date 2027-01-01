@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
+
 ### Changed
 
 - **A scan that got no answer ends Incomplete.** API scan, content discovery and smuggling probes said Finished when the server did not answer. What got no answer, or was not sent, is now listed as not tested. Content discovery reports nothing in a directory where it cannot learn what a missing page looks like.

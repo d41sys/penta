@@ -2245,7 +2245,7 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .width(width)
         .request(request_half(app, cx, text, &scope).on_menu(open_detail_menu))
         .response(response_half(app, cx, detail).on_menu(open_detail_menu))
-        .build(cx)
+        .build(app, cx)
         .grow(1.0)
         .h(0.0);
 

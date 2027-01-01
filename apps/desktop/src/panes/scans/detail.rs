@@ -1327,7 +1327,7 @@ fn proof_pair(app: &App, cx: &Cx, id: i64, method: &str, url: &str, width: f32) 
         .hide(hide_finding)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }
 
 /// Hide: the issue and its exchange go.

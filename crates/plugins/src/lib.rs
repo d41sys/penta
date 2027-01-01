@@ -98,9 +98,9 @@ pub use runner::{
     run_tier0_http_probe, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 pub use traffic_hooks::{
-    HOOK_PHASES, HookTrial, NOISE_PROFILE_KV, SavedHooks, hook_function, run_request_hook,
-    run_response_hook, save_asset_rule, save_hook, saved_pipeline, switch_asset_rule, switch_hook,
-    try_hook, workspace_pacer,
+    HOOK_PHASES, HookTrial, HookView, NOISE_PROFILE_KV, SavedHooks, hook_function,
+    run_request_hook, run_response_hook, run_view_hook, save_asset_rule, save_hook, saved_pipeline,
+    switch_asset_rule, switch_hook, try_hook, view_hooks, workspace_pacer,
 };
 
 #[cfg(test)]
