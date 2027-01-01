@@ -5148,7 +5148,7 @@ name = "pty"
 version = "0.1.1"
 dependencies = [
  "domain",
- "nix 0.28.0",
+ "nix 0.32.0",
  "os",
  "policy",
  "portable-pty",
