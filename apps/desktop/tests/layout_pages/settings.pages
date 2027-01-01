@@ -2,6 +2,18 @@
 press settings-nav-general
 tick 100
 settle
+== profiles
+scroll-to-end settings-scroll
+tick 100
+settle
+== profile-delete
+press settings-account-profile-del-0
+tick 300
+settle
+== profile-deleted
+press settings-profile-delete-primary
+tick 500
+settle
 == appearance
 press settings-nav-appearance
 tick 100
@@ -18,7 +30,19 @@ settle
 press settings-nav-proxy
 tick 100
 settle
+== proxy-phone
+scroll settings-scroll 500
+tick 100
+settle
+press settings-phone-open
+tick 100
+settle
+== proxy-phone-device
+scroll settings-scroll 500
+tick 100
+settle
 == proxy-upstream
+scroll settings-scroll -1000
 scroll settings-scroll 900
 tick 100
 settle

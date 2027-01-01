@@ -49,6 +49,8 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Toolbars measure their words with the fonts Weft draws them with.
 weft-text.workspace = true
 # Symbol names are shown demangled: Rust (legacy and v0) and Itanium C++ (MIT or Apache-2.0).
+# The code a phone scans to be paired (MIT or Apache-2.0); drawn here, nothing is fetched.
+qrcode = { version = "0.14", default-features = false }
 rustc-demangle = "0.1.28"
 cpp_demangle = "0.6.0"
 

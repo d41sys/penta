@@ -53,6 +53,9 @@ pub struct App {
     pub(crate) stop_server: Option<shell::stop::StopServer>,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,
+    /// A mark of the view hooks as they are: it moves when one changes, and a message's view
+    /// hooks run again.
+    pub(crate) view_hooks_rev: u64,
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
     pub shell: shell::State,
     pub palette: CommandModel,
@@ -103,6 +106,7 @@ pub struct App {
     pub terminal: terminal::State,
     /// The Settings pane.
     pub scope: settings::State,
+    pub phone: shell::phone::State,
     pub code_review: code_review::State,
     pub bench: bench::State,
     pub dynamic_re: dynamic_re::State,
@@ -160,6 +164,7 @@ impl App {
             exited: false,
             stop_server: None,
             ui: None,
+            view_hooks_rev: 0,
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
@@ -202,6 +207,7 @@ impl App {
             note: note::State::default(),
             terminal: terminal::State::default(),
             scope: settings::State::default(),
+            phone: shell::phone::State::default(),
             code_review: code_review::State::default(),
             bench: bench::State::default(),
             dynamic_re: dynamic_re::State::default(),
@@ -686,6 +692,8 @@ impl App {
         // The log names the targets worked on, and an export of it goes into the open
         // workspace: nothing of the one left behind stays.
         self.shell.app_logs.clear();
+        // What was opening is ended with the workspace left, and its answer is not waited for.
+        self.shell.opening_browser = false;
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
@@ -693,6 +701,7 @@ impl App {
         self.shell.workspace_create_name.clear();
 
         shell::footer::refresh(self);
+        shell::refresh_accounts(self);
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
             if !self.inline {
@@ -723,6 +732,7 @@ impl App {
     fn reset_pane_states(&mut self) {
         self.history = history::State::default();
         self.intercept = intercept::State::default();
+        self.phone = shell::phone::State::default();
         self.repeater = repeater::State::default();
         self.sitemap = sitemap::State::default();
         self.websockets = websockets::State::default();
@@ -813,6 +823,9 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
 /// before dropping it on the calling (non-Tokio) thread.
 fn shutdown_host_services(old_host: Arc<Host>) {
     old_host.runtime().block_on(async {
+        old_host.close_phone();
+        // Before the proxy goes, so that what they send last is still recorded.
+        old_host.account_browsers.end().await;
         if let Some(proxy) = old_host.proxy.lock().await.take() {
             proxy.shutdown().await;
         }
@@ -1300,6 +1313,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             crash_notice::check(app);
         }
         shell::footer::refresh(app);
+        shell::refresh_accounts(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
         }
@@ -1351,6 +1365,8 @@ fn main() -> Result<(), String> {
     let args = Args::from_env()?;
     let headless = args.headless();
     end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
+    // A phone's port holds many connections, and the Finder allows 256 open descriptors.
+    proxy::raise_open_file_limit();
     let app = App::new(&host::workspace_folder(), headless);
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)

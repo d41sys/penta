@@ -8,6 +8,7 @@
 //! where they already are, they move there); a kind that keeps its state per instance, the
 //! terminal, can be open in several.
 
+pub mod account_browser;
 mod actions;
 pub mod appearance;
 mod backups;
@@ -25,6 +26,7 @@ pub mod layout_state;
 mod menubar;
 mod menus;
 mod palette;
+pub mod phone;
 pub(crate) mod profile;
 mod recording;
 pub mod rendering;
@@ -42,6 +44,27 @@ use weft::kit::{DropdownModel, Tone};
 use crate::backend::workspace_catalog::RecentWorkspace;
 use crate::panes::{Block, Pane};
 use appearance::Appearance;
+
+/// Read again which accounts a testing browser can be opened for.
+pub(crate) fn refresh_accounts(app: &mut crate::App) {
+    let Some(host) = app.host.clone() else {
+        app.shell.accounts.clear();
+        return;
+    };
+    let epoch = app.workspace_epoch;
+    app.spawn(host.browser_accounts(), move |app, _, accounts| {
+        // Roles that cannot be read give none: Authz says why.
+        if app.workspace_epoch == epoch {
+            app.shell.accounts = accounts.unwrap_or_default();
+        }
+    });
+}
+
+/// A colour as the browser's theme setting takes it.
+pub(crate) fn rgb(color: weft::Color) -> [u8; 3] {
+    // Channels are 0 to 1, so the cast only rounds.
+    [color.r, color.g, color.b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
 
 pub use menubar::menu_bar;
 pub(crate) use palette::keys_of_app;
@@ -160,6 +183,10 @@ pub struct State {
     /// The + popover.
     add_menu: DropdownModel,
     ca_menu: DropdownModel,
+    /// Open browser, when it has accounts to choose from.
+    browser_menu: DropdownModel,
+    /// The accounts a testing browser can be opened for.
+    pub accounts: Vec<account_browser::BrowserAccount>,
     /// The list of every tab, offered while the strip cannot show them all.
     tab_list: DropdownModel,
     bell: DropdownModel,

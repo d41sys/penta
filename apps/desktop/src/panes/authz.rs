@@ -481,6 +481,8 @@ pub fn filter_and_sort_rows(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdentityDraft {
     pub name: String,
+    /// The name it is saved under; empty until it is saved.
+    pub saved_name: String,
     /// Headers other than Authorization and Cookie, one `Name: value` per line.
     pub headers_text: String,
     pub cookies_text: String,
@@ -559,19 +561,33 @@ const AUTO_COLORS: [&str; 7] = [
 /// The colour of identity `name` as the saved settings have it: the one chosen for it, else the
 /// palette's by its place among the identities; gray for Unauthenticated and the Vault roles.
 pub fn identity_color(t: &Theme, settings: &AuthzSettings, name: &str) -> Color {
+    let named = own_color(settings, name).unwrap_or("gray");
+    theme::highlight_color(t, named).unwrap_or(t.colors.text_faint)
+}
+
+/// The highlight name chosen for identity `name`, else the palette's by its place.
+fn own_color<'a>(settings: &'a AuthzSettings, name: &str) -> Option<&'a str> {
     let lower = name.to_ascii_lowercase();
     let place = settings
         .config
         .identities
         .iter()
         .position(|i| i.name.to_ascii_lowercase() == lower);
-    let named = settings
+    settings
         .colors
         .get(&lower)
         .map(String::as_str)
         .or_else(|| place.map(|i| AUTO_COLORS[i % AUTO_COLORS.len()]))
-        .unwrap_or("gray");
-    theme::highlight_color(t, named).unwrap_or(t.colors.text_faint)
+}
+
+/// The highlight name of the account `name`'s browser, the `at`th account: its identity's, else
+/// the palette's by that place, so that a Vault role is told apart too.
+pub(crate) fn identity_color_name<'a>(
+    settings: &'a AuthzSettings,
+    name: &str,
+    at: usize,
+) -> &'a str {
+    own_color(settings, name).unwrap_or(AUTO_COLORS[at % AUTO_COLORS.len()])
 }
 
 /// The highlight name draft `idx` shows: its own, else the palette's by its place.
@@ -704,6 +720,7 @@ impl AuthzForm {
                 }
                 IdentityDraft {
                     name: id.name.clone(),
+                    saved_name: id.name.clone(),
                     headers_text: other_lines.join("\n"),
                     cookies_text: cookies,
                     token_text: tokens.last().map(|t| (*t).to_string()).unwrap_or_default(),
@@ -938,7 +955,7 @@ pub fn validate_settings(settings: &AuthzSettings) -> Result<(), String> {
 
 // ---- Storage & backend helpers ------------------------------------------------------------
 
-fn load_settings(store: &WorkspaceStore) -> AuthzSettings {
+pub(crate) fn load_settings(store: &WorkspaceStore) -> AuthzSettings {
     store
         .get_kv(domain::AUTHZ_SETTINGS_KEY)
         .ok()
@@ -1708,17 +1725,38 @@ fn save_settings(app: &mut App) {
     };
     app.authz.saving = true;
     let sent = app.authz.form.clone();
-    app.spawn(host.save_authz_settings(settings), move |app, _, res| {
+    let renames: Vec<(String, String)> = sent
+        .identities
+        .iter()
+        .filter(|d| !d.saved_name.is_empty() && d.saved_name != d.name.trim())
+        .map(|d| (d.saved_name.clone(), d.name.trim().to_string()))
+        .collect();
+    let save = host.save_identities(settings, renames);
+    app.spawn(save, move |app, _, res| {
         app.authz.saving = false;
         match res {
-            Ok(stored) => {
+            Ok((stored, warnings)) => {
                 // Edits made while the save ran stay in the form, unsaved.
                 if app.authz.form == sent {
                     app.authz.reset_form(&stored);
                     app.authz.show_errors = false;
+                } else {
+                    for draft in &mut app.authz.form.identities {
+                        if sent
+                            .identities
+                            .iter()
+                            .any(|s| s.saved_name == draft.saved_name && s.name == draft.name)
+                        {
+                            draft.saved_name = draft.name.trim().to_string();
+                        }
+                    }
                 }
                 app.authz.saved = stored;
+                crate::shell::refresh_accounts(app);
                 app.toast(Tone::Success, app.text("authz.settings.saved"));
+                for warning in warnings {
+                    app.toast(Tone::Warning, warning);
+                }
             }
             Err(e) => {
                 let words = app.format("authz.settings.not_saved", &[("error", &say(&e))]);
@@ -1752,6 +1790,7 @@ fn store_vault_secret(app: &mut App) {
                     if !app.authz.form.vault_roles.contains(&role_str) {
                         app.authz.form.vault_roles.push(role_str.clone());
                     }
+                    crate::shell::refresh_accounts(app);
                     let words = app.format("authz.vault.sealed", &[("role", &role_str)]);
                     app.toast(Tone::Success, words);
                 }

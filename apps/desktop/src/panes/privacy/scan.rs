@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort, TrafficSortColumn};
+use domain::store::{ScopeCheck, TrafficPage, TrafficQueryFilter, TrafficSort, TrafficSortColumn};
 use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
 use policy::ScopePolicy;
 use protect::{PiiCategory, PiiMatch, find_pii_matches};
@@ -109,10 +109,15 @@ pub fn run(
             offset: 0,
             limit: PAGE,
         };
-        let result = match source
-            .store
-            .query_traffic_where(&filter, sort, page, Some(&keep))
-        {
+        let result = match source.store.query_traffic_where(
+            &filter,
+            sort,
+            page,
+            Some(ScopeCheck {
+                contains: &keep,
+                only: true,
+            }),
+        ) {
             Ok(r) => r,
             Err(e) => return End::Failed(e.to_string()),
         };

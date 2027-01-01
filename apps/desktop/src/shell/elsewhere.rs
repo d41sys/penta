@@ -16,6 +16,8 @@ const EVERY: Duration = Duration::from_secs(1);
 pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let store = host.store.clone();
     let mut last = store.seen().ok();
+    // `penta-cli trust` writes no row, only the record of what may run.
+    let mut trusted = domain::trust_stamp();
     let ui = ui.clone();
     host.runtime().spawn(async move {
         let mut tick = tokio::time::interval(EVERY);
@@ -32,16 +34,23 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         last.is_some()
                     }
                 };
-                (last, changed)
+                (last, changed, domain::trust_stamp())
             });
-            let Ok((seen, changed)) = read.await else {
+            let Ok((seen, changed, stamp)) = read.await else {
                 return;
             };
             last = seen;
-            if changed {
+            let allowed = stamp != trusted;
+            trusted = stamp;
+            if changed || allowed {
                 ui.send(move |app: &mut App, _| {
-                    if app.workspace_epoch == epoch {
+                    if app.workspace_epoch != epoch {
+                        return;
+                    }
+                    if changed {
                         crate::panes::on_changed_elsewhere(app);
+                    } else {
+                        crate::panes::editor::extra::hooks_changed(app);
                     }
                 });
             }
@@ -70,6 +79,49 @@ mod tests {
             rt.frame();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// `penta-cli trust` changes the record of what may run and no row of the workspace.
+    #[test]
+    fn a_view_hook_allowed_in_another_process_is_read_again() {
+        let temp = tempfile::tempdir().unwrap();
+        // A workspace from elsewhere: its hook is on, and nothing here has allowed it.
+        let author = temp.path().join("author.db");
+        {
+            let store = WorkspaceStore::open(&author).unwrap();
+            let hook = domain::LuauHookRecord {
+                id: "a".into(),
+                name: "Mine".into(),
+                phase: "view".into(),
+                enabled: false,
+                version: 1,
+                script: "function on_view() return 'ran' end".into(),
+                updated_at_ms: 1,
+            };
+            plugins::save_hook(&store, &hook).unwrap();
+            plugins::switch_hook(&store, "a", true).unwrap();
+        }
+        let folder = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let db = domain::WorkspaceLayout::from_root(&folder).db_file;
+        std::fs::copy(&author, db).unwrap();
+        let app = App::new(&folder, true);
+        let mut rt = Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        let host = rt.state().host.clone().unwrap();
+        let there = WorkspaceStore::open(host.workspace_dir.join("workspace.sqlite")).unwrap();
+        rt.update(|app, _| crate::panes::editor::extra::hooks_changed(app));
+        until(&mut rt, "the hooks as they are", |rt| {
+            rt.state().view_hooks_rev != 0
+        });
+        let before = rt.state().view_hooks_rev;
+        let ui = rt.proxy();
+        watch(&host, &ui, rt.state().workspace_epoch);
+        let grants = there.inactive_grants().unwrap();
+        let hook = grants.iter().find(|g| g.what.contains("Mine")).unwrap();
+        assert!(there.accept_grant(&hook.digest).unwrap());
+        until(&mut rt, "the hook allowed", |rt| {
+            rt.state().view_hooks_rev != before
+        });
     }
 
     /// Each pane is open, read and empty when another process writes; nothing is pressed.

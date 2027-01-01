@@ -31,7 +31,7 @@ pub struct SmallDialog<S> {
     primary_enabled: bool,
     danger: bool,
     dismiss: Option<Press<S>>,
-    close_only: Option<String>,
+    close_only: Option<(String, Kind)>,
     dismiss_label: Option<String>,
     notice: Option<El<S>>,
     scroll: bool,
@@ -118,7 +118,14 @@ impl<S: 'static> SmallDialog<S> {
     /// primary; it has no Cancel and no other action. It, Escape and a press outside do what
     /// [`SmallDialog::on_dismiss`] says.
     pub fn close_only(mut self, label: impl Into<String>) -> Self {
-        self.close_only = Some(label.into());
+        self.close_only = Some((label.into(), Kind::Primary));
+        self
+    }
+
+    /// [`SmallDialog::close_only`] with a plain button, for a dialog whose fields hold its one
+    /// primary action.
+    pub fn close_plain(mut self, label: impl Into<String>) -> Self {
+        self.close_only = Some((label.into(), Kind::Quiet));
         self
     }
 
@@ -146,7 +153,7 @@ impl<S: 'static> SmallDialog<S> {
         };
         let d = Rc::clone(&dismiss);
         let (label, kind) = match &self.close_only {
-            Some(label) => (label.as_str(), Kind::Primary),
+            Some((label, kind)) => (label.as_str(), *kind),
             None => (
                 self.dismiss_label
                     .as_deref()
@@ -266,6 +273,37 @@ mod tests {
             let b = rt.rect_of(key).expect(key);
             assert!(b.y + b.h <= dialog.y + dialog.h, "{key}: {b:?}");
         }
+    }
+
+    fn plain(_: &Demo, cx: &Cx) -> El<Demo> {
+        let mut root = col().size(800.0, 600.0);
+        for e in super::dialog("info", "What is not supported")
+            .field(crate::text::body(cx.theme(), "Words."))
+            .close_plain("Close")
+            .on_dismiss(|_, _| {})
+            .build(cx)
+        {
+            root = root.child(e);
+        }
+        root
+    }
+
+    #[test]
+    fn a_plain_close_button_is_not_drawn_as_the_primary() {
+        let fill = |view: fn(&Demo, &Cx) -> El<Demo>| {
+            let mut rt = window(view, (800.0, 600.0), true, Parts::Lines);
+            rt.advance(0.5);
+            let at = format!("rect: {:?}", rt.rect_of("info-dismiss").expect("Close"));
+            rt.frame()
+                .cmds
+                .iter()
+                .map(|c| format!("{c:?}"))
+                .filter(|c| c.starts_with("Rect {") && c.contains(&at))
+                .collect::<Vec<_>>()
+        };
+        let (primary, quiet) = (fill(info), fill(plain));
+        assert!(!primary.is_empty() && !quiet.is_empty());
+        assert_ne!(primary, quiet);
     }
 
     #[test]

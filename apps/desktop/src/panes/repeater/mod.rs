@@ -71,7 +71,7 @@ pub struct Hop {
     /// The body as text; empty when it is binary.
     pub body_text: String,
     /// Exact body bytes.
-    pub body: Vec<u8>,
+    pub body: Arc<Vec<u8>>,
     pub body_len: usize,
     pub duration_ms: u64,
     pub version: Option<HttpVersion>,
@@ -107,7 +107,7 @@ impl Sent {
                     headers: r.headers,
                     body_text: r.body_utf8,
                     body_len: r.body.len(),
-                    body: r.body,
+                    body: Arc::new(r.body),
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
                     reused: Some(r.connection_reused),
@@ -540,7 +540,7 @@ pub fn load_from_history(app: &mut App, act: &mut Act, detail: &Detail) {
     );
     let held = HeldBody {
         text: body,
-        bytes: detail.request_body.clone(),
+        bytes: detail.request_body.to_vec(),
     };
     seed(
         app,
@@ -693,7 +693,7 @@ fn restore_shown(app: &mut App) {
                         h.status = stored.status;
                         h.headers = stored.headers;
                         h.body_len = stored.body.len();
-                        h.body = stored.body;
+                        h.body = Arc::new(stored.body);
                         h.body_text = stored.body_text;
                         h.restored = Restored::Live;
                     }

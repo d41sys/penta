@@ -21,7 +21,7 @@ use crate::http_text::response_text;
 use crate::panes::Pane;
 use crate::panes::editor;
 use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
-use crate::panes::editor::view::{DetailView, Mode, SideView};
+use crate::panes::editor::view::{DetailView, SideView};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
 
@@ -115,7 +115,10 @@ fn laid_out(hop: &Hop, unpack: bool) -> DetailView {
     let text = response_text(hop.status, version_text(hop.version), &hop.headers, &body);
     DetailView {
         request: SideView::default(),
-        response: SideView::new(&text, &hop.body, binary),
+        response: SideView {
+            body: Arc::clone(&hop.body),
+            ..SideView::new(&text, &hop.body, binary)
+        },
     }
 }
 
@@ -268,7 +271,7 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab) -> Half<'a> {
                 &[("declared", &declared), ("actual", &actual)],
             )
         });
-    Half::edit(
+    let half = Half::edit(
         &tab.text,
         &tab.id,
         |s: &mut App, _, t: String| set_text(s, &t),
@@ -293,7 +296,11 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab) -> Half<'a> {
         } else {
             Vec::new()
         },
-    )
+    );
+    match &tab.held {
+        Some(held) => half.held_body(&held.text, &held.bytes),
+        None => half,
+    }
 }
 
 /// What the response well says while there is no message to show.
@@ -373,7 +380,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .width(width)
             .request(request_half(app, cx, tab))
             .response(response_half(app, cx, tab, (&shown, &words)))
-            .build(cx);
+            .build(app, cx);
         let body = match &tab.race {
             Some(report) => ui::split(
                 "repeater-race-split",
@@ -448,8 +455,8 @@ pub(crate) fn find_response(app: &App) -> Option<impl Fn() -> String + '_> {
         return None;
     };
     let (view, _) = views(app, &hop, tab.unpack);
-    let mode: Mode = app.repeater.pair.response;
-    Some(move || view.response.find_text(mode))
+    let pair = &app.repeater.pair;
+    Some(move || pair.find_text(Which::Response, &view))
 }
 
 /// Brings line `line` of [`find_response`]'s text into view.
@@ -464,6 +471,7 @@ mod tests {
     use weft::Runtime;
 
     use super::*;
+    use crate::panes::editor::view::Mode;
     use crate::panes::repeater::Load;
 
     #[test]
@@ -500,7 +508,7 @@ mod tests {
             status: 200,
             headers: HeaderList::new(),
             body_text: String::new(),
-            body: Vec::new(),
+            body: Arc::default(),
             body_len: 0,
             duration_ms: 1,
             version: None,
@@ -537,7 +545,7 @@ mod tests {
             status: 200,
             headers,
             body_text: "ok".into(),
-            body: b"ok".to_vec(),
+            body: Arc::new(b"ok".to_vec()),
             body_len: 2,
             duration_ms: 12,
             version: Some(HttpVersion::Http11),
@@ -559,6 +567,39 @@ mod tests {
         rt.update(|app, act| app.open_in_new_tab(act, Pane::Repeater));
         rt.run_proxied();
         (temp, rt)
+    }
+
+    #[test]
+    fn find_reads_the_extra_view_the_response_shows() {
+        let (_temp, mut rt) = window();
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            let hook = domain::LuauHookRecord {
+                id: "v".into(),
+                name: "Mine".into(),
+                phase: "view".into(),
+                enabled: false,
+                version: 1,
+                script: "function on_view(msg) if msg.side == 'response' then \
+                         return 'seen by the script' end end"
+                    .into(),
+                updated_at_ms: 1,
+            };
+            plugins::save_hook(store, &hook).unwrap();
+            plugins::switch_hook(store, "v", true).unwrap();
+            crate::panes::editor::extra::hooks_changed(app);
+        });
+        for _ in 0..6 {
+            rt.run_proxied();
+            rt.advance(0.1);
+            rt.frame();
+        }
+        assert!(rt.press_key("repeater-response-mode:4"), "Mine");
+        rt.frame();
+        rt.update(|app, _| {
+            let found = find_response(app).map(|text| text());
+            assert_eq!(found.as_deref(), Some("seen by the script"));
+        });
     }
 
     #[test]

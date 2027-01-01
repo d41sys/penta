@@ -106,6 +106,10 @@ pub struct HistoryFilter {
     pub search_case_sensitive: bool,
     pub search_negate: bool,
     pub tools: Vec<TrafficTool>,
+    /// Only what these accounts' testing browsers sent. Empty: everything.
+    pub accounts: Vec<String>,
+    /// Only what these paired devices sent. Empty: everything.
+    pub devices: Vec<String>,
     pub methods: Vec<String>,
     pub colors: Vec<String>,
     pub has_note: bool,
@@ -164,6 +168,8 @@ impl HistoryFilter {
                 negate: self.search_negate,
             }),
             tools: self.tools.clone(),
+            accounts: self.accounts.clone(),
+            devices: self.devices.clone(),
             methods: self.methods.clone(),
             colors: self.colors.clone(),
             has_note: self.has_note,
@@ -254,6 +260,12 @@ impl HistoryFilter {
             let t: Vec<&str> = self.tools.iter().map(|&t| tool_name(t)).collect();
             parts.push(t.join("/"));
         }
+        if !self.accounts.is_empty() {
+            parts.push(format!("account {}", self.accounts.join("/")));
+        }
+        if !self.devices.is_empty() {
+            parts.push(format!("device {}", self.devices.join("/")));
+        }
         if !self.methods.is_empty() {
             parts.push(self.methods.join("/"));
         }
@@ -299,7 +311,7 @@ pub struct SavedExpression {
     pub expression: String,
 }
 
-fn workspace_part(workspace: &str) -> &str {
+pub(super) fn workspace_part(workspace: &str) -> &str {
     if workspace.is_empty() {
         "default"
     } else {
@@ -398,6 +410,8 @@ fn normalize_filter(raw: &serde_json::Value) -> HistoryFilter {
             .into_iter()
             .filter(|t| *t != TrafficTool::Unknown)
             .collect(),
+        accounts: list(raw, "accounts"),
+        devices: list(raw, "devices"),
         methods: list(raw, "methods"),
         colors: list(raw, "colors"),
         has_note: b("hasNote", false),

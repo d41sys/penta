@@ -15,10 +15,11 @@ use crate::backend::workspace_catalog::{desktop_config_path, home_folder};
 use crate::panes::authz::LiveAuthz;
 use agent::{BreakerRegistry, MentorLens};
 use domain::store::{
-    TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
+    FilterExpr, ScopeCheck, TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter,
+    TrafficQueryResult, TrafficSort, ValueRule,
 };
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, StoreError, TrafficRecord, TrafficScheme,
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
@@ -42,6 +43,8 @@ use proxy::{
 use proxy::{LoginUse, SessionRegistry};
 use pty::PtySession;
 use serde::{Deserialize, Serialize};
+
+use crate::shell::account_browser::OpenBrowsers;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -83,6 +86,10 @@ pub struct Host {
     pub(crate) mentor: Arc<Mutex<MentorLens>>,
     pub(crate) llm_breakers: BreakerRegistry,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    /// The port the person's phone may use, while they have it open.
+    pub(crate) phone: crate::shell::phone::Slot,
+    /// The testing browsers of accounts that are open.
+    pub(crate) account_browsers: OpenBrowsers,
     pub(crate) active_lab: Arc<Mutex<Option<RunningLab>>>,
     pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
@@ -117,7 +124,7 @@ pub struct Detail {
     pub url: String,
     pub request_headers: HeaderList,
     /// Request body bytes as stored.
-    pub request_body: Vec<u8>,
+    pub request_body: Arc<Vec<u8>>,
     pub request_text: String,
     /// Empty when the exchange has no response.
     pub response_text: String,
@@ -192,7 +199,7 @@ impl Host {
             WorkspaceStore::open_current(&db_file)
         }
         .map_err(|err| match err {
-            domain::StoreError::NeedsUpgrade => format!(
+            StoreError::NeedsUpgrade => format!(
                 "Cannot upgrade the workspace database yet. {}",
                 policy::WorkspaceLockError::InUse {
                     workspace: data_dir.clone()
@@ -280,6 +287,8 @@ impl Host {
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
             proxy,
+            phone: crate::shell::phone::Slot::default(),
+            account_browsers: OpenBrowsers::default(),
             active_lab: Arc::new(Mutex::new(None)),
             active_socks5,
             active_oast: Arc::new(Mutex::new(None)),
@@ -325,6 +334,7 @@ impl Host {
         // credential by writing its handle.
         let vault = self.vault.clone();
         let workspace_dir = self.workspace_dir.clone();
+        let browsers = self.account_browsers.clone();
         async move {
             let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
@@ -355,6 +365,7 @@ impl Host {
             .await
             .map_err(|e| e.to_string())?;
             restore_intercept_rules(&workspace_dir, &running.intercept);
+            browsers.listen_again(&running).await;
             let addr = running.addr.to_string();
             *guard = Some(running);
             Ok(addr)
@@ -403,7 +414,7 @@ impl Host {
     }
 
     /// Filter, sort and page stored traffic; `in_scope_only` keeps exchanges whose full URL the
-    /// workspace scope allows.
+    /// workspace scope allows. With `sort_by` the order is the values that rule reads.
     pub fn query_traffic(
         &self,
         filter: TrafficQueryFilter,
@@ -411,20 +422,61 @@ impl Host {
         sort: TrafficSort,
         page: TrafficPage,
     ) -> impl Future<Output = Result<TrafficQueryResult, String>> + Send + 'static {
+        self.query_traffic_sorted(filter, in_scope_only, sort, None, page)
+    }
+
+    pub fn query_traffic_sorted(
+        &self,
+        filter: TrafficQueryFilter,
+        in_scope_only: bool,
+        sort: TrafficSort,
+        sort_by: Option<ValueRule>,
+        page: TrafficPage,
+    ) -> impl Future<Output = Result<TrafficQueryResult, String>> + Send + 'static {
+        self.with_scope(
+            filter.expression.clone(),
+            in_scope_only,
+            move |store, scope| match &sort_by {
+                Some(rule) => {
+                    store.query_traffic_by_value(&filter, rule, sort.descending, page, scope)
+                }
+                None => store.query_traffic_where(&filter, sort, page, scope),
+            },
+        )
+    }
+
+    /// Runs `read` off the UI thread, with the workspace scope when the filter asks for it.
+    pub fn with_scope<T, F>(
+        &self,
+        expression: Option<String>,
+        in_scope_only: bool,
+        read: F,
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkspaceStore, Option<ScopeCheck<'_>>) -> Result<T, StoreError>
+            + Send
+            + 'static,
+    {
         let store = self.store.clone();
         let scope = Arc::clone(&self.scope);
+        let wanted = in_scope_only
+            || expression
+                .is_some_and(|e| FilterExpr::parse(e.trim()).is_ok_and(|e| e.uses_scope()));
         async move {
-            let scope = if in_scope_only {
+            let scope = if wanted {
                 Some(scope.lock().await.clone())
             } else {
                 None
             };
-            tokio::task::spawn_blocking(move || match &scope {
-                Some(scope) => {
-                    let keep = |url: &str| scope.url_in_scope(url);
-                    store.query_traffic_where(&filter, sort, page, Some(&keep))
-                }
-                None => store.query_traffic(&filter, sort, page),
+            tokio::task::spawn_blocking(move || {
+                let contains =
+                    |url: &str| scope.as_ref().is_some_and(|scope| scope.url_in_scope(url));
+                let check = wanted.then_some(ScopeCheck {
+                    contains: &contains,
+                    only: in_scope_only,
+                });
+                read(&store, check)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1129,7 +1181,7 @@ fn detail_from(blobs: &BlobStore, record: TrafficRecord) -> Detail {
         url: record_url(&record),
         record,
         request_headers,
-        request_body,
+        request_body: Arc::new(request_body),
         request_text,
         response_text,
         request_binary,

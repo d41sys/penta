@@ -391,6 +391,38 @@ impl App {
         });
     }
 
+    /// Open browser as the account `name`, whose window is coloured `rgb`.
+    pub fn open_account_browser(&mut self, name: String, rgb: [u8; 3]) {
+        let Some(host) = self.tool_host() else {
+            return;
+        };
+        if self.shell.opening_browser {
+            return;
+        }
+        self.shell.opening_browser = true;
+        let launch = host.open_account_browser(name.clone(), rgb);
+        self.launch_browser(launch, move |app, result| {
+            app.shell.opening_browser = false;
+            match result {
+                Ok(launch) => app.toast(
+                    Tone::Success,
+                    app.format(
+                        "shell.actions.opened_as_account",
+                        &[
+                            ("browser", &launch.browser),
+                            ("account", &name),
+                            ("proxy_addr", &launch.proxy_addr),
+                        ],
+                    ),
+                ),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("shell.actions.browser_did_not_open", &[("e", &e)]),
+                ),
+            }
+        });
+    }
+
     /// CA certificate › Copy CA certificate (PEM).
     pub fn copy_ca(&mut self) {
         let Some(host) = self.tool_host() else {

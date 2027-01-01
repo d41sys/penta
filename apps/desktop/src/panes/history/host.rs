@@ -2,7 +2,7 @@
 //! Tauri command React's History uses: `purge_traffic_cmd` and the exchange detail with its
 //! exact body bytes for the Hex view.
 
-use domain::store::DeletedTraffic;
+use domain::store::{CompiledRule, DeletedTraffic, Found};
 use domain::{BlobStore, ExportRedactor, HeaderList, TrafficRecord, WorkspaceStore};
 
 use crate::host::{Detail, Host};
@@ -36,6 +36,7 @@ impl Host {
                     .as_deref()
                     .and_then(|h| blobs.get(h).ok())
                     .unwrap_or_default();
+                let response_body = std::sync::Arc::new(response_body);
                 let view = std::sync::Arc::new(DetailView::new(&detail, &response_body));
                 HistoryDetail { detail, view }
             })
@@ -141,6 +142,39 @@ impl Host {
             })
             .await
             .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// What each rule finds in each exchange of `ids`.
+    pub fn exchange_values(
+        &self,
+        ids: Vec<i64>,
+        rules: Vec<CompiledRule>,
+    ) -> impl Future<Output = Result<Vec<(i64, Vec<Found>)>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || store.exchange_values(&ids, &rules))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// The accounts whose browsers History has exchanges from, and the paired devices.
+    pub fn history_senders(
+        &self,
+    ) -> impl Future<Output = Result<(Vec<String>, Vec<String>), String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                Ok((
+                    store.list_traffic_accounts()?,
+                    store.list_traffic_devices()?,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e: domain::StoreError| e.to_string())
         }
     }
 

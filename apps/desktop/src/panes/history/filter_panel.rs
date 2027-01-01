@@ -3,6 +3,8 @@
 //! classes, MIME types, tools, colours) are chips on a grid of equal columns, selected ones
 //! filled and every one outlined.
 
+use std::collections::BTreeSet;
+
 use domain::TrafficTool;
 use weft::{Cx, El, col};
 
@@ -41,6 +43,19 @@ fn chip(
     f: impl Fn(&mut HistoryFilter) + 'static,
 ) -> El<App> {
     form::chip(cx, key, label, swatch, on, move |s| set_filter(s, log, &f))
+}
+
+/// An account's name short enough for a chip in the narrowest panel. Its two ends are kept:
+/// names of one user at two places differ at the end.
+fn chip_name(name: &str) -> String {
+    const SIDE: usize = 10;
+    let count = name.chars().count();
+    if count <= 2 * SIDE {
+        return name.to_string();
+    }
+    let head: String = name.chars().take(SIDE).collect();
+    let tail: String = name.chars().skip(count - SIDE).collect();
+    format!("{head}…{tail}")
 }
 
 /// The Filter panel: what the quick chips set and the rest of the filter.
@@ -213,6 +228,49 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             .collect(),
     );
 
+    // Only the accounts and devices there is something from, and any still filtered on.
+    let h = log.of(app);
+    let senders = |key: &str,
+                   seen: &BTreeSet<String>,
+                   chosen: &[String],
+                   toggle: fn(&mut HistoryFilter, String)| {
+        let mut names: Vec<&String> = seen.iter().chain(chosen).collect();
+        names.sort_unstable();
+        names.dedup();
+        (!names.is_empty()).then(|| {
+            chips(
+                cx,
+                form,
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, name)| {
+                        let label = chip_name(name);
+                        let name = name.clone();
+                        (
+                            chip(
+                                cx,
+                                log,
+                                log.key(&format!("f-{key}-{at}")),
+                                &label,
+                                None,
+                                chosen.contains(&name),
+                                move |f| toggle(f, name.clone()),
+                            ),
+                            chip_w(cx, &label, false),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+    };
+    let accounts = senders("account", &h.accounts, &f.accounts, |f, name| {
+        toggle_in(&mut f.accounts, name);
+    });
+    let devices = senders("device", &h.devices, &f.devices, |f, name| {
+        toggle_in(&mut f.devices, name);
+    });
+
     let colors = chips(
         cx,
         form,
@@ -358,43 +416,70 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                 cx.text("history.filter.show"),
                 show,
             )]))
-            .child(group(vec![
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-status"),
-                    cx.text("ui.status"),
-                    status,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-method"),
-                    cx.text("ui.method"),
-                    method,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-mime"),
-                    cx.text("history.filter.mime"),
-                    mime,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-tool"),
-                    cx.text("history.filter.tool"),
-                    tools,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-color"),
-                    cx.text("history.filter.highlight"),
-                    colors,
-                ),
-            ]))
+            .child(group({
+                let mut rows = vec![
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-status"),
+                        cx.text("ui.status"),
+                        status,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-method"),
+                        cx.text("ui.method"),
+                        method,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-mime"),
+                        cx.text("history.filter.mime"),
+                        mime,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-tool"),
+                        cx.text("history.filter.tool"),
+                        tools,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-color"),
+                        cx.text("history.filter.highlight"),
+                        colors,
+                    ),
+                ];
+                if let Some(devices) = devices {
+                    rows.insert(
+                        4,
+                        line(
+                            cx,
+                            form,
+                            &log.key("f-row-device"),
+                            cx.text("history.filter.device"),
+                            devices,
+                        ),
+                    );
+                }
+                if let Some(accounts) = accounts {
+                    rows.insert(
+                        4,
+                        line(
+                            cx,
+                            form,
+                            &log.key("f-row-account"),
+                            cx.text("history.filter.account"),
+                            accounts,
+                        ),
+                    );
+                }
+                rows
+            }))
             .child(group(vec![
                 line(
                     cx,

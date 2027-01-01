@@ -17,6 +17,8 @@ use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, space, text};
 
+/// How often an open phone port is asked how it is.
+const PHONE_TICK: f32 = 1.0;
 /// A tab's widest.
 const TAB_MAX_W: f32 = 220.0;
 /// A tab's close button.
@@ -846,6 +848,91 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     ]
 }
 
+/// Open browser: with accounts to open one for, a menu of them.
+/// The mark that a port is open to the network, there for as long as it is, with the way to
+/// close it. It also keeps the window up to date with the port.
+fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
+    let t = cx.theme();
+    let key = if status.waiting.is_empty() {
+        "phone.mark"
+    } else {
+        "phone.mark_waiting"
+    };
+    let label = cx.format(key, &[("addr", &status.addr.to_string())]);
+    let button = tool(
+        cx,
+        "shell-phone",
+        &label,
+        icons::smartphone(),
+        Some(t.colors.warning),
+    )
+    .fill(t.colors.warning.with_alpha(0.14))
+    .on_interval_with(PHONE_TICK, super::phone::tick);
+    ui::dropdown(
+        cx,
+        "shell-phone",
+        label.as_str(),
+        button,
+        app.phone.menu.is_open(),
+    )
+    .items(vec![
+        MenuOption::new(cx.text("phone.close"))
+            .icon(icons::radio())
+            .on_press(|s: &mut App, _| super::phone::close(s)),
+        MenuOption::new(cx.text("phone.manage"))
+            .icon(icons::settings())
+            .on_press(|s: &mut App, a| {
+                crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
+            }),
+    ])
+    .bind(&app.phone.menu, |s: &mut App| &mut s.phone.menu)
+    .placement(Side::Bottom, Cross::End)
+    .build(cx)
+}
+
+fn browser_tool(app: &App, cx: &Cx) -> El<App> {
+    let label = cx.text("shell.topbar.open_browser_through_proxy");
+    let button = tool(cx, "shell-browser", label, icons::global(), None);
+    if app.shell.accounts.is_empty() {
+        return if app.shell.opening_browser {
+            button
+        } else {
+            button.on_press(|s: &mut App| s.open_browser())
+        };
+    }
+    let busy = app.shell.opening_browser;
+    let mut items = vec![
+        MenuOption::new(cx.text("shell.topbar.browser_no_account"))
+            .disabled(busy)
+            .on_press(|s: &mut App, _| s.open_browser()),
+        MenuOption::separator(),
+        MenuOption::heading(cx.text("shell.topbar.browser_as")),
+    ];
+    let t = cx.theme();
+    items.extend(app.shell.accounts.iter().map(|account| {
+        let name = account.name.clone();
+        let rgb = super::rgb(
+            ui::theme::highlight_color(t, &account.color).unwrap_or(t.colors.text_faint),
+        );
+        MenuOption::new(account.name.as_str())
+            .disabled(busy)
+            .on_press(move |s: &mut App, _| s.open_account_browser(name.clone(), rgb))
+    }));
+    ui::dropdown(
+        cx,
+        "shell-browser",
+        label,
+        button,
+        app.shell.browser_menu.is_open(),
+    )
+    .items(items)
+    .bind(&app.shell.browser_menu, |s: &mut App| {
+        &mut s.shell.browser_menu
+    })
+    .placement(Side::Bottom, Cross::End)
+    .build(cx)
+}
+
 /// The narrowest window the list of tabs is offered in.
 const TAB_LIST_W: f32 = 600.0;
 
@@ -984,17 +1071,10 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         .placement(Side::Bottom, Cross::End)
         .build(cx),
     );
-    let mut browser = tool(
-        cx,
-        "shell-browser",
-        cx.text("shell.topbar.open_browser_through_proxy"),
-        icons::global(),
-        None,
-    );
-    if !app.shell.opening_browser {
-        browser = browser.on_press(|s: &mut App| s.open_browser());
+    if let Some(status) = &app.phone.status {
+        out = out.child(phone_tool(app, cx, status));
     }
-    out = out.child(browser).child(vsep(cx));
+    out = out.child(browser_tool(app, cx)).child(vsep(cx));
     out = out
         .child(
             tool(

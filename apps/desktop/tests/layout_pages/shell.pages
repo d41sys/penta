@@ -148,6 +148,12 @@ tick 100
 press shell-proxy
 tick 100
 settle
+== shell-browser-menu
+key Escape
+tick 100
+press shell-browser
+tick 100
+settle
 == shell-notifications
 key Escape
 tick 100

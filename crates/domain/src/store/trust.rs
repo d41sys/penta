@@ -114,6 +114,7 @@ const NOT_GRANTING: &[&str] = &[
     "session_lifecycle_prefs_v1",
     "skill_package_records_v1",
     "weft_appearance",
+    "workspace_id",
     "weft_files_panel",
     "weft_profile",
     "weft_tabs",
@@ -562,19 +563,31 @@ fn read_trust(dir: &Path) -> Result<TrustFile, String> {
 
 type Record = Arc<Result<TrustFile, String>>;
 
+/// The record file as it is on disk: when it was written, its length and its mode.
+pub type TrustStamp = Option<(SystemTime, u64, u32)>;
+
+fn stamp_of(path: &Path) -> TrustStamp {
+    let m = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+    #[cfg(not(unix))]
+    let mode = 0;
+    Some((m.modified().ok()?, m.len(), mode))
+}
+
+/// Changes when a permission is given or taken back, here or by another process: it is one
+/// `stat`, for a watcher to ask.
+#[must_use]
+pub fn trust_stamp() -> TrustStamp {
+    stamp_of(&trust_dir()?.join(TRUST_FILE))
+}
+
 /// [`read_trust`], parsing again only when the file changed: rows are filtered on paths as
 /// busy as one per proxied request.
 fn cached_trust(dir: &Path) -> Record {
-    type Stamp = Option<(SystemTime, u64, u32)>;
-    static SEEN: Mutex<Option<(PathBuf, Stamp, Record)>> = Mutex::new(None);
+    static SEEN: Mutex<Option<(PathBuf, TrustStamp, Record)>> = Mutex::new(None);
     let path = dir.join(TRUST_FILE);
-    let stamp = fs::metadata(&path).ok().and_then(|m| {
-        #[cfg(unix)]
-        let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
-        #[cfg(not(unix))]
-        let mode = 0;
-        Some((m.modified().ok()?, m.len(), mode))
-    });
+    let stamp = stamp_of(&path);
     let mut seen = SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -816,8 +829,10 @@ impl WorkspaceStore {
         Ok(replaced.len())
     }
 
-    /// The database's canonical path; `None` for one that is not a file.
-    fn trust_key(&self) -> Option<String> {
+    /// What this computer keeps about the workspace outside its folder is filed under this: the
+    /// database's canonical path. `None` for one that is not a file.
+    #[must_use]
+    pub fn local_key(&self) -> Option<String> {
         let conn = self
             .conn
             .lock()
@@ -868,7 +883,7 @@ impl WorkspaceStore {
     }
 
     fn trusted(&self) -> Trusted {
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return Trusted::All;
         };
         let recorded = trust_dir().and_then(|dir| {
@@ -879,7 +894,7 @@ impl WorkspaceStore {
     }
 
     fn record(&self, grants: Vec<Grant>) -> Result<(), StoreError> {
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return Ok(());
         };
         if grants.is_empty() {
@@ -1201,7 +1216,7 @@ fn adopt_in(dir: &Path, databases: &[PathBuf]) -> Result<(), StoreError> {
         let Ok(store) = WorkspaceStore::open_to_read(db) else {
             continue;
         };
-        if let (Some(key), Ok(grants)) = (store.trust_key(), store.stored_grants(true)) {
+        if let (Some(key), Ok(grants)) = (store.local_key(), store.stored_grants(true)) {
             taken.push((key, grants));
         }
     }
@@ -1242,7 +1257,7 @@ mod tests {
                 unreachable!("a fresh database opens");
             };
             allow_rule(&store, "r");
-            keys.push(store.trust_key().unwrap_or_default());
+            keys.push(store.local_key().unwrap_or_default());
         }
         let home = root.join("home");
         assert!(adopt_in(&home, std::slice::from_ref(&used)).is_ok());

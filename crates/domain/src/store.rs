@@ -39,11 +39,17 @@ pub use ws_history::{
 };
 mod traffic_filter;
 mod traffic_query;
+mod traffic_values;
 mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CAPTURE_CUT_REASON, CUT_BODY_REASON, MimeClass, SiteExchange, TrafficPage, TrafficQueryFilter,
-    TrafficQueryResult, TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass, ScopeCheck, SiteExchange,
+    TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
+    TrafficSort, TrafficSortColumn,
+};
+pub use traffic_values::{
+    CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, MAX_RULE_BYTES, Message,
+    VALUE_BODY_LIMIT, VALUE_CHARS, ValueCount, ValueKind, ValueRule, ValueSide, ValueTally,
 };
 mod backup;
 pub use backup::{
@@ -52,8 +58,8 @@ pub use backup::{
     restore_backup, salvage_workspace, workspace_database,
 };
 pub use trust::{
-    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
-    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, TrustStamp, adopt_used_workspaces,
+    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem, trust_stamp,
 };
 mod elsewhere;
 mod organizer;
@@ -738,6 +744,21 @@ WHERE poe_level = 'L2' AND triage_status = 'pending'
 const MIGRATION_0040_NAME: &str = "0040_finding_identity";
 const MIGRATION_0040_SQL: &str = "-- keys rewritten by store::identity\n";
 
+/// The account whose testing browser sent the exchange; empty for every other exchange.
+const MIGRATION_0041_NAME: &str = "0041_traffic_account";
+const MIGRATION_0041_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN account TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_account ON traffic_exchanges(account) WHERE account <> '';
+"#;
+
+/// The paired device that sent the exchange, by the name the person gave it; empty for every
+/// other exchange. A device is not an account, so it has a column of its own.
+const MIGRATION_0042_NAME: &str = "0042_traffic_device";
+const MIGRATION_0042_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN device TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_device ON traffic_exchanges(device) WHERE device <> '';
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -817,6 +838,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
+    (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
+    (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1476,6 +1499,8 @@ pub struct WorkspaceStore {
     body_reader: Option<BodyReader>,
     /// What reading bodies answered, by query and exchange.
     body_verdicts: BodyVerdicts,
+    /// The first value a sort read from each exchange.
+    first_values: FirstValues,
     /// Shared by every clone: what recording has lost.
     health: Arc<recording::Health>,
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
@@ -1485,6 +1510,10 @@ pub struct WorkspaceStore {
     secrets: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Tells [`Self::watch_assets`] of each asset written; shared by every clone.
     new_assets: tokio::sync::broadcast::Sender<AssetNode>,
+    /// The account this handle's exchanges are recorded under ([`Self::recording_as`]).
+    account: Option<Arc<str>>,
+    /// The paired device its exchanges are recorded from ([`Self::recording_from_device`]).
+    device: Option<Arc<str>>,
 }
 
 /// How many written assets a watcher may be behind before the oldest are dropped.
@@ -1496,6 +1525,10 @@ fn asset_feed() -> tokio::sync::broadcast::Sender<AssetNode> {
 
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
 type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
+
+/// `(rule, traffic id)` to the value; with the hash of what it was read from while the row can
+/// still change.
+type FirstValues = Arc<Mutex<HashMap<(u64, i64), (Option<u64>, Option<String>)>>>;
 
 /// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
 /// `None` when it cannot be read to its last byte.
@@ -1514,7 +1547,26 @@ impl WorkspaceStore {
     pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
         self.body_reader = Some(reader);
         self.body_verdicts = BodyVerdicts::default();
+        self.first_values = FirstValues::default();
         self
+    }
+
+    /// A handle that records every exchange it writes as sent by the account `name`.
+    #[must_use]
+    pub fn recording_as(&self, name: &str) -> Self {
+        Self {
+            account: Some(Arc::from(name)),
+            ..self.clone()
+        }
+    }
+
+    /// A handle that records every exchange it writes as sent from the device `name`.
+    #[must_use]
+    pub fn recording_from_device(&self, name: &str) -> Self {
+        Self {
+            device: Some(Arc::from(name)),
+            ..self.clone()
+        }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -1597,11 +1649,14 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
+            device: None,
         })
     }
 
@@ -1623,11 +1678,14 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
+            device: None,
         })
     }
 
@@ -1710,11 +1768,14 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
+            device: None,
         })
     }
 
@@ -1992,7 +2053,15 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, duration_ms)?;
+        let id = insert_exchange(
+            &tx,
+            record,
+            req_body_text,
+            resp_body_text,
+            duration_ms,
+            self.account.as_deref(),
+            self.device.as_deref(),
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -3083,6 +3152,28 @@ impl WorkspaceStore {
         std::path::Path::new(path)
             .parent()
             .map(std::path::Path::to_path_buf)
+    }
+
+    /// A random id of this workspace, written into it the first time it is asked for. A copy of
+    /// the workspace has the same one; another workspace in its place does not.
+    ///
+    /// # Errors
+    /// When the settings cannot be read or written.
+    pub fn workspace_id(&self) -> Result<String, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR IGNORE INTO workspace_kv (key, value, updated_at_ms)
+             VALUES ('workspace_id', lower(hex(randomblob(16))), 0)",
+            [],
+        )?;
+        Ok(conn.query_row(
+            "SELECT value FROM workspace_kv WHERE key = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
@@ -7028,6 +7119,8 @@ fn insert_exchange(
     req_body_text: &str,
     resp_body_text: &str,
     duration_ms: Option<u64>,
+    account: Option<&str>,
+    device: Option<&str>,
 ) -> Result<i64, StoreError> {
     let request_headers = normalized_headers_json(&record.request_headers_json);
     let response_headers = normalized_headers_json(&record.response_headers_json);
@@ -7042,8 +7135,8 @@ fn insert_exchange(
             (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
              request_headers_json, response_headers_json, scheme, tool,
              response_length, mime_type, page_title, duration_ms, extension,
-             http_version, state, state_reason, param_count, request_body_missing)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             http_version, state, state_reason, param_count, request_body_missing, account, device)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             record.timestamp_ms,
             record.method,
@@ -7066,6 +7159,8 @@ fn insert_exchange(
             record.state_reason,
             traffic_query::param_count(&record.path, &request_headers, req_body_text),
             record.request_body_missing,
+            account.unwrap_or_default(),
+            device.unwrap_or_default(),
         ],
     )?;
     let id = tx.last_insert_rowid();
