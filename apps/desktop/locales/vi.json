@@ -693,7 +693,7 @@
   "protect.vault.expired": "Hết hạn",
   "protect.vault.revoke": "Thu hồi",
   "protect.vault.programs.empty.title": "Chưa có chương trình",
-  "protect.vault.programs.empty.body": "Chương trình đăng nhập vào penta-cli proxy --vault bằng thông tin riêng và chỉ dùng được bí mật bạn cho mượn.",
+  "protect.vault.programs.empty.body": "Chương trình đăng nhập vào penta-cli proxy --vault bằng thông tin riêng và chỉ dùng được bí mật bạn cho mượn. Khi proxy đó đang chạy, không mở được workspace này trong Penta: hãy đổi quyền mượn bằng penta-cli protect lease.",
   "protect.vault.leases.empty.title": "Chưa cho mượn gì",
   "protect.vault.leases.empty.body": "Cho một chương trình mượn bí mật trong thời gian có hạn. Hết giờ hoặc bị thu hồi thì yêu cầu bị từ chối.",
   "protect.vault.certs.empty.title": "Chưa có chứng chỉ",

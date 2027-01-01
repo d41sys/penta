@@ -6,9 +6,10 @@
 //! its end: for that [`check_stored_audit`] asks the anchor this computer keeps outside the
 //! workspace. Neither holds against someone who can write both.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{ProtectionAuditRow, StoreError, WorkspaceStore};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,11 @@ use subtle::ConstantTimeEq;
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const AUDIT_HASH_DOMAIN: &[u8] = b"penta.protect.audit.v1";
+/// Of refusals alike, a log kept in a workspace gets one entry in this time: a page or a program
+/// that is refused on every request must not fill it.
+const REFUSAL_QUIET: Duration = Duration::from_secs(60);
+/// More kinds of refusal than this at once share one entry.
+const REFUSAL_KINDS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,34 +163,39 @@ pub enum StoredAudit {
         /// How many entries this computer had seen.
         seen: u64,
     },
+    /// The chain holds, but this computer's anchor of it is damaged, so a cut end would not show.
+    AnchorDamaged,
 }
 
 /// The audit log kept in the workspace of `store`, and whether it can be believed.
 ///
 /// # Errors
-/// The log or its anchor cannot be read.
+/// The log cannot be read.
 pub fn check_stored_audit(
     store: &WorkspaceStore,
 ) -> Result<(Vec<ProtectionAuditEntry>, StoredAudit), StoreError> {
     // The anchor first: what is appended in between only makes the log longer.
-    let anchor = store.protection_audit_anchor()?;
+    let anchor = store.protection_audit_anchor();
     let rows = store.list_protection_audit_rows()?;
     let held = rows.len();
     let entries: Vec<_> = rows.into_iter().filter_map(stored_entry).collect();
     let state = if entries.len() != held || !verify_audit_entries(&entries) {
         StoredAudit::Broken
-    } else if let Some(anchor) = anchor {
-        if verify_audit_entries_with_anchor(&entries, Some(&anchor.entry_hash)) {
-            StoredAudit::Whole
-        } else {
-            StoredAudit::Cut {
-                seen: u64::try_from(anchor.seq).unwrap_or(0),
-            }
-        }
-    } else if entries.is_empty() {
-        StoredAudit::Whole
     } else {
-        StoredAudit::NoAnchor
+        match anchor {
+            Ok(Some(anchor)) => {
+                if verify_audit_entries_with_anchor(&entries, Some(&anchor.entry_hash)) {
+                    StoredAudit::Whole
+                } else {
+                    StoredAudit::Cut {
+                        seen: u64::try_from(anchor.seq).unwrap_or(0),
+                    }
+                }
+            }
+            Ok(None) if entries.is_empty() => StoredAudit::Whole,
+            Ok(None) => StoredAudit::NoAnchor,
+            Err(_) => StoredAudit::AnchorDamaged,
+        }
     };
     Ok((entries, state))
 }
@@ -211,6 +222,39 @@ pub struct ProtectionAuditLog {
     entries: Arc<Mutex<Vec<ProtectionAuditEntry>>>,
     store: Option<WorkspaceStore>,
     lost: Arc<AtomicBool>,
+    refusals: Arc<Mutex<Refusals>>,
+}
+
+/// When each kind of refusal was last written, and how many were left out since.
+type Refusals = BTreeMap<String, (Instant, u64)>;
+
+/// An entry that is in the log held in memory and, with [`Self::write`], in the workspace's.
+#[must_use = "the entry is not in the workspace yet"]
+#[derive(Debug)]
+pub struct AuditWrite {
+    entry: ProtectionAuditEntry,
+    store: Option<WorkspaceStore>,
+    lost: Arc<AtomicBool>,
+}
+
+impl AuditWrite {
+    /// Write the entry to the workspace; one that cannot be written shows in
+    /// [`ProtectionAuditLog::take_lost`].
+    pub fn write(self) -> ProtectionAuditEntry {
+        let entry = self.entry;
+        if let Some(store) = &self.store
+            && append_to_store(
+                store,
+                (&entry.actor, &entry.action, &entry.resource),
+                entry.decision,
+                &entry.detail,
+            )
+            .is_err()
+        {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        entry
+    }
 }
 
 impl ProtectionAuditLog {
@@ -242,6 +286,31 @@ impl ProtectionAuditLog {
         decision: AuditDecision,
         detail: impl Into<String>,
     ) -> ProtectionAuditEntry {
+        self.note(actor, action, resource, decision, detail).write()
+    }
+
+    /// [`Self::record`] for a thread that may not wait for the disk: what comes back is still to
+    /// be written.
+    pub fn note(
+        &self,
+        actor: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        decision: AuditDecision,
+        detail: impl Into<String>,
+    ) -> AuditWrite {
+        let (actor, action, resource) = (actor.into(), action.into(), resource.into());
+        let mut detail = detail.into();
+        let mut kept = true;
+        if self.store.is_some() && decision == AuditDecision::Blocked {
+            match self.refusal(format!("{actor}\n{action}\n{resource}")) {
+                Some(0) => {}
+                Some(left_out) => {
+                    detail.push_str(&format!(" ({left_out} more like it were not written)"));
+                }
+                None => kept = false,
+            }
+        }
         let mut guard = self
             .entries
             .lock()
@@ -249,28 +318,43 @@ impl ProtectionAuditLog {
         let tip = guard
             .last()
             .map(|e| (e.seq, e.timestamp_ms, e.entry_hash.as_str()));
-        let entry = ProtectionAuditEntry::after(
-            tip,
-            actor.into(),
-            action.into(),
-            resource.into(),
-            decision,
-            detail.into(),
-        );
-        guard.push(entry.clone());
-        drop(guard);
-        if let Some(store) = &self.store
-            && append_to_store(
-                store,
-                (&entry.actor, &entry.action, &entry.resource),
-                entry.decision,
-                &entry.detail,
-            )
-            .is_err()
-        {
-            self.lost.store(true, Ordering::Relaxed);
+        let entry = ProtectionAuditEntry::after(tip, actor, action, resource, decision, detail);
+        if kept {
+            guard.push(entry.clone());
         }
-        entry
+        drop(guard);
+        AuditWrite {
+            entry,
+            store: self.store.clone().filter(|_| kept),
+            lost: Arc::clone(&self.lost),
+        }
+    }
+
+    /// How many refusals of `kind` were left out before this one, or `None` to leave it out too.
+    fn refusal(&self, kind: String) -> Option<u64> {
+        let mut kinds = self
+            .refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kinds.len() >= REFUSAL_KINDS && !kinds.contains_key(&kind) {
+            kinds.retain(|_, (at, _)| at.elapsed() < REFUSAL_QUIET);
+        }
+        let kind = if kinds.len() < REFUSAL_KINDS || kinds.contains_key(&kind) {
+            kind
+        } else {
+            String::new()
+        };
+        match kinds.get_mut(&kind) {
+            Some((at, left_out)) if at.elapsed() < REFUSAL_QUIET => {
+                *left_out += 1;
+                None
+            }
+            Some(last) => Some(std::mem::replace(last, (Instant::now(), 0)).1),
+            None => {
+                kinds.insert(kind, (Instant::now(), 0));
+                Some(0)
+            }
+        }
     }
 
     #[must_use]

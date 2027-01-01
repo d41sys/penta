@@ -46,8 +46,8 @@ pub use agent_vault::{
     is_account_handle, secret_parts,
 };
 pub use audit::{
-    AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, StoredAudit, check_stored_audit,
-    verify_audit_entries, verify_audit_entries_with_anchor,
+    AuditDecision, AuditWrite, ProtectionAuditEntry, ProtectionAuditLog, StoredAudit,
+    check_stored_audit, verify_audit_entries, verify_audit_entries_with_anchor,
 };
 pub use exposure::{ExposedSecret, ExposureReport, find_exposed_secrets};
 pub use honeytokens::{

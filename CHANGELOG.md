@@ -20,7 +20,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **A private CA you can use.** Issue certificates into a folder, list and revoke them and save the revocation list, in Protect › Vault › Certificates or with `penta-cli protect pki`, which takes the place of `protect pki-issue`.
 - **Import secrets from Infisical.** You see the names and what would change before anything is stored, in Protect › Vault or with `penta-cli protect vault import-infisical`.
 - **Named keys on the command line.** `penta-cli protect kms` encrypts, decrypts, signs and verifies files with keys sealed in the workspace, and rotates them.
-- A saved honeytoken also raises the alarm when recorded traffic or a model's answer holds it. Planting it yourself is no alarm, and Honeytokens shows when and where each was last seen.
+- A saved honeytoken also raises the alarm when recorded traffic or a model's answer holds it. Planting it with Repeater, Intruder or another tool of yours, or at a host named in its placement, is no alarm, and Honeytokens shows when and where each was last seen.
 - `penta-cli protect vault exposure` finds secrets of the vault in plain text in your folders.
 
 ### Changed

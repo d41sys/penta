@@ -311,7 +311,7 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
         &sync_cfg,
         "client-id-demo",
         "client-secret-demo",
-        &infisical_policy(&sync_cfg.base_url, &policy)?,
+        &infisical_policy(&sync_cfg.base_url, &policy, true)?,
     )
     .await?;
     inf_srv.await?;

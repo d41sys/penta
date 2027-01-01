@@ -31,6 +31,7 @@ pub const MAX_LEAF_TTL_HOURS: u64 = 8_760;
 const CRL_DAYS: i64 = 7;
 /// A certificate with less time than this left expires soon.
 const SOON_MS: u64 = 30 * 24 * 3_600_000;
+const MAX_CA_CERT_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum PkiError {
@@ -54,6 +55,10 @@ pub enum PkiError {
     CertRevoked(String),
     #[error("certificate '{0}' has expired")]
     CertExpired(String),
+    #[error(
+        "'{0}' there is another CA's certificate, or cannot be read: choose another folder, so that certificates of two CAs are not mixed up"
+    )]
+    OtherAuthority(PathBuf),
     #[error("the certificate could not be written: {0}")]
     File(#[from] policy::FsConfinementError),
     #[error(transparent)]
@@ -169,7 +174,6 @@ struct Authority {
     cert_pem: String,
     not_before_s: i64,
     not_after_s: i64,
-    next_serial: u64,
     crl_number: u64,
     issued: BTreeMap<String, IssuedCertRecord>,
 }
@@ -185,7 +189,6 @@ impl Authority {
             cert_pem: cert.pem(),
             not_before_s: now,
             not_after_s: end,
-            next_serial: 1,
             crl_number: 0,
             issued: BTreeMap::new(),
         })
@@ -278,7 +281,7 @@ impl PrivatePkiCa {
         let mut issued: Vec<_> = authority
             .map(|a| a.issued.into_values().collect())
             .unwrap_or_default();
-        issued.sort_by_key(|cert: &IssuedCertRecord| std::cmp::Reverse(cert.serial_number));
+        issued.sort_by_key(|cert: &IssuedCertRecord| std::cmp::Reverse(cert.issued_at_ms));
         Ok(issued)
     }
 
@@ -294,10 +297,11 @@ impl PrivatePkiCa {
     }
 
     /// [`Self::issue`], with the certificate, its key and the authority's certificate written to
-    /// `folder` for their owner only. A certificate that could not be written is revoked.
+    /// `folder` for their owner only. A certificate that could not be written is revoked. Serials
+    /// are random, so one folder can take the certificates of several computers.
     ///
     /// # Errors
-    /// As for [`Self::issue`], or a file cannot be written.
+    /// As for [`Self::issue`], a file cannot be written, or `folder` is another CA's.
     pub fn issue_to(
         &self,
         folder: &Path,
@@ -307,10 +311,16 @@ impl PrivatePkiCa {
         ttl_hours: u64,
     ) -> Result<(IssuedCertRecord, CertFiles), PkiError> {
         let root = policy::WorkspaceRoot::open(folder)?;
+        let authority = "penta-ca.crt";
+        match root.read_bytes(authority, MAX_CA_CERT_BYTES) {
+            Err(policy::FsConfinementError::Io(why))
+                if why.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(held) if self.ca_cert_pem().is_ok_and(|ours| ours.as_bytes() == held) => {}
+            _ => return Err(PkiError::OtherAuthority(folder.join(authority))),
+        }
         let issued = self.issue(common_name, sans, template, ttl_hours)?;
         let serial = &issued.record.serial;
         let (certificate, private_key) = (format!("{serial}.crt"), format!("{serial}.key"));
-        let authority = "penta-ca.crt";
         let written = [
             (private_key.as_str(), issued.private_key_pem.as_str()),
             (&certificate, &issued.record.cert_pem),
@@ -364,7 +374,8 @@ impl PrivatePkiCa {
                 }
                 let end =
                     (now + Duration::hours(i64::try_from(ttl_hours).unwrap_or(1))).min(ca_end);
-                let serial_number = authority.next_serial;
+                // Positive, as RFC 5280 wants it.
+                let serial_number = rand::random::<u64>() >> 1;
                 let mut params = CertificateParams::new(sans.clone())?;
                 params.serial_number = Some(SerialNumber::from(serial_number));
                 params.is_ca = IsCa::ExplicitNoCa;
@@ -389,7 +400,7 @@ impl PrivatePkiCa {
                 let key = KeyPair::generate()?;
                 let cert = params.signed_by(&key, &ca_cert, &ca_key)?;
                 let record = IssuedCertRecord {
-                    serial: format!("PNT-{serial_number:08X}"),
+                    serial: format!("PNT-{serial_number:016X}"),
                     serial_number,
                     common_name: common_name.to_string(),
                     sans: sans.clone(),
@@ -399,7 +410,6 @@ impl PrivatePkiCa {
                     revoked: None,
                     cert_pem: cert.pem(),
                 };
-                authority.next_serial = serial_number.saturating_add(1);
                 authority
                     .issued
                     .insert(record.serial.clone(), record.clone());
@@ -565,7 +575,7 @@ mod tests {
             .iter_revoked_certificates()
             .map(|entry| entry.raw_serial().to_vec())
             .collect();
-        assert_eq!(revoked, [vec![2_u8]]);
+        assert_eq!(revoked, [leaf.raw_serial().to_vec()]);
         Ok(())
     }
 
@@ -579,6 +589,17 @@ mod tests {
         let ours = ca(1, &here).issue("api.lab", &[], CertTemplate::ServerTls, 24)?;
         let theirs = ca(1, &there).issue("api.lab", &[], CertTemplate::ServerTls, 24)?;
         ca(1, &here).verify(&ours.record.cert_pem)?;
+        // Files of two CAs do not end up in one folder, where one would replace the other's.
+        let folder = tempfile::tempdir()?;
+        let to_folder = |store| {
+            ca(1, store).issue_to(folder.path(), "db.lab", &[], CertTemplate::ServerTls, 24)
+        };
+        to_folder(&here)?;
+        to_folder(&here)?;
+        assert!(matches!(
+            to_folder(&there),
+            Err(PkiError::OtherAuthority(_))
+        ));
         assert!(matches!(
             ca(1, &here).verify(&theirs.record.cert_pem),
             Err(PkiError::UntrustedIssuer)

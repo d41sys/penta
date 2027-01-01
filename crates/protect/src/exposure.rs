@@ -49,7 +49,7 @@ pub fn find_exposed_secrets(
     let mut report = ExposureReport::default();
     let mut secrets: Vec<(String, Zeroizing<String>)> = Vec::new();
     for held in vault.list_metadata(None) {
-        if let Ok(value) = vault.unseal_active(&held.canonical_key) {
+        if let Ok(value) = vault.unseal_live(&held.canonical_key) {
             if value.trim().len() < MIN_SECRET_CHARS {
                 report.too_short.push(held.canonical_key);
             } else {

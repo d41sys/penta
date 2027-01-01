@@ -29,7 +29,7 @@ use std::time::SystemTime;
 use protect::keychain::KdfCost;
 use protect::keychain::KdfUpgrade;
 use protect::{
-    AccessBundle, AuditDecision, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
+    AccessBundle, AuditDecision, AuditWrite, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
 };
 use weft::kit::Tone;
 use weft::{Act, El, el};
@@ -225,6 +225,8 @@ pub(super) struct State {
     used: SystemTime,
     open: Option<Open>,
     audit: ProtectionAuditLog,
+    /// Entries of `audit` that the workspace does not hold yet ([`write_audit`]).
+    unwritten: Vec<AuditWrite>,
 }
 
 impl Default for State {
@@ -255,6 +257,7 @@ impl Default for State {
             used: SystemTime::now(),
             open: None,
             audit: ProtectionAuditLog::new(),
+            unwritten: Vec::new(),
         }
     }
 }
@@ -360,13 +363,20 @@ impl State {
         self.idle_locked = false;
     }
 
+    /// Logs what the person did; [`write_audit`] then writes it to the workspace.
+    fn note(&mut self, action: &str, resource: &str, why: &str) {
+        let entry = self
+            .audit
+            .note(ACTOR, action, resource, AuditDecision::Allowed, why);
+        self.unwritten.push(entry);
+    }
+
     /// Locks an open vault.
     fn lock_now(&mut self, why: &str) {
         if self.phase != Phase::Unlocked {
             return;
         }
-        self.audit
-            .record(ACTOR, "vault_lock", "vault", AuditDecision::Allowed, why);
+        self.note("vault_lock", "vault", why);
         self.forget();
         self.phase = Phase::Locked;
         self.error = None;
@@ -483,9 +493,7 @@ fn work<T: Send + 'static>(
         },
         move |app, _, result| {
             app.protect.vault.busy = false;
-            if app.protect.vault.audit.take_lost() {
-                app.toast(Tone::Danger, app.text("protect.vault.audit_lost"));
-            }
+            say_lost(app);
             match result {
                 Ok(v) => ok(app, v),
                 Err(e) => {
@@ -588,17 +596,11 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
                 }
             };
             let v = &mut app.protect.vault;
-            v.audit.record(
-                ACTOR,
-                if mode == Mode::Create {
-                    "vault_create"
-                } else {
-                    "vault_unlock"
-                },
-                "vault",
-                AuditDecision::Allowed,
-                "opened with the workspace key file",
-            );
+            let action = match mode {
+                Mode::Create => "vault_create",
+                Mode::Open => "vault_unlock",
+            };
+            v.note(action, "vault", "opened with the workspace key file");
             v.secrets = rows_of(&opened.vault, &opened.bad);
             v.open = Some(Open {
                 vault: opened.vault,
@@ -616,6 +618,7 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
             v.selected = v.secrets.first().map(|r| r.key.clone());
             v.policy_for = None;
             v.follow_selection();
+            write_audit(app);
         },
     );
 }
@@ -637,11 +640,12 @@ pub(in crate::panes) fn clock(app: &App) -> Option<El<App>> {
         el().key(format!("protect-vault-clock-{step}"))
             .on_interval_with(step, |s: &mut App, a: &mut Act| {
                 let on_screen = on_screen(s);
-                if !s
+                let changed = s
                     .protect
                     .vault
-                    .tick(a.elapsed(), on_screen, SystemTime::now())
-                {
+                    .tick(a.elapsed(), on_screen, SystemTime::now());
+                write_audit(s);
+                if !changed {
                     a.view_unchanged();
                 }
             }),
@@ -694,6 +698,32 @@ pub(super) fn set_idle_lock(app: &mut App, lock: IdleLock) {
 /// Locks the vault: everything decrypted is dropped.
 pub(super) fn lock(app: &mut App) {
     app.protect.vault.lock_now("locked");
+    write_audit(app);
+}
+
+/// Writes the entries the log holds only in memory to the workspace, off the UI thread.
+fn write_audit(app: &mut App) {
+    let unwritten = std::mem::take(&mut app.protect.vault.unwritten);
+    if unwritten.is_empty() {
+        return;
+    }
+    app.spawn(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for entry in unwritten {
+                    entry.write();
+                }
+            })
+            .await;
+        },
+        |app, _, ()| say_lost(app),
+    );
+}
+
+fn say_lost(app: &mut App) {
+    if app.protect.vault.audit.take_lost() {
+        app.toast(Tone::Danger, app.text("protect.vault.audit_lost"));
+    }
 }
 
 /// The Vault tab or the pane was left: nothing stays shown.
@@ -811,18 +841,13 @@ pub(super) fn reveal(app: &mut App, key: &str) {
         Ok(value) => {
             let v = &mut app.protect.vault;
             v.touch();
-            v.audit.record(
-                ACTOR,
-                "vault_reveal",
-                key,
-                AuditDecision::Allowed,
-                "showed the value",
-            );
+            v.note("vault_reveal", key, "showed the value");
             v.shown = Some(Shown {
                 key: key.to_string(),
                 value,
                 left: REVEAL_SECS,
             });
+            write_audit(app);
         }
         Err(e) => app.toast(
             Tone::Danger,
@@ -843,18 +868,13 @@ pub(super) fn copy(app: &mut App, act: &mut Act, key: &str) {
             act.copy(value.to_string());
             let v = &mut app.protect.vault;
             v.touch();
-            v.audit.record(
-                ACTOR,
-                "vault_copy",
-                key,
-                AuditDecision::Allowed,
-                "copied the value",
-            );
+            v.note("vault_copy", key, "copied the value");
             let name = v
                 .row(key)
                 .map_or_else(|| key.to_string(), |r| r.name.clone());
             let words = app.format("protect.vault.copied", &[("name", &name)]);
             app.toast(Tone::Success, words);
+            write_audit(app);
         }
         Err(e) => app.toast(
             Tone::Danger,

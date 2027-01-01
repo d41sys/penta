@@ -252,16 +252,32 @@ pub(super) fn save_record(
     key: &str,
     audit: &ProtectionAuditLog,
 ) -> Result<(), Failure> {
-    vault.save_record(key, &t.store).map_err(|e| {
-        audit.record(
-            super::ACTOR,
-            "vault_save_failed",
-            key,
-            protect::AuditDecision::Blocked,
-            describe(&e),
-        );
-        Failure::Vault(e)
-    })
+    vault
+        .save_record(key, &t.store)
+        .map_err(|e| not_saved(key, e, audit))
+}
+
+/// Writes every record of `vault` that changed, or none.
+pub(super) fn save_all(
+    t: &Target,
+    vault: &SecretVault,
+    audit: &ProtectionAuditLog,
+) -> Result<(), Failure> {
+    vault
+        .save_to_store(&t.store)
+        .map(|_| ())
+        .map_err(|e| not_saved("vault", e, audit))
+}
+
+fn not_saved(resource: &str, e: ProtectVaultError, audit: &ProtectionAuditLog) -> Failure {
+    audit.record(
+        super::ACTOR,
+        "vault_save_failed",
+        resource,
+        protect::AuditDecision::Blocked,
+        describe(&e),
+    );
+    Failure::Vault(e)
 }
 
 /// Removes `key` from the store and from `vault`; if the store refuses, nothing changes.

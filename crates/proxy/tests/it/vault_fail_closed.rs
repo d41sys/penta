@@ -245,6 +245,10 @@ async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestRe
     outside.revoke_lease(&lease.lease_id)?;
     let refused = ask().await?;
     assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
+    // One shut out is not served as someone unknown, whom a rule may give a secret.
+    outside.revoke_identity(&program.client_id)?;
+    let refused = ask().await?;
+    assert!(refused.starts_with("HTTP/1.1 407"), "{refused}");
     assert_eq!(reached.load(Ordering::SeqCst), 1);
     running.shutdown().await;
     Ok(())

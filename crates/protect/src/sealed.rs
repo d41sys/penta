@@ -66,6 +66,10 @@ impl SealedState {
         }
     }
 
+    pub(crate) fn store(&self) -> &WorkspaceStore {
+        &self.store
+    }
+
     pub(crate) fn record(
         &self,
         actor: &str,

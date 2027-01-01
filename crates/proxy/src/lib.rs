@@ -106,7 +106,9 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
-use protect::{AgentVaultBroker, AgentVaultError, WrittenHandles};
+use protect::{
+    AgentVaultBroker, AgentVaultError, InjectedHttpRequest, ProtectVaultError, WrittenHandles,
+};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -479,9 +481,9 @@ struct ProxyState {
 impl ProxyState {
     /// Who sent `headers`. A program signs in only on the proxy's own address: what a paired
     /// device may use is its grant.
-    fn sender(&self, headers: &hyper::HeaderMap) -> Sender {
+    async fn sender(&self, headers: &hyper::HeaderMap) -> Sender {
         let vault = self.vault_broker.as_ref().filter(|_| self.device.is_none());
-        self.client_key.sender(headers, vault)
+        self.client_key.sender(headers, vault).await
     }
 
     /// [`dial::route`], and no further than the client may go.
@@ -1027,10 +1029,40 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, peer).await);
     }
-    let sender = state.sender(req.headers());
+    let sender = state.sender(req.headers()).await;
+    if matches!(sender, Sender::Refused) {
+        return Ok(identity_refused());
+    }
     // It is for this proxy: neither the target nor History sees it.
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
     Ok(forward_http_request(req, state, &pool, None, false, sender).await)
+}
+
+/// Have `broker` fill the handles of `request`, off the async threads: it reads the workspace.
+async fn fill_handles(
+    broker: AgentVaultBroker,
+    request: ReplayRequest,
+    policy: Arc<ScopePolicy>,
+    bus: EventBus,
+    written: WrittenHandles,
+) -> Result<Option<InjectedHttpRequest>, AgentVaultError> {
+    tokio::task::spawn_blocking(move || {
+        broker.inject_http_request(
+            broker.machine().unwrap_or("mitm-proxy"),
+            &request.method,
+            &request.url,
+            &request.headers,
+            &request.body,
+            &policy,
+            Some(&bus),
+            &written,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ProtectVaultError::Store("reading the vault was cut off".to_string()).into())
+    })
+    .map(Some)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -1751,6 +1783,7 @@ async fn forward_http_exchange(
     let broker = match &sender {
         Sender::Machine(lent) => Some(&**lent),
         Sender::Unknown | Sender::Person => state.vault_broker.as_ref(),
+        Sender::Refused => None,
     };
     let vault_injected = if let Some(broker) = broker {
         let written = if has_key {
@@ -1758,17 +1791,27 @@ async fn forward_http_exchange(
         } else {
             from_rules.unwrap_or_default()
         };
-        match broker.inject_http_request(
-            broker.machine().unwrap_or("mitm-proxy"),
-            &method_str,
-            &full_target_url,
-            &req_headers,
-            &req_bytes,
-            &policy,
-            Some(&state.bus),
-            &written,
-        ) {
-            Ok(inj) => Some(inj),
+        let filled = if full_target_url.contains('{')
+            || group_send::holds_handle(&full_target_url, &req_headers, &req_bytes)
+        {
+            fill_handles(
+                broker.clone(),
+                ReplayRequest {
+                    method: method_str.clone(),
+                    url: full_target_url.clone(),
+                    headers: req_headers.clone(),
+                    body: req_bytes.clone(),
+                },
+                Arc::clone(&policy),
+                state.bus.clone(),
+                written,
+            )
+            .await
+        } else {
+            Ok(None)
+        };
+        match filled {
+            Ok(filled) => filled,
             Err(AgentVaultError::NotWritten(handle)) if !has_key => {
                 let how = if !secrets {
                     "this device gets saved secrets only after you let it use your sessions"
@@ -2776,7 +2819,10 @@ async fn handle_connect(
     state: Arc<ProxyState>,
     peer: SocketAddr,
 ) -> Response<ProxyBody> {
-    let sender = state.sender(req.headers());
+    let sender = state.sender(req.headers()).await;
+    if matches!(sender, Sender::Refused) {
+        return identity_refused();
+    }
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
@@ -2943,11 +2989,15 @@ async fn serve_mitm<S>(
         let target = target.clone();
         let pool = Arc::clone(&pool);
         let sender = sender.clone();
-        // Some clients repeat it inside the tunnel. Another one is the target's business.
-        if state.device.is_some() || !matches!(state.sender(req.headers()), Sender::Unknown) {
-            req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
-        }
         async move {
+            // Some clients repeat it inside the tunnel. Another one is the target's business.
+            let repeated = state.sender(req.headers()).await;
+            if matches!(repeated, Sender::Refused) {
+                return Ok(identity_refused());
+            }
+            if state.device.is_some() || !matches!(repeated, Sender::Unknown) {
+                req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
+            }
             let resp = forward_http_request(req, state, &pool, Some(target), true, sender).await;
             Ok::<_, hyper::Error>(resp)
         }
@@ -3386,6 +3436,13 @@ fn build_upstream_request(
             format!("failed to build upstream request: {err}"),
         )
     })
+}
+
+fn identity_refused() -> Response<ProxyBody> {
+    error_response(
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        "this machine identity was revoked, is not one of this workspace, or its secret is wrong",
+    )
 }
 
 fn denied_response(reason: &str) -> Response<ProxyBody> {

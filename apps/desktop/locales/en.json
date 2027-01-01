@@ -356,7 +356,7 @@
   "protect.vault.expired": "Expired",
   "protect.vault.revoke": "Revoke",
   "protect.vault.programs.empty.title": "No programs yet",
-  "protect.vault.programs.empty.body": "A program signs in to penta-cli proxy --vault with its own credentials and gets only the secrets you lend it.",
+  "protect.vault.programs.empty.body": "A program signs in to penta-cli proxy --vault with its own credentials and gets only the secrets you lend it. Penta cannot be open in this workspace while that proxy runs: change leases then with penta-cli protect lease.",
   "protect.vault.leases.empty.title": "Nothing is lent",
   "protect.vault.leases.empty.body": "Lend a secret to a program for a limited time. It is refused once the time is over or you revoke it.",
   "protect.vault.certs.empty.title": "No certificates yet",

@@ -146,6 +146,10 @@ fn infer_blast_radius_targets(hit: &SecretScanHit) -> (Vec<String>, AssetKind, &
 pub enum InfisicalSyncError {
     #[error("the Infisical server may not be connected to: {0}")]
     ScopeDenied(String),
+    #[error(
+        "this workspace's data stays local, so only an Infisical server on this computer can be used"
+    )]
+    LocalOnly,
     #[error("{0}")]
     InvalidConfig(String),
     #[error("Infisical: {0}")]
@@ -158,16 +162,20 @@ pub enum InfisicalSyncError {
 
 /// The policy an import connects under: the server the person typed and nothing else, so that it
 /// need not be made a target of the workspace. What the workspace denies stays denied, and only
-/// an address typed as this computer's reaches this computer.
+/// an address typed as this computer's reaches this computer. With `local_only` no other does.
 ///
 /// # Errors
-/// `base_url` is no address.
+/// `base_url` is no address, or not on this computer though it has to be.
 pub fn infisical_policy(
     base_url: &str,
     workspace: &ScopePolicy,
+    local_only: bool,
 ) -> Result<ScopePolicy, InfisicalSyncError> {
     let url = parse_server(base_url)?;
     let host = url.host_str().unwrap_or_default();
+    if local_only && !is_loopback(host) {
+        return Err(InfisicalSyncError::LocalOnly);
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     Ok(ScopePolicy::new(
         vec![format!("{host}:{port}")],

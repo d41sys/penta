@@ -49,9 +49,11 @@ impl Default for State {
 /// Reads the secrets from the server and shows what storing them would change.
 fn fetch(app: &mut App) {
     let v = &app.protect.vault;
-    let (Some(vault), Some(scope)) = (
+    let (Some(vault), Some((scope, store))) = (
         v.open.as_ref().map(|o| o.vault.clone()),
-        app.host.as_ref().map(|h| Arc::clone(&h.scope)),
+        app.host
+            .as_ref()
+            .map(|h| (Arc::clone(&h.scope), h.store.clone())),
     ) else {
         app.protect.vault.error = Some(app.text("protect.vault.err.locked"));
         return;
@@ -72,7 +74,11 @@ fn fetch(app: &mut App) {
     app.spawn(
         async move {
             let scope = scope.lock().await.clone();
-            let policy = infisical_policy(&config.base_url, &scope).map_err(|e| e.to_string())?;
+            let local_only = tokio::task::spawn_blocking(move || store.local_only().on)
+                .await
+                .map_err(|e| e.to_string())?;
+            let policy = infisical_policy(&config.base_url, &scope, local_only)
+                .map_err(|e| e.to_string())?;
             let secrets = fetch_from_infisical(&config, &client_id, &client_secret, &policy)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -116,9 +122,7 @@ fn store(app: &mut App) {
         move || {
             let (mut vault, bad) = io::fresh(&target, &master, &audit)?;
             let stored = secrets.store(&mut vault, &AccessBundle::deny_all())?;
-            for key in &stored {
-                io::save_record(&target, &vault, key, &audit)?;
-            }
+            io::save_all(&target, &vault, &audit)?;
             Ok((vault, bad, stored))
         },
         |app, (vault, bad, stored)| {

@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{StoreError, WorkspaceStore};
 
-/// One sealed document per row. The tables it takes over from were never written by the app.
+/// One sealed document per row. The tables it takes over from are empty in every workspace: the
+/// code that wrote them, in 0.1.0 and 0.1.1, was called by no command, screen or service.
 pub(super) const PROTECT_SEALED_MIGRATION: &str = "0047_protect_sealed";
 pub(super) const PROTECT_SEALED_SQL: &str = r#"
 CREATE TABLE protect_sealed (
@@ -199,8 +200,10 @@ fn save_anchor(file: &Path, anchor: &AuditAnchor) -> io::Result<()> {
         builder.create(dir)?;
     }
     let tmp = file.with_extension("tmp");
-    options
-        .open(&tmp)?
-        .write_all(&serde_json::to_vec(anchor)?)?;
+    let mut written = options.open(&tmp)?;
+    written.write_all(&serde_json::to_vec(anchor)?)?;
+    // Renamed unsynced, it could be an empty file after a power cut.
+    written.sync_all()?;
+    drop(written);
     fs::rename(tmp, file)
 }

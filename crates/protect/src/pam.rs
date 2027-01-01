@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,10 @@ const SECRET_HASH_CONTEXT: &str = "penta.pam.v2.machine-identity-secret";
 const MAX_NAME_CHARS: usize = 80;
 /// Leases that are over are kept for the list up to this many; the audit log keeps them all.
 const ENDED_KEPT: usize = 200;
+/// What a client id starts with.
+const CLIENT_ID_START: &str = "mi_";
+/// How often the time is written down while leases are used.
+const TIME_KEPT_EVERY_MS: u64 = 60_000;
 
 #[derive(Debug, Error)]
 pub enum LeaseError {
@@ -116,6 +122,9 @@ impl Lease {
 struct Book {
     identities: BTreeMap<String, StoredIdentity>,
     leases: Vec<Lease>,
+    /// The latest time the leases were used at: it has not become earlier, whatever the clock says.
+    #[serde(default)]
+    seen_ms: u64,
 }
 
 impl Book {
@@ -124,6 +133,12 @@ impl Book {
             .get_mut(client_id)
             .map(|stored| &mut stored.identity)
             .ok_or_else(|| LeaseError::IdentityNotFound(client_id.to_string()))
+    }
+
+    /// Whether something here is to be written down at `now_ms`.
+    fn is_behind(&self, now_ms: u64) -> bool {
+        now_ms >= self.seen_ms.saturating_add(TIME_KEPT_EVERY_MS)
+            || self.leases.iter().any(|lease| lease.overdue(now_ms))
     }
 
     fn drop_old_ended(&mut self) {
@@ -140,6 +155,7 @@ impl Book {
 #[derive(Debug, Clone)]
 pub struct LeaseBroker {
     state: SealedState,
+    clock: Arc<Mutex<(u64, Instant)>>,
 }
 
 impl LeaseBroker {
@@ -148,9 +164,34 @@ impl LeaseBroker {
     /// # Errors
     /// The stored leases cannot be opened.
     pub fn open(state: SealedState) -> Result<Self, LeaseError> {
-        let broker = Self { state };
+        let broker = Self {
+            state,
+            clock: Arc::new(Mutex::new((0, Instant::now()))),
+        };
         broker.sweep()?;
         Ok(broker)
+    }
+
+    /// The time now, no earlier than `seen_ms` and no earlier than it ran on here: a clock set back
+    /// gives a lease no more time.
+    fn now(&self, seen_ms: u64) -> u64 {
+        let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (then, at) = *clock;
+        let ran = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now = now_ms().max(seen_ms).max(then.saturating_add(ran));
+        *clock = (now, Instant::now());
+        now
+    }
+
+    /// The workspace the identities and leases are kept in.
+    pub(crate) fn store(&self) -> &domain::WorkspaceStore {
+        self.state.store()
+    }
+
+    /// Whether `name` is how a machine identity calls itself, known here or not.
+    #[must_use]
+    pub fn is_client_id(name: &str) -> bool {
+        name.starts_with(CLIENT_ID_START)
     }
 
     /// Every machine identity and every lease, newest first.
@@ -182,7 +223,7 @@ impl LeaseBroker {
         rand::rng().fill_bytes(raw.as_mut());
         let secret = Zeroizing::new(hex::encode(raw.as_slice()));
         let identity = MachineIdentity {
-            client_id: format!("mi_{}", random_id()),
+            client_id: format!("{CLIENT_ID_START}{}", random_id()),
             name: name.to_string(),
             created_at_ms: now_ms(),
             revoked_at_ms: None,
@@ -227,8 +268,8 @@ impl LeaseBroker {
     /// # Errors
     /// There is no such identity, or the change cannot be stored.
     pub fn revoke_identity(&self, client_id: &str) -> Result<MachineIdentity, LeaseError> {
-        let now = now_ms();
         let revoked = self.state.update(DOCUMENT, |book: &mut Book| {
+            let now = self.now(book.seen_ms);
             let identity = book.identity(client_id)?;
             identity.revoked_at_ms.get_or_insert(now);
             let identity = identity.clone();
@@ -254,7 +295,8 @@ impl LeaseBroker {
         let Ok(book) = self.state.read::<Book>(DOCUMENT) else {
             return false;
         };
-        let known = book.identities.get(client_id).is_some_and(|stored| {
+        let stored = book.identities.get(client_id);
+        let known = stored.is_some_and(|stored| {
             stored.identity.revoked_at_ms.is_none()
                 && bool::from(
                     hash_secret(secret)
@@ -265,7 +307,8 @@ impl LeaseBroker {
         if !known {
             self.record(
                 "sign_in",
-                client_id,
+                // What a stranger calls itself is not written down.
+                stored.map_or("unknown identity", |_| client_id),
                 AuditDecision::Blocked,
                 "Unknown or revoked identity, or a wrong secret",
             );
@@ -292,21 +335,22 @@ impl LeaseBroker {
         if vault.get_record(&secret_key).is_none_or(|rec| rec.revoked) {
             return Err(LeaseError::SecretNotFound(secret_key));
         }
-        let now = now_ms();
-        let lease = Lease {
-            lease_id: format!("lease_{}", random_id()),
-            client_id: client_id.to_string(),
-            secret_key,
-            issued_at_ms: now,
-            expires_at_ms: now.saturating_add(seconds * 1_000),
-            ended: None,
-        };
-        self.state.update(DOCUMENT, |book: &mut Book| {
+        let lease = self.state.update(DOCUMENT, |book: &mut Book| {
             if book.identity(client_id)?.revoked_at_ms.is_some() {
                 return Err(LeaseError::IdentityRevoked(client_id.to_string()));
             }
+            let now = self.now(book.seen_ms);
+            book.seen_ms = now;
+            let lease = Lease {
+                lease_id: format!("lease_{}", random_id()),
+                client_id: client_id.to_string(),
+                secret_key: secret_key.clone(),
+                issued_at_ms: now,
+                expires_at_ms: now.saturating_add(seconds * 1_000),
+                ended: None,
+            };
             book.leases.push(lease.clone());
-            Ok(())
+            Ok(lease)
         })?;
         self.record(
             "grant_lease",
@@ -322,8 +366,8 @@ impl LeaseBroker {
     /// # Errors
     /// There is no such lease, or the change cannot be stored.
     pub fn revoke_lease(&self, lease_id: &str) -> Result<Lease, LeaseError> {
-        let now = now_ms();
         let lease = self.state.update(DOCUMENT, |book: &mut Book| {
+            let now = self.now(book.seen_ms);
             let lease = book
                 .leases
                 .iter_mut()
@@ -343,18 +387,16 @@ impl LeaseBroker {
         Ok(lease)
     }
 
-    /// Mark the leases that ran out as ended, so that a clock set back does not revive them, and
-    /// write each to the audit log. Returns how many there were.
-    ///
-    /// # Errors
-    /// The leases cannot be read or written.
-    pub fn sweep(&self) -> Result<usize, LeaseError> {
-        let now = now_ms();
+    /// Mark the leases that ran out as ended and write each to the audit log, and write down the
+    /// time it is.
+    fn sweep(&self) -> Result<(), LeaseError> {
         let book: Book = self.state.read(DOCUMENT)?;
-        if !book.leases.iter().any(|lease| lease.overdue(now)) {
-            return Ok(0);
+        if book.leases.is_empty() || !book.is_behind(self.now(book.seen_ms)) {
+            return Ok(());
         }
         let ended = self.state.update(DOCUMENT, |book: &mut Book| {
+            let now = self.now(book.seen_ms);
+            book.seen_ms = now;
             let mut ended = Vec::new();
             for lease in book.leases.iter_mut().filter(|l| l.overdue(now)) {
                 lease.ended = Some(LeaseState::Expired);
@@ -371,7 +413,7 @@ impl LeaseBroker {
                 format!("'{}' lent to {} ran out", lease.secret_key, lease.client_id),
             );
         }
-        Ok(ended.len())
+        Ok(())
     }
 
     /// Whether `client_id` may use `secret_key` at this moment.
@@ -379,16 +421,18 @@ impl LeaseBroker {
     /// # Errors
     /// Why not. Leases that cannot be read allow nothing.
     pub fn check(&self, client_id: &str, secret_key: &str) -> Result<(), LeaseRefusal> {
-        // One that cannot be written down is refused below all the same.
-        let _ = self.sweep();
         let mut book: Book = self.state.read(DOCUMENT)?;
+        let now = self.now(book.seen_ms);
+        if book.is_behind(now) {
+            // What cannot be written down is refused below all the same.
+            let _ = self.sweep();
+        }
         if book
             .identity(client_id)
             .is_ok_and(|identity| identity.revoked_at_ms.is_some())
         {
             return Err(LeaseRefusal::IdentityRevoked(client_id.to_string()));
         }
-        let now = now_ms();
         let mut last = None;
         for lease in &book.leases {
             if lease.client_id == client_id && lease.secret_key == secret_key {
@@ -432,6 +476,14 @@ fn hash_secret(secret: &str) -> String {
 
 #[cfg(test)]
 impl LeaseBroker {
+    /// As if the leases had been used at `ms`, before the clock was set back.
+    fn used_at_for_test(&self, ms: u64) -> Result<(), LeaseError> {
+        self.state.update(DOCUMENT, |book: &mut Book| {
+            book.seen_ms = ms;
+            Ok(())
+        })
+    }
+
     /// Let a lease run out without waiting.
     pub(crate) fn expire_for_test(&self, lease_id: &str) -> Result<(), LeaseError> {
         self.state.update(DOCUMENT, |book: &mut Book| {
@@ -478,6 +530,15 @@ mod tests {
         );
         leases.expire_for_test(&lease.lease_id)?;
         open()?;
+
+        // A clock set back does not give a lease its time again.
+        let lease = leases.grant(&vault, &ci.client_id, "prod/token", 60)?;
+        assert!(open()?.check(&ci.client_id, "prod/token").is_ok());
+        leases.used_at_for_test(lease.expires_at_ms)?;
+        assert!(matches!(
+            open()?.check(&ci.client_id, "prod/token"),
+            Err(LeaseRefusal::Expired(_))
+        ));
         let logged = store.list_protection_audit_rows()?;
         assert!(logged.iter().any(|row| row.action == "lease_expired"));
 

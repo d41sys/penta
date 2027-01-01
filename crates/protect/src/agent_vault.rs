@@ -583,11 +583,37 @@ impl AgentVaultBroker {
         }
     }
 
-    /// The machine identities this vault lends its secrets to.
+    /// The machine identities this vault lends its secrets to. Each secret is then also read from
+    /// their workspace again when it is used, as another process may have revoked or changed it.
     #[must_use]
     pub fn with_leases(mut self, leases: LeaseBroker) -> Self {
         self.leases = Some(leases);
         self
+    }
+
+    /// Whether a machine identity can sign in here at all.
+    #[must_use]
+    pub fn has_leases(&self) -> bool {
+        self.leases.is_some()
+    }
+
+    /// Have `vault` hold the secret `handle` as it is stored now; one that cannot be read is not
+    /// used.
+    fn follow_stored(
+        &self,
+        vault: &mut SecretVault,
+        target: &AuditTarget<'_>,
+        bus: Option<&EventBus>,
+    ) -> Result<(), AgentVaultError> {
+        let Some(leases) = &self.leases else {
+            return Ok(());
+        };
+        vault
+            .follow_stored(target.handle, leases.store())
+            .map_err(|why| {
+                self.record_block(target, &why.to_string(), bus);
+                AgentVaultError::Vault(why)
+            })
     }
 
     /// The same vault for the machine identity `client_id`, if `secret` is its secret: each
@@ -1219,6 +1245,17 @@ impl AgentVaultBroker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Validate ALL referenced handles before mutating use counters or unsealing
             for handle in &handles {
+                self.follow_stored(
+                    &mut guard,
+                    &AuditTarget {
+                        actor: actor_label,
+                        handle,
+                        target: &host_port,
+                        method,
+                        path: &path,
+                    },
+                    bus,
+                )?;
                 let Some(rec) = guard.get_record(handle) else {
                     let msg = format!("secret '{handle}' not found");
                     self.record_block(
@@ -1372,6 +1409,7 @@ impl AgentVaultBroker {
             method: "MCP",
             path: tool_id,
         };
+        self.follow_stored(&mut guard, &target, bus)?;
         let Some(rec) = guard.get_record(&normalized) else {
             self.record_block(&target, "secret not found", bus);
             return Err(AgentVaultError::SecretNotFound(normalized));
@@ -1671,6 +1709,7 @@ mod tests {
             );
             vault.put_secret("prod", "", name, "tok-5Rw8Zk", bundle)?;
         }
+        vault.save_to_store(&store)?;
         let open = || {
             LeaseBroker::open(crate::sealed::SealedState::open(
                 &vault,
@@ -1725,8 +1764,15 @@ mod tests {
         outside.grant(&vault, &identity.client_id, "prod/lent", 60)?;
         outside.revoke_identity(&identity.client_id)?;
         assert!(refused("has been revoked"));
-        // The person's own sends need no lease.
+        // The person's own sends need no lease, but not even they use what was revoked elsewhere.
         assert!(send(&broker, "lent").is_ok());
+        let mut other = SecretVault::load_from_store([9_u8; 32], &store)?;
+        other.revoke_secret("prod/lent")?;
+        other.save_to_store(&store)?;
+        assert!(matches!(
+            send(&broker, "lent"),
+            Err(AgentVaultError::SecretRevoked(_))
+        ));
         Ok(())
     }
 

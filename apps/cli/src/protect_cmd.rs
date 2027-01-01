@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     MAX_AUDIT_FILE_BYTES, now_epoch_ms, open_reader, open_store, open_workspace_vault,
-    read_bounded_utf8_file, refuse_unwritable, scope_policy, write_private_no_symlink,
+    read_bounded_utf8_file, refuse_unwritable, scope_policy,
 };
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -121,7 +121,14 @@ fn give(value: &impl Serialize, out: Option<&Path>) -> Result<(), String> {
         return print_json(value);
     };
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    write_private_no_symlink(out, text.as_bytes())?;
+    write_out(out, text.as_bytes())
+}
+
+/// Write `bytes` to `out`, whole or not at all: it may be the only copy of what it replaces.
+fn write_out(out: &Path, bytes: &[u8]) -> Result<(), String> {
+    refuse_unwritable(out)?;
+    protect::write_private_file(out, bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", out.display()))?;
     println!("Wrote {}", out.display());
     Ok(())
 }
@@ -277,9 +284,7 @@ pub(crate) fn kms(action: KmsCommands) -> Result<(), String> {
             refuse_unwritable(&out)?;
             let envelope: EnvelopeCiphertext = read_json(&input, "a file `encrypt` wrote")?;
             let plain = open(&at)?.decrypt(&envelope).map_err(failed)?;
-            write_private_no_symlink(&out, &plain)?;
-            println!("Wrote {}", out.display());
-            Ok(())
+            write_out(&out, &plain)
         }
         KmsCommands::Rewrap { at, input, out } => {
             let envelope: EnvelopeCiphertext = read_json(&input, "a file `encrypt` wrote")?;
@@ -611,15 +616,11 @@ pub(crate) fn pki(action: PkiCommands) -> Result<(), String> {
         PkiCommands::Crl { at, out } => {
             refuse_unwritable(&out)?;
             let crl = open(&at)?.signed_crl().map_err(failed)?;
-            write_private_no_symlink(&out, crl.as_bytes())?;
-            println!("Wrote {}", out.display());
-            Ok(())
+            write_out(&out, crl.as_bytes())
         }
         PkiCommands::Ca { at, out } => {
             let pem = open(&at)?.ca_cert_pem().map_err(failed)?;
-            write_private_no_symlink(&out, pem.as_bytes())?;
-            println!("Wrote {}", out.display());
-            Ok(())
+            write_out(&out, pem.as_bytes())
         }
         PkiCommands::Verify { at, cert } => {
             let pem = read_bounded_utf8_file(&cert, 1024 * 1024)?;
@@ -654,12 +655,13 @@ pub(crate) struct ImportInfisical {
     /// Or from this key of the vault.
     #[arg(long, conflicts_with = "client_secret_env")]
     client_secret_key: Option<String>,
-    /// Host new secrets may be sent to (repeatable). Without one they are sent nowhere.
-    #[arg(long = "allow-host")]
+    /// Host new secrets may be sent to (repeatable), together with --allow-method. Without one
+    /// they are sent nowhere.
+    #[arg(long = "allow-host", requires = "allow_methods")]
     allow_hosts: Vec<String>,
-    #[arg(long = "allow-method")]
+    #[arg(long = "allow-method", requires = "allow_hosts")]
     allow_methods: Vec<String>,
-    #[arg(long = "allow-path")]
+    #[arg(long = "allow-path", requires = "allow_hosts")]
     allow_paths: Vec<String>,
     /// Store them. Without this only what would change is printed.
     #[arg(long)]
@@ -678,12 +680,16 @@ pub(crate) async fn import_infisical(
         (Some(name), _) => Zeroizing::new(std::env::var(name).map_err(|_| {
             format!("environment variable '{name}' is not set or is not valid UTF-8")
         })?),
-        (None, Some(key)) => vault.unseal_active(key).map_err(|e| e.to_string())?,
+        (None, Some(key)) => vault.unseal_live(key).map_err(|e| e.to_string())?,
         (None, None) => return Err("name --client-secret-env or --client-secret-key".to_string()),
     };
     let failed = |e: protect::InfisicalSyncError| e.to_string();
-    let policy = protect::infisical_policy(&args.server, &scope_policy(&manifest, &store)?)
-        .map_err(failed)?;
+    let policy = protect::infisical_policy(
+        &args.server,
+        &scope_policy(&manifest, &store)?,
+        store.local_only().on,
+    )
+    .map_err(failed)?;
     let fetched = protect::fetch_from_infisical(
         &InfisicalSyncConfig {
             base_url: args.server,
@@ -788,10 +794,9 @@ pub(crate) fn audit_verify(args: &AuditVerify) -> Result<(), String> {
         store
             .reset_protection_audit_anchor()
             .map_err(|e| e.to_string())?;
-    } else if let StoredAudit::Cut { seen } = state {
+    } else if let Some(doubt) = doubt(state, entries.len()) {
         return Err(format!(
-            "the end of the audit log is missing or was replaced: this computer saw entry {seen}, and the log has {} entries. If you restored a backup, run this again with --accept",
-            entries.len()
+            "{doubt}. If you know why, run this again with --accept"
         ));
     }
     let checked = args.accept || state == StoredAudit::Whole || tip.is_some();
@@ -808,9 +813,28 @@ pub(crate) fn audit_verify(args: &AuditVerify) -> Result<(), String> {
     }))
 }
 
+/// Why a log of `entries` entries whose chain holds may not be the whole one.
+fn doubt(state: StoredAudit, entries: usize) -> Option<String> {
+    match state {
+        StoredAudit::Cut { seen } => Some(format!(
+            "the end of the audit log is missing or was replaced, as by restoring a backup: this computer saw entry {seen}, and the log has {entries} entries"
+        )),
+        StoredAudit::AnchorDamaged => Some(
+            "this computer's own record of the audit log is damaged, so a cut end would not show"
+                .to_string(),
+        ),
+        StoredAudit::Whole | StoredAudit::NoAnchor | StoredAudit::Broken => None,
+    }
+}
+
 pub(crate) fn audit_export(workspace: &Path, out: &Path) -> Result<(), String> {
     let store = open_reader(&WorkspaceLayout::from_root(workspace))?;
-    let (entries, _) = check_stored_audit(&store).map_err(|e| e.to_string())?;
+    let (entries, state) = check_stored_audit(&store).map_err(|e| e.to_string())?;
+    if state == StoredAudit::Broken {
+        eprintln!("warning: an entry of this log was changed, taken out or put in");
+    } else if let Some(doubt) = doubt(state, entries.len()) {
+        eprintln!("warning: {doubt}");
+    }
     give(&entries, Some(out))
 }
 

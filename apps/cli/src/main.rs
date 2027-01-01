@@ -2038,6 +2038,12 @@ fn open_workspace_vault(
     keyfile_passphrase_env: Option<&str>,
 ) -> Result<SecretVault, String> {
     let workspace_id = resolve_vault_workspace_id(layout);
+    // Two commands at once must not each make a key for a new vault.
+    let opening = policy::WorkspaceRoot::open(&layout.root)
+        .and_then(|root| {
+            root.lock_exclusive(".penta-vault.lock", std::time::Duration::from_secs(10))
+        })
+        .map_err(|e| format!("the vault could not be opened: {e}"))?;
     let vault = if let Some(env_var) = keyfile_passphrase_env {
         let key_path = layout.root.join(".penta-vault.key.enc");
         let sealer =
@@ -2055,6 +2061,7 @@ fn open_workspace_vault(
         SecretVault::load_or_create_with_os_keychain(&workspace_id, store)
             .map_err(|e| e.to_string())?
     };
+    drop(opening);
     let audit = protect_cmd::audit_log(store);
     // Leases that ran out meanwhile end now. The vault opens without: whoever uses one asks again.
     if let Err(e) = LeaseBroker::open(SealedState::open(&vault, store, audit.clone())) {
@@ -3623,7 +3630,10 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Agent { .. }
         | Commands::Script { .. }
         | Commands::Ingest { .. }
-        | Commands::ImportApi { .. } => Entry::Guest,
+        | Commands::ImportApi { .. }
+        // A lease or a secret is revoked while the proxy that fills it in runs. What is changed
+        // is compared with what is stored, so two changes at once do not undo each other.
+        | Commands::Protect { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
         Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
             Entry::Alone

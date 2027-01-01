@@ -937,6 +937,98 @@ async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std
     assert!(!verify(&[])?.status.success());
     assert!(verify(&["--accept"])?.status.success());
     assert!(verify(&[])?.status.success());
+
+    // What the computer keeps about the log can be damaged itself; that is said and put right.
+    let home = crate::cli()
+        .get_envs()
+        .find(|(name, _)| *name == "PENTA_HOME")
+        .and_then(|(_, home)| home.map(PathBuf::from))
+        .ok_or("no PENTA_HOME")?;
+    for anchor in fs::read_dir(home.join("audit-anchors"))? {
+        fs::write(anchor?.path(), "{")?;
+    }
+    assert!(stderr_str(&verify(&[])?).contains("damaged"));
+    assert!(verify(&["--accept"])?.status.success());
+    assert!(verify(&[])?.status.success());
+    Ok(())
+}
+
+/// Leases are made and ended, and secrets revoked, with the command line while the proxy that
+/// fills them in runs; its next request follows.
+#[tokio::test]
+async fn a_running_proxy_follows_what_other_commands_lend_and_revoke()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::several_writers::{DEADLINE, Proxy};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let target = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let mut buf = [0_u8; 8192];
+            let n = client.read(&mut buf).unwrap_or(0);
+            let status = match String::from_utf8_lossy(&buf[..n]).contains("tok-9Kd2Vn6Qz") {
+                true => "200 OK",
+                false => "500 No Secret",
+            };
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = client.write_all(answer.as_bytes());
+        }
+    });
+
+    let ws = Vaulted::new("lease-proxy")?;
+    let host = target.to_string();
+    for name in ["lent", "gone"] {
+        let put = ["--env", "prod", "--name", name];
+        let value = ["--value-env", "PENTA_TEST_VALUE", "--allow-host", &host];
+        let args = [&put[..], &value[..], &["--allow-method", "GET"][..]].concat();
+        ws.json("vault put", &args).await?;
+    }
+    let mut command = crate::cli();
+    command
+        .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])
+        .arg(&ws.dir)
+        .args(["--vault", "--keyfile-passphrase-env", PASS_ENV])
+        .env(PASS_ENV, PASS);
+    let proxy = Proxy::run(command)?;
+
+    let file = path_str(&ws.dir.join("runner.txt"));
+    let added = ws
+        .json("identity add", &["--name", "runner", "--out", &file])
+        .await?;
+    let id = added["identity"]["client_id"].as_str().ok_or("no id")?;
+    let credentials = proxy::encode_body_b64(fs::read_to_string(&file)?.trim().as_bytes());
+    let ask = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let mut client = TcpStream::connect(proxy.addr)?;
+        client.set_read_timeout(Some(DEADLINE))?;
+        write!(
+            client,
+            "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\
+             Proxy-Authorization: Basic {credentials}\r\n\
+             X-Key: {{{{vault:prod/{name}}}}}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut answer = String::new();
+        client.read_to_string(&mut answer)?;
+        Ok(answer.lines().next().unwrap_or_default().to_string())
+    };
+    let mut leases = Vec::new();
+    for name in ["lent", "gone"] {
+        let secret = format!("prod/{name}");
+        let args = ["--identity", id, "--secret", &secret];
+        leases.push(ws.json("lease grant", &args).await?);
+        assert_eq!(ask(name)?, "HTTP/1.1 200 OK");
+    }
+
+    let lease = leases[0]["lease_id"].as_str().ok_or("no lease id")?;
+    ws.json("lease revoke", &["--id", lease]).await?;
+    assert!(!ask("lent")?.contains(" 200 "));
+    let gone = ws
+        .protect("vault revoke", &["--env", "prod", "--name", "gone"])
+        .await?;
+    assert!(gone.status.success(), "{}", stderr_str(&gone));
+    assert!(!ask("gone")?.contains(" 200 "));
     Ok(())
 }
 

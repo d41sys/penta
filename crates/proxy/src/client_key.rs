@@ -8,7 +8,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use hyper::HeaderMap;
 use hyper::header::{HeaderValue, PROXY_AUTHORIZATION};
-use protect::AgentVaultBroker;
+use protect::{AgentVaultBroker, LeaseBroker};
+use zeroize::Zeroizing;
 
 /// The name in the proxy address; a client has to send one, and any is taken.
 const USER: &str = "penta";
@@ -22,6 +23,9 @@ pub(crate) enum Sender {
     Person,
     /// It signed in as a machine identity: the vault, as far as it is lent to that one.
     Machine(Arc<AgentVaultBroker>),
+    /// It names a machine identity and may not sign in as that: it was revoked, say. Taken for
+    /// anyone, it would get what a rule fills in for everyone.
+    Refused,
 }
 
 /// The key of one run of a proxy that has a vault.
@@ -50,7 +54,12 @@ impl ClientKey {
     }
 
     /// Who sent `headers` to a proxy with `vault`.
-    pub(crate) fn sender(&self, headers: &HeaderMap, vault: Option<&AgentVaultBroker>) -> Sender {
+    pub(crate) async fn sender(
+        &self,
+        headers: &HeaderMap,
+        vault: Option<&AgentVaultBroker>,
+    ) -> Sender {
+        let mut named = None;
         for (user, password) in headers
             .get_all(PROXY_AUTHORIZATION)
             .iter()
@@ -60,15 +69,22 @@ impl ClientKey {
             if blake3::hash(&password) == blake3::hash(self.0.as_bytes()) {
                 return Sender::Person;
             }
-            if user != USER.as_bytes()
-                && let (Ok(id), Ok(secret)) =
-                    (std::str::from_utf8(&user), std::str::from_utf8(&password))
-                && let Some(lent) = vault.and_then(|vault| vault.for_machine(id, secret))
+            if let (Ok(id), Ok(secret)) = (String::from_utf8(user), String::from_utf8(password))
+                && LeaseBroker::is_client_id(&id)
             {
-                return Sender::Machine(Arc::new(lent));
+                named = Some((id, Zeroizing::new(secret)));
             }
         }
-        Sender::Unknown
+        let (Some((id, secret)), Some(vault)) = (named, vault.filter(|v| v.has_leases())) else {
+            return Sender::Unknown;
+        };
+        let vault = vault.clone();
+        // Reads the workspace.
+        tokio::task::spawn_blocking(move || vault.for_machine(&id, &secret))
+            .await
+            .ok()
+            .flatten()
+            .map_or(Sender::Refused, |lent| Sender::Machine(Arc::new(lent)))
     }
 }
 
