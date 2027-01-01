@@ -1975,9 +1975,7 @@ mod tests {
         // A list the Tools pane cannot read does not hide how the switch stands.
         rt.update(|app, _| {
             let store = &app.host.as_ref().unwrap().store;
-            store
-                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "{", 1)
-                .unwrap();
+            store.set_kv(proxy::MCP_SERVERS_KEY, "{", 1).unwrap();
             app.scope.workspace_page.local_only = local_only::State::default();
             local_only::load(app);
         });
@@ -1986,9 +1984,7 @@ mod tests {
         assert!(rt.rect_of("settings-row-local-hosts").is_some());
         rt.update(|app, _| {
             let store = &app.host.as_ref().unwrap().store;
-            store
-                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "[]", 2)
-                .unwrap();
+            store.set_kv(proxy::MCP_SERVERS_KEY, "[]", 2).unwrap();
         });
 
         rt.update(|app, _| {
