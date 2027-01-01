@@ -78,6 +78,9 @@ enum StepKind {
     HmacSha256,
     Hmac(HmacAlgorithm),
     Aes(AesMode, bool),
+    UrlEncodeAll,
+    JsonEncode,
+    JsonDecode,
 }
 
 const STEP_SPECS: &[(StepKind, &str)] = &[
@@ -126,6 +129,9 @@ const STEP_SPECS: &[(StepKind, &str)] = &[
     (StepKind::Aes(AesMode::Cbc, false), "AES-CBC decrypt"),
     (StepKind::Aes(AesMode::Gcm, true), "AES-GCM encrypt"),
     (StepKind::Aes(AesMode::Gcm, false), "AES-GCM decrypt"),
+    (StepKind::UrlEncodeAll, "URL encode, every character"),
+    (StepKind::JsonEncode, "JSON string encode"),
+    (StepKind::JsonDecode, "JSON string decode"),
 ];
 
 /// What a step's fields hold, carried over when its operation changes.
@@ -168,6 +174,9 @@ impl StepKind {
     fn of(step: &DecoderStep) -> StepKind {
         match step {
             DecoderStep::UrlEncode => Self::UrlEncode,
+            DecoderStep::UrlEncodeAll => Self::UrlEncodeAll,
+            DecoderStep::JsonEncode => Self::JsonEncode,
+            DecoderStep::JsonDecode => Self::JsonDecode,
             DecoderStep::UrlDecode => Self::UrlDecode,
             DecoderStep::HtmlEncode => Self::HtmlEncode,
             DecoderStep::HtmlDecode => Self::HtmlDecode,
@@ -216,6 +225,9 @@ impl StepKind {
     fn to_step(self, fields: StepFields) -> DecoderStep {
         match self {
             Self::UrlEncode => DecoderStep::UrlEncode,
+            Self::UrlEncodeAll => DecoderStep::UrlEncodeAll,
+            Self::JsonEncode => DecoderStep::JsonEncode,
+            Self::JsonDecode => DecoderStep::JsonDecode,
             Self::UrlDecode => DecoderStep::UrlDecode,
             Self::HtmlEncode => DecoderStep::HtmlEncode,
             Self::HtmlDecode => DecoderStep::HtmlDecode,

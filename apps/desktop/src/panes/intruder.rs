@@ -19,6 +19,7 @@ use domain::HeaderList;
 use proxy::active::{ValueSpans, body_value_spans, cookie_value_spans, target_value_spans};
 use proxy::payloads::PayloadSet;
 use proxy::replay::RedirectMode;
+use proxy::tags::{Piece, Place, TagError, expand};
 use proxy::{
     AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, IntruderPreview,
     IntruderRow, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS, ResourcePool,
@@ -28,9 +29,9 @@ use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Cx, El, col};
 
 use crate::App;
-use crate::http_text::{ParseError, parse_request};
+use crate::http_text::{ParseError, head_and_body, parse_request, parse_tagged_request};
 use crate::panes::Pane;
-use crate::panes::editor::pair;
+use crate::panes::editor::{pair, tags};
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
 use ui::{self, Size};
@@ -71,6 +72,8 @@ pub enum BuildError {
     },
     /// The request in the editor does not parse.
     Parse(ParseError),
+    /// A conversion tag of the template is not written right.
+    Tag(TagError),
     /// Words from the engine.
     Other(String),
 }
@@ -103,6 +106,7 @@ impl BuildError {
                 )
             }
             Self::Parse(error) => error.say(format),
+            Self::Tag(error) => tags::say(error),
             Self::Other(why) => why.clone(),
         }
     }
@@ -308,6 +312,9 @@ pub struct State {
     pub tab: Tab,
     pub target: String,
     pub raw: String,
+    /// The conversion tags of the template run on each request, after its payloads are put in.
+    /// Off until a person turns it on: a captured request may hold text that only looks like one.
+    pub tags: bool,
     pub mode: IntruderMode,
     pub mode_open: bool,
     pub payload_sets: Vec<EditablePayloadSet>,
@@ -359,8 +366,10 @@ pub struct State {
     pub results_split: ui::SplitState,
     /// The payload sets' share of the Payloads page beside the chosen set's settings.
     pub sets_split: ui::SplitState,
-    /// What Auto § did last, as words under the marker buttons.
+    /// What Auto § did last, as words in the plan.
     pub marker_note: Option<String>,
+    /// What the plan says of the template's tags.
+    pub tag_note: Option<String>,
     /// The first payloads of each set as the attack would send them, or why it cannot say.
     pub samples: Result<Vec<Vec<String>>, BuildError>,
     /// The payload the Add field holds.
@@ -388,6 +397,7 @@ impl Default for State {
             tab: Tab::Positions,
             target: "http://127.0.0.1:3000".to_string(),
             raw: "GET /api/invoices/§101§ HTTP/1.1\nHost: 127.0.0.1:3000\n\n".to_string(),
+            tags: false,
             mode: IntruderMode::Sniper,
             mode_open: false,
             payload_sets: vec![EditablePayloadSet::new(&[
@@ -438,6 +448,7 @@ impl Default for State {
             results_split: ui::SplitState::new(0.5),
             sets_split: ui::SplitState::default(),
             marker_note: None,
+            tag_note: None,
             samples: Ok(Vec::new()),
             add_payload: String::new(),
             type_open: false,
@@ -497,6 +508,15 @@ impl State {
     pub fn refresh_preview(&mut self) {
         self.positions = template_positions(self);
         self.ensure_payload_sets(self.set_count());
+        self.tag_note = if self.tags {
+            // With the positions' defaults, as the baseline is sent.
+            match run_tags(&clear_markers(&self.raw), false) {
+                Ok((count, _)) => tags::on_note(count),
+                Err(why) => Some(tags::say(&why)),
+            }
+        } else {
+            tags::off_note(&self.raw)
+        };
         match build_attack(self) {
             Ok(attack) => {
                 self.build_error = None;
@@ -637,6 +657,7 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     }
     let (marked, left_out, coded) = auto_markers(&request);
     s.raw = marked;
+    s.tags = false;
     s.tab = Tab::Positions;
     s.refresh_preview();
     app.open_pane(act, Pane::Intruder);
@@ -757,6 +778,36 @@ pub fn set_count_for(mode: IntruderMode, positions: usize) -> usize {
         IntruderMode::Sniper | IntruderMode::BatteringRam => 1,
         IntruderMode::Pitchfork | IntruderMode::ClusterBomb => positions.max(1),
     }
+}
+
+/// Run the tags of the template `raw`: how many there are, and whether one makes another value
+/// each time. Its positions hold their defaults or, with `filled`, a payload.
+fn run_tags(raw: &str, filled: bool) -> Result<(usize, bool), TagError> {
+    let (head, body) = head_and_body(raw);
+    let above = raw[..raw.len() - body.len()].matches('\n').count();
+    let run = |text: &str, place| {
+        let pieces: Vec<Piece> = text
+            .split('§')
+            .enumerate()
+            .map(|(i, part)| match i % 2 == 1 && filled {
+                true => Piece::Data(""),
+                false => Piece::Text(part),
+            })
+            .collect();
+        expand(&pieces, place).map(|made| (made.tags, made.varies))
+    };
+    let in_body = run(body, Place::Body).map_err(|e| TagError {
+        line: e.line + above,
+        ..e
+    });
+    let (in_head, varies) = run(head, Place::Head)?;
+    let (in_body, body_varies) = in_body?;
+    Ok((in_head + in_body, varies || body_varies))
+}
+
+/// The tag of the template `raw` no payload mends, as it is not written right.
+fn tag_written_wrong(raw: &str) -> Option<TagError> {
+    run_tags(raw, true).err().filter(TagError::is_written_wrong)
 }
 
 /// Strip every `§` marker from `text`.
@@ -971,7 +1022,12 @@ fn request_config(
     origin: &str,
     allow_absolute: bool,
 ) -> Result<IntruderConfig, BuildError> {
-    let parsed = parse_request(&state.raw).map_err(BuildError::Parse)?;
+    let parsed = if state.tags {
+        parse_tagged_request(&state.raw)
+    } else {
+        parse_request(&state.raw)
+    }
+    .map_err(BuildError::Parse)?;
     let absolute = parsed.target.starts_with("http://") || parsed.target.starts_with("https://");
     if absolute && !allow_absolute {
         return Err(BuildError::OriginForm);
@@ -999,12 +1055,18 @@ fn request_config(
         mode: state.mode,
         payload_lists: Vec::new(),
         max_requests: state.max_requests.clamp(1, MAX_INTRUDER_REQUESTS),
+        tags: state.tags,
     })
 }
 
 /// Build a `proxy::IntruderAttack` from the current pane state.
 pub fn build_attack(state: &State) -> Result<IntruderAttack, BuildError> {
     let origin = parse_target_origin(&state.target)?;
+    if state.tags
+        && let Some(error) = tag_written_wrong(&state.raw)
+    {
+        return Err(BuildError::Tag(error));
+    }
     let request = request_config(state, &origin, false)?;
     let needed = set_count_for(state.mode, engine_positions(&request));
     let payload_sets: Vec<PayloadSet> = (0..needed)
@@ -1137,6 +1199,39 @@ mod tests {
         assert_eq!(request.headers.get("connection"), Some("close"));
         assert!(!request.headers.contains("content-length"));
         assert_eq!(state.preview.unwrap().positions.len(), 2);
+    }
+
+    #[test]
+    fn the_tags_of_the_template_are_checked_while_it_is_written() {
+        let mut s = state_with(
+            "POST /<@url_encode>a b</@url_encode> HTTP/1.1\nHost: a\n\nv=<@base64_encode>§x§</@base64_encode>",
+            IntruderMode::Sniper,
+        );
+        // Off, they are text.
+        assert!(s.build_error.is_some(), "the request line has a space");
+        s.tags = true;
+        s.refresh_preview();
+        assert_eq!(s.build_error, None);
+        assert_eq!(s.position_count(), 1);
+        assert_eq!(s.tag_note.as_deref(), Some("2 tags run when sent"));
+        let request = proxy::first_request(&build_attack(&s).unwrap()).unwrap();
+        assert!(request.url.ends_with("/a%20b"), "{}", request.url);
+        assert_eq!(request.body, b"v=MTAx");
+
+        s.raw.push_str("\n<@md5>");
+        s.refresh_preview();
+        let why = s.build_error.clone().unwrap().say(crate::i18n::format);
+        assert_eq!(why, "Tag md5 on line 5: it is never closed");
+    }
+
+    #[test]
+    fn a_position_never_cuts_through_a_tag() {
+        let mut app = App::new(&tempfile::tempdir().unwrap().keep(), true);
+        let raw = "GET /<@md5>a</@md5> HTTP/1.1\nHost: a\n\n";
+        app.intruder.raw = raw.to_string();
+        app.intruder.tags = true;
+        positions::add_marker(&mut app);
+        assert_eq!(app.intruder.raw, raw);
     }
 
     #[test]

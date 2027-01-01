@@ -152,6 +152,28 @@ fn prove_makes_a_finding_against_the_other_tab_and_says_so() {
 }
 
 #[test]
+fn prove_sends_what_the_tabs_tags_make() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.text = tab
+            .text
+            .replace("%27", "<@url_encode_all>'</@url_encode_all>");
+        tab.tags = true;
+    });
+    fill(&mut rt, |_| {});
+    press(&mut rt, "repeater-prove-primary");
+    until(&mut rt, "the proof", settled);
+    let error = form(rt.state()).error.clone();
+    assert!(
+        matches!(form(rt.state()).step, Step::Done { .. }),
+        "{error:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn a_write_is_asked_before_anything_is_sent() {
     let (port, seen) = target(Duration::ZERO);
     let (_temp, mut rt) = window(port, "POST");
@@ -281,6 +303,7 @@ fn answered(rt: &mut Runtime<App>, body: &str) {
             sent_at_ms: 0,
             target: tab.target.clone(),
             raw: tab.text.clone(),
+            tags: false,
             hops: vec![Arc::new(hop)],
             stop: RedirectStop::Final,
             error: None,

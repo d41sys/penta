@@ -39,6 +39,7 @@ pub mod jwt;
 pub mod pair;
 pub mod raw;
 pub mod render;
+pub mod tags;
 pub mod token;
 pub mod view;
 
@@ -871,12 +872,22 @@ fn insert_payload(
 
 /// An Edit button opening `items`, open while the shell's overflow names `key`.
 pub fn edit_dropdown(app: &App, cx: &Cx, key: &str, items: Vec<MenuOption<App>>) -> El<App> {
+    menu_button(app, cx, (key, cx.text("editor.edit")), items)
+}
+
+/// A strip's button named `label` opening `items`, open while the shell's overflow names `key`.
+fn menu_button(
+    app: &App,
+    cx: &Cx,
+    (key, label): (&str, &str),
+    items: Vec<MenuOption<App>>,
+) -> El<App> {
     let open = app.shell.overflow.as_deref() == Some(key);
-    let trigger = ui::button(cx, key, cx.text("editor.edit"), ui::Kind::Quiet)
+    let trigger = ui::button(cx, key, label, ui::Kind::Quiet)
         .icon(Builtin::ChevronDown)
         .build(cx);
     let shut = key.to_string();
-    ui::dropdown(cx, key, cx.text("editor.edit"), trigger, open)
+    ui::dropdown(cx, key, label, trigger, open)
         .items(items)
         .on_open(move |s: &mut App, o| s.shell.overflow = o.then(|| shut.clone()))
         .build(cx)

@@ -140,6 +140,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["x".to_string(), "y".to_string()]],
         max_requests: 20,
+        tags: false,
     };
     let sniper_res = run_intruder_batch(&sniper_cfg, &policy, &pacer, &store, None, None).await;
     assert_eq!(sniper_res.total_sent, 4);
@@ -172,6 +173,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
         mode: IntruderMode::BatteringRam,
         payload_lists: vec![vec!["one".to_string(), "two".to_string()]],
         max_requests: 20,
+        tags: false,
     };
     let ram_res = run_intruder_batch(&ram_cfg, &policy, &pacer, &store, None, None).await;
     assert_eq!(ram_res.total_sent, 2);
@@ -206,6 +208,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
             vec!["10".to_string(), "20".to_string()],
         ],
         max_requests: 20,
+        tags: false,
     };
     let pitch_res = run_intruder_batch(&pitch_cfg, &policy, &pacer, &store, None, None).await;
     assert_eq!(pitch_res.total_sent, 2);
@@ -237,6 +240,7 @@ async fn intruder_four_modes_execute_accurately_against_loopback()
             vec!["1".to_string(), "2".to_string(), "3".to_string()],
         ],
         max_requests: 20,
+        tags: false,
     };
     let cb_res = run_intruder_batch(&cb_cfg, &policy, &pacer, &store, None, None).await;
     assert_eq!(cb_res.total_sent, 6);
@@ -280,6 +284,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
             vec!["a".into(), "b".into(), "c".into(), "d".into()],
         ],
         max_requests: 10,
+        tags: false,
     };
     assert!(try_expand_intruder_requests(&small_cap_cfg).is_err());
     assert!(expand_intruder_requests(&small_cap_cfg).is_empty());
@@ -300,6 +305,7 @@ async fn cluster_bomb_exceeding_cap_fails_closed_without_oom_or_network_traffic(
         mode: IntruderMode::ClusterBomb,
         payload_lists: vec![huge_list; 8],
         max_requests: MAX_INTRUDER_REQUESTS * 10,
+        tags: false,
     };
     let err = try_expand_intruder_requests(&oom_cfg);
     assert!(err.is_err());
@@ -333,6 +339,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
             vec!["alpha".to_string(), "beta".to_string()],
         ],
         max_requests: 10,
+        tags: false,
     };
 
     let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
@@ -374,6 +381,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec![bad_header_payload.to_string()]],
             max_requests: 10,
+            tags: false,
         };
         assert!(
             try_expand_intruder_requests(&crlf_cfg).is_err(),
@@ -393,6 +401,7 @@ async fn intruder_expands_markers_in_method_url_headers_and_body_and_rejects_crl
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["GET\r\nX-Evil: 1".to_string()]],
         max_requests: 10,
+        tags: false,
     };
     assert!(try_expand_intruder_requests(&bad_method_cfg).is_err());
     let method_run = run_intruder_batch(&bad_method_cfg, &policy, &pacer, &store, None, None).await;
@@ -420,13 +429,14 @@ async fn empty_payload_substitutes_empty_string_instead_of_default_marker_text()
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec![String::new()]],
         max_requests: 10,
+        tags: false,
     };
     let expanded = try_expand_intruder_requests(&sniper_empty).map_err(std::io::Error::other)?;
     assert_eq!(expanded.len(), 2);
     assert_eq!(expanded[0].url, format!("http://{addr}/empty?a="));
-    assert_eq!(expanded[0].body, "b=defaultB");
+    assert_eq!(expanded[0].body, b"b=defaultB");
     assert_eq!(expanded[1].url, format!("http://{addr}/empty?a=defaultA"));
-    assert_eq!(expanded[1].body, "b=");
+    assert_eq!(expanded[1].body, b"b=");
 
     let run = run_intruder_batch(&sniper_empty, &policy, &pacer, &store, None, None).await;
     assert_eq!(run.total_sent, 2);
@@ -450,7 +460,7 @@ async fn empty_payload_substitutes_empty_string_instead_of_default_marker_text()
     let ram_expanded = try_expand_intruder_requests(&ram_empty).map_err(std::io::Error::other)?;
     assert_eq!(ram_expanded.len(), 1);
     assert_eq!(ram_expanded[0].url, format!("http://{addr}/empty?a="));
-    assert_eq!(ram_expanded[0].body, "b=");
+    assert_eq!(ram_expanded[0].body, b"b=");
 
     server.abort();
     Ok(())
@@ -495,6 +505,7 @@ async fn auto_mark_url_and_json_markers_handles_valid_and_malformed_inputs_end_t
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["99".to_string()]],
         max_requests: 20,
+        tags: false,
     };
     let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
     // 2 query markers (q, page) + 3 top-level JSON markers (active, limit, user) = 5 requests
@@ -564,6 +575,7 @@ async fn attack_generates_sets_sends_baseline_and_greps_responses_concurrently()
             mode: IntruderMode::ClusterBomb,
             payload_lists: Vec::new(),
             max_requests: 50,
+            tags: false,
         },
         payload_sets: numbers_and_prefixed_words(),
         grep: GrepSettings {
@@ -660,6 +672,7 @@ async fn attack_pauses_on_grep_match_and_stops_without_sending_the_rest()
                     .to_vec(),
             ],
             max_requests: 50,
+            tags: false,
         },
         payload_sets: Vec::new(),
         grep: GrepSettings {
@@ -733,6 +746,7 @@ async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forw
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source: PayloadSource::RecursiveGrep(RecursiveGrep {
@@ -806,5 +820,92 @@ async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forw
     cluster.request.mode = IntruderMode::ClusterBomb;
     assert_eq!(preview_intruder_attack(&cluster).error, None);
     handle.abort();
+    Ok(())
+}
+
+/// Tags run on each request once its payload is in it: the payload is data, even when it reads
+/// like a tag, and one a tag cannot convert costs its own row only.
+#[tokio::test]
+async fn tags_run_around_each_payload_as_it_is_sent() -> Result<(), Box<dyn std::error::Error>> {
+    let (addr, recorded, server) = start_recording_server().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = fast_pacer();
+    let store = WorkspaceStore::open_in_memory()?;
+    let mut cfg = IntruderConfig {
+        method: "POST".to_string(),
+        url_template: format!("http://{addr}/<@url_encode>a b</@url_encode>"),
+        headers: HeaderList::from_iter([("X-Sum".to_string(), "<@md5>§x§</@md5>".to_string())]),
+        body_template: "v=<@base64_encode>u:§x§</@base64_encode>".to_string(),
+        mode: IntruderMode::BatteringRam,
+        payload_lists: vec![vec!["bob".to_string(), "<@uuid/>".to_string()]],
+        max_requests: 10,
+        tags: true,
+    };
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(res.total_sent, 2);
+    let seen = snapshot_recorded(&recorded);
+    let bodies: Vec<&str> = seen.iter().map(|r| r.body.as_str()).collect();
+    // "u:bob" and "u:<@uuid/>".
+    assert_eq!(bodies, ["v=dTpib2I=", "v=dTo8QHV1aWQvPg=="]);
+    for request in &seen {
+        assert_eq!(request.path_and_query, "/a%20b");
+        let length = request.body.len().to_string();
+        assert_eq!(request.headers.get("content-length"), Some(&length));
+    }
+    let sum = seen[0].headers.get("x-sum").map(String::as_str);
+    assert_eq!(sum, Some("9f9d51bc70ef21ca5c14f307980a29d8"));
+    // History has what was sent.
+    let recorded_urls: Vec<i64> = res.rows.iter().filter_map(|r| r.traffic_id).collect();
+    assert_eq!(recorded_urls.len(), 2);
+    for id in recorded_urls {
+        let record = store.get_traffic_by_id(id)?.ok_or("no record")?;
+        assert_eq!(record.path, "/a%20b");
+    }
+
+    // One payload that is not hex: its row says so and the others go.
+    recorded.lock().map_err(|e| e.to_string())?.clear();
+    cfg.headers = HeaderList::new();
+    cfg.body_template = "<@hex_decode>§61§</@hex_decode>".to_string();
+    cfg.payload_lists = vec![vec!["62".into(), "zz".into(), "63".into()]];
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    let errors: Vec<bool> = res.rows.iter().map(|r| r.error.is_some()).collect();
+    assert_eq!(errors, [false, true, false]);
+    let why = res.rows[1].error.as_deref().unwrap_or_default();
+    assert!(why.contains("hex_decode"), "{why}");
+    let bodies: Vec<String> = snapshot_recorded(&recorded)
+        .into_iter()
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(bodies, ["b", "c"]);
+
+    // A payload cannot put a line break in a header, nor move the request out of scope.
+    recorded.lock().map_err(|e| e.to_string())?.clear();
+    cfg.headers = HeaderList::from_iter([(
+        "X-A".to_string(),
+        "<@url_decode>§a§</@url_decode>".to_string(),
+    )]);
+    cfg.body_template = String::new();
+    cfg.payload_lists = vec![vec!["a%0d%0aX-B: c".into()]];
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    assert!(res.rows[0].error.is_some());
+    cfg.headers = HeaderList::new();
+    cfg.url_template = "http://<@url_decode>§a§</@url_decode>/".to_string();
+    cfg.payload_lists = vec![vec!["out%2eexample".into()]];
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    let why = res.rows[0].error.as_deref().unwrap_or_default();
+    assert!(why.contains("scope"), "{why}");
+
+    // A tag that is not written right stops the attack; off, it is text like any other.
+    cfg.url_template = format!("http://{addr}/§a§");
+    cfg.body_template = "<@md5>x".to_string();
+    let res = run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(res.total_sent, 0);
+    assert!(snapshot_recorded(&recorded).is_empty());
+    cfg.tags = false;
+    cfg.body_template = "<@md5>x</@md5>".to_string();
+    cfg.payload_lists = vec![vec!["a".into()]];
+    run_intruder_batch(&cfg, &policy, &pacer, &store, None, None).await;
+    assert_eq!(snapshot_recorded(&recorded)[0].body, "<@md5>x</@md5>");
+    server.abort();
     Ok(())
 }

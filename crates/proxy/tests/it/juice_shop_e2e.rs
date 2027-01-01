@@ -599,6 +599,7 @@ async fn intruder_sniper_finds_the_admin_password() -> TestResult {
                 "letmein".to_string(),
             ]],
             max_requests: 50,
+            tags: false,
         },
         payload_sets: Vec::new(),
         grep: GrepSettings {

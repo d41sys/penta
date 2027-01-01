@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::decoder_crypto::{self, AesMode, HmacAlgorithm, Sha3Bits};
 
 const MAX_DECODER_STEPS: usize = 32;
-const MAX_DECODER_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_DECODER_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Layers smart decode peels before it stops, so a self-similar input cannot loop.
 const MAX_SMART_DECODE_LAYERS: usize = 16;
 
@@ -37,6 +37,8 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DecoderStep {
     UrlEncode,
+    /// `%XX` for every byte, letters and digits too.
+    UrlEncodeAll,
     UrlDecode,
     HtmlEncode,
     HtmlDecode,
@@ -61,6 +63,10 @@ pub enum DecoderStep {
     DeflateDecompress,
     UnicodeEscape,
     UnicodeUnescape,
+    /// The text as it is written inside a JSON string, without the quotes round it.
+    JsonEncode,
+    /// The inside of a JSON string, with its escapes read; anything else is an error.
+    JsonDecode,
     Md5,
     Sha1,
     Sha256,
@@ -108,6 +114,7 @@ impl DecoderStep {
     pub fn label(&self) -> &'static str {
         match self {
             Self::UrlEncode => "URL encode",
+            Self::UrlEncodeAll => "URL encode, every character",
             Self::UrlDecode => "URL decode",
             Self::HtmlEncode => "HTML encode",
             Self::HtmlDecode => "HTML decode",
@@ -127,6 +134,8 @@ impl DecoderStep {
             Self::DeflateDecompress => "Deflate decompress",
             Self::UnicodeEscape => "Unicode escape",
             Self::UnicodeUnescape => "Unicode unescape",
+            Self::JsonEncode => "JSON string encode",
+            Self::JsonDecode => "JSON string decode",
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA-1",
             Self::Sha256 => "SHA-256",
@@ -417,9 +426,19 @@ fn check_len(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_step(input: &[u8], step: &DecoderStep) -> Result<Vec<u8>, String> {
+/// `input` put through `step`. The caller bounds `input`; what is made is at most
+/// [`MAX_DECODER_OUTPUT_BYTES`].
+pub(crate) fn apply_step(input: &[u8], step: &DecoderStep) -> Result<Vec<u8>, String> {
     let out = match step {
         DecoderStep::UrlEncode => url_encode(input)?,
+        DecoderStep::UrlEncodeAll => {
+            check_len(input.len().saturating_mul(3))?;
+            let mut out = String::with_capacity(input.len() * 3);
+            for b in input {
+                let _ = write!(out, "%{b:02X}");
+            }
+            out.into_bytes()
+        }
         DecoderStep::UrlDecode => url_decode(input),
         DecoderStep::HtmlEncode => html_encode(input)?,
         DecoderStep::HtmlDecode => html_decode(input),
@@ -480,6 +499,21 @@ fn apply_step(input: &[u8], step: &DecoderStep) -> Result<Vec<u8>, String> {
         }
         DecoderStep::UnicodeEscape => unicode_escape(input)?,
         DecoderStep::UnicodeUnescape => unicode_unescape(input),
+        DecoderStep::JsonEncode => {
+            let text =
+                std::str::from_utf8(input).map_err(|_| "JSON encode: the input is not text")?;
+            let mut out = serde_json::to_vec(text).map_err(|e| format!("JSON encode: {e}"))?;
+            out.pop();
+            out.remove(0);
+            out
+        }
+        DecoderStep::JsonDecode => {
+            let text =
+                std::str::from_utf8(input).map_err(|_| "JSON decode: the input is not text")?;
+            serde_json::from_str::<String>(&format!("\"{text}\""))
+                .map_err(|_| "JSON decode: the input is not the inside of a JSON string")?
+                .into_bytes()
+        }
         DecoderStep::Md5 => Md5::digest(input).to_vec(),
         DecoderStep::Sha1 => Sha1::digest(input).to_vec(),
         DecoderStep::Sha256 => Sha256::digest(input).to_vec(),

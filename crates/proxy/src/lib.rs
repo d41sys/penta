@@ -72,6 +72,7 @@ pub mod show;
 pub mod socks5;
 mod sql_error;
 pub mod suite;
+pub mod tags;
 pub mod templates;
 pub mod tls_assess;
 pub mod tls_profile;
@@ -208,9 +209,9 @@ pub use intercept::{
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
     IntruderMode, IntruderPreview, IntruderRow, IntruderRunResult, MAX_INTRUDER_CONCURRENCY,
-    MAX_INTRUDER_REQUESTS, RequestTotal, ResourcePool, builtin_intruder_presets,
-    expand_intruder_requests, preview_intruder_attack, retargeted_host, run_intruder_attack,
-    run_intruder_batch,
+    MAX_INTRUDER_REQUESTS, Refused, RequestTotal, ResourcePool, builtin_intruder_presets,
+    expand_intruder_requests, first_request, preview_intruder_attack, retargeted_host,
+    run_intruder_attack, run_intruder_batch,
 };
 pub use intruder_rank::{OddReason, Oddity};
 pub use login::{

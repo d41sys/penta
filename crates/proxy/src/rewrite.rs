@@ -359,7 +359,7 @@ pub fn validate_rewrite_rule(rule: &RewriteRule) -> Result<(), RewriteError> {
 pub const REWRITE_VARIABLES_KV: &str = "rewrite_variables_json";
 const MAX_VARIABLES: usize = 200;
 const MAX_VARIABLE_VALUE_BYTES: usize = 8 * 1024;
-const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
+pub(crate) const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
 
 /// Check names (`[A-Za-z_][A-Za-z0-9_]*`, at most 64, not a built-in), count and value sizes.
 pub fn validate_rewrite_variables(vars: &BTreeMap<String, String>) -> Result<(), String> {
@@ -420,6 +420,35 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
+/// The value of the [`BUILTIN_VARIABLES`] entry `name`, made now.
+pub(crate) fn builtin_value(name: &str) -> Option<String> {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    Some(match name {
+        "timestamp" => now().as_secs().to_string(),
+        "timestamp_ms" => now().as_millis().to_string(),
+        "uuid" => {
+            let mut b = random_bytes::<16>();
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            let h = hex::encode(b);
+            format!(
+                "{}-{}-{}-{}-{}",
+                &h[..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..]
+            )
+        }
+        "random" => hex::encode(random_bytes::<8>()),
+        _ => return None,
+    })
+}
+
 /// Replace `{{name}}` with workspace or built-in values. With `escape_dollar`, substituted
 /// values have `$` doubled so a regex replacement treats them literally.
 fn expand(template: &str, vars: &BTreeMap<String, String>, escape_dollar: bool) -> String {
@@ -436,29 +465,7 @@ fn expand(template: &str, vars: &BTreeMap<String, String>, escape_dollar: bool) 
             return out;
         };
         let name = after[..end].trim();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let value = match name {
-            "timestamp" => Some(now.as_secs().to_string()),
-            "timestamp_ms" => Some(now.as_millis().to_string()),
-            "uuid" => {
-                let mut b = random_bytes::<16>();
-                b[6] = (b[6] & 0x0f) | 0x40;
-                b[8] = (b[8] & 0x3f) | 0x80;
-                let h = hex::encode(b);
-                Some(format!(
-                    "{}-{}-{}-{}-{}",
-                    &h[..8],
-                    &h[8..12],
-                    &h[12..16],
-                    &h[16..20],
-                    &h[20..]
-                ))
-            }
-            "random" => Some(hex::encode(random_bytes::<8>())),
-            other => vars.get(other).cloned(),
-        };
+        let value = builtin_value(name).or_else(|| vars.get(name).cloned());
         match value {
             Some(v) if escape_dollar => out.push_str(&v.replace('$', "$$")),
             Some(v) => out.push_str(&v),

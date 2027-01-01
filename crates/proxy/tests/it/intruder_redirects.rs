@@ -123,6 +123,7 @@ async fn attack(
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests: 10,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source: PayloadSource::List {
@@ -238,6 +239,7 @@ async fn post(
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source: PayloadSource::List {
@@ -371,6 +373,7 @@ fn flood(origin: SocketAddr, payloads: i64, max_requests: usize) -> IntruderAtta
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests,
+            tags: false,
         },
         payload_sets: vec![numbers(payloads)],
         grep: GrepSettings::default(),

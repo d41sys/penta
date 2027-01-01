@@ -4,8 +4,9 @@
 
 use domain::HeaderList;
 use proxy::ReplayRequest;
+use proxy::tags::{self, Piece, Place, TagError};
 
-use crate::http_text::{RawRequest, parse_request, request_text};
+use crate::http_text::{RawRequest, head_and_body, parse_request, request_text};
 
 /// Exact body bytes of a request loaded from another tool, sent while the editor's body still
 /// reads `text` (a compressed or binary body shows as decoded text or a note).
@@ -24,8 +25,7 @@ pub fn body_text_unedited(edited: &str, original: &str) -> bool {
 /// The held bytes a send puts for the body of the editor's text `raw`: `None` once it is edited.
 pub fn unedited_bytes(raw: &str, held: Option<&HeldBody>) -> Option<Vec<u8>> {
     let held = held?;
-    let body = parse_request(raw).ok()?.body;
-    body_text_unedited(&body, &held.text).then(|| held.bytes.clone())
+    body_text_unedited(head_and_body(raw).1, &held.text).then(|| held.bytes.clone())
 }
 
 /// `scheme://authority` of an absolute URL; the whole text when it has no scheme.
@@ -62,6 +62,150 @@ pub struct Prepared {
     pub raw: Option<Vec<u8>>,
     /// The editor text after Content-Length or Host was fixed; `None` when it is unchanged.
     pub text: Option<String>,
+    /// How many conversion tags ran.
+    pub tags: usize,
+    /// A tag made a value that is another one each time.
+    pub varies: bool,
+}
+
+impl Prepared {
+    /// The head, its lines ending in `\r\n` with no blank line after them and its header names as
+    /// typed, and the body.
+    pub fn sent(&self) -> (String, &[u8]) {
+        match &self.raw {
+            Some(raw) => split_raw(raw),
+            None => (head_of(&self.request, str::to_string), &self.request.body),
+        }
+    }
+
+    /// [`Prepared::sent`] as it is on the wire.
+    pub fn on_wire(&self) -> (String, &[u8]) {
+        match &self.raw {
+            Some(raw) => split_raw(raw),
+            None => (wire_head(&self.request), &self.request.body),
+        }
+    }
+}
+
+fn split_raw(raw: &[u8]) -> (String, &[u8]) {
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = at.map_or((raw, &[][..]), |at| (&raw[..at], &raw[at + 4..]));
+    (String::from_utf8_lossy(head).into_owned(), body)
+}
+
+/// The head of a request that is not sent as exact bytes: its header names go out in lower case.
+pub fn wire_head(request: &ReplayRequest) -> String {
+    head_of(request, str::to_ascii_lowercase)
+}
+
+/// The request line and headers of `request`, each line but the last ending in `\r\n`.
+fn head_of(request: &ReplayRequest, name_of: fn(&str) -> String) -> String {
+    let path = match &request.url[origin_of(&request.url).len()..] {
+        "" => "/",
+        path => path,
+    };
+    let mut head = format!("{} {path} HTTP/1.1", request.method);
+    for (name, value) in request.headers.iter() {
+        head.push_str(&format!("\r\n{}: {value}", name_of(name)));
+    }
+    head
+}
+
+/// What a tab, or one of its earlier sends, is sent from.
+#[derive(Debug, Clone, Copy)]
+pub struct Draft<'a> {
+    pub text: &'a str,
+    pub target: &'a str,
+    pub auto_length: bool,
+    /// Its conversion tags run ([`proxy::tags`]); otherwise they are text like any other.
+    pub tags: bool,
+    pub held: Option<&'a HeldBody>,
+}
+
+impl Draft<'_> {
+    /// The request as it is sent now. Tags run first, so that everything after them (the URL,
+    /// Host, Content-Length, scope) is worked out from what they made.
+    pub fn prepare(self) -> Result<Prepared, String> {
+        if !self.tags {
+            return prepare(self.text, self.target, self.auto_length, self.held);
+        }
+        let filled = fill(self.text, self.held, !self.auto_length)
+            .map_err(|e| crate::panes::editor::tags::say(&e))?;
+        let parsed = parse_request(&filled.head)?;
+        let no_host = !parsed.headers.contains("host");
+        let length = filled.body.len();
+        let built = build(
+            &filled.head,
+            parsed,
+            filled.body,
+            self.target,
+            self.auto_length,
+        )?;
+        // The editor keeps its tags: only Host and Content-Length change in it.
+        let mut text = no_host.then(|| insert_host(self.text, &host_header(&built.request.url)));
+        if self.auto_length
+            && let Some(next) = with_content_length(text.as_deref().unwrap_or(self.text), length)
+        {
+            text = Some(next);
+        }
+        Ok(Prepared {
+            text,
+            tags: filled.tags,
+            varies: filled.varies,
+            ..built
+        })
+    }
+}
+
+/// A request's text with its tags run.
+#[derive(Debug)]
+pub struct Filled {
+    /// Through the blank line.
+    pub head: String,
+    pub body: Vec<u8>,
+    pub tags: usize,
+    pub varies: bool,
+}
+
+/// Run the tags of the editor's `text`. `crlf` writes the line breaks typed in the body as
+/// `\r\n`, as a verbatim send does; what a tag makes keeps its own. A held body the editor
+/// shows as something else than its bytes is sent as those bytes and holds no tag.
+pub fn fill(text: &str, held: Option<&HeldBody>, crlf: bool) -> Result<Filled, TagError> {
+    let (head, body) = head_and_body(text);
+    let above = text.len() - body.len();
+    let mut filled = tags::expand(&[Piece::Text(head)], Place::Head)?;
+    let text_of = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let held = held.filter(|held| body_text_unedited(body, &held.text));
+    let exact = held.filter(|held| held.bytes != held.text.as_bytes());
+    let body = match (exact, held) {
+        (Some(held), _) => {
+            return Ok(Filled {
+                head: text_of(filled.bytes),
+                body: held.bytes.clone(),
+                tags: filled.tags,
+                varies: filled.varies,
+            });
+        }
+        // The editor may have dropped the `\r` of its line breaks.
+        (None, Some(held)) => held.text.as_str(),
+        (None, None) => body,
+    };
+    let typed = match crlf {
+        true => std::borrow::Cow::Owned(crlf_body(body)),
+        false => std::borrow::Cow::Borrowed(body),
+    };
+    let made = tags::expand(&[Piece::Text(&typed)], Place::Body).map_err(|e| TagError {
+        line: e.line + text[..above].matches('\n').count(),
+        ..e
+    })?;
+    filled.tags += made.tags;
+    filled.varies |= made.varies;
+    Ok(Filled {
+        head: text_of(filled.bytes),
+        body: made.bytes,
+        tags: filled.tags,
+        varies: filled.varies,
+    })
 }
 
 /// Turn the editor's `text` into a request for `target`: the request line's absolute URL wins,
@@ -74,12 +218,23 @@ pub fn prepare(
     auto_length: bool,
     held: Option<&HeldBody>,
 ) -> Result<Prepared, String> {
-    let mut parsed = parse_request(text)?;
-    let url = request_url(&parsed.target, target)?;
+    let parsed = parse_request(text)?;
     let body = match held {
         Some(held) if body_text_unedited(&parsed.body, &held.text) => held.bytes.clone(),
         _ => parsed.body.as_bytes().to_vec(),
     };
+    build(text, parsed, body, target, auto_length)
+}
+
+/// The request of `text`, read as `parsed`, with `body` as its body.
+fn build(
+    text: &str,
+    mut parsed: RawRequest,
+    body: Vec<u8>,
+    target: &str,
+    auto_length: bool,
+) -> Result<Prepared, String> {
+    let url = request_url(&parsed.target, target)?;
     let mut changed = false;
     if !parsed.headers.contains("host") {
         parsed.headers.push("Host", host_header(&url));
@@ -88,7 +243,7 @@ pub fn prepare(
     if !auto_length {
         let host = changed.then(|| host_header(&url));
         let raw = verbatim_bytes(text, host.as_deref(), &parsed, &body);
-        let text = changed.then(|| insert_host(text, &parsed));
+        let text = changed.then(|| insert_host(text, &host_header(&url)));
         return Ok(Prepared {
             request: ReplayRequest {
                 method: parsed.method,
@@ -98,6 +253,8 @@ pub fn prepare(
             },
             raw: Some(raw),
             text,
+            tags: 0,
+            varies: false,
         });
     }
     let length = body.len().to_string();
@@ -118,6 +275,8 @@ pub fn prepare(
         },
         raw: None,
         text,
+        tags: 0,
+        varies: false,
     })
 }
 
@@ -150,9 +309,8 @@ fn host_header(url: &str) -> String {
         .to_string()
 }
 
-/// `text` with the Host header of `parsed` added after the request line, the rest as typed.
-fn insert_host(text: &str, parsed: &RawRequest) -> String {
-    let host = parsed.headers.get("host").unwrap_or_default();
+/// `text` with the header `Host: host` added after the request line, the rest as typed.
+fn insert_host(text: &str, host: &str) -> String {
     let text = text.trim_start_matches(['\r', '\n']);
     match text.find('\n') {
         Some(at) => format!("{}Host: {host}\n{}", &text[..=at], &text[at + 1..]),
@@ -244,12 +402,17 @@ fn is_chunked(line: &str) -> bool {
 /// (`syncContentLength`): added when the body is non-empty and none exists; chunked requests
 /// and text without a blank line are left as they are. `None` when nothing changes.
 pub fn sync_content_length(raw: &str) -> Option<String> {
+    let (_, _, body) = split_message(raw)?;
+    with_content_length(raw, body.len())
+}
+
+/// [`sync_content_length`] for a body that is sent as `length` bytes.
+pub fn with_content_length(raw: &str, length: usize) -> Option<String> {
     let (head, separator, body) = split_message(raw)?;
     let mut lines: Vec<String> = head.split('\n').map(str::to_string).collect();
     if lines.iter().skip(1).any(|l| is_chunked(l)) {
         return None;
     }
-    let length = body.len();
     match lines
         .iter()
         .skip(1)
@@ -294,15 +457,20 @@ pub fn wire_len(body: &str) -> usize {
 /// length is that of the body a verbatim send writes.
 pub fn content_length_mismatch(raw: &str, held: Option<&HeldBody>) -> Option<(u64, usize)> {
     let (head, _, body) = split_message(raw)?;
+    let actual = match held {
+        Some(held) if body_text_unedited(body, &held.text) => held.bytes.len(),
+        _ => wire_len(body),
+    };
+    length_mismatch(head, actual)
+}
+
+/// The length `head` declares and `actual`, when they disagree.
+pub fn length_mismatch(head: &str, actual: usize) -> Option<(u64, usize)> {
     let line = head
         .split('\n')
         .skip(1)
         .find(|l| content_length_line(l).is_some())?;
     let declared: u64 = line.split(':').nth(1)?.trim().parse().ok()?;
-    let actual = match held {
-        Some(held) if body_text_unedited(body, &held.text) => held.bytes.len(),
-        _ => wire_len(body),
-    };
     (declared != actual as u64).then_some((declared, actual))
 }
 

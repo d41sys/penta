@@ -8,20 +8,20 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use proxy::replay::{HttpVersion, RedirectStop};
-use weft::kit::ContextMenuModel;
+use weft::kit::{ContextMenuModel, MenuOption};
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
-use super::wire::{content_length_mismatch, origin_of, unedited_bytes};
+use super::wire::{content_length_mismatch, fill, length_mismatch, origin_of, unedited_bytes};
 use super::{
-    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, prove, race, send, set_text, show_hop,
-    strip,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, preview, prove, race, send, set_tags,
+    set_text, show_hop, strip,
 };
 use crate::App;
-use crate::http_text::response_text;
+use crate::http_text::{head_and_body, response_text};
 use crate::panes::Pane;
-use crate::panes::editor;
 use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, SideView};
+use crate::panes::editor::{self, tags};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
 
@@ -189,13 +189,34 @@ fn response_status(tab: &Tab, shown: &Shown) -> Status {
     }
 }
 
+/// A request with tags as the message menu takes it once it was sent: the History record of
+/// `hop`, which holds what went out, read when an item needs it.
+fn recorded(hop: &Hop) -> Message {
+    let mut msg = Message::from_raw(&hop.url, String::new(), None, "Repeater");
+    msg.method = hop.method.clone();
+    msg.record = Some(hop.traffic_id);
+    msg
+}
+
 /// The tab's request as the message menu takes it. It is a History record only while it
-/// reads as the shown send sent it.
-fn request_message(tab: &Tab) -> Message {
+/// reads as the shown send sent it. Every tool gets the request with its tags run, never the
+/// tags: `Err` says why they cannot.
+pub(super) fn request_message(tab: &Tab) -> Result<Message, String> {
     let sent = tab
         .shown()
-        .filter(|s| s.raw == tab.text && s.target == tab.target)
+        .filter(|s| tab.holds(s))
         .and_then(|s| s.hops.first());
+    if tab.tags {
+        if let Some(hop) = sent {
+            return Ok(recorded(hop));
+        }
+        let prepared = tab.draft().prepare()?;
+        let (head, body) = prepared.sent();
+        let text = format!("{head}\r\n\r\n{}", String::from_utf8_lossy(body));
+        let mut msg = Message::from_raw(&prepared.request.url, text, None, "Repeater");
+        msg.request_body = Some(body.to_vec());
+        return Ok(msg);
+    }
     let url = match sent {
         Some(hop) => hop.url.clone(),
         None => {
@@ -209,11 +230,23 @@ fn request_message(tab: &Tab) -> Message {
     let mut msg = Message::from_raw(&url, tab.text.clone(), None, "Repeater");
     msg.record = sent.map(|hop| hop.traffic_id);
     msg.request_body = unedited_bytes(&tab.text, tab.held.as_ref());
-    msg
+    Ok(msg)
+}
+
+/// The items of the request's message menu. With a tag that cannot run there is no request to
+/// hand on, only the dialog that says why.
+fn request_menu(app: &App, cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
+    match request_message(tab) {
+        Ok(msg) => message::menu(app, cx, &msg, MenuKind::default()),
+        Err(_) => vec![tags::preview_item(preview)],
+    }
 }
 
 /// The shown `hop` of a send as the message menu takes it.
 fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
+    if sent.tags {
+        return recorded(hop);
+    }
     let mut msg = Message::from_raw(
         &hop.url,
         sent.raw.clone(),
@@ -231,46 +264,107 @@ fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
     msg
 }
 
+const FIELD: &str = "repeater-request-edit:area";
+
+/// What a menu of the request's strip reads the request from, and writes it with.
+fn request_text(tab: &Tab) -> (editor::OnText, editor::decoded::Current) {
+    let id = tab.id.clone();
+    let shown = id.clone();
+    let current: editor::decoded::Current = Arc::new(move |app: &App| {
+        let tab = app.repeater.tab().filter(|tab| tab.id == shown)?;
+        Some(tab.text.as_str())
+    });
+    let apply: editor::OnText = Arc::new(move |s: &mut App, _, t: String| {
+        // The dialog may outlive the tab it was opened on.
+        if s.repeater.tab().is_some_and(|tab| tab.id == id) {
+            set_text(s, &t);
+        }
+    });
+    (apply, current)
+}
+
 /// The request's Edit menu: Edit selection decoded, the conversions of the selection, a
-/// Collaborator payload and the request edits.
-fn request_edits(app: &App, cx: &Cx, tab: &Tab) -> El<App> {
+/// Collaborator payload and the request edits; `with_tags`, what the Tags button opens too.
+fn request_edits(app: &App, cx: &Cx, tab: &Tab, with_tags: bool) -> El<App> {
     const KEY: &str = "repeater-req-edit-menu";
     let items = if app.shell.overflow.as_deref() == Some(KEY) {
-        let id = tab.id.clone();
-        let shown = id.clone();
-        let current: editor::decoded::Current = Arc::new(move |app: &App| {
-            let tab = app.repeater.tab().filter(|tab| tab.id == shown)?;
-            Some(tab.text.as_str())
-        });
-        let apply: editor::OnText = Arc::new(move |s: &mut App, _, t: String| {
-            // The dialog may outlive the tab it was opened on.
-            if s.repeater.tab().is_some_and(|tab| tab.id == id) {
-                set_text(s, &t);
-            }
-        });
-        editor::edit_menu(
-            cx,
-            &tab.text,
-            "repeater-request-edit:area",
-            (&apply, &current),
-            None,
-        )
+        let (apply, current) = request_text(tab);
+        let mut items = editor::edit_menu(cx, &tab.text, FIELD, (&apply, &current), None);
+        if with_tags {
+            items.push(MenuOption::heading(app.text("tags.menu")));
+            items.extend(tag_items(cx, tab));
+        }
+        items
     } else {
         Vec::new()
     };
     editor::edit_dropdown(app, cx, KEY, items)
 }
 
-fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab) -> Half<'a> {
-    let mismatch = (!tab.auto_length)
-        .then(|| content_length_mismatch(&tab.text, tab.held.as_ref()))
-        .flatten()
-        .map(|(declared, actual)| {
-            crate::i18n::format(
-                "repeater.length_mismatch",
-                &[("declared", &declared), ("actual", &actual)],
-            )
-        });
+/// A pane narrower than this has no room for the Tags button: the Edit menu holds its entries.
+const TAGS_BUTTON_MIN_W: f32 = 320.0;
+
+fn tag_items(cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
+    let (apply, current) = request_text(tab);
+    // A body shown as something else than its bytes is not text a tag could be in.
+    let exact = tab.held.as_ref().is_some_and(|held| {
+        held.bytes != held.text.as_bytes() && unedited_bytes(&tab.text, Some(held)).is_some()
+    });
+    let body = head_and_body(&tab.text).1.len();
+    tags::menu(
+        cx,
+        tags::Tool {
+            field: FIELD,
+            text: &tab.text,
+            on: tab.tags,
+            exact_from: exact.then(|| tab.text.len() - body),
+            round: |_, range| range,
+            switch: set_tags,
+            preview,
+        },
+        (&apply, &current),
+    )
+}
+
+/// What the request's status line says of its tags and its length.
+fn request_note(app: &App, tab: &Tab) -> Option<String> {
+    let mismatch = |found: Option<(u64, usize)>| {
+        let (declared, actual) = found?;
+        Some(crate::i18n::format(
+            "repeater.length_mismatch",
+            &[("declared", &declared), ("actual", &actual)],
+        ))
+    };
+    if !tab.tags {
+        return (!tab.auto_length)
+            .then(|| content_length_mismatch(&tab.text, tab.held.as_ref()))
+            .and_then(mismatch)
+            .or_else(|| tags::off_note(&tab.text));
+    }
+    // The tags run once for each text, not for each time the pane is drawn.
+    let mut h = DefaultHasher::new();
+    let held = tab.held.as_ref().map(|held| held.bytes.len());
+    (&tab.id, &tab.text, tab.auto_length, held).hash(&mut h);
+    let rev = h.finish();
+    let mut cache = app.repeater.tag_note.borrow_mut();
+    if let Some((have, note)) = cache.as_ref()
+        && *have == rev
+    {
+        return note.clone();
+    }
+    let note = match fill(&tab.text, tab.held.as_ref(), !tab.auto_length) {
+        Err(e) => Some(tags::say(&e)),
+        Ok(filled) => (!tab.auto_length)
+            .then(|| length_mismatch(&filled.head, filled.body.len()))
+            .and_then(mismatch)
+            .or_else(|| tags::on_note(filled.tags)),
+    };
+    *cache = Some((rev, note.clone()));
+    note
+}
+
+fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab, width: f32) -> Half<'a> {
+    let narrow = width < TAGS_BUTTON_MIN_W;
     let half = Half::edit(
         &tab.text,
         &tab.id,
@@ -285,14 +379,15 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab) -> Half<'a> {
     .status(Status {
         code: None,
         facts: Vec::new(),
-        note: mismatch,
+        note: request_note(app, tab),
     })
-    .button(Some(request_edits(app, cx, tab)))
+    .button(Some(request_edits(app, cx, tab, narrow)))
+    .button((!narrow).then(|| tags::dropdown(app, cx, "repeater-req-tags", || tag_items(cx, tab))))
     .menu(
         &app.repeater.request_menu,
         |s| &mut s.repeater.request_menu,
         if app.repeater.request_menu.is_open() {
-            message::menu(app, cx, &request_message(tab), MenuKind::default())
+            request_menu(app, cx, tab)
         } else {
             Vec::new()
         },
@@ -378,7 +473,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             };
         let pair = Pair::new("repeater", &r.pair, |s| &mut s.repeater.pair)
             .width(width)
-            .request(request_half(app, cx, tab))
+            .request(request_half(app, cx, tab, width))
             .response(response_half(app, cx, tab, (&shown, &words)))
             .build(app, cx);
         let body = match &tab.race {
@@ -497,6 +592,7 @@ mod tests {
             sent_at_ms: 0,
             target: "https://a.test".into(),
             raw: raw.into(),
+            tags: false,
             hops: Vec::new(),
             stop: RedirectStop::Final,
             error: None,
@@ -516,13 +612,13 @@ mod tests {
             restored: Restored::Live,
         };
         let exact = Some(vec![0x00, 0xff, 0xfe]);
-        assert_eq!(request_message(&tab).request_body, exact);
+        assert_eq!(request_message(&tab).unwrap().request_body, exact);
         assert_eq!(response_message(&tab, &sent(raw), &hop).request_body, exact);
 
         // An edited body is what the text says.
         let edited = raw.replace("[Binary body, 3 bytes]", "typed");
         tab.text = edited.clone();
-        assert_eq!(request_message(&tab).request_body, None);
+        assert_eq!(request_message(&tab).unwrap().request_body, None);
         assert_eq!(
             response_message(&tab, &sent(&edited), &hop).request_body,
             None
@@ -557,6 +653,7 @@ mod tests {
             sent_at_ms: 0,
             target: tab.target.clone(),
             raw: tab.text.clone(),
+            tags: false,
             hops: vec![Arc::new(hop)],
             stop: RedirectStop::Final,
             error: None,

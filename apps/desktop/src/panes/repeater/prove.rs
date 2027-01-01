@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use weft::kit::Tone;
 use weft::{Cx, El};
 
-use super::wire::{origin_of, prepare};
+use super::wire::{Draft, origin_of};
 use super::{Busy, Restored, Sent, Tab};
 use crate::App;
 use crate::panes::findings::words::severity_key;
@@ -105,7 +105,7 @@ fn first_control(tabs: &[Tab], tab: &Tab, controls: &[Control]) -> usize {
         tab.sends
             .iter()
             .rev()
-            .filter(|sent| sent.raw != tab.text)
+            .filter(|sent| sent.raw != tab.text || sent.tags != tab.tags)
             .find_map(|sent| at(&|c| *c == Control::Send(sent.sent_at_ms)))
     })
     .or_else(|| at(&|c| matches!(c, Control::Tab(_))))
@@ -187,9 +187,9 @@ fn open_with(app: &mut App, shows: usize, value: String) {
         .collect();
     let control = first_control(&r.tabs, tab, &controls);
     // A saved account the tab's own credential is one of.
-    let attacker = tab_request(tab)
+    let attacker = request_of(tab.draft())
         .ok()
-        .and_then(|request| host.proof_account(&roles, &request))
+        .and_then(|(request, _)| host.proof_account(&roles, &request))
         .and_then(|name| roles.iter().position(|role| *role == name))
         .map_or(0, |at| at + 2);
     let form = Form {
@@ -272,8 +272,11 @@ fn poc(request: ReplayRequest) -> Result<PocRequest, String> {
     })
 }
 
-fn tab_request(tab: &Tab) -> Result<PocRequest, String> {
-    poc(prepare(&tab.text, &tab.target, tab.auto_length, tab.held.as_ref())?.request)
+/// The request `draft` is sent as, and whether another send of it would differ: a tag made a
+/// time or a random value. A proof sends the one made here each time.
+fn request_of(draft: Draft) -> Result<(PocRequest, bool), String> {
+    let prepared = draft.prepare()?;
+    Ok((poc(prepared.request)?, prepared.varies))
 }
 
 /// The answer `sent` got, when it is held.
@@ -313,7 +316,7 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
         .iter()
         .find(|t| t.id == form.tab)
         .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-    let attack = tab_request(tab)?;
+    let (attack, _) = request_of(tab.draft())?;
     let mut control_role = None;
     let mut control_seen = None;
     let control = match form.controls.get(form.control) {
@@ -322,11 +325,13 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .iter()
                 .find(|t| t.id == *id)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
+            let (request, varies) = request_of(other.draft())?;
+            // An earlier answer is this request's only when it was the same request.
             control_seen = other
                 .shown()
-                .filter(|sent| sent.raw == other.text && sent.target == other.target)
+                .filter(|sent| !varies && other.holds(sent))
                 .and_then(answer);
-            tab_request(other)?
+            request
         }
         Some(Control::Send(at)) => {
             let sent = tab
@@ -334,8 +339,14 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .iter()
                 .find(|sent| sent.sent_at_ms == *at)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-            control_seen = answer(sent);
-            poc(prepare(&sent.raw, &sent.target, tab.auto_length, tab.held.as_ref())?.request)?
+            let (request, varies) = request_of(Draft {
+                text: &sent.raw,
+                target: &sent.target,
+                tags: sent.tags,
+                ..tab.draft()
+            })?;
+            control_seen = answer(sent).filter(|_| !varies);
+            request
         }
         Some(Control::NoLogin) => {
             control_role = Some(ANONYMOUS.to_string());

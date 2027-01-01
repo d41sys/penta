@@ -306,6 +306,7 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
         mode: IntruderMode::Sniper,
         payload_lists: vec![vec!["1".into(), "2".into(), "3".into(), "4".into()]],
         max_requests: 20,
+        tags: false,
     };
     let pacer = EgressPacer::from_profile(NoiseProfile::Quiet);
     let intruder_res =

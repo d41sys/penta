@@ -333,7 +333,7 @@ pub fn pretty_json(src: &str) -> Option<Vec<Vec<Run>>> {
 }
 
 /// `formatHexDump`: `offset  8 bytes  8 bytes  |ascii|` lines of at most [`MAX_HEX_BYTES`].
-fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<(usize, usize)>) {
+pub fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<(usize, usize)>) {
     use std::fmt::Write as _;
     let shown = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
     let lines = shown
