@@ -4883,7 +4883,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     found.files_scanned,
                     if found.truncated { " (truncated)" } else { "" }
                 );
-                if workspace.join("blobs").is_dir() {
+                if found.bodies_left_out {
                     println!("Recorded bodies are not searched here: use `penta-cli search`.");
                 }
             }
