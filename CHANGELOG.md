@@ -4,13 +4,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
+
 ## 0.1.1 - 2027-01-01
 
 For macOS 13 or later on Apple silicon.
 
 ### Added
 
-- **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
 - **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
 - **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
 - **See what a host's JavaScript says.** Site map › JavaScript and `penta-cli js --workspace <dir> --host <host>` list the endpoints the recorded scripts name that nobody has called, the secrets in them (masked) and the third-party packages, with known-vulnerable versions. Inline source maps are read; an external one is asked for only when you press Fetch source maps: from the origin of the host's own script, or from a scope you declared. Nothing is looked up in a public registry.
