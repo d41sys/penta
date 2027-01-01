@@ -4,7 +4,7 @@
 //!
 //! Both halves share one header: the title, the status line (the response's status, then its
 //! time, protocol, size and connection as one aligned line of plain words), the views Pretty,
-//! Headers, Raw and Hex in a segmented control that keeps its width, the wrap toggle (one
+//! Headers, Raw and Hex, then the ones the message has ([`super::extra`]), in a segmented control that keeps its width, the wrap toggle (one
 //! setting for every viewer, saved), Copy, and on the last half Hide. The halves touch: a
 //! hairline between them and no gap.
 //!
@@ -20,7 +20,7 @@
 //!     .hide(|s, act| actions::hide_pair(s, act))
 //!     .request(Half::read(&view, Which::Request, rev, "Reading the request…").status(status).marks(marks))
 //!     .response(Half::read(&view, Which::Response, rev, "Reading the response…").status(status))
-//!     .build(cx)
+//!     .build(app, cx)
 //! ```
 
 use std::cell::RefCell;
@@ -35,7 +35,7 @@ use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Theme, col, el, row};
 use ui::FadeScroll;
 
 use super::view::{self, DetailView, Keys, Mode, SideView};
-use super::{Edits, InspectorState, OnText, StateOf, jwt};
+use super::{Edits, InspectorState, OnText, StateOf, extra, jwt};
 use crate::App;
 use crate::host::Host;
 use crate::panes::message::Message;
@@ -100,6 +100,11 @@ pub struct State {
     open: Option<Which>,
     pub(super) request_inspector: InspectorState,
     pub(super) response_inspector: InspectorState,
+    /// The extra view each half was left on; shown on every message that has it.
+    request_extra: Option<String>,
+    response_extra: Option<String>,
+    request_slot: RefCell<extra::Slot>,
+    response_slot: RefCell<extra::Slot>,
 }
 
 impl Default for State {
@@ -113,6 +118,10 @@ impl Default for State {
             open: None,
             request_inspector: InspectorState::default(),
             response_inspector: InspectorState::default(),
+            request_extra: None,
+            response_extra: None,
+            request_slot: RefCell::default(),
+            response_slot: RefCell::default(),
         }
     }
 }
@@ -122,6 +131,49 @@ impl State {
         match which {
             Which::Request => self.request,
             Which::Response => self.response,
+        }
+    }
+
+    fn extra(&self, which: Which) -> Option<&str> {
+        match which {
+            Which::Request => self.request_extra.as_deref(),
+            Which::Response => self.response_extra.as_deref(),
+        }
+    }
+
+    pub(super) fn slot(&self, which: Which) -> &RefCell<extra::Slot> {
+        match which {
+            Which::Request => &self.request_slot,
+            Which::Response => &self.response_slot,
+        }
+    }
+
+    /// The lines of the extra view `which` half shows, when it shows one.
+    pub fn extra_view(&self, which: Which) -> Option<Arc<DetailView>> {
+        let slot = self.slot(which).borrow();
+        let (extra, current) = slot.find(self.extra(which)?)?;
+        // While the next message's is read, there are no lines to find in.
+        Some(if current {
+            Arc::clone(&extra.view)
+        } else {
+            Arc::new(DetailView {
+                request: SideView::default(),
+                response: SideView::default(),
+            })
+        })
+    }
+
+    /// What `which` half shows of `view`, as find reads it: the lines of its extra view or of
+    /// its mode, one per line of the list.
+    pub fn find_text(&self, which: Which, view: &DetailView) -> String {
+        let extra = self.extra_view(which);
+        let (view, mode) = match &extra {
+            Some(extra) => (&**extra, Mode::Pretty),
+            None => (view, self.mode(which)),
+        };
+        match which {
+            Which::Request => view.request.find_text(mode),
+            Which::Response => view.response.find_text(mode),
         }
     }
 }
@@ -279,6 +331,7 @@ pub struct Half<'a> {
     reserve: f32,
     overlays: Vec<El<App>>,
     render: Option<El<App>>,
+    held: Option<(&'a str, &'a [u8])>,
 }
 
 /// A half's message menu: its model (the caller's) and the items, built only while it is open.
@@ -302,6 +355,7 @@ impl<'a> Half<'a> {
             reserve: 0.0,
             overlays: Vec::new(),
             render: None,
+            held: None,
         }
     }
 
@@ -377,6 +431,13 @@ impl<'a> Half<'a> {
         if let Body::Edit { language: l, .. } = &mut self.body {
             *l = Some(language);
         }
+        self
+    }
+
+    /// The bytes the sender keeps for the body this text shows as `shown`: the extra views read
+    /// them while the body is still that, not the text.
+    pub fn held_body(mut self, shown: &'a str, bytes: &'a [u8]) -> Self {
+        self.held = Some((shown, bytes));
         self
     }
 
@@ -496,7 +557,7 @@ impl<'a> Pair<'a> {
         self
     }
 
-    pub fn build(self, cx: &Cx) -> El<App> {
+    pub fn build(self, app: &App, cx: &Cx) -> El<App> {
         let t = cx.theme();
         let count = usize::from(self.request.is_some()) + usize::from(self.response.is_some());
         // Halves with controls of their own need more room each before they sit side by side.
@@ -537,7 +598,14 @@ impl<'a> Pair<'a> {
         ] {
             if let Some(half) = half {
                 let hide = hide.clone().filter(|_| which == last);
-                halves.push(side(cx, (key, state, get), which, half, half_w, hide));
+                halves.push(side(
+                    (app, cx),
+                    (key, state, get),
+                    which,
+                    half,
+                    half_w,
+                    hide,
+                ));
             }
         }
         let mut halves = halves.into_iter();
@@ -610,11 +678,13 @@ fn stacked_h(t: &Theme) -> f32 {
     4.0 * tk.row_h + tk.block + tk.control_h
 }
 
-/// The labels of the views: the four, and Render when the half has it.
-fn labels(render: bool) -> Vec<&'static str> {
+/// The labels of the views: the four, the message's extra ones, and Render when the half has
+/// it.
+fn labels(extras: &[Arc<extra::Extra>], render: bool) -> Vec<&str> {
     Mode::ALL
         .map(Mode::label)
         .into_iter()
+        .chain(extras.iter().map(|e| e.label.as_str()))
         .chain(render.then_some("Render"))
         .collect()
 }
@@ -626,6 +696,9 @@ struct Head {
     copy: Option<Copy>,
     actions: Vec<El<App>>,
     reserve: f32,
+    extras: Arc<Vec<Arc<extra::Extra>>>,
+    /// The extra view shown, by place in `extras`.
+    chosen: Option<usize>,
     render: bool,
     /// Whether the half has a Wrap choice in the view it shows.
     wraps: bool,
@@ -643,6 +716,8 @@ fn header(
         copy,
         actions,
         reserve: own,
+        extras,
+        chosen,
         render,
         wraps,
     }: Head,
@@ -655,7 +730,7 @@ fn header(
     let base = format!("{key}-{id}");
     // What the strip keeps besides the status: the title, the views (the menu when folded),
     // the tool's own controls, wrap, Copy and Hide, the gaps and the insets; a little over.
-    let labels = labels(render);
+    let labels = labels(&extras, render);
     let strong = |words: &str| ui::text_w(tk.text.body.size, words) * 1.1;
     let segments: f32 = labels.iter().map(|l| strong(l) + 24.0).sum();
     // The least the strip holds with the views folded and the title cut away: the menu
@@ -705,10 +780,14 @@ fn header(
     let mode = state.mode(which);
     let rendered = render && state.render;
     let at = if rendered {
-        Some(Mode::ALL.len())
+        Some(Mode::ALL.len() + extras.len())
     } else {
-        Mode::ALL.iter().position(|&m| m == mode)
+        match chosen {
+            Some(i) => Some(Mode::ALL.len() + i),
+            None => Mode::ALL.iter().position(|&m| m == mode),
+        }
     };
+    let ids: Vec<String> = extras.iter().map(|e| e.id.clone()).collect();
     let size = if folded { Size::Compact } else { Size::Wide };
     let open = Some(which) == state.open;
     head.push(
@@ -718,18 +797,24 @@ fn header(
                 Which::Request => "editor.request_view",
                 Which::Response => "editor.response_view",
             }),
-            self::labels(render),
+            labels,
         )
         .selected(at)
         .on_select(move |s: &mut App, _, i| {
             let st = get(s);
             st.open = None;
-            st.render = i == Mode::ALL.len();
-            if let Some(&m) = Mode::ALL.get(i) {
-                match which {
-                    Which::Request => st.request = m,
-                    Which::Response => st.response = m,
-                }
+            st.render = i == Mode::ALL.len() + ids.len();
+            // Under an extra view the mode is Pretty: what a message without it shows.
+            let (mode, extra) = match Mode::ALL.get(i) {
+                Some(&m) => (m, None),
+                None => match ids.get(i - Mode::ALL.len()) {
+                    Some(id) => (Mode::Pretty, Some(id.clone())),
+                    None => return,
+                },
+            };
+            match which {
+                Which::Request => (st.request, st.request_extra) = (mode, extra),
+                Which::Response => (st.response, st.response_extra) = (mode, extra),
             }
         })
         .fold(size, open, move |s: &mut App, on| {
@@ -784,7 +869,7 @@ fn header(
 
 /// One half: its header over its body.
 fn side(
-    cx: &Cx,
+    (app, cx): (&App, &Cx),
     (key, state, get): (&str, &State, Get),
     which: Which,
     half: Half,
@@ -803,9 +888,25 @@ fn side(
         reserve,
         overlays,
         render,
+        held,
     } = half;
     let title = title.unwrap_or_else(|| which.title().to_string());
     let mode = state.mode(which);
+    let source = match &body {
+        Body::Read { view, rev } => Some(extra::Source::Read(view, *rev)),
+        Body::Text(text) | Body::Edit { text, .. } => Some(extra::Source::Text { text, held }),
+        Body::Empty(_) | Body::Failed(_) => None,
+    };
+    let extras = extra::of(app, cx.language(), (state, get), which, source);
+    let chosen = state
+        .extra(which)
+        .and_then(|id| extras.iter().position(|e| e.id == id));
+    // Whether the chosen view is of this message yet.
+    let ready = state.extra(which).is_some_and(|id| {
+        let slot = state.slot(which).borrow();
+        slot.find(id).is_some_and(|(_, current)| current)
+    });
+    let extras = Arc::new(extras);
     // An edited Raw text and the Inspector are fields the engine always wraps; only the
     // read-only views have a Wrap choice.
     let wraps = !matches!(body, Body::Edit { .. }) || matches!(mode, Mode::Pretty | Mode::Hex);
@@ -815,14 +916,33 @@ fn side(
         copy,
         actions,
         reserve,
+        extras: Arc::clone(&extras),
+        chosen,
         render: render.is_some(),
         wraps,
     };
     let mut head = header(cx, (key, state, get), which, head, width, hide);
     let fields = matches!(body, Body::Edit { .. }) && matches!(mode, Mode::Raw | Mode::Headers);
     let base = format!("{key}-{}", which.id());
-    let body = match (render, state.render) {
-        (Some(rendered), true) => rendered,
+    let body = match (render, state.render, chosen.and_then(|i| extras.get(i))) {
+        (Some(rendered), true, _) => rendered,
+        (_, _, Some(_)) if !ready => view::empty(
+            cx.theme(),
+            &format!("{base}-view"),
+            cx.text("editor.view.reading"),
+        ),
+        (_, _, Some(shown)) => {
+            let rev = shown.serial;
+            let view = Arc::clone(&shown.view);
+            lines(
+                cx,
+                &base,
+                (view, which, rev),
+                (Mode::Pretty, state.wrap),
+                marks,
+                None,
+            )
+        }
         _ => match body {
             Body::Empty(words) => view::empty(cx.theme(), &format!("{base}-view"), words),
             Body::Failed(words) => view::failed(cx.theme(), &format!("{base}-view"), words),
@@ -1112,7 +1232,7 @@ mod tests {
         pair.width(WIDTH.get())
             .request(request)
             .response(response)
-            .build(cx)
+            .build(app, cx)
     }
 
     /// At every width, in both looks, the response strip holds its code, views, Copy (while

@@ -53,6 +53,9 @@ pub struct App {
     pub(crate) stop_server: Option<shell::stop::StopServer>,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,
+    /// A mark of the view hooks as they are: it moves when one changes, and a message's view
+    /// hooks run again.
+    pub(crate) view_hooks_rev: u64,
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
     pub shell: shell::State,
     pub palette: CommandModel,
@@ -160,6 +163,7 @@ impl App {
             exited: false,
             stop_server: None,
             ui: None,
+            view_hooks_rev: 0,
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),

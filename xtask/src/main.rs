@@ -1,5 +1,7 @@
 //! Cross-OS workspace automation (`cargo xtask <cmd>`) for macOS, Linux, and Windows.
 
+mod changed;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::path::Path;
@@ -11,6 +13,7 @@ use serde::Deserialize;
 struct CargoMetadata {
     packages: Vec<Package>,
     workspace_members: Vec<String>,
+    workspace_root: String,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +133,7 @@ fn check_test_binaries(pkg: &Package, errors: &mut Vec<String>) {
     }
 }
 
-fn check_layers() -> Result<(), String> {
+fn metadata() -> Result<CargoMetadata, String> {
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
@@ -141,8 +144,12 @@ fn check_layers() -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let meta: CargoMetadata = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("failed to parse `cargo metadata`: {e}"))?;
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("failed to parse `cargo metadata`: {e}"))
+}
+
+fn check_layers() -> Result<(), String> {
+    let meta = metadata()?;
     let members: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
     let mut errors: Vec<String> = Vec::new();
     let packages: Vec<&Package> = meta
@@ -225,11 +232,13 @@ fn check_layers() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(2).collect();
     let cmd = env::args().nth(1).unwrap_or_else(|| "help".to_string());
     let res = match cmd.as_str() {
         "layers" => check_layers(),
+        "changed" => changed::run(&args),
         _ => {
-            println!("Usage: cargo xtask layers");
+            println!("Usage: cargo xtask layers | changed [--only a,b] [-p package]");
             Ok(())
         }
     };

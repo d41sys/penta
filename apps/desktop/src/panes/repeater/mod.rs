@@ -70,7 +70,7 @@ pub struct Hop {
     /// The body as text; empty when it is binary.
     pub body_text: String,
     /// Exact body bytes.
-    pub body: Vec<u8>,
+    pub body: Arc<Vec<u8>>,
     pub body_len: usize,
     pub duration_ms: u64,
     pub version: Option<HttpVersion>,
@@ -106,7 +106,7 @@ impl Sent {
                     headers: r.headers,
                     body_text: r.body_utf8,
                     body_len: r.body.len(),
-                    body: r.body,
+                    body: Arc::new(r.body),
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
                     reused: Some(r.connection_reused),
@@ -144,6 +144,8 @@ pub struct Tab {
     pub auto_length: bool,
     /// Sends reuse the HTTP/1.1 connection the tab's last send left open.
     pub reuse_connection: bool,
+    /// Race keeps to HTTP/1.1, a connection each, even where the server offers HTTP/2.
+    pub race_http1: bool,
     /// The tab's own kept connection: never shared with another tab, and gone with the tab
     /// (closing it, or leaving the workspace, which drops every tab).
     pub connection: Arc<ConnectionSlot>,
@@ -171,6 +173,7 @@ impl Tab {
             http2: false,
             auto_length: true,
             reuse_connection: true,
+            race_http1: false,
             connection: Arc::default(),
             group: None,
             sends: Vec::new(),
@@ -498,6 +501,7 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
         auto_length: s.auto_length,
         http2: s.http2,
         reuse_connection: s.reuse_connection,
+        race_http1: s.race_http1,
         sends: s.sends,
         cursor: s.cursor,
         target: s.target,
@@ -530,7 +534,7 @@ pub fn load_from_history(app: &mut App, act: &mut Act, detail: &Detail) {
     );
     let held = HeldBody {
         text: body,
-        bytes: detail.request_body.clone(),
+        bytes: detail.request_body.to_vec(),
     };
     seed(
         app,
@@ -683,7 +687,7 @@ fn restore_shown(app: &mut App) {
                         h.status = stored.status;
                         h.headers = stored.headers;
                         h.body_len = stored.body.len();
-                        h.body = stored.body;
+                        h.body = Arc::new(stored.body);
                         h.body_text = stored.body_text;
                         h.restored = Restored::Live;
                     }
@@ -737,6 +741,7 @@ fn duplicate_tab(app: &mut App, id: &str) {
         http2: src.http2,
         auto_length: src.auto_length,
         reuse_connection: src.reuse_connection,
+        race_http1: src.race_http1,
         group: src.group.clone(),
         ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
     };
@@ -815,6 +820,13 @@ fn set_redirect(app: &mut App, mode: RedirectMode) {
 fn toggle_http2(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.http2 = !tab.http2;
+    }
+    changed(app);
+}
+
+fn toggle_race_http1(app: &mut App) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.race_http1 = !tab.race_http1;
     }
     changed(app);
 }
@@ -1001,13 +1013,13 @@ fn race(app: &mut App) {
     let Some(request) = read_request(app) else {
         return;
     };
-    let Some(id) = app.repeater.tab().map(|t| t.id.clone()) else {
+    let Some((id, over_http1)) = app.repeater.tab().map(|t| (t.id.clone(), t.race_http1)) else {
         return;
     };
     let count = race_count(&app.repeater.race_count);
     app.repeater.race_count = count.to_string();
     app.repeater.busy = Some(Busy::Race);
-    let run = host::caught(host.race(vec![request; count]));
+    let run = host::caught(host.race(vec![request; count], over_http1));
     app.spawn(run, move |app, _, result| {
         app.repeater.busy = None;
         match result {

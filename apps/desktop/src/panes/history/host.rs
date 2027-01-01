@@ -36,6 +36,7 @@ impl Host {
                     .as_deref()
                     .and_then(|h| blobs.get(h).ok())
                     .unwrap_or_default();
+                let response_body = std::sync::Arc::new(response_body);
                 let view = std::sync::Arc::new(DetailView::new(&detail, &response_body));
                 HistoryDetail { detail, view }
             })
