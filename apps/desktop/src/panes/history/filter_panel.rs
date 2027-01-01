@@ -3,6 +3,8 @@
 //! classes, MIME types, tools, colours) are chips on a grid of equal columns, selected ones
 //! filled and every one outlined.
 
+use std::collections::BTreeSet;
+
 use domain::TrafficTool;
 use weft::{Cx, El, col};
 
@@ -226,36 +228,47 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             .collect(),
     );
 
-    // Only the accounts there is something from, and any still filtered on.
+    // Only the accounts and devices there is something from, and any still filtered on.
     let h = log.of(app);
-    let mut names: Vec<&String> = h.accounts.iter().chain(&f.accounts).collect();
-    names.sort_unstable();
-    names.dedup();
-    let accounts = (!names.is_empty()).then(|| {
-        chips(
-            cx,
-            form,
-            names
-                .into_iter()
-                .enumerate()
-                .map(|(at, name)| {
-                    let label = chip_name(name);
-                    let name = name.clone();
-                    (
-                        chip(
-                            cx,
-                            log,
-                            log.key(&format!("f-account-{at}")),
-                            &label,
-                            None,
-                            f.accounts.contains(&name),
-                            move |f| toggle_in(&mut f.accounts, name.clone()),
-                        ),
-                        chip_w(cx, &label, false),
-                    )
-                })
-                .collect(),
-        )
+    let senders = |key: &str,
+                   seen: &BTreeSet<String>,
+                   chosen: &[String],
+                   toggle: fn(&mut HistoryFilter, String)| {
+        let mut names: Vec<&String> = seen.iter().chain(chosen).collect();
+        names.sort_unstable();
+        names.dedup();
+        (!names.is_empty()).then(|| {
+            chips(
+                cx,
+                form,
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, name)| {
+                        let label = chip_name(name);
+                        let name = name.clone();
+                        (
+                            chip(
+                                cx,
+                                log,
+                                log.key(&format!("f-{key}-{at}")),
+                                &label,
+                                None,
+                                chosen.contains(&name),
+                                move |f| toggle(f, name.clone()),
+                            ),
+                            chip_w(cx, &label, false),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+    };
+    let accounts = senders("account", &h.accounts, &f.accounts, |f, name| {
+        toggle_in(&mut f.accounts, name);
+    });
+    let devices = senders("device", &h.devices, &f.devices, |f, name| {
+        toggle_in(&mut f.devices, name);
     });
 
     let colors = chips(
@@ -441,6 +454,18 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                         colors,
                     ),
                 ];
+                if let Some(devices) = devices {
+                    rows.insert(
+                        4,
+                        line(
+                            cx,
+                            form,
+                            &log.key("f-row-device"),
+                            cx.text("history.filter.device"),
+                            devices,
+                        ),
+                    );
+                }
                 if let Some(accounts) = accounts {
                     rows.insert(
                         4,

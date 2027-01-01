@@ -67,7 +67,7 @@ pub use binary_diff::{
     MAX_DIFF_SECTIONS, MAX_FAMILY_YARA_INDICATORS, MAX_INDICATORS_PER_SAMPLE, MitigationDelta,
     SectionDiff, diff_binary_reports,
 };
-pub use blobs::{BlobError, BlobGcReport, BlobStore};
+pub use blobs::{BlobError, BlobGcReport, BlobStore, BlobUsage};
 pub use code_review::{
     CodeReviewAnnotationInput, CodeReviewAnnotationRecord, CodeReviewCoverageSummary,
     CodeReviewDiff, CodeReviewError, CodeReviewFileRecord, CodeReviewStatus, ConfinedRepo,
@@ -122,7 +122,8 @@ pub use export::{
     redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, fingerprint_id, normalize_vuln_class,
+    compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,
+    normalize_vuln_class, recorded_origin,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
@@ -359,6 +360,9 @@ mod tests {
                 "0039_session_logins",
                 "0040_finding_identity",
                 "0041_traffic_account",
+                "0042_traffic_device",
+                "0044_finding_evidence_index",
+                "0045_compressed_blobs",
             ]
         );
 

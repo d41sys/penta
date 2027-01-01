@@ -29,7 +29,9 @@ pub use report::{
     Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
 };
 
-use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
+use crate::fingerprint::{
+    compute_finding_fingerprint, exported_fingerprint, names_a_place, normalize_vuln_class,
+};
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingRecord,
@@ -533,7 +535,7 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
         let poe = item.triage.as_ref().map_or("L1", |t| t.poe_level.as_str());
-        let fp = item.triage.as_ref().map_or("", |t| t.fingerprint.as_str());
+        let fp = exported_fingerprint(item.triage.as_ref().map_or("", |t| t.fingerprint.as_str()));
         let cvss = item.cvss4.as_ref();
         let row = [
             csv_escape(&f.id),
@@ -546,7 +548,7 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             csv_escape(f.asset_id.as_deref().unwrap_or("")),
             f.traffic_id.map_or_else(String::new, |id| id.to_string()),
             item.evidence.len().to_string(),
-            csv_escape(fp),
+            csv_escape(&fp),
             cvss.map_or_else(String::new, |c| format!("{:.1}", c.score)),
             csv_escape(cvss.map_or("", |c| c.vector.as_str())),
             csv_escape(&f.summary),
@@ -582,7 +584,10 @@ pub fn export_findings_json_with_staleness(
     let deduped = deduplicate_enriched_findings(items);
     let enriched: Vec<JsonExportFinding> = deduped
         .into_iter()
-        .map(|item| {
+        .map(|mut item| {
+            if let Some(triage) = &mut item.triage {
+                triage.fingerprint = exported_fingerprint(&triage.fingerprint);
+            }
             let staleness = Some(item.staleness(now_ms, stale_after_days))
                 .filter(|staleness| item.says_staleness(staleness));
             JsonExportFinding {
@@ -850,7 +855,10 @@ pub fn export_findings_sarif_value_with_staleness(
             .filter(|fp| !fp.is_empty())
             && let Some(obj) = partial_fingerprints.as_object_mut()
         {
-            obj.insert("pentaFindingFingerprint".to_string(), json!(fp));
+            obj.insert(
+                "pentaFindingFingerprint".to_string(),
+                json!(exported_fingerprint(fp)),
+            );
         }
 
         let mut result_obj = json!({
@@ -1414,7 +1422,10 @@ fn compute_primary_location_line_hash(
                     item.finding.title.trim().to_ascii_lowercase()
                 )
             },
-            |fp| format!("{rule_id}\0{artifact_uri}\0{fp}"),
+            |fp| {
+                let fp = exported_fingerprint(fp);
+                format!("{rule_id}\0{artifact_uri}\0{fp}")
+            },
         );
     // A code host takes two results with one hash for one alert.
     let seed = if failed_its_proof(item) {
@@ -2026,6 +2037,7 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                     None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
                 }
             });
+        let key = exported_fingerprint(&key);
         let key = if item.verdict.judged {
             format!("judged:{}", item.finding.id)
         } else if failed_its_proof(item) {

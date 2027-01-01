@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use crate::ca::ClientIdentity;
 use crate::egress::ProxyPipelineControls;
 use crate::routing::{PinnedProxy, RouteStream, UpstreamProxy, UpstreamProxyKind};
-use crate::upstream::{Upstream, reaches_ip};
+use crate::upstream::{Upstream, is_interface_address, reaches_ip};
 use crate::upstream_tls::{UpstreamTls, config_trusting_proxy_ca, connect_upstream_tls};
 
 #[derive(Debug, Error)]
@@ -40,6 +40,25 @@ impl RouteError {
             Self::Target(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
         )
     }
+}
+
+/// What a paired device's requests may use of this computer and of the person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Grant {
+    /// Services that run on this computer.
+    pub this_computer: bool,
+    /// The person's saved session cookies, vault values and client certificates.
+    pub sessions: bool,
+}
+
+/// Whether a connection to `ip` stays on this computer.
+pub(crate) fn is_this_computer(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        // "This network": some systems take it for themselves.
+        || matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 0)
+        || is_interface_address(ip)
 }
 
 /// What a port this process listens at is for.
@@ -135,6 +154,9 @@ pub struct Route {
     strict_tls: bool,
     /// Hosts nothing may name, though this route goes elsewhere.
     host_rules: Vec<AssetInterceptRule>,
+    /// The upstream proxy is asked for the checked address, not the name (see
+    /// [`Self::asking_for_checked_address`]).
+    checked_address: bool,
 }
 
 /// `pipeline` with the host rules `upstream` carries added to its own.
@@ -274,6 +296,7 @@ async fn finish(
         identity: way.identity.cloned(),
         strict_tls: way.strict_tls,
         host_rules: pipeline.intercept_rules.clone(),
+        checked_address: false,
     })
 }
 
@@ -290,6 +313,50 @@ pub fn proxy_may_resolve(host: &str) -> bool {
 }
 
 impl Route {
+    /// Whether this route ends, or may end, on this computer: by its name, by an address it
+    /// resolved to, or because an upstream proxy here is left to resolve it.
+    pub(crate) fn reaches_this_computer(&self) -> bool {
+        let here = |host: &str| {
+            crate::upstream::is_this_machine(host, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse()
+                    .is_ok_and(is_this_computer)
+        };
+        here(&self.host)
+            || self.addrs.iter().any(|addr| is_this_computer(addr.ip()))
+            || self.addrs.is_empty() && self.proxy_is_here()
+    }
+
+    /// Whether the upstream proxy of this route runs on this computer.
+    pub(crate) fn proxy_is_here(&self) -> bool {
+        self.via.as_ref().is_some_and(|via| {
+            let name = via.proxy().endpoint().0;
+            crate::upstream::is_this_machine(name, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                || name
+                    .trim_matches(['[', ']'])
+                    .parse()
+                    .is_ok_and(is_this_computer)
+                || via.addrs().iter().any(|addr| is_this_computer(addr.ip()))
+        })
+    }
+
+    /// This route asking its upstream proxy for the address checked here. A proxy given the name
+    /// resolves it again, and on this computer that answer could name a service of this
+    /// computer. The name stays in `Host` and in the TLS handshake, so the proxy is asked for a
+    /// tunnel: it would put the address into `Host` of a request it forwards itself.
+    #[must_use]
+    pub(crate) fn asking_for_checked_address(mut self) -> Self {
+        self.checked_address = true;
+        self
+    }
+
+    /// The upstream proxy that is sent the request in absolute form, when one is.
+    pub(crate) fn absolute_form_proxy(&self, tunnel: bool) -> Option<&UpstreamProxy> {
+        self.proxy()
+            .filter(|proxy| !self.checked_address && proxy.forwards_absolute_form(tunnel))
+    }
+
     /// Whether a request on this route may carry `headers`: the server may answer for the host
     /// its `Host` names instead of the one connected to.
     pub(crate) fn check_asked_host(&self, headers: &HeaderList) -> Result<(), RouteError> {
@@ -372,12 +439,24 @@ impl Route {
         check_not_own(&self.addrs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         match &self.via {
-            Some(via) => via.dial(&self.host, self.port, tunnel).await.map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("upstream proxy {} failed: {e}", via.proxy()),
-                )
-            }),
+            Some(via) => {
+                let address = self.addr().filter(|_| self.checked_address);
+                let (host, tunnel) = match address {
+                    Some(address) => (address.ip().to_string(), true),
+                    None => (self.host.clone(), tunnel),
+                };
+                via.dial(&host, self.port, tunnel).await.map_err(|e| {
+                    let why = if address.is_some() {
+                        ": a device that may not reach this computer is sent through a proxy on this computer only by a tunnel to the checked address"
+                    } else {
+                        ""
+                    };
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("upstream proxy {} failed: {e}{why}", via.proxy()),
+                    )
+                })
+            }
             None => TcpStream::connect(self.addrs.as_slice())
                 .await
                 .map(RouteStream::Plain),
