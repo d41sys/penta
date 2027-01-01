@@ -1504,6 +1504,7 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
                 "ADMIN".to_string(),
             ]],
             max_requests: 10,
+            tags: false,
         };
         let intruder_res = run_intruder_batch(
             &intruder_cfg,

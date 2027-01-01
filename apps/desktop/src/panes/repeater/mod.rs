@@ -18,11 +18,13 @@ mod toolbar;
 pub(crate) mod view;
 pub(crate) mod wire;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use domain::{AuthMacroRecord, HeaderList, SessionCookieRecord};
 use proxy::race::LastByteRaceReport;
 use proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use proxy::tags::TagError;
 use proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
 use tokio::sync::oneshot;
 use weft::Act;
@@ -30,15 +32,15 @@ use weft::kit::{ContextMenuModel, Tone};
 
 use crate::App;
 use crate::host::{Detail, SendSettings};
-use crate::http_text::{parse_request, request_text};
+use crate::http_text::{parse_request, parse_tagged_request, request_text};
 use crate::panes::Pane;
-use crate::panes::editor::pair;
 use crate::panes::editor::view::{DetailView, Mode};
+use crate::panes::editor::{pair, tags};
 
 pub use view::view;
 use wire::{
-    HeldBody, draft_from_request, header_pairs, origin_of, prepare, sync_content_length,
-    target_origin,
+    BodyLength, Draft, Filled, HeldBody, Prepared, content_length_mismatch, draft_from_request,
+    fill, header_pairs, length_mismatch, origin_of, sync_content_length, target_origin,
 };
 
 /// Sends a tab keeps; the oldest go first (`MAX_REPEATER_HISTORY`).
@@ -88,14 +90,22 @@ pub struct Hop {
 pub struct Sent {
     pub sent_at_ms: i64,
     pub target: String,
+    /// The editor's text, its conversion tags not run.
     pub raw: String,
+    /// The tags of `raw` ran.
+    pub tags: bool,
     pub hops: Vec<Arc<Hop>>,
     pub stop: RedirectStop,
     pub error: Option<String>,
 }
 
 impl Sent {
-    fn of_chain(sent_at_ms: i64, target: String, raw: String, chain: RedirectChain) -> Sent {
+    fn of_chain(
+        sent_at_ms: i64,
+        target: String,
+        (raw, tags): (String, bool),
+        chain: RedirectChain,
+    ) -> Sent {
         let hops = chain
             .hops
             .into_iter()
@@ -122,6 +132,7 @@ impl Sent {
             sent_at_ms,
             target,
             raw,
+            tags,
             hops,
             stop: chain.stop,
             error: chain.error,
@@ -138,6 +149,9 @@ pub struct Tab {
     pub target: String,
     /// The raw request in the editor.
     pub text: String,
+    /// The conversion tags of `text` run when it is sent. Off until a person turns it on: a
+    /// captured request may hold text that only looks like a tag.
+    pub tags: bool,
     pub held: Option<HeldBody>,
     pub redirect: RedirectMode,
     /// Cookies a redirect response sets go on to the next hop.
@@ -161,6 +175,42 @@ pub struct Tab {
     /// The shown hop of the shown send; `None` shows the last.
     pub hop: Option<usize>,
     pub race: Option<Arc<LastByteRaceReport>>,
+    /// See [`Tab::read`].
+    read: RefCell<Option<Arc<TextRead>>>,
+}
+
+/// What a tab's text says of itself: its tags run once for each text, when it changes, and not
+/// for each time the pane is drawn.
+#[derive(Debug)]
+struct TextRead {
+    text: Arc<str>,
+    of: (bool, bool, Option<usize>),
+    /// How many tags ran; 0 while they are off.
+    ran: Result<usize, TagError>,
+    /// The Content-Length typed and the body's, when they differ and nothing keeps them in step.
+    mismatch: Option<(u64, usize)>,
+    /// It names tags that do not run.
+    idle: bool,
+}
+
+impl TextRead {
+    /// What the request's status line says.
+    fn note(&self) -> Option<String> {
+        let ran = match &self.ran {
+            Ok(ran) => *ran,
+            Err(why) => return Some(tags::say(why)),
+        };
+        if let Some((declared, actual)) = self.mismatch {
+            return Some(crate::i18n::format(
+                "repeater.length_mismatch",
+                &[("declared", &declared), ("actual", &actual)],
+            ));
+        }
+        match self.idle {
+            true => Some(crate::i18n::text("tags.note.off")),
+            false => tags::on_note(ran),
+        }
+    }
 }
 
 impl Tab {
@@ -170,6 +220,7 @@ impl Tab {
             name,
             target: String::new(),
             text: String::new(),
+            tags: false,
             held: None,
             redirect: RedirectMode::Never,
             redirect_cookies: true,
@@ -184,6 +235,7 @@ impl Tab {
             cursor: None,
             hop: None,
             race: None,
+            read: RefCell::default(),
         }
     }
 
@@ -198,6 +250,89 @@ impl Tab {
     fn untouched(&self, default_target: &str) -> bool {
         let (target, text) = draft_from_request("GET", default_target, &[], "");
         self.sends.is_empty() && self.held.is_none() && self.target == target && self.text == text
+    }
+
+    fn draft(&self) -> Draft<'_> {
+        Draft {
+            text: &self.text,
+            target: &self.target,
+            auto_length: self.auto_length,
+            tags: self.tags,
+            held: self.held.as_ref(),
+        }
+    }
+
+    /// Whether the editor still holds what `sent` was sent from.
+    fn holds(&self, sent: &Sent) -> bool {
+        sent.raw == self.text && sent.target == self.target && sent.tags == self.tags
+    }
+
+    /// Put `text` in the editor, its Content-Length set to the body it is sent with when that is
+    /// kept in step. While its tags cannot run the length is not known, and stays.
+    fn put_text(&mut self, text: String) {
+        let filled = self.run_tags(&text);
+        let fixed = match &filled {
+            _ if !self.auto_length => None,
+            None => sync_content_length(&text),
+            Some(Ok(filled)) => BodyLength::of(filled).set_in(&text),
+            Some(Err(_)) => None,
+        };
+        self.text = fixed.unwrap_or(text);
+        let read = self.read_from(filled);
+        self.read.replace(Some(Arc::new(read)));
+    }
+
+    /// [`Tab::put_text`] of the text it has, after a setting it depends on changed.
+    fn reread(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        self.put_text(text);
+    }
+
+    fn run_tags(&self, text: &str) -> Option<Result<Filled, TagError>> {
+        self.tags
+            .then(|| fill(text, self.held.as_ref(), !self.auto_length))
+    }
+
+    /// What `read` depends on besides the text.
+    fn read_with(&self) -> (bool, bool, Option<usize>) {
+        let held = self.held.as_ref().map(|held| held.bytes.len());
+        (self.tags, self.auto_length, held)
+    }
+
+    fn read_from(&self, filled: Option<Result<Filled, TagError>>) -> TextRead {
+        let typed = !self.auto_length;
+        let (ran, mismatch) = match filled {
+            None => {
+                let found = || content_length_mismatch(&self.text, self.held.as_ref());
+                (Ok(0), typed.then(found).flatten())
+            }
+            Some(Ok(filled)) => {
+                let found = || length_mismatch(&filled.head, filled.body.len());
+                (Ok(filled.tags), typed.then(found).flatten())
+            }
+            Some(Err(why)) => (Err(why), None),
+        };
+        TextRead {
+            text: self.text.as_str().into(),
+            of: self.read_with(),
+            ran,
+            mismatch,
+            idle: !self.tags && proxy::tags::names_tag(&self.text),
+        }
+    }
+
+    /// What the text says of itself, worked out when it is another one than the last time.
+    fn read(&self) -> Arc<TextRead> {
+        let mut held = self.read.borrow_mut();
+        if let Some(read) = held.as_ref()
+            && *read.text == *self.text
+            && read.of == self.read_with()
+        {
+            return Arc::clone(read);
+        }
+        let read = Arc::new(self.read_from(self.run_tags(&self.text)));
+        *held = Some(Arc::clone(&read));
+        read
     }
 
     fn shown(&self) -> Option<&Sent> {
@@ -311,6 +446,8 @@ pub struct State {
     revealed: Option<String>,
     /// The shown response laid out for the pair's views, with what it was laid out from.
     shown: std::cell::RefCell<Option<(u64, Arc<DetailView>)>>,
+    /// What the request's menu acts on, while it is open.
+    request_message: RefCell<Option<view::OpenMessage>>,
     race_count: String,
     snippet: usize,
     tab_menu: ContextMenuModel,
@@ -362,6 +499,7 @@ impl Default for State {
             strip: strip::Scroll::default(),
             revealed: None,
             shown: std::cell::RefCell::new(None),
+            request_message: RefCell::default(),
             race_count: RACE_DEFAULT.to_string(),
             snippet: 0,
             tab_menu: ContextMenuModel::default(),
@@ -418,6 +556,7 @@ impl State {
         if let Some(tab) = self.tab_mut() {
             tab.target = seed.target;
             tab.text = seed.text;
+            tab.tags = false;
             tab.held = seed.held;
             tab.cursor = None;
             tab.hop = None;
@@ -515,6 +654,7 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
         cursor: s.cursor,
         target: s.target,
         text: s.raw,
+        tags: s.tags,
         ..Tab::new(s.id, s.name)
     }
 }
@@ -574,9 +714,12 @@ pub fn load_request(app: &mut App, act: &mut Act, url: &str, request_text: Strin
     );
 }
 
-/// The tabs changed: read back the shown send if needed, and save [`SAVE_DELAY`] after the last
-/// change (the timer is in the view).
+/// The tabs changed: read the text that is now shown, read back the shown send if needed, and
+/// save [`SAVE_DELAY`] after the last change (the timer is in the view).
 fn changed(app: &mut App) {
+    if let Some(tab) = app.repeater.tab() {
+        tab.read();
+    }
     if app.repeater.load != Load::Loaded {
         return;
     }
@@ -744,6 +887,7 @@ fn duplicate_tab(app: &mut App, id: &str) {
     let copy = Tab {
         target: src.target.clone(),
         text: src.text.clone(),
+        tags: src.tags,
         held: src.held.clone(),
         redirect: src.redirect,
         redirect_cookies: src.redirect_cookies,
@@ -804,12 +948,32 @@ pub(crate) fn set_text(app: &mut App, text: &str) {
     let Some(tab) = app.repeater.tab_mut() else {
         return;
     };
-    tab.text = if tab.auto_length {
-        sync_content_length(text).unwrap_or_else(|| text.to_string())
-    } else {
-        text.to_string()
-    };
+    tab.put_text(text.to_string());
     changed(app);
+}
+
+/// Run the tab's conversion tags when it is sent, or send them as they are typed.
+fn set_tags(app: &mut App, on: bool) {
+    if let Some(tab) = app.repeater.tab_mut() {
+        tab.tags = on;
+        tab.reread();
+    }
+    changed(app);
+}
+
+/// Show what a send of the tab puts on the wire, before it is sent.
+fn preview(app: &mut App) {
+    let Some(tab) = app.repeater.tab() else {
+        return;
+    };
+    let shown = tab.draft().prepare().map(|p| {
+        let (head, body) = p.on_wire();
+        tags::Shown::of(&head, body, p.varies.is_some())
+    });
+    app.tag_preview = Some(tags::Preview {
+        title: "tags.preview.request",
+        shown,
+    });
 }
 
 fn set_target(app: &mut App, target: &str) {
@@ -868,19 +1032,18 @@ fn toggle_unpack(app: &mut App) {
 fn toggle_auto_length(app: &mut App) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.auto_length = !tab.auto_length;
-        if tab.auto_length
-            && let Some(text) = sync_content_length(&tab.text)
-        {
-            tab.text = text;
-        }
+        tab.reread();
     }
     changed(app);
 }
 
 /// The request the editor holds, as a send would read it; errors are toasted.
 fn read_request(app: &mut App) -> Option<ReplayRequest> {
-    let tab = app.repeater.tab()?;
-    match prepare(&tab.text, &tab.target, true, tab.held.as_ref()) {
+    let draft = Draft {
+        auto_length: true,
+        ..app.repeater.tab()?.draft()
+    };
+    match draft.prepare() {
         Ok(p) => Some(p.request),
         Err(e) => {
             app.toast(Tone::Danger, e);
@@ -899,18 +1062,21 @@ fn send(app: &mut App) {
     };
     let id = tab.id.clone();
     let target = tab.target.clone();
-    let prepared = match prepare(&tab.text, &target, tab.auto_length, tab.held.as_ref()) {
+    let Prepared {
+        request, raw, text, ..
+    } = match tab.draft().prepare() {
         Ok(prepared) => prepared,
         Err(e) => {
             app.toast(Tone::Danger, e);
             return;
         }
     };
-    if let Some(text) = prepared.text {
+    if let Some(text) = text {
         tab.text = text;
+        tab.read();
     }
-    let raw = tab.text.clone();
-    let replay = host::caught(host.replay(prepared.request, prepared.raw, send_settings(tab)));
+    let from = (tab.text.clone(), tab.tags);
+    let replay = host::caught(host.replay(request, raw, send_settings(tab)));
     let (cancel, cancelled) = oneshot::channel::<()>();
     app.repeater.cancel = Some(cancel);
     app.repeater.busy = Some(Busy::Send);
@@ -930,11 +1096,12 @@ fn send(app: &mut App) {
             return;
         };
         let sent = match result {
-            Ok(chain) => Sent::of_chain(sent_at, target, raw, chain),
+            Ok(chain) => Sent::of_chain(sent_at, target, from, chain),
             Err(e) => Sent {
                 sent_at_ms: sent_at,
                 target,
-                raw,
+                raw: from.0,
+                tags: from.1,
                 hops: Vec::new(),
                 stop: RedirectStop::Failed,
                 error: Some(e),
@@ -981,6 +1148,7 @@ fn show_send(app: &mut App, at: usize) {
     };
     tab.target = sent.target.clone();
     tab.text = sent.raw.clone();
+    tab.tags = sent.tags;
     tab.cursor = Some(at);
     tab.hop = None;
     changed(app);
@@ -1020,16 +1188,21 @@ fn race(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else { return };
-    let Some(request) = read_request(app) else {
-        return;
-    };
+    let count = race_count(&app.repeater.race_count);
+    // Each copy is made on its own, so a UUID or random value made by a tag is its own too.
+    let mut requests = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(request) = read_request(app) else {
+            return;
+        };
+        requests.push(request);
+    }
     let Some((id, over_http1)) = app.repeater.tab().map(|t| (t.id.clone(), t.race_http1)) else {
         return;
     };
-    let count = race_count(&app.repeater.race_count);
     app.repeater.race_count = count.to_string();
     app.repeater.busy = Some(Busy::Race);
-    let run = host::caught(host.race(vec![request; count], over_http1));
+    let run = host::caught(host.race(requests, over_http1));
     app.spawn(run, move |app, _, result| {
         app.repeater.busy = None;
         match result {
@@ -1222,7 +1395,7 @@ fn run_macro(app: &mut App, id: String) {
             return;
         };
         match with_header(
-            &tab.text,
+            (&tab.text, tab.tags),
             &tab.target,
             &outcome.inject_header,
             &outcome.inject_value,
@@ -1243,10 +1416,23 @@ fn run_macro(app: &mut App, id: String) {
     });
 }
 
-/// `raw` with header `name` set to `value`, and a Host header when it has none.
-fn with_header(raw: &str, target: &str, name: &str, value: &str) -> Result<String, String> {
-    let mut parsed = parse_request(raw)?;
-    parsed.headers.set(name, value);
+/// `raw` with header `name` set to `value`, and a Host header when it has none. In a request
+/// whose tags run, `value` is written so that none runs in it.
+fn with_header(
+    (raw, tags): (&str, bool),
+    target: &str,
+    name: &str,
+    value: &str,
+) -> Result<String, String> {
+    let mut parsed = if tags {
+        let mut parsed = parse_tagged_request(raw)?;
+        parsed.headers.set(name, proxy::tags::escape(value));
+        parsed
+    } else {
+        let mut parsed = parse_request(raw)?;
+        parsed.headers.set(name, value);
+        parsed
+    };
     if !parsed.headers.contains("host") {
         let url = if parsed.target.starts_with('/') {
             target_origin(target).unwrap_or_default()
@@ -1299,6 +1485,9 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &super::message::Message) {
 }
 
 #[cfg(test)]
+mod tag_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
@@ -1316,7 +1505,7 @@ mod tests {
     fn macro_headers_replace_and_host_is_filled() {
         assert_eq!(
             with_header(
-                "GET /me HTTP/1.1\nAuthorization: old\n\n",
+                ("GET /me HTTP/1.1\nAuthorization: old\n\n", false),
                 "https://a.test",
                 "Authorization",
                 "Bearer t"

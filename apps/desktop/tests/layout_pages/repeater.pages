@@ -408,6 +408,74 @@ tick 100
 press repeater-prove-dismiss
 tick 100
 settle
+== tags-menu
+focus repeater-request-edit:area
+key a cmd
+type POST /login HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+type user=admin
+key ArrowLeft shift
+key ArrowLeft shift
+tick 100
+press repeater-req-tags
+tick 100
+settle
+== tags-encode
+hover repeater-req-tags:menu:0
+tick 600
+settle
+== tags-on
+key Escape
+tick 100
+focus repeater-request-edit:area
+key ArrowDown cmd
+key ArrowLeft shift
+key ArrowLeft shift
+tick 100
+press repeater-req-tags
+tick 100
+hover repeater-req-tags:menu:0
+tick 600
+press repeater-req-tags:menu:0:sub:2
+tick 100
+settle
+== tags-preview
+press repeater-req-tags
+tick 100
+press repeater-req-tags:menu:7
+tick 100
+settle
+== tags-key-missing
+press tag-preview-dismiss
+tick 100
+focus repeater-request-edit:area
+key ArrowDown cmd
+key Home shift
+tick 100
+press repeater-req-tags
+tick 100
+hover repeater-req-tags:menu:3
+tick 600
+press repeater-req-tags:menu:3:sub:1
+tick 100
+settle
+== tags-preview-error
+press repeater-req-tags
+tick 100
+press repeater-req-tags:menu:7
+tick 100
+settle
+== tags-closed
+press tag-preview-dismiss
+tick 100
+press repeater-req-tags
+tick 100
+press repeater-req-tags:menu:6
+tick 100
+settle
 == cut-answer
 press repeater-new
 tick 100

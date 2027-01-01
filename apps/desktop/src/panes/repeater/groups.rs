@@ -9,7 +9,7 @@ use proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome};
 use weft::Act;
 use weft::kit::Tone;
 
-use super::wire::prepare;
+use super::wire::Draft;
 use super::{Busy, Hop, MAX_SENDS, Restored, Sent, State, Tab, changed, flush, now_ms};
 use crate::App;
 use ui::theme::HIGHLIGHTS;
@@ -309,6 +309,7 @@ struct Prepared {
     id: String,
     target: String,
     raw: String,
+    tags: bool,
     request: GroupRequest,
 }
 
@@ -323,11 +324,16 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
         let Some(tab) = app.repeater.tabs.iter().find(|t| &t.id == id) else {
             continue;
         };
-        match prepare(&tab.text, &tab.target, true, tab.held.as_ref()) {
+        let draft = Draft {
+            auto_length: true,
+            ..tab.draft()
+        };
+        match draft.prepare() {
             Ok(p) => prepared.push(Prepared {
                 id: tab.id.clone(),
                 target: tab.target.clone(),
                 raw: tab.text.clone(),
+                tags: tab.tags,
                 request: GroupRequest {
                     request: p.request,
                     redirect: tab.redirect,
@@ -416,6 +422,7 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
         sent_at_ms,
         target: p.target.clone(),
         raw: p.raw.clone(),
+        tags: p.tags,
         stop: o.stop,
         hops,
         error: if o.http1_may_work {
@@ -512,6 +519,7 @@ mod tests {
             id: "rep-1".into(),
             target: "http://a.test".into(),
             raw: "GET / HTTP/1.1\n\n".into(),
+            tags: false,
             request: GroupRequest {
                 request: proxy::ReplayRequest {
                     method: "GET".into(),

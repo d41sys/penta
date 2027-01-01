@@ -1008,6 +1008,7 @@ async fn intruder_keeps_a_cut_answer_and_compares_nothing_with_it() -> TestResul
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec!["part".to_string(), "whole".to_string()]],
             max_requests: 10,
+            tags: false,
         },
         &policy,
         &pacer,
@@ -1046,6 +1047,7 @@ async fn an_extraction_chain_takes_no_payload_from_a_cut_answer() -> TestResult 
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests: 5,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source: PayloadSource::RecursiveGrep(RecursiveGrep {
