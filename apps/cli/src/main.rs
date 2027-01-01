@@ -62,8 +62,7 @@ use plugins::{
 };
 use policy::{
     AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
-    parse_burp_scope,
+    ScopeRuleKind, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
