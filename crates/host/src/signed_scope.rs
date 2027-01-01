@@ -5,7 +5,7 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{WorkspaceLayout, WorkspaceScopeConfig, WorkspaceStore, set_manifest_scope};
-use policy::{SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SignedEngagementScope};
+use policy::{Damaged, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SignedEngagementScope};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -49,16 +49,33 @@ pub fn take_signed_scope(
     }
 }
 
-/// Stop holding a workspace to its signed scope. The hosts stay. Returns whether it had one.
+/// Stop holding a workspace to its signed scope, for a person who confirmed it. The hosts stay.
+/// Returns whether it had one.
+///
+/// The record goes first: when that fails nothing was changed, and when the signed scope cannot
+/// be deleted after it, the workspace is still held and recorded again at the next look.
 pub fn drop_signed_scope(layout: &WorkspaceLayout, store: &WorkspaceStore) -> Result<bool, String> {
     let had = store
         .get_kv(SIGNED_SCOPE_KEY)
         .map_err(|e| e.to_string())?
         .is_some();
+    let release = || {
+        policy::release_workspace(&layout.root, Damaged::SetAside)
+            .map_err(|e| format!("this workspace still counts as held: {e}"))
+    };
+    let held = release()?;
     store
         .delete_kv(SIGNED_SCOPE_KEY)
         .map_err(|e| e.to_string())?;
-    let held = policy::release_workspace(&layout.root)
-        .map_err(|e| format!("this workspace still counts as held: {e}"))?;
+    // Another process that looked in between recorded it again.
+    release()?;
     Ok(had || held)
+}
+
+/// A workspace was just made in this folder: that one deleted from it was held to a signed scope
+/// says nothing about the new one.
+pub fn forget_deleted_workspace(layout: &WorkspaceLayout) {
+    // When it cannot be forgotten the new workspace sends nothing and says how to go on; a
+    // record that cannot be read holds no workspace without a signed scope.
+    let _ = policy::release_workspace(&layout.root, Damaged::Refuse);
 }

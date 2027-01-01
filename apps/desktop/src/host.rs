@@ -616,6 +616,13 @@ impl Host {
         })
     }
 
+    /// Count the clock from now: the person says that it is right after it ran ahead.
+    pub fn accept_clock(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        self.change_signed_scope(|layout, _| {
+            policy::accept_clock(&layout.root).map_err(|e| e.to_string())
+        })
+    }
+
     /// The Proxy section of Settings: the saved listener address, the shared CA (created on first
     /// use, as the Tauri host's `get_proxy_ca`) and whether out-of-scope traffic is recorded.
     pub fn proxy_settings(
@@ -944,12 +951,16 @@ fn resolve_data_dir(folder: &Path, home: Option<&Path>) -> Result<(String, PathB
         || "Workspace".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    init_workspace(&data, &name, &[]).map_err(|err| {
+    let is_new = !WorkspaceLayout::from_root(&data).db_file.exists();
+    let layout = init_workspace(&data, &name, &[]).map_err(|err| {
         format!(
             "Cannot create workspace data in '{}': {err}",
             data.display()
         )
     })?;
+    if is_new {
+        ::host::forget_deleted_workspace(&layout);
+    }
     // Captured traffic holds credentials; keep it out of the folder's git history.
     let ignore = folder.join(".penta").join(".gitignore");
     if !ignore.exists() {

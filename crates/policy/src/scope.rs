@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::signed_scope::{Held, SignedScope};
+use crate::signed_scope::{Held, SignedRefusal, SignedScope};
 
 /// Compiled-size cap for operator-written scope regexes.
 const RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -806,13 +806,19 @@ impl ScopePolicy {
     /// a network are refused, and other programs run offline ([`Self::lets_programs_online`]).
     #[must_use]
     pub fn signed_refusal(&self) -> Option<String> {
+        self.signed_refusal_why().map(|why| why.to_string())
+    }
+
+    /// [`Self::signed_refusal`], for who says it in other words or acts on the kind.
+    #[must_use]
+    pub fn signed_refusal_why(&self) -> Option<SignedRefusal> {
         self.signed.as_ref()?.refusal()
     }
 
     /// Whether a program Penta starts without knowing what it does may have the network.
     #[must_use]
     pub fn lets_programs_online(&self) -> bool {
-        !self.passive_only_lock() && self.signed_refusal().is_none()
+        !self.passive_only_lock() && self.signed_refusal_why().is_none()
     }
 
     /// Whether the hosts in effect are still those of the signed scope. Somebody who changes

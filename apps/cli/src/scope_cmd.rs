@@ -10,8 +10,8 @@ use clap::{Args, Subcommand};
 use domain::{WorkspaceLayout, load_manifest};
 use policy::{
     EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SIGNED_SCOPE_KEY, ScopePolicy, ScopeSigner,
-    SignedEngagementScope, SignedScope, SigningKeyPair, forget_scope_signer, parse_scope_time,
-    scope_signers, scope_time_text, sign_engagement_scope, trust_scope_signer,
+    SignedEngagementScope, SignedRefusal, SignedScope, SigningKeyPair, forget_scope_signer,
+    parse_scope_time, scope_signers, scope_time_text, sign_engagement_scope, trust_scope_signer,
 };
 use zeroize::Zeroizing;
 
@@ -46,13 +46,19 @@ pub enum ScopeCommands {
         #[arg(long)]
         workspace: PathBuf,
         /// Trust this public key to sign scopes from now on. Compare it with the one the signer
-        /// gave you.
+        /// gave you; a key you did not trust before is asked about on the terminal.
         #[arg(long, value_name = "PUBLIC_KEY")]
         trust_key: Option<String>,
     },
     /// Stop holding a workspace to its signed scope: the hosts stay, the dates go. Asks on the
     /// terminal.
     Remove {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Say that this computer's clock is right now, after it ran ahead and Penta stopped sending
+    /// because it went back. Asks on the terminal.
+    ClockIsRight {
         #[arg(long)]
         workspace: PathBuf,
     },
@@ -100,7 +106,9 @@ impl ScopeCommands {
     /// The workspace the command changes.
     pub fn writes(&self) -> Option<&Path> {
         match self {
-            Self::Import { workspace, .. } | Self::Remove { workspace } => Some(workspace),
+            Self::Import { workspace, .. }
+            | Self::Remove { workspace }
+            | Self::ClockIsRight { workspace } => Some(workspace),
             _ => None,
         }
     }
@@ -220,17 +228,15 @@ fn verify(file: &Path, key: Option<&str>) -> Result<(), String> {
     signed_by_trusted?;
     println!("The signature is good.");
     if let Some(why) = signed.outside_dates(now_ms()) {
-        println!("Not in force now: {}.", printable(&why));
+        println!("Not in force now: {}.", printable(&why.to_string()));
     }
     Ok(())
 }
 
 fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), String> {
     let signed = read_signed(file)?;
-    if signed.spec.not_after_ms < now_ms() {
-        return Err(signed
-            .outside_dates(now_ms())
-            .unwrap_or_else(|| "the signed scope has ended".to_string()));
+    if let Some(ended @ SignedRefusal::Ended { .. }) = signed.outside_dates(now_ms()) {
+        return Err(ended.to_string());
     }
     let signers = signers()?;
     let known = signed.signer(&signers);
@@ -266,6 +272,16 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
             printable(&signed.spec.issuer)
         );
     }
+    println!(
+        "{} At the end of its dates, and when another one replaces it, Penta stops what it is \
+         sending: penta commands, scans, agent turns and their tools, browsers, SSH commands, and \
+         the network programs it knows in its terminals. Nothing else is stopped.",
+        if replaces {
+            "Work that runs under the signed scope it replaces is stopped now."
+        } else {
+            "Work that is already running goes on under the scope it was started with."
+        }
+    );
     let mut question = String::new();
     if known.is_none() {
         question.push_str("Trust this key to sign scopes on this computer? ");
@@ -283,7 +299,7 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
     host::take_signed_scope(&layout, &store, &signed)?;
     println!("The workspace is held to this signed scope.");
     if let Some(why) = signed.outside_dates(now_ms()) {
-        println!("Not in force yet: {}.", printable(&why));
+        println!("Not in force yet: {}.", printable(&why.to_string()));
     }
     Ok(())
 }
@@ -297,6 +313,12 @@ fn show(workspace: &Path) -> Result<(), String> {
     println!("Denied:  {}", printable(&policy.deny_hosts().join(", ")));
     let Some(held) = policy.signed_scope() else {
         println!("Signed scope: none");
+        if let Some(problem) = policy::held_file_problem() {
+            println!(
+                "Penta cannot tell whether it was held to one before: {}",
+                printable(&problem)
+            );
+        }
         return Ok(());
     };
     println!(
@@ -341,6 +363,15 @@ pub fn run(command: ScopeCommands) -> Result<(), String> {
                     "This workspace has no signed scope."
                 }
             );
+            Ok(())
+        }
+        ScopeCommands::ClockIsRight { workspace } => {
+            ask(&format!(
+                "This computer's clock says {}. Is that right?",
+                scope_time_text(now_ms())
+            ))?;
+            policy::accept_clock(&workspace).map_err(|e| e.to_string())?;
+            println!("The clock counts from now on.");
             Ok(())
         }
         ScopeCommands::Keys => {

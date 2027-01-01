@@ -403,8 +403,11 @@ impl PtySession {
             gate: Arc::clone(&gate_shared),
         };
         let stopping = io.clone();
-        let stop = policy::stop::on_stop(move || {
-            stopping.end_foreground_job();
+        let stop = policy::stop::on_any_stop(move |reach| {
+            match reach {
+                policy::stop::Reach::Everything => stopping.end_foreground_job(),
+                policy::stop::Reach::Sending => stopping.end_network_job(),
+            }
             if cfg!(unix) {
                 Vec::new()
             } else {
@@ -735,6 +738,34 @@ fn process<T>(pid: sysinfo::Pid, read: impl FnOnce(&sysinfo::Process) -> T) -> O
     system.process(pid).map(read)
 }
 
+/// The program `pid` runs and its arguments.
+#[cfg(unix)]
+fn arguments(pid: sysinfo::Pid) -> Option<Vec<String>> {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    let words = system.process(pid)?.cmd().iter();
+    Some(
+        words
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+/// Keeps `work`, whose job may have left at once, until the stop that ended it lists it.
+/// Bounded: work begun after the list was taken is never told.
+#[cfg(unix)]
+fn listed_by_the_stop(work: policy::stop::Work) {
+    let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
+    while !work.is_stopped() && std::time::Instant::now() < give_up {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(work);
+}
+
 #[cfg(unix)]
 fn leader_of(job: nix::unistd::Pid) -> Option<sysinfo::Pid> {
     u32::try_from(job.as_raw()).ok().map(sysinfo::Pid::from_u32)
@@ -1037,13 +1068,38 @@ impl PtyIo {
                 }
                 watch = LINE_GOES_ON;
             }
-            // A job that left at once waits for the stop to list it. Bounded: work begun after
-            // the list was taken is never told.
+            listed_by_the_stop(work);
+        });
+    }
+
+    /// What a stop of everything that sends does to a terminal: end the program in front when it
+    /// is one known to talk to another computer, and leave any other, such as an editor, alone.
+    #[cfg(unix)]
+    fn end_network_job(&self) {
+        let network_job = |io: &Self| {
+            io.foreground_job().filter(|job| {
+                leader_of(*job)
+                    .and_then(arguments)
+                    .is_some_and(|argv| policy::is_network_command(&argv))
+            })
+        };
+        let Some(mut job) = network_job(self) else {
+            return;
+        };
+        let work = policy::stop::begin(policy::stop::WorkKind::Terminal);
+        let io = self.clone();
+        std::thread::spawn(move || {
             let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
-            while !work.is_stopped() && std::time::Instant::now() < give_up {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            loop {
+                io.end_job(job);
+                // The line may go on with another one.
+                std::thread::sleep(LINE_GOES_ON);
+                match network_job(&io) {
+                    Some(next) if std::time::Instant::now() < give_up => job = next,
+                    _ => break,
+                }
             }
-            drop(work);
+            listed_by_the_stop(work);
         });
     }
 
@@ -1089,6 +1145,9 @@ impl PtyIo {
 
     #[cfg(not(unix))]
     fn end_foreground_job(&self) {}
+
+    #[cfg(not(unix))]
+    fn end_network_job(&self) {}
 
     /// Writes keys to the terminal. A Ctrl-C may wait a moment for bash, so this is for a thread
     /// that may wait.

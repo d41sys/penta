@@ -73,12 +73,13 @@ pub use scope::{
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,
-    evaluate_shell_command_with_policy, parse_shell_commands,
+    evaluate_shell_command_with_policy, is_network_command, parse_shell_commands,
 };
 pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
 pub use signed_scope::{
-    EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SENDING_CHECK, SIGNED_SCOPE_KEY, ScopeSigner,
-    SignedEngagementScope, SignedScope, SignedScopeError, forget_scope_signer, hold_workspace,
+    Damaged, EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SENDING_CHECK, SIGNED_SCOPE_KEY,
+    ScopeSigner, SignedEngagementScope, SignedRefusal, SignedScope, SignedScopeError, SignedStop,
+    SignedWatch, accept_clock, forget_scope_signer, held_file_problem, hold_workspace,
     parse_scope_time, release_workspace, scope_signers, scope_time_text, sign_engagement_scope,
     trust_scope_signer, until_refused,
 };

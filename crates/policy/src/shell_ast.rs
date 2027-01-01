@@ -373,12 +373,7 @@ fn reaches_network(ast: &ParsedShellAst) -> bool {
         let base = program_base(&cmd.program);
         let base = base.strip_suffix(".exe").unwrap_or(&base);
         match base {
-            "git" => git_subcommand(&cmd.args).is_some_and(|sub| {
-                matches!(
-                    sub,
-                    "clone" | "fetch" | "pull" | "push" | "ls-remote" | "submodule" | "send-email"
-                )
-            }),
+            "git" => git_reaches_network(&cmd.args),
             "openssl" => cmd
                 .args
                 .first()
@@ -393,19 +388,58 @@ fn reaches_network(ast: &ParsedShellAst) -> bool {
         .any(|word| word.contains("/dev/tcp/") || word.contains("/dev/udp/"))
 }
 
-/// The first word of `git`'s arguments that is neither an option nor the value of one.
-fn git_subcommand(args: &[String]) -> Option<&str> {
+/// Whether `git` with these arguments talks to another repository.
+fn git_reaches_network(args: &[String]) -> bool {
     let mut words = args.iter().map(String::as_str);
-    while let Some(word) = words.next() {
-        match word {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+    let subcommand = loop {
+        match words.next() {
+            None => return false,
+            Some("-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") => {
                 words.next();
             }
-            option if option.starts_with('-') => {}
-            subcommand => return Some(subcommand),
+            Some(option) if option.starts_with('-') => {}
+            Some(subcommand) => break subcommand,
         }
+    };
+    let rest: Vec<&str> = words.collect();
+    let action = rest.iter().find(|word| !word.starts_with('-')).copied();
+    match subcommand {
+        "clone" | "fetch" | "fetch-pack" | "pull" | "push" | "send-pack" | "ls-remote"
+        | "send-email" => true,
+        "submodule" => matches!(action, Some("add" | "update")),
+        "remote" => match action {
+            Some("update" | "show" | "prune") => true,
+            Some("add") => rest.iter().any(|word| matches!(*word, "-f" | "--fetch")),
+            Some("set-head") => rest.iter().any(|word| matches!(*word, "-a" | "--auto")),
+            _ => false,
+        },
+        "archive" => rest.iter().any(|word| word.starts_with("--remote")),
+        "lfs" => matches!(action, Some("clone" | "fetch" | "pull" | "push")),
+        _ => false,
     }
-    None
+}
+
+/// Whether the process with these arguments is a program known to talk to another computer, by
+/// its own name or as the script of an interpreter (`python3 /usr/bin/sqlmap`).
+#[must_use]
+pub fn is_network_command(argv: &[String]) -> bool {
+    let reaches = |words: &[String]| {
+        let mut ast = ParsedShellAst::default();
+        unwrap_and_push(words, &mut ast, 0).is_ok()
+            && (reaches_network(&ast)
+                || ast
+                    .commands
+                    .iter()
+                    .any(|cmd| INTRUSIVE_BINARIES.contains(&program_base(&cmd.program).as_str())))
+    };
+    let Some((program, rest)) = argv.split_first() else {
+        return false;
+    };
+    let runs_scripts = matches!(
+        program_base(program).as_str(),
+        "python" | "python2" | "python3" | "perl" | "ruby" | "node"
+    );
+    reaches(argv) || (runs_scripts && !rest.is_empty() && reaches(rest))
 }
 
 fn parse_command_line(command_line: &str) -> Result<ParsedShellAst, PolicyDecision> {

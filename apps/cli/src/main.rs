@@ -2888,38 +2888,48 @@ fn sending_scope(
                  dates still hold."
             );
         }
+        if policy.signed_scope().is_none()
+            && let Some(problem) = policy::held_file_problem()
+        {
+            eprintln!(
+                "warning: Penta cannot tell whether this workspace is held to a signed scope: {}",
+                printable(&problem)
+            );
+        }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(stop_with_signed_scope(
                 layout.root.clone(),
                 store.clone(),
-                policy.clone(),
+                policy::SignedWatch::new(&policy),
             ));
         }
     });
     Ok(policy)
 }
 
-/// Stop what this process is doing when the workspace's signed scope begins to let nothing be
+/// Stop what this process is sending when the workspace's signed scope begins to let nothing be
 /// sent, or another one takes its place: that work holds the scope it was started with.
-async fn stop_with_signed_scope(root: PathBuf, store: WorkspaceStore, first: ScopePolicy) {
-    let signature = |policy: &ScopePolicy| {
-        let signed = policy.signed_scope()?.scope()?;
-        Some(signed.signature_hex.clone())
-    };
-    let (mut refused, mut held) = (first.signed_refusal().is_some(), signature(&first));
+async fn stop_with_signed_scope(
+    root: PathBuf,
+    store: WorkspaceStore,
+    mut watch: policy::SignedWatch,
+) {
     loop {
         tokio::time::sleep(policy::SENDING_CHECK).await;
-        let now = ScopePolicy::default().with_signed_scope(&root, store.get_kv(SIGNED_SCOPE_KEY));
-        let (reason, now_held) = (now.signed_refusal(), signature(&now));
-        let begins = reason.is_some() && !refused;
-        let replaced = now_held.is_some() && now_held != held;
-        refused = reason.is_some();
-        held = now_held;
-        if begins || replaced {
-            let reason = reason.unwrap_or_else(|| "another signed scope was imported".to_string());
-            eprintln!("Stopping: {}.", printable(&reason));
-            policy::stop::stop_all(policy::stop::STOP_WAIT).await;
+        let stored = store.get_kv(SIGNED_SCOPE_KEY);
+        // A database that cannot be read for a moment says nothing about a workspace that was
+        // not held.
+        if stored.is_err() && !watch.is_held() {
+            continue;
         }
+        let now = ScopePolicy::default().with_signed_scope(&root, stored);
+        let reason = match watch.look(&now) {
+            None => continue,
+            Some(policy::SignedStop::Refused(why)) => why.to_string(),
+            Some(policy::SignedStop::Replaced) => "another signed scope was imported".to_string(),
+        };
+        eprintln!("Stopping: {}.", printable(&reason));
+        policy::stop::stop_sending(policy::stop::STOP_WAIT).await;
     }
 }
 
@@ -3845,6 +3855,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
+            let layout = WorkspaceLayout::from_root(&dir);
+            let is_new = !layout.config_file.exists() && !layout.db_file.exists();
             let layout = domain::workspace::init_workspace_with_passive_lock(
                 &dir,
                 name,
@@ -3852,6 +3864,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 passive_only,
             )
             .map_err(|e| e.to_string())?;
+            if is_new {
+                host::forget_deleted_workspace(&layout);
+            }
             let store = open_store(&layout.db_file)?;
             if local_only {
                 store.set_local_only(true).map_err(|e| e.to_string())?;
@@ -5514,7 +5529,7 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
         if STARTED.is_stopped() {
-            return Err("Stopped by Stop all.".to_string());
+            return Err(policy::stop::Stopped.to_string());
         }
         execute_with_exit(cli).await
     });

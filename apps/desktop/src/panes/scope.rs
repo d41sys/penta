@@ -13,8 +13,8 @@ use std::sync::Arc;
 use domain::{Actor, EventKind, WorkspaceEvent};
 use policy::{
     BurpScope, MAX_BURP_SCOPE_BYTES, MAX_SIGNED_SCOPE_BYTES, ScopePolicy, ScopeProtocol, ScopeRule,
-    ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedScope, parse_burp_scope,
-    scope_time_text,
+    ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedRefusal, SignedScope,
+    parse_burp_scope, scope_time_text,
 };
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, Strings, col, row};
@@ -45,6 +45,8 @@ pub struct Hosts {
 pub struct Loaded {
     pub policy: ScopePolicy,
     pub record_out_of_scope: bool,
+    /// Why it cannot be known that a workspace without a signed scope was never held to one.
+    pub held_problem: Option<String>,
 }
 
 /// The rules compiled, or the number of the first that does not and why.
@@ -87,6 +89,15 @@ async fn read_scope_file<T: Send + 'static>(
     .map_err(|e| e.to_string())?
 }
 
+/// The signed scope the workspace is held to, as the page shows it.
+struct HeldTo {
+    scope: SignedScope,
+    /// Whether the saved hosts are still its own.
+    as_signed: bool,
+    /// Why nothing is sent now ([`set_refusal`]).
+    refusal: Option<SignedRefusal>,
+}
+
 /// A signed scope to confirm, and the name its key was first trusted under, if it was.
 struct SignedImport {
     signed: SignedEngagementScope,
@@ -99,7 +110,7 @@ fn parse_signed_scope(raw: &str) -> Result<SignedImport, String> {
     if signed.spec.not_after_ms < now_ms()
         && let Some(ended) = signed.outside_dates(now_ms())
     {
-        return Err(ended);
+        return Err(ended.to_string());
     }
     let signers = policy::scope_signers().map_err(|e| e.to_string())?;
     let known = signed.signer(&signers).map(|signer| signer.name.clone());
@@ -113,13 +124,21 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         async move {
             let policy = scope.lock().await.clone();
-            let record_out_of_scope =
-                tokio::task::spawn_blocking(move || records_out_of_scope(&store))
-                    .await
-                    .unwrap_or(false);
+            let held = policy.signed_scope().is_some();
+            let (record_out_of_scope, held_problem) = tokio::task::spawn_blocking(move || {
+                let problem = if held {
+                    None
+                } else {
+                    policy::held_file_problem()
+                };
+                (records_out_of_scope(&store), problem)
+            })
+            .await
+            .unwrap_or_default();
             Loaded {
                 policy,
                 record_out_of_scope,
+                held_problem,
             }
         }
     }
@@ -271,12 +290,15 @@ pub struct State {
     saving: bool,
     /// Rules read from a Burp options file, waiting for the operator to confirm them.
     import: Option<BurpScope>,
-    /// The signed scope the workspace is held to, and whether the saved hosts are still its own.
-    signed: Option<(SignedScope, bool)>,
+    signed: Option<HeldTo>,
+    /// [`Loaded::held_problem`].
+    held_problem: Option<String>,
     /// A signed scope waiting for the operator to confirm it.
     signed_import: Option<SignedImport>,
     /// Removing the signed scope waits for the operator to confirm it.
     signed_remove: bool,
+    /// That the clock is right waits for the operator to confirm it.
+    signed_clock: bool,
     /// The tester's URL.
     test_url: String,
 }
@@ -410,9 +432,12 @@ fn reading(app: &App) -> impl FnOnce(&mut App, Loaded) + Send + 'static {
         let s = &mut app.target_scope;
         s.loading = false;
         s.passive_only_lock = policy.passive_only_lock();
-        s.signed = policy
-            .signed_scope()
-            .map(|held| (held.clone(), policy.is_as_signed()));
+        s.signed = policy.signed_scope().map(|scope| HeldTo {
+            scope: scope.clone(),
+            as_signed: policy.is_as_signed(),
+            refusal: policy.signed_refusal_why(),
+        });
+        s.held_problem = loaded.held_problem;
         s.allow_text = saved.hosts.allow.join(", ");
         s.deny_text = saved.hosts.deny.join(", ");
         s.loopback = saved.hosts.allow_loopback_lab;
@@ -639,6 +664,20 @@ fn drop_signed(app: &mut App) {
     after_signed_change(app, host.drop_signed_scope(), "scope.signed.removed");
 }
 
+/// The person says that the clock is right now.
+fn accept_clock(app: &mut App) {
+    app.target_scope.signed_clock = false;
+    let Some(host) = app.host.clone() else { return };
+    after_signed_change(app, host.accept_clock(), "scope.signed.clock_taken");
+}
+
+/// What the signed scope refuses began or ended while the page was open.
+pub fn set_refusal(app: &mut App, refusal: Option<SignedRefusal>) {
+    if let Some(held) = &mut app.target_scope.signed {
+        held.refusal = refusal;
+    }
+}
+
 fn after_signed_change(
     app: &mut App,
     change: impl Future<Output = Result<(), String>> + Send + 'static,
@@ -656,34 +695,39 @@ fn after_signed_change(
     });
 }
 
-/// What holds of a signed scope now, in two words, and why nothing is sent when that is so.
-fn signed_state(
-    words: &Strings,
-    held: &SignedScope,
-    now_ms: i64,
-) -> (&'static str, Tone, Option<String>) {
-    let why = |key: &str, at: i64| Some(words.format(key, &[("time", &scope_time_text(at))]));
-    match held {
-        SignedScope::Trusted(signed) if now_ms < signed.spec.not_before_ms => (
+/// Why nothing is sent now, in two words and in full.
+pub fn refusal_words(words: &Strings, refusal: &SignedRefusal) -> (&'static str, Tone, String) {
+    let at = |key: &str, at: i64| words.format(key, &[("time", &scope_time_text(at))]);
+    match refusal {
+        SignedRefusal::NotStarted { at_ms, .. } => (
             "scope.signed.not_started",
             Tone::Warning,
-            why("scope.signed.not_started_why", signed.spec.not_before_ms),
+            at("scope.signed.not_started_why", *at_ms),
         ),
-        SignedScope::Trusted(signed) if now_ms > signed.spec.not_after_ms => (
+        SignedRefusal::Ended { at_ms, .. } => (
             "scope.signed.ended",
             Tone::Danger,
-            why("scope.signed.ended_why", signed.spec.not_after_ms),
+            at("scope.signed.ended_why", *at_ms),
         ),
-        SignedScope::Trusted(_) => ("scope.signed.in_force", Tone::Success, None),
-        SignedScope::Untrusted(_) => (
+        SignedRefusal::Untrusted { .. } => (
             "scope.signed.untrusted",
             Tone::Danger,
-            Some(words.get("scope.signed.untrusted_why").to_string()),
+            words.get("scope.signed.untrusted_why").to_string(),
         ),
-        SignedScope::Unusable(why) => (
+        SignedRefusal::Unusable(why) => (
             "scope.signed.unusable",
             Tone::Danger,
-            Some(words.format("scope.signed.unusable_why", &[("error", why)])),
+            words.format("scope.signed.unusable_why", &[("error", why)]),
+        ),
+        SignedRefusal::ClockBehind { seen_ms, .. } => (
+            "scope.signed.clock",
+            Tone::Danger,
+            at("scope.signed.clock_why", *seen_ms),
+        ),
+        SignedRefusal::NoClock => (
+            "scope.signed.clock",
+            Tone::Danger,
+            words.get("scope.signed.no_clock_why").to_string(),
         ),
     }
 }
@@ -714,7 +758,16 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
         cx.text("scope.signed.import_about")
     });
     let title = cx.text("scope.signed.title");
-    let Some((held, as_signed)) = &s.signed else {
+    let Some(HeldTo {
+        scope: held,
+        as_signed,
+        refusal,
+    }) = &s.signed
+    else {
+        let about = s.held_problem.as_ref().map_or_else(
+            || cx.text("scope.signed.about").to_string(),
+            |problem| cx.format("scope.signed.held_problem", &[("error", problem)]),
+        );
         return form::section(
             cx,
             "scope-signed",
@@ -725,15 +778,20 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "scope-signed-none",
                 size,
                 cx.text("scope.signed.none"),
-                cx.text("scope.signed.about"),
+                about,
                 import,
             )],
         );
     };
 
-    let (state, tone, why) = signed_state(cx.strings(), held, now_ms());
+    let (state, tone, mut whys) = match refusal {
+        Some(refusal) => {
+            let (state, tone, why) = refusal_words(cx.strings(), refusal);
+            (state, tone, vec![why])
+        }
+        None => ("scope.signed.in_force", Tone::Success, Vec::new()),
+    };
     let mut tags = vec![ui::tag(cx, cx.text(state), tone).shrink(0.0)];
-    let mut whys: Vec<String> = why.into_iter().collect();
     if matches!(held, SignedScope::Trusted(_)) && !as_signed {
         tags.push(ui::tag(cx, cx.text("scope.signed.changed"), Tone::Warning).shrink(0.0));
         whys.push(cx.text("scope.signed.changed_why").to_string());
@@ -762,10 +820,24 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
         dates,
         row().gap(tk.gap).children(tags),
     )];
-    let trust = match held {
-        SignedScope::Untrusted(signed) => Some(signed.as_ref().clone()),
+    // A key forgotten while the page was open leaves the scope as it was read.
+    let trust = match (held, refusal) {
+        (
+            SignedScope::Untrusted(signed) | SignedScope::Trusted(signed),
+            Some(SignedRefusal::Untrusted { .. }),
+        ) => Some(signed.as_ref().clone()),
         _ => None,
     };
+    let clock = matches!(refusal, Some(SignedRefusal::ClockBehind { .. })).then(|| {
+        ui::button(
+            cx,
+            "scope-signed-clock",
+            cx.text("scope.signed.clock_right"),
+            Kind::Quiet,
+        )
+        .on_press(|app: &mut App, _| app.target_scope.signed_clock = true)
+        .build(cx)
+    });
     let buttons = row()
         .w_full()
         .gap(tk.gap)
@@ -786,6 +858,7 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
             })
             .build(cx)
         }))
+        .children(clock)
         .child(import)
         .child(
             ui::button(
@@ -838,8 +911,33 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .on_dismiss(|s: &mut App, _| s.target_scope.signed_remove = false)
             .build(cx);
     }
+    if app.target_scope.signed_clock {
+        let now = scope_time_text(now_ms());
+        return ui::dialog(
+            "scope-signed-clock-ask",
+            cx.text("scope.signed.clock_title"),
+        )
+        .field(ui::text::body(t, cx.format("scope.signed.clock_about", &[("time", &now)])).w_full())
+        .primary(cx.text("scope.signed.clock_yes"), |s: &mut App, _| {
+            accept_clock(s);
+        })
+        .on_dismiss(|s: &mut App, _| s.target_scope.signed_clock = false)
+        .build(cx);
+    }
     let Some(found) = &app.target_scope.signed_import else {
         return Vec::new();
+    };
+    let held = app.target_scope.signed.as_ref().map(|held| &held.scope);
+    let running = match held {
+        None => Some("scope.signed.take_first"),
+        Some(held)
+            if held
+                .scope()
+                .is_some_and(|held| held.signature_hex == found.signed.signature_hex) =>
+        {
+            None
+        }
+        Some(_) => Some("scope.signed.take_stops"),
     };
     let spec = &found.signed.spec;
     let fact = |key: &str, label: &str, text: String| {
@@ -849,6 +947,17 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .width(560.0)
         .scroll_fields()
         .field(ui::text::body(t, cx.text("scope.signed.take_about")).w_full())
+        .field(
+            ui::text::body(t, {
+                let end = cx.text("scope.signed.take_end");
+                running.map_or_else(
+                    || end.to_string(),
+                    |running| format!("{} {end}", cx.text(running)),
+                )
+            })
+            .key("scope-signed-take-stops")
+            .w_full(),
+        )
         .field(fact(
             "scope-signed-take-who",
             cx.text("scope.signed.engagement"),
@@ -1178,7 +1287,8 @@ fn tester_section(app: &App, cx: &Cx) -> El<App> {
         let not_now = s
             .signed
             .as_ref()
-            .and_then(|(held, _)| signed_state(cx.strings(), held, now_ms()).2);
+            .and_then(|held| held.refusal.as_ref())
+            .map(|refusal| refusal_words(cx.strings(), refusal).2);
         match checked {
             Ok(Verdict { in_scope: true, .. }) if let Some(why) = not_now => {
                 test_result(cx, cx.text("scope.test.not_now"), Tone::Warning, why)

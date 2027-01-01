@@ -243,28 +243,37 @@ async fn an_open_websocket_is_closed_when_the_signed_scope_ends()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )?;
-    let signed = policy::sign_engagement_scope(
-        policy::EngagementScopeSpec {
-            engagement_id: "ENG-2".to_string(),
-            issuer: "Shop".to_string(),
-            not_before_ms: now - 60_000,
-            not_after_ms: now + 5_000,
-            allow_hosts: vec![upstream_addr.to_string()],
-            deny_hosts: Vec::new(),
-            allow_loopback_lab: true,
-            passive_only_lock: false,
-        },
-        &policy::SigningKeyPair::generate(),
-    )?;
-    policy::trust_scope_signer(&signed)?;
     let dir = tempfile::tempdir()?;
+    // Held to a scope that started two hours ago and lasts this long.
+    let held = |hours: i64| -> Result<ScopePolicy, Box<dyn std::error::Error>> {
+        let start = now - 2 * 3_600_000;
+        let signed = policy::sign_engagement_scope(
+            policy::EngagementScopeSpec {
+                engagement_id: "ENG-2".to_string(),
+                issuer: "Shop".to_string(),
+                not_before_ms: start,
+                not_after_ms: start + hours * 3_600_000,
+                allow_hosts: vec![upstream_addr.to_string()],
+                deny_hosts: Vec::new(),
+                allow_loopback_lab: true,
+                passive_only_lock: false,
+            },
+            &policy::SigningKeyPair::generate(),
+        )?;
+        policy::trust_scope_signer(&signed)?;
+        Ok(
+            ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true).with_signed_scope(
+                &dir.path().join(hours.to_string()),
+                Ok::<_, String>(Some(signed.to_json()?)),
+            ),
+        )
+    };
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
-        ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true)
-            .with_signed_scope(dir.path(), Ok::<_, String>(Some(signed.to_json()?))),
+        held(1000)?,
         WorkspaceStore::open_in_memory()?,
         BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
@@ -286,6 +295,8 @@ async fn an_open_websocket_is_closed_when_the_signed_scope_ends()
     let answer = read_until(&mut client, "\r\n\r\n").await?;
     assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
 
+    // The same connection, once the dates are over.
+    running.update_scope(held(1)?);
     let closed = async {
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await?;

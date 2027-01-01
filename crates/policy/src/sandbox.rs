@@ -654,6 +654,16 @@ pub fn detect_sandbox_backend(use_os_sandbox: bool) -> SandboxBackend {
     SandboxBackend::RestrictedSubprocess
 }
 
+/// What a command under `profile` counts as: it can only be said not to send where its sandbox
+/// cuts the network off.
+fn command_kind(profile: &SandboxProfile, backend: SandboxBackend) -> WorkKind {
+    if profile.allow_network || backend == SandboxBackend::RestrictedSubprocess {
+        WorkKind::Command
+    } else {
+        WorkKind::OfflineCommand
+    }
+}
+
 /// Execute `program` with `args` under `profile`, stripping ambient host secrets, rejecting
 /// loader-injection env vars, capping output, and enforcing a hard wall-clock timeout.
 pub async fn run_sandboxed_command(
@@ -665,7 +675,7 @@ pub async fn run_sandboxed_command(
 
     let started = Instant::now();
     let mut child = cmd.spawn()?;
-    let mut watch = watch_group(child.id(), WorkKind::Command);
+    let mut watch = watch_group(child.id(), command_kind(profile, backend));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let cap = profile.max_output_bytes;
@@ -750,7 +760,7 @@ pub async fn run_sandboxed_command_streaming(
     let group = GroupKill::new(None, Some(tag_file));
     let mut child = cmd.spawn()?;
     let group = GroupKill::new(child.id(), group.take_tag_file());
-    let mut watch = watch_group(child.id(), WorkKind::Command);
+    let mut watch = watch_group(child.id(), command_kind(profile, backend));
     let cap = profile.max_output_bytes;
     let out_task = tokio::spawn(read_streaming(
         child.stdout.take(),

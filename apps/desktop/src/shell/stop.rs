@@ -84,24 +84,19 @@ pub(crate) fn stop_everything(app: &mut App) {
 
 /// Keep what is already running in `host`'s workspace to the scope in force, once a second:
 /// WebSocket connections it no longer allows are closed, and when its signed scope begins to
-/// let nothing be sent, or another one takes its place, everything this window runs is stopped
-/// (that work holds the scope it was started with). Ends with the host's runtime.
+/// let nothing be sent, or another one takes its place, what this window is sending is stopped
+/// (that work holds the scope it was started with). The Scope page hears when the signed scope
+/// begins or ends to refuse. Ends with the host's runtime.
 pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let scope = Arc::clone(&host.scope);
     let sessions = Arc::clone(&host.ws_sessions);
     let ui = ui.clone();
-    let signature = |policy: &policy::ScopePolicy| {
-        let signed = policy.signed_scope()?.scope()?;
-        Some(signed.signature_hex.clone())
-    };
     host.runtime().spawn(async move {
-        let (mut refused, mut held) = {
-            let policy = scope.lock().await;
-            (policy.signed_refusal().is_some(), signature(&policy))
-        };
+        let mut watch = policy::SignedWatch::new(&scope.lock().await);
+        let mut shown = None;
         loop {
             tokio::time::sleep(policy::SENDING_CHECK).await;
-            let (reason, now_held, over) = {
+            let (refusal, stop, over) = {
                 let policy = scope.lock().await;
                 let mut open = sessions.lock().unwrap_or_else(PoisonError::into_inner);
                 let over: Vec<_> = if open.is_empty() {
@@ -115,25 +110,34 @@ pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         .collect();
                     ids.iter().filter_map(|id| open.remove(id)).collect()
                 };
-                (policy.signed_refusal(), signature(&policy), over)
+                (policy.signed_refusal_why(), watch.look(&policy), over)
             };
             for session in over {
                 session.close().await;
             }
-            let begins = reason.is_some() && !refused;
-            let replaced = now_held.is_some() && now_held != held;
-            refused = reason.is_some();
-            held = now_held;
-            if !begins && !replaced {
-                continue;
+            // Its kind only: a clock that is behind says another time at each look.
+            let kind = refusal.as_ref().map(std::mem::discriminant);
+            if shown != Some(kind) {
+                shown = Some(kind);
+                ui.send(move |app: &mut App, _| {
+                    if app.workspace_epoch == epoch {
+                        crate::panes::scope::set_refusal(app, refusal);
+                    }
+                });
             }
-            let did = host::stop::stop_here(PROGRAM).await;
+            let Some(stop) = stop else { continue };
+            let did = host::stop::stop_sending_here(PROGRAM).await;
             ui.send(move |app: &mut App, _| {
                 if app.workspace_epoch != epoch {
                     return;
                 }
                 let (_, did) = settle(app, &[did]);
-                let reason = reason.unwrap_or_else(|| app.text("scope.signed.replaced"));
+                let reason = match stop {
+                    policy::SignedStop::Refused(why) => {
+                        crate::panes::scope::refusal_words(&crate::i18n::words(), &why).2
+                    }
+                    policy::SignedStop::Replaced => app.text("scope.signed.replaced"),
+                };
                 let words = app.format(
                     "scope.signed.stopped",
                     &[("reason", &reason), ("did", &did)],
@@ -187,6 +191,7 @@ fn kind_key(kind: WorkKind) -> &'static str {
         WorkKind::AgentProcess => "toast.stop.kind.agent_process",
         WorkKind::McpServer => "toast.stop.kind.mcp_server",
         WorkKind::Command => "toast.stop.kind.command",
+        WorkKind::OfflineCommand => "toast.stop.kind.offline_command",
         WorkKind::Browser => "toast.stop.kind.browser",
         WorkKind::Remote => "toast.stop.kind.remote",
         WorkKind::Terminal => "toast.stop.kind.terminal",
