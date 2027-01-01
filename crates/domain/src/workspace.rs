@@ -1,7 +1,7 @@
 //! Portable engagement workspace folder management (`penta.yaml`, `notes.md`, `findings/*.md`).
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Maximum accepted byte size for a workspace `penta.yaml` manifest (1 MiB).
