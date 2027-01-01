@@ -459,7 +459,8 @@ fn a_file_edited_while_the_jobs_question_is_open_is_not_lost() {
 /// Cmd-W under a dialog of the window would close a tab the person cannot see.
 #[test]
 fn a_shortcut_does_not_reach_the_tab_behind_a_dialog() {
-    let covers: [(&str, fn(&mut App, &mut Act)); 3] = [
+    type Cover = fn(&mut App, &mut Act);
+    let covers: [(&str, Cover); 3] = [
         ("unsaved files", |app, act| close_doc(app, act, 0)),
         ("settings", crate::panes::settings::open),
         ("crash notice", |app, _| {

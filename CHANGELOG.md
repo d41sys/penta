@@ -28,6 +28,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.
+- Stop all has a shortcut, Option-Command-S on macOS, and works from the menu, the palette and the shortcut while a dialog is open.
 - **A Retest of a proof made with a saved role works after a restart.** The check names the role and signs in with what is saved for it at that time, for agents' findings too. A check whose sign-in cannot be had again says so and asks for a new proof.
 - **Ctrl-C no longer hangs a bash terminal.** In macOS's bash 3.2, a Ctrl-C that came while bash drew its prompt or what was typed could leave the tab dead, with no way out but to close it. One that came while Penta checked a line or made the prompt could switch the check off. Penta now holds the key until bash is ready for it, a second at most. This does not cover a bash started inside another shell.
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.

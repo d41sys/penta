@@ -570,6 +570,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Builtin::Stop.icon(),
             Run::StopAll,
         )
+        .keys(keys_of("shell-stop-all"))
         .keywords(["stop", "cancel", "halt", "abort", "panic", "kill"]),
     );
     out.push(
@@ -1593,7 +1594,7 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             Box::new(move |s: &mut App, a: &mut Act| s.move_focused_pane(a, dir)),
         ));
     }
-    let fixed: [(&'static str, &'static str, &'static str, Action); 15] = [
+    let fixed: [(&'static str, &'static str, &'static str, Action); 16] = [
         (
             "mod+b",
             "shell-files-toggle",
@@ -1701,6 +1702,12 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             "shell-quit",
             "Quit Penta",
             Box::new(|_: &mut App, a: &mut Act| a.quit()),
+        ),
+        (
+            "alt+mod+s",
+            "shell-stop-all",
+            "Stop all",
+            Box::new(|s: &mut App, _: &mut Act| super::stop::stop_everything(s)),
         ),
     ];
     out.extend(
@@ -1945,13 +1952,14 @@ pub fn shortcuts() -> Shortcuts<App> {
 }
 
 /// The shortcuts that still work while a dialog covers the panes: the ones that open a popup
-/// or leave the app. The rest act on panes the person cannot see.
-pub(super) const OVER_DIALOGS: [&str; 5] = [
+/// or leave the app, and the emergency stop. The rest act on panes the person cannot see.
+pub(super) const OVER_DIALOGS: [&str; 6] = [
     "shell-settings",
     "shell-workspaces",
     "shell-palette",
     "shell-palette-slash",
     "shell-quit",
+    "shell-stop-all",
 ];
 
 /// Whether a dialog of the window (not one that a pane draws) covers the panes.
