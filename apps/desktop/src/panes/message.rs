@@ -1003,7 +1003,7 @@ pub struct Results {
 /// The message menu's own state: its results dialog.
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    results: Option<Results>,
+    pub(crate) results: Option<Results>,
     /// The last find started; each new one takes the next number.
     requests: u64,
 }

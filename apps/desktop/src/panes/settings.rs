@@ -453,7 +453,7 @@ fn shown_in(found: &[(Section, Vec<Group<App>>)], chosen: Section) -> Option<Sec
 #[derive(Debug, Default)]
 pub struct State {
     /// Whether the panel is on screen.
-    open: bool,
+    pub(crate) open: bool,
     section: Section,
     /// The nav's search.
     pub(crate) query: String,

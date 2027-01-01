@@ -30,6 +30,7 @@ use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
+use crate::panes::files::Leave;
 use ui::{self, Kind, Size, Tokens, form, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
@@ -991,6 +992,15 @@ pub(super) fn running_job_of(id: &str) -> Job {
     }
 }
 
+/// A plugin job that runs until it is told to stop, for tests of what leaving asks.
+#[cfg(test)]
+pub(crate) fn start_endless_job(app: &mut App) {
+    let job = running_job_of("endless");
+    // Its teardown takes no time.
+    job.stopped.store(true, Ordering::Release);
+    app.extensions.plugins.jobs.push(job);
+}
+
 /// Whether a run of plugin `id` is still going: its folder is in use until it stops.
 pub(super) fn is_running(st: &Plugins, id: &str) -> bool {
     st.jobs
@@ -1762,7 +1772,8 @@ pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bo
 fn stop_jobs_and_exit(app: &mut App, act: &mut weft::Act, quit: bool) {
     app.extensions.plugins.dialog = None;
     // Stops the jobs (waiting for their teardown), then the workspace's services.
-    app.exit(act, quit);
+    let to = if quit { Leave::Quit } else { Leave::Window };
+    app.leave(act, to, true);
 }
 
 fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
@@ -1771,7 +1782,7 @@ fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
         return;
     };
     // Stops the jobs and waits for them before the old host goes away.
-    app.enter_workspace(act, folder);
+    app.leave(act, Leave::Workspace(folder), true);
 }
 
 /// Cancel every running job and wait, at most `limit`, until each one's process group is

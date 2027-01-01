@@ -25,7 +25,7 @@ use crate::panes::notes::{
 use ui::SubTab;
 
 pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
-pub(crate) use leave::{Leave, close, dialog, may_leave};
+pub(crate) use leave::{Leave, close, dialog, forget_answers, is_asking, may_leave};
 use tree::{Entry, Git};
 
 /// The panel's width when none was saved, and the range it can be dragged to.
@@ -64,6 +64,8 @@ pub struct Doc {
     saved: String,
     editing: bool,
     dirty: bool,
+    /// The person chose "Don't save" for the edits as they are now.
+    given_up: bool,
     saving: bool,
     /// A line to show once the file is read (1-based).
     line: Option<u32>,
@@ -83,6 +85,7 @@ impl Doc {
             saved: String::new(),
             editing: false,
             dirty: false,
+            given_up: false,
             saving: false,
             line: None,
             bom: false,
@@ -510,6 +513,7 @@ fn edit(app: &mut App, text: String) {
         && !doc.locked
     {
         // The editor holds no U+FEFF, so none is lost here.
+        doc.given_up &= doc.text == text;
         doc.text = text;
         doc.dirty = doc.text != doc.saved;
     }
@@ -581,9 +585,7 @@ pub(super) fn close_doc(app: &mut App, act: &mut Act, at: usize) {
     let Some(path) = app.files.docs.get(at).map(|d| d.path.clone()) else {
         return;
     };
-    if may_leave(app, act, Leave::File(path)) {
-        drop_doc(app, at);
-    }
+    app.ask_to_leave(act, Leave::File(path));
 }
 
 fn drop_doc(app: &mut App, at: usize) {

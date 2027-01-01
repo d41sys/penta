@@ -1954,7 +1954,14 @@ pub(super) const OVER_DIALOGS: [&str; 5] = [
     "shell-quit",
 ];
 
-/// Whether a dialog (the workspace dialog, About, the palette) covers the panes.
+/// Whether a dialog of the window (not one that a pane draws) covers the panes.
 pub(super) fn covered(app: &App) -> bool {
-    app.shell.workspace_gate_open || app.shell.chrome.about || app.palette.is_open()
+    app.shell.workspace_gate_open
+        || app.shell.chrome.about
+        || app.palette.is_open()
+        || app.scope.open
+        || app.message.results.is_some()
+        || app.decoded.is_some()
+        || app.crash_report.is_some()
+        || crate::panes::files::is_asking(app)
 }

@@ -412,6 +412,84 @@ fn quitting_saves_every_edited_file_or_stays() {
     assert!(rt.quit_for(QuitReason::User));
 }
 
+/// A file edited while "Stop and quit" waits is asked about too; what was already given up is
+/// not asked about again, and nor are the jobs.
+#[test]
+fn a_file_edited_while_the_jobs_question_is_open_is_not_lost() {
+    let routes = [
+        (&WAYS[0], "extensions-exit-primary"),
+        (&WAYS[2], "extensions-exit-primary"),
+        (&WAYS[3], "extensions-switch-primary"),
+    ];
+    for (Way { name, ask, done }, stop) in routes {
+        for edited_again in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let (mut rt, ws) = editing(home, true);
+            rt.update(|app, _| crate::panes::extensions::start_endless_job(app));
+            ask(&mut rt, home);
+            settle(&mut rt);
+            press(&mut rt, "files-unsaved-secondary");
+            assert!(!done(rt.state(), home), "{name} asks about the job");
+            if edited_again {
+                rt.update(|app, _| edit(app, "three".to_string()));
+            }
+            press(&mut rt, stop);
+            if edited_again {
+                assert!(!done(rt.state(), home), "{name} asks about the new edit");
+                press(&mut rt, "files-unsaved-primary");
+                assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "three");
+            }
+            assert!(done(rt.state(), home), "{name} asks nothing twice");
+        }
+    }
+
+    // "Don't save" counts for one try: after Cancel on the jobs, the next quit asks again.
+    let temp = tempfile::tempdir().unwrap();
+    let (mut rt, _ws) = editing(temp.path(), true);
+    rt.update(|app, _| crate::panes::extensions::start_endless_job(app));
+    rt.quit_for(QuitReason::User);
+    settle(&mut rt);
+    press(&mut rt, "files-unsaved-secondary");
+    press(&mut rt, "extensions-exit-dismiss");
+    rt.quit_for(QuitReason::User);
+    assert!(is_asking(rt.state()));
+}
+
+/// Cmd-W under a dialog of the window would close a tab the person cannot see.
+#[test]
+fn a_shortcut_does_not_reach_the_tab_behind_a_dialog() {
+    let covers: [(&str, fn(&mut App, &mut Act)); 3] = [
+        ("unsaved files", |app, act| close_doc(app, act, 0)),
+        ("settings", crate::panes::settings::open),
+        ("crash notice", |app, _| {
+            app.crash_report = Some(PathBuf::from("crash.txt"));
+        }),
+    ];
+    let close_tab = weft::KeyEvent::new("w").cmd();
+    for (name, cover) in covers {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut rt, _ws) = editing(temp.path(), true);
+        let tabs = rt.state().shell.tabs.len();
+        rt.update(cover);
+        settle(&mut rt);
+        rt.key_down(&close_tab);
+        settle(&mut rt);
+        assert_eq!(rt.state().shell.tabs.len(), tabs, "{name}");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut rt, _ws) = editing(temp.path(), true);
+    let tabs = rt.state().shell.tabs.len();
+    rt.key_down(&close_tab);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state().shell.tabs.len(),
+        tabs - 1,
+        "with nothing over it"
+    );
+}
+
 /// What is written is the file's own text: a byte order mark comes back, and a file with
 /// U+FEFF inside is not edited, so neither loses a character. Display never touches the file.
 #[test]

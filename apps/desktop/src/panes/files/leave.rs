@@ -26,10 +26,13 @@ pub(crate) enum Leave {
 /// A leaving that waits for its answer, or for its saves.
 pub(super) struct Leaving {
     to: Leave,
+    /// The person already agreed to stop the running plugin jobs.
+    stop_jobs: bool,
     saving: bool,
 }
 
-/// The open files that lose edits by `to`. A file being saved counts until its save worked.
+/// The open files that lose edits by `to`, but for edits given up with "Don't save". A file
+/// being saved counts until its save worked.
 fn at_risk<'a>(app: &'a App, to: &'a Leave) -> impl Iterator<Item = (usize, &'a Doc)> {
     app.files
         .docs
@@ -39,21 +42,33 @@ fn at_risk<'a>(app: &'a App, to: &'a Leave) -> impl Iterator<Item = (usize, &'a 
             Leave::File(path) => d.path == *path,
             _ => true,
         })
-        .filter(|(_, d)| d.dirty || d.saving)
+        .filter(|(_, d)| (d.dirty || d.saving) && !d.given_up)
+}
+
+/// A new leaving starts: what was given up for an earlier one, that did not happen, is asked
+/// about again.
+pub(crate) fn forget_answers(app: &mut App) {
+    for doc in &mut app.files.docs {
+        doc.given_up = false;
+    }
 }
 
 /// Whether `to` loses no edits. When it does, the person is asked, and [`App::leave`] goes on
-/// with `to` once they answered.
-pub(crate) fn may_leave(app: &mut App, act: &mut Act, to: Leave) -> bool {
-    if at_risk(app, &to).next().is_none() {
+/// with `to` and `stop_jobs` once they answered.
+pub(crate) fn may_leave(app: &mut App, act: &mut Act, to: &Leave, stop_jobs: bool) -> bool {
+    if at_risk(app, to).next().is_none() {
         return true;
     }
-    if to == Leave::Quit {
+    if *to == Leave::Quit {
         // Quit can come from the Dock, with the window minimised or behind others.
         act.show_main_window();
     }
     if app.files.leaving.as_ref().is_none_or(|l| !l.saving) {
-        app.files.leaving = Some(Leaving { to, saving: false });
+        app.files.leaving = Some(Leaving {
+            to: to.clone(),
+            stop_jobs,
+            saving: false,
+        });
     }
     false
 }
@@ -95,8 +110,24 @@ fn save_all(app: &mut App) {
 
 fn go(app: &mut App, act: &mut Act) {
     if let Some(leaving) = app.files.leaving.take() {
-        app.leave(act, leaving.to);
+        app.leave(act, leaving.to, leaving.stop_jobs);
     }
+}
+
+fn dont_save(app: &mut App, act: &mut Act) {
+    let Some(leaving) = &app.files.leaving else {
+        return;
+    };
+    let given_up: Vec<usize> = at_risk(app, &leaving.to).map(|(i, _)| i).collect();
+    for at in given_up {
+        app.files.docs[at].given_up = true;
+    }
+    go(app, act);
+}
+
+/// Whether the question is open, over everything else in the window.
+pub(crate) fn is_asking(app: &App) -> bool {
+    app.files.leaving.is_some()
 }
 
 /// Close the open file `path`, whatever its edits.
@@ -127,7 +158,7 @@ pub(crate) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     ui::dialog("files-unsaved", title)
         .field(ui::text::body(cx.theme(), detail))
-        .secondary(cx.text("files.dont_save"), go)
+        .secondary(cx.text("files.dont_save"), dont_save)
         .primary(cx.text("ui.save"), |s: &mut App, _| save_all(s))
         .primary_enabled(!leaving.saving)
         .focus_primary()

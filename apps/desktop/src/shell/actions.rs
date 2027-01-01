@@ -529,9 +529,7 @@ impl App {
     /// Create the workspace typed in the dialog's create row and go to it, asking first about
     /// unsaved files: nothing is created when the person stays.
     pub fn create_and_open_workspace(&mut self, act: &mut Act) {
-        if files::may_leave(self, act, files::Leave::NewWorkspace) {
-            self.create_workspace(act);
-        }
+        self.ask_to_leave(act, files::Leave::NewWorkspace);
     }
 
     /// Validate and initialize a new workspace directory from the dialog's create row, then
@@ -545,7 +543,7 @@ impl App {
                 self.shell.workspace_create_name.clear();
                 self.shell.workspace_create_path.clear();
                 self.shell.workspace_create_path_chosen = false;
-                self.leave(act, files::Leave::Workspace(created));
+                self.leave(act, files::Leave::Workspace(created), false);
             }
             Err(err) => {
                 self.shell.workspace_gate_error = Some(GateError {
