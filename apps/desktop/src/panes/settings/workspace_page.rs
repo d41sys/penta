@@ -49,6 +49,8 @@ pub(super) struct WorkspacePageState {
     pub storage_busy: bool,
     /// What the recorded bodies take and hold, once counted.
     usage: Option<domain::BlobUsage>,
+    /// The bodies are being counted.
+    counting: bool,
 
     // Database backups
     pub backup: Option<domain::BackupSettings>,
@@ -169,9 +171,15 @@ fn load_host_figures(app: &mut App) {
     });
 }
 
-/// Counts what the recorded bodies take and hold.
+/// Counts what the recorded bodies take and hold, which opens every one of them: one count at a
+/// time, and none for each letter typed in the search.
 pub(super) fn load_usage(app: &mut App) {
+    let page = &app.scope.workspace_page;
+    if page.counting || (app.scope.searching() && page.usage.is_some()) {
+        return;
+    }
     let Some(host) = app.host.clone() else { return };
+    app.scope.workspace_page.counting = true;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || host.blobs.usage())
@@ -179,7 +187,10 @@ pub(super) fn load_usage(app: &mut App) {
                 .ok()?
                 .ok()
         },
-        |app, _, usage| app.scope.workspace_page.usage = usage,
+        |app, _, usage| {
+            app.scope.workspace_page.counting = false;
+            app.scope.workspace_page.usage = usage;
+        },
     );
 }
 
@@ -515,6 +526,7 @@ fn compact_and_gc(app: &mut App) {
                         ],
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
+                    app.scope.workspace_page.usage = None;
                     load_usage(app);
                     app.toast(
                         Tone::Success,

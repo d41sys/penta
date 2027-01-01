@@ -77,7 +77,15 @@ fn a_body_that_shrinks_takes_less_and_reads_back_the_same() -> TestResult {
     assert_eq!(blobs.size(&hash)?, body.len() as u64);
 
     // Nothing to save: kept as it is.
-    for plain in [noise(1, 64 * 1024), b"short".to_vec(), Vec::new()] {
+    // The start tells for the whole.
+    let starts_as_noise = [noise(2, 64 * 1024), json(64 * 1024)].concat();
+    for plain in [
+        noise(1, 64 * 1024),
+        noise(1, 300 * 1024),
+        starts_as_noise,
+        b"short".to_vec(),
+        Vec::new(),
+    ] {
         let hash = blobs.put(&plain, &pin())?;
         assert_eq!(fs::read(file(&root, &hash))?, plain);
         assert_eq!(blobs.get(&hash)?, plain);

@@ -174,8 +174,12 @@ const PACKED_HEADER: usize = PACKED_MARK.len() + size_of::<u64>();
 /// A smaller body takes one disk block either way.
 const PACK_FROM_BYTES: usize = 4096;
 
-/// The file for `data` when it is kept compressed: it is long enough and a tenth or more is
-/// saved. A body that starts with the mark itself always is, so that a file starting with the
+/// How much of a body is compressed to see whether the rest is worth it: a video or an archive
+/// is stored on the thread that answers a request, and stops here.
+const PACK_TRIAL_BYTES: usize = 64 * 1024;
+
+/// The file for `data` when it is kept compressed: it is long enough, and its start and the
+/// whole of it each shrink by a tenth or more. A body that starts with the mark itself always is, so that a file starting with the
 /// mark says its body's length.
 fn pack(data: &[u8]) -> Option<Vec<u8>> {
     let marked = data.starts_with(&PACKED_MARK);
@@ -186,9 +190,18 @@ fn pack(data: &[u8]) -> Option<Vec<u8>> {
     file.extend_from_slice(&PACKED_MARK);
     file.extend_from_slice(&u64::try_from(data.len()).ok()?.to_le_bytes());
     let mut encoder = DeflateEncoder::new(file, Compression::fast());
-    encoder.write_all(data).ok()?;
+    let shrinks = |file: &[u8], of: usize| marked || file.len() <= of - of / 10;
+    let (start, rest) = data.split_at(data.len().min(PACK_TRIAL_BYTES));
+    encoder.write_all(start).ok()?;
+    if !rest.is_empty() {
+        encoder.flush().ok()?;
+        if !shrinks(encoder.get_ref(), start.len()) {
+            return None;
+        }
+        encoder.write_all(rest).ok()?;
+    }
     let file = encoder.finish().ok()?;
-    (marked || file.len() <= data.len() - data.len() / 10).then_some(file)
+    shrinks(&file, data.len()).then_some(file)
 }
 
 /// How long the body is that a compressed file holds, from the start of the file; `None` for
