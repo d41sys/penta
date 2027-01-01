@@ -503,3 +503,139 @@ async fn an_endpoint_that_stops_answering_is_counted_as_not_tested() -> TestResu
     }
     Ok(())
 }
+
+/// Answers every request, each after longer than half the scan's timeout.
+async fn start_slow() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                if stream.read(&mut buf).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1_100)).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn an_endpoint_too_slow_to_time_is_counted_as_not_tested() -> TestResult {
+    let addr = start_slow().await?;
+    for (timing, left_out) in [(true, 1), (false, 0)] {
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 10_000.0,
+            burst: 10_000.0,
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let report = run_desync_scan(
+            &[request(addr, "GET", "/app", "")],
+            DesyncOptions {
+                timeout_ms: 2_000,
+                probe_cl_te: timing,
+                probe_te_cl: timing,
+                probe_cl_0: true,
+            },
+            ctx,
+            &AttackControl::default(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(report.untested.count(UntestedReason::Untimed), left_out);
+        assert_eq!(report.untested.total(), left_out);
+        // The baseline, then the two requests CL.0 starts with: it needs no timing.
+        assert_eq!(report.requests_sent, 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cl_0_probe_that_hangs_or_is_turned_away_is_counted_as_not_tested() -> TestResult {
+    const MISSING: &str = "404 Not Found";
+    const BUSY: &str = "503 Service Unavailable";
+    // The answer to an unknown page, and to the request behind the probe.
+    for (status, behind, reason) in [
+        (MISSING, None, UntestedReason::NoAnswer),
+        (BUSY, None, UntestedReason::Refused),
+        (MISSING, Some(BUSY), UntestedReason::Refused),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if head.contains("X-Ignore") {
+                        let Some(behind) = behind else {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            return;
+                        };
+                        let pair = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n\
+                             HTTP/1.1 {behind}\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = stream.write_all(pair.as_bytes()).await;
+                        return;
+                    }
+                    let known = head.starts_with("GET /app ") || head.starts_with("POST ");
+                    let status = if known { "200 OK" } else { status };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 10_000.0,
+            burst: 10_000.0,
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let report = run_desync_scan(
+            &[request(addr, "GET", "/app", "")],
+            DesyncOptions {
+                timeout_ms: 1_000,
+                probe_cl_te: false,
+                probe_te_cl: false,
+                probe_cl_0: true,
+            },
+            ctx,
+            &AttackControl::default(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(report.findings, 0);
+        assert_eq!(report.untested.count(reason), 1, "{status} {behind:?}");
+        assert_eq!(report.untested.total(), 1);
+    }
+    Ok(())
+}

@@ -16,10 +16,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **A scan that got no answer ends Incomplete.** API scan, content discovery and smuggling probes said Finished when the server did not answer. What got no answer, or was not sent, is now listed as not tested. Content discovery reports nothing in a directory where it cannot learn what a missing page looks like.
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
+- A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
 
 ### Fixed
 
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
+- Listed as not tested, so that the scan ends Incomplete: an input whose answers change by themselves, when the boolean SQL check could not compare them; a timing check in which Penta had to sign in again; and an endpoint too slow for the timing probes of request smuggling, which now still gets the CL.0 probe. A CL.0 probe that hangs, or that a busy server turns away, counts as not tested too.
+- A callback to the callback catcher is a finding also when the request that caused it got no answer.
+- A rescan no longer makes the text of a finding name other requests than its evidence.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
 - Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.
 - A SARIF run without results shows the error it logged.

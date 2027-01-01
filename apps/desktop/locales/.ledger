@@ -6534,6 +6534,7 @@
   "scans.untested.unreadable": "6878afe270e3",
   "scans.untested.unsafe": "cbc05b628957",
   "scans.untested.unstable": "371736733169",
+  "scans.untested.untimed": "a984241d2994",
   "scans.whole_request": "8b8b84d9776d",
   "scans.wizard.active_checks": "8d4deff49c60",
   "scans.wizard.active_checks_help": "fafdea296b35",
