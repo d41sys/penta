@@ -402,6 +402,14 @@ async fn a_phone_cannot_reach_this_computer_through_the_proxy() -> TestResult {
     // Never Penta's own listeners.
     let looped = ask(at, get(&format!("{}/loop", running.addr), &auth)).await?;
     assert!(looped.starts_with("HTTP/1.1 403"), "{looped}");
+    // Nor the phone's port through the main one, though its address is in scope.
+    running
+        .update_scope(ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true).for_operator());
+    let back = ask(running.addr, get(&format!("{at}/loop"), "")).await?;
+    assert!(
+        back.starts_with("HTTP/1.1 403") && back.contains("Penta's own proxy"),
+        "{back}"
+    );
     Ok(())
 }
 
