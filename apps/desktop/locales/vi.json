@@ -7731,7 +7731,7 @@
   "editor.jwt.chunked": "Token này nằm trong body kiểu chunked. Chỉ xem được, vì kích thước chunk sẽ không đổi theo khi sửa.",
   "editor.view.reading": "Đang đọc…",
   "editor.view.lossy": "Thông điệp này được giữ dạng văn bản: các byte không phải văn bản đã mất.",
-  "editor.view.input_cut": "Chỉ đọc {read} trong số {total} byte đầu.",
+  "editor.view.input_cut": "Chỉ đọc {read} byte đầu trong số {total} byte.",
   "editor.view.output_cut": "Chế độ xem dừng ở {lines} dòng.",
   "editor.view.stopped": "Dừng đọc ở byte {at}: {why}.",
   "editor.view.why.truncated": "dữ liệu hết giữa chừng một giá trị",
