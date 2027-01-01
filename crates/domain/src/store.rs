@@ -39,11 +39,17 @@ pub use ws_history::{
 };
 mod traffic_filter;
 mod traffic_query;
+mod traffic_values;
 mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CAPTURE_CUT_REASON, CUT_BODY_REASON, MimeClass, SiteExchange, TrafficPage, TrafficQueryFilter,
-    TrafficQueryResult, TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass, ScopeCheck, SiteExchange,
+    TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
+    TrafficSort, TrafficSortColumn,
+};
+pub use traffic_values::{
+    CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, MAX_RULE_BYTES, Message,
+    VALUE_BODY_LIMIT, VALUE_CHARS, ValueCount, ValueKind, ValueRule, ValueSide, ValueTally,
 };
 mod backup;
 pub use backup::{
@@ -1484,6 +1490,8 @@ pub struct WorkspaceStore {
     body_reader: Option<BodyReader>,
     /// What reading bodies answered, by query and exchange.
     body_verdicts: BodyVerdicts,
+    /// The first value a sort read from each exchange.
+    first_values: FirstValues,
     /// Shared by every clone: what recording has lost.
     health: Arc<recording::Health>,
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
@@ -1507,6 +1515,10 @@ fn asset_feed() -> tokio::sync::broadcast::Sender<AssetNode> {
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
 type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
 
+/// `(rule, traffic id)` to the value; with the hash of what it was read from while the row can
+/// still change.
+type FirstValues = Arc<Mutex<HashMap<(u64, i64), (Option<u64>, Option<String>)>>>;
+
 /// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
 /// `None` when it cannot be read to its last byte.
 pub type BodyReader = Arc<dyn Fn(&str, Option<&str>) -> Option<Vec<u8>> + Send + Sync>;
@@ -1524,6 +1536,7 @@ impl WorkspaceStore {
     pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
         self.body_reader = Some(reader);
         self.body_verdicts = BodyVerdicts::default();
+        self.first_values = FirstValues::default();
         self
     }
 
@@ -1616,6 +1629,7 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1643,6 +1657,7 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1731,6 +1746,7 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            first_values: FirstValues::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),

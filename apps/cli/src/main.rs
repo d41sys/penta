@@ -15,6 +15,7 @@ pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
 mod script_cmd;
+mod search_cmd;
 mod traffic_cmd;
 mod tries_cmd;
 
@@ -265,12 +266,28 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Full-text search (SQLite FTS5) over captured workspace HTTP traffic.
+    /// Search captured workspace HTTP traffic: words (`--query`, full-text), or History's
+    /// filter, columns and value table.
+    #[command(group(clap::ArgGroup::new("what").required(true).multiple(true)
+        .args(["query", "filter", "column", "values"])))]
     Search {
         #[arg(long)]
         workspace: PathBuf,
+        #[arg(long, conflicts_with_all = ["filter", "column", "values"])]
+        query: Option<String>,
+        /// History's filter language, e.g. `resp.cookie_without:secure and status < 400`.
         #[arg(long)]
-        query: String,
+        filter: Option<String>,
+        /// A value to print beside each exchange, e.g. `resp.json.user.role` (repeatable).
+        #[arg(long)]
+        column: Vec<String>,
+        /// Every distinct value of one rule over the matching exchanges, with counts and ids.
+        /// Values print as recorded unless `--csv` is given.
+        #[arg(long, conflicts_with = "column")]
+        values: Option<String>,
+        /// Print CSV, masked as every export is. Without it, what is printed is as recorded.
+        #[arg(long, conflicts_with = "query")]
+        csv: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -2806,7 +2823,7 @@ fn saved_scope(store: &WorkspaceStore) -> Result<Option<SavedScope>, String> {
 
 /// The text with control and direction characters spelled out, so that what a file holds cannot
 /// forge or hide a line of output.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control()
@@ -4092,8 +4109,40 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Search {
             workspace,
-            query,
+            query: None,
+            filter,
+            column,
+            values,
+            csv,
             limit,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
+            let store =
+                open_reader(&layout)?.with_body_reader(proxy::encoding::stored_body_reader(blobs));
+            let scope = scope_policy(&manifest, &store)?;
+            let redactor = csv.then(|| CliExportRedactor::new(Vec::new()));
+            let mask = redactor
+                .as_ref()
+                .map(|r| move |text: &str| r.redact_csv(text).0);
+            search_cmd::run(
+                &store,
+                &scope,
+                &search_cmd::Options {
+                    filter,
+                    columns: &column,
+                    values: values.as_deref(),
+                    limit,
+                },
+                mask.as_ref().map(|m| m as &dyn Fn(&str) -> String),
+            )
+        }
+        Commands::Search {
+            workspace,
+            query: Some(query),
+            limit,
+            ..
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_reader(&layout)?;

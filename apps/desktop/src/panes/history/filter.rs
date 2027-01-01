@@ -305,7 +305,7 @@ pub struct SavedExpression {
     pub expression: String,
 }
 
-fn workspace_part(workspace: &str) -> &str {
+pub(super) fn workspace_part(workspace: &str) -> &str {
     if workspace.is_empty() {
         "default"
     } else {

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use domain::store::{TrafficQueryRow, TrafficSortColumn};
+use domain::store::{Found, TrafficQueryRow, TrafficSortColumn};
 use domain::{TrafficScheme, TrafficState};
 use weft::kit::ContextMenu;
 use weft::{
@@ -23,7 +23,7 @@ use weft::{
 };
 
 use super::filter::tool_name;
-use super::{Log, NoteEdit, State, actions};
+use super::{Log, NoteEdit, State, actions, own};
 use crate::App;
 use crate::host::record_url;
 use crate::panes::message;
@@ -237,6 +237,22 @@ pub fn set_cookie_names(response_headers_json: &str) -> String {
         .join(", ")
 }
 
+/// The width of a column of the person's own.
+const OWN_W: f32 = 160.0;
+
+/// Columns past the catalog's are the person's own, in their order.
+fn width_of(col: usize) -> f32 {
+    COLS.get(col).map_or(OWN_W, |c| c.width)
+}
+
+/// The key a column's cells go by.
+fn id_of(col: usize) -> std::borrow::Cow<'static, str> {
+    match COLS.get(col) {
+        Some(c) => c.id.into(),
+        None => format!("own{}", col - COLS.len()).into(),
+    }
+}
+
 pub const NOTE: usize = 17;
 const URL: usize = 5;
 /// The column of the account whose browser sent the exchange; only drawn once one has.
@@ -320,6 +336,8 @@ impl Selection {
 pub struct GridRow {
     pub data: TrafficQueryRow,
     pub rev: u64,
+    /// What each own column's rule found, once read.
+    pub own: Option<Rc<[Found]>>,
 }
 
 pub type Rows = Vec<Rc<GridRow>>;
@@ -347,6 +365,19 @@ pub fn format_duration(ms: Option<u64>) -> String {
 /// keep them.
 struct CellWords {
     strings: Strings,
+}
+
+/// A cell of any column: the catalog's, or the person's own.
+fn cell_content(t: &Theme, row: &GridRow, col: usize, words: &CellWords) -> Content {
+    match col.checked_sub(COLS.len()) {
+        Some(i) => match row.own.as_ref().and_then(|cells| cells.get(i)) {
+            Some(found) => {
+                Content::Plain(own::cell_text(&words.strings, found), t.colors.text_body)
+            }
+            None => Content::Empty,
+        },
+        None => content(t, &row.data, col, words),
+    }
 }
 
 /// `exchangeStatus`: the code, or the exchange's state while it has none worth showing; true
@@ -568,8 +599,11 @@ pub struct Fit {
 /// The shown columns fitted to `room` px: the least needed of the default set leave until the
 /// rest fit with the URL at [`URL_MIN`] or wider (`keep` and the columns turned on in Table
 /// settings never leave). The URL, else the last column, takes the room left over.
-pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
-    let mut cols: Vec<usize> = (0..COLS.len()).filter(|&i| shown[i]).collect();
+pub fn fit(shown: &Shown, own: usize, room: f32, keep: Option<usize>) -> Fit {
+    let mut cols: Vec<usize> = (0..COLS.len())
+        .filter(|&i| shown[i])
+        .chain(COLS.len()..COLS.len() + own)
+        .collect();
     let flex = |cols: &[usize]| {
         cols.iter()
             .position(|&i| i == URL)
@@ -583,21 +617,23 @@ pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
                 if Some(at) == f && i == URL {
                     URL_MIN
                 } else {
-                    COLS[i].width
+                    width_of(i)
                 }
             })
             .sum()
     };
     while cols.len() > 1 && least(&cols) > room {
         let Some(at) = (0..cols.len())
-            .filter(|&at| Some(cols[at]) != keep && COLS[cols[at]].default_on)
-            .min_by_key(|&at| COLS[cols[at]].keep)
+            .filter(|&at| {
+                Some(cols[at]) != keep && COLS.get(cols[at]).is_some_and(|c| c.default_on)
+            })
+            .min_by_key(|&at| COLS.get(cols[at]).map_or(u8::MAX, |c| c.keep))
         else {
             break;
         };
         cols.remove(at);
     }
-    let mut widths: Vec<(usize, f32)> = cols.iter().map(|&i| (i, COLS[i].width)).collect();
+    let mut widths: Vec<(usize, f32)> = cols.iter().map(|&i| (i, width_of(i))).collect();
     let total: f32 = widths.iter().map(|(_, w)| w).sum();
     if let Some(at) = flex(&cols) {
         let (i, w) = &mut widths[at];
@@ -647,8 +683,8 @@ fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, words: &Rc<CellWords>, pos:
                     Some(note_editor(cx, log, edit))
                 } else {
                     cell_inner(
-                        log.key(&format!("r{id}-{}", COLS[c].id)),
-                        content(t, &gr.data, c, words),
+                        log.key(&format!("r{id}-{}", id_of(c))),
+                        cell_content(t, gr, c, words),
                         &ink,
                     )
                 };
@@ -673,8 +709,8 @@ fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, words: &Rc<CellWords>, pos:
                 (
                     w,
                     cell_inner(
-                        log.key(&format!("r{id}-{}", COLS[c].id)),
-                        content(&theme, &gr.data, c, &words),
+                        log.key(&format!("r{id}-{}", id_of(c))),
+                        cell_content(&theme, &gr, c, &words),
                         &ink,
                     ),
                 )
@@ -690,15 +726,24 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
     let t = cx.theme();
     let cols = fit.cols.clone();
     let min_w = fit.min_w;
-    let sorted = COLS.iter().position(|k| k.sort == h.sort.column);
+    let sorted = if h.sort.column == TrafficSortColumn::Value {
+        h.sort_by.map(|i| COLS.len() + i)
+    } else {
+        COLS.iter().position(|k| k.sort == h.sort.column)
+    };
     let descending = h.sort.descending;
     let dark = t.scheme == weft::Scheme::Dark;
+    // A renamed column redraws the head.
+    let mut named = DefaultHasher::new();
+    h.own.iter().for_each(|c| c.title.hash(&mut named));
+    let named = named.finish();
     let version = version(
         &[
             sorted.unwrap_or(COLS.len()) as u64,
             u64::from(descending),
             fit.stamp,
             u64::from(dark),
+            named,
         ],
         cx.language(),
     );
@@ -706,16 +751,22 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
     let strong = t.colors.text_strong;
     let titles: Vec<String> = cols
         .iter()
-        .map(|&(ci, _)| cx.text(COLS[ci].title_key).to_string())
+        .map(|&(ci, _)| match COLS.get(ci) {
+            Some(c) => cx.text(c.title_key).to_string(),
+            None => h.own.get(ci - COLS.len()).map_or_else(String::new, |c| {
+                ui::text::sanitize_display(c.title.as_str())
+            }),
+        })
         .collect();
+
     memo(format!("{}:head", log.key("grid")), version, move || {
         let mut cells = Vec::with_capacity(cols.len());
         for (d, (&(ci, w), title)) in cols.iter().zip(titles).enumerate() {
-            let k = &COLS[ci];
+            let column = id_of(ci);
             let on = sorted == Some(ci);
-            let numeric = matches!(k.id, "id" | "length" | "duration");
+            let numeric = matches!(column.as_ref(), "id" | "length" | "duration");
             let mut cell = grid::header_cell(&ink, d, w, &title, numeric)
-                .key(format!("{}:h:{}", log.key("grid"), k.id))
+                .key(format!("{}:h:{column}", log.key("grid")))
                 .label(title)
                 .gap(ui::space::XS)
                 .hover_fill(ink.hover)
@@ -746,11 +797,13 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
 }
 
 fn sort_by(app: &mut App, log: Log, col: usize) {
-    let Some((col, descending)) = next_sort(log.of_mut(app), col) else {
+    let Some((column, by, descending)) = next_sort(log.of_mut(app), col) else {
         return;
     };
-    log.of_mut(app).sort.column = COLS[col].sort;
-    log.of_mut(app).sort.descending = descending;
+    let h = log.of_mut(app);
+    h.sort.column = column;
+    h.sort.descending = descending;
+    h.sort_by = by;
     super::reload(app, log);
 }
 
@@ -865,15 +918,22 @@ fn on_key(app: &mut App, act: &mut Act, log: Log, ev: &KeyEvent, row_h: f32) -> 
 }
 
 /// React's `nextSort`: the active column flips; another starts ascending, id and time
-/// newest first.
-fn next_sort(h: &State, col: usize) -> Option<(usize, bool)> {
-    let k = COLS.get(col)?;
-    let descending = if h.sort.column == k.sort {
+/// newest first. The store's sort, the own column sorted by, and the direction.
+fn next_sort(h: &State, col: usize) -> Option<(TrafficSortColumn, Option<usize>, bool)> {
+    let (column, by) = match COLS.get(col) {
+        Some(k) => (k.sort, None),
+        None => {
+            let i = col - COLS.len();
+            h.own.get(i)?;
+            (TrafficSortColumn::Value, Some(i))
+        }
+    };
+    let descending = if h.sort.column == column && (by.is_none() || h.sort_by == by) {
         !h.sort.descending
     } else {
-        matches!(k.sort, TrafficSortColumn::Id | TrafficSortColumn::Time)
+        matches!(column, TrafficSortColumn::Id | TrafficSortColumn::Time)
     };
-    Some((col, descending))
+    Some((column, by, descending))
 }
 
 pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
@@ -884,7 +944,12 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let keep = h.note_edit.as_ref().map(|_| NOTE);
     let mut shown = h.shown;
     shown[ACCOUNT] &= !h.accounts.is_empty();
-    let fit = Rc::new(fit(&shown, app.pane_width(cx, log.pane()), keep));
+    let fit = Rc::new(fit(
+        &shown,
+        h.own.len(),
+        app.pane_width(cx, log.pane()),
+        keep,
+    ));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;
     let gk = log.key("grid");
@@ -965,6 +1030,7 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
         });
     }
     if h.total == 0
+        && h.picked.is_none()
         && h.filter.describe().is_empty()
         && h.filter.expression.is_empty()
         && h.filter.search.is_empty()

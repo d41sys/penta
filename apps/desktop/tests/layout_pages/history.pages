@@ -188,6 +188,56 @@ press history-col-cookies
 press history-col-listener
 tick 200
 settle
+== own-editor
+press history-own-add
+tick 200
+settle
+press history-own-side:1
+focus history-own-name:input
+type Content-Type
+tick 100
+settle
+== own-kind-menu
+press history-own-kind
+tick 200
+settle
+== own-column
+key Escape
+tick 100
+focus history-own-title:input
+type Kind of body the server says it sent
+key Enter
+tick 300
+settle
+== own-columns
+press history-chip-columns
+tick 100
+settle
+== values
+press history-own-values-0
+tick 200
+settle
+press history-values-run
+tick 500
+settle
+expect history-values-list:0 w > 100
+== picked
+press history-values-list:0
+tick 500
+settle
+expect history-picked-clear w > 10
+== picked-cleared
+press history-picked-clear
+tick 300
+settle
+expect-missing history-picked-clear
+press history-chip-filter
+tick 100
+press history-chip-columns
+tick 100
+press history-own-remove-0
+tick 100
+settle
 == httpql-error
 press history-chip-columns
 tick 100
