@@ -10,6 +10,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
 - **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
+- A browser crawl now reports a page script that sends the visitor to a `javascript:` address taken from the page's input, as script that runs, and names the frame it happened in.
+- When a browser crawl opens a page a second time, the scan now lists the requests that sent its test value to the server, or may have, so you can check what was saved. The listed addresses show the names of their parameters, not the values.
 
 ### Changed
 
@@ -21,6 +23,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
+- Dialogs and very large requests no longer hold up or end a browser crawl, and a late load of the page before is no longer mistaken for the next page's.
 - Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.
 - A SARIF run without results shows the error it logged.
 - A proof takes a page's script from the newest answer to a request with a browser's usual headers only, no longer from the answer to a probe with a header such as `X-Forwarded-Host`.

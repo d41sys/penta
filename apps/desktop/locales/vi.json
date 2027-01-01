@@ -5854,6 +5854,7 @@
   "scans.untested.not_read": "Không đọc được từ History",
   "scans.disc.marked": "Đã gửi giá trị thử của lượt crawl, server có thể đã lưu",
   "scans.disc.marked_more": {"other": "{summary}, còn {count} request nữa đã hoặc có thể đã gửi giá trị thử"},
+  "scans.disc.marked_unsure": "Có thể đã gửi giá trị thử; không đọc được body",
   "tools.cmd.invisible": "Lệnh có ký tự ẩn ({code}). Hãy bỏ nó trước.",
   "tools.cmd.fill": "Hãy điền {name}.",
   "tools.cmd.control": "{name} chứa ký tự điều khiển hoặc ký tự ẩn.",

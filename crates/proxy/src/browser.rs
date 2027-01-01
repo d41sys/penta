@@ -2489,7 +2489,8 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
 
 /// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
 /// navigation to an address the canary's source decides is reported too, and cancelled; one to a
-/// `javascript:` address sends no `navigate` event, so [`Crawl::pump_one`] sees to it. Also plants the canary in `window.name` and sends it by `postMessage`.
+/// `javascript:` address sends no `navigate` event, so [`Crawl::pump_one`] sees to it. Also
+/// plants the canary in `window.name` and sends it by `postMessage`.
 ///
 /// Storage keys and cookies the page reads are reported as well. On a tainted visit those reads
 /// return a canary, and what the page writes stays in the page. On any visit a canary is taken
