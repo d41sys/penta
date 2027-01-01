@@ -59,6 +59,7 @@ pub mod privacy_audit;
 pub mod race;
 mod race_h2;
 mod raw_http;
+pub mod recorded;
 mod relay;
 pub mod replay;
 pub mod rewrite;

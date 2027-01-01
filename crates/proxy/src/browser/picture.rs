@@ -1,0 +1,301 @@
+//! A recorded page drawn as a picture, without a network.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use url::Url;
+
+use super::{
+    BrowserError, CDP_CALL_TIMEOUT, Cdp, OFFLINE_SETTLE, OfflineRenderer, RecordedPage,
+    fulfilled_headers,
+};
+use crate::recorded::RecordedPart;
+
+/// How long after its load event a page that runs no script still gets, for pictures and fonts
+/// that are asked for late.
+const STILL_SETTLE: Duration = Duration::from_millis(300);
+/// The most pixels a picture has from top to bottom.
+const MAX_HEIGHT_PX: f64 = 4096.0;
+/// The widest page a phone shows by zooming out, in CSS px.
+const MAX_PHONE_LAYOUT: f64 = 2000.0;
+/// How many addresses are remembered to count what is missing: a page can make up any number.
+const MAX_MISSING: usize = 1000;
+
+/// How a page is looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureView {
+    /// On a phone's narrow screen instead of a desktop window.
+    pub phone: bool,
+    /// Whether the page's scripts run.
+    pub scripts: bool,
+}
+
+impl PictureView {
+    /// The screen: its width and height in CSS px, and how many pixels one of those has.
+    const fn screen(self) -> (u32, u32, u32) {
+        if self.phone {
+            (390, 844, 2)
+        } else {
+            (1280, 800, 1)
+        }
+    }
+}
+
+/// A page as a browser draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagePicture {
+    pub png: Vec<u8>,
+    /// How many addresses the page asked for and did not get.
+    pub missing: usize,
+    /// The page goes on below the picture.
+    pub cut: bool,
+    /// The page sent itself elsewhere before it had loaded, and the browser then read no more
+    /// of it.
+    pub left: bool,
+}
+
+/// Draw `page` in a headless browser (`executable`) that reaches no network. Style sheets,
+/// scripts, pictures and frames come from `part`, which is asked for the exact address of each
+/// GET; what it does not have is left out and counted. Frames of other origins are always left
+/// out: the browser may run them where their own requests are not seen. The page stays where it
+/// is, whatever its scripts or headers ask for.
+///
+/// A page that has not been drawn `timeout` after the browser started is
+/// [`BrowserError::TooSlow`]. The browser is gone when this returns, and when it is dropped.
+pub async fn page_picture(
+    executable: &Path,
+    page: RecordedPage<'_>,
+    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    view: PictureView,
+    timeout: Duration,
+) -> Result<PagePicture, BrowserError> {
+    let mut renderer = OfflineRenderer::launch(executable).await?;
+    let drawn = tokio::time::timeout(timeout, draw(&renderer.browser.cdp, page, part, view)).await;
+    match drawn {
+        Ok(drawn) => {
+            renderer.close().await;
+            drawn
+        }
+        Err(_) => {
+            renderer.stop().await;
+            Err(BrowserError::TooSlow(timeout.as_secs()))
+        }
+    }
+}
+
+async fn draw(
+    cdp: &Cdp,
+    page: RecordedPage<'_>,
+    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    view: PictureView,
+) -> Result<PagePicture, BrowserError> {
+    let origin = Url::parse(page.url)
+        .map_err(|e| BrowserError::Protocol(format!("bad page address: {e}")))?
+        .origin();
+    let target = cdp
+        .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+        .await?;
+    // The main frame has the number of its tab.
+    let main_frame = &target["targetId"];
+    let attached = cdp
+        .call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": main_frame, "flatten": true }),
+        )
+        .await?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| BrowserError::Protocol("no session id".into()))?;
+    let (width, height, density) = view.screen();
+    for (method, params) in [
+        ("Page.enable", json!({})),
+        (
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": density,
+                "mobile": view.phone,
+            }),
+        ),
+        (
+            "Emulation.setScriptExecutionDisabled",
+            json!({ "value": !view.scripts }),
+        ),
+        (
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+        ),
+    ] {
+        cdp.call(Some(session), method, params).await?;
+    }
+    let (missing, left) = load(cdp, session, main_frame, (page, &origin), part, view).await?;
+
+    let layout = cdp
+        .call(Some(session), "Page.getLayoutMetrics", json!({}))
+        .await?;
+    let side = |name: &str| layout["cssContentSize"][name].as_f64().unwrap_or(0.0);
+    let screen = f64::from(width);
+    // A phone zooms out to show the whole of a page that is wider than it; a window does not.
+    let shown = if view.phone {
+        side("width").clamp(screen, MAX_PHONE_LAYOUT)
+    } else {
+        screen
+    };
+    let scale = screen / shown;
+    let room = (MAX_HEIGHT_PX / (scale * f64::from(density))).floor();
+    let tall = side("height").max(1.0);
+    let shot = cdp
+        .call(
+            Some(session),
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": true,
+                "clip": {
+                    "x": 0, "y": 0, "width": shown, "height": tall.min(room), "scale": scale,
+                },
+            }),
+        )
+        .await?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(shot["data"].as_str().unwrap_or_default())
+        .map_err(|e| BrowserError::Protocol(format!("the picture could not be read: {e}")))?;
+    Ok(PagePicture {
+        png,
+        missing,
+        cut: tall > room,
+        left,
+    })
+}
+
+/// Load the page and wait until it has settled; the answer is how many parts it did not get, and
+/// whether it sent itself elsewhere before it had loaded.
+async fn load(
+    cdp: &Cdp,
+    session: &str,
+    main_frame: &Value,
+    (page, origin): (RecordedPage<'_>, &url::Origin),
+    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    view: PictureView,
+) -> Result<(usize, bool), BrowserError> {
+    let settle = if view.scripts {
+        OFFLINE_SETTLE
+    } else {
+        STILL_SETTLE
+    };
+    // The body is shown whatever the answer was: a redirect or a download has one too.
+    let shown: Vec<_> = page
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !["location", "content-disposition", "www-authenticate"]
+                .iter()
+                .any(|left_out| name.eq_ignore_ascii_case(left_out))
+        })
+        .cloned()
+        .collect();
+    let headers = fulfilled_headers(&shown);
+    let mut missing = HashSet::new();
+    let navigate = cdp.call(Some(session), "Page.navigate", json!({ "url": page.url }));
+    tokio::pin!(navigate);
+    let mut navigated = false;
+    let mut served = false;
+    let mut left = false;
+    let mut loaded_at: Option<Instant> = None;
+    loop {
+        // Before the load event only the caller's timeout ends the wait.
+        let until = loaded_at.map_or_else(|| Instant::now() + CDP_CALL_TIMEOUT, |t| t + settle);
+        let event = tokio::select! {
+            answer = &mut navigate, if !navigated => {
+                navigated = true;
+                if let Some(err) = answer?["errorText"].as_str().filter(|e| !e.is_empty()) {
+                    return Err(BrowserError::Protocol(format!("the page did not load: {err}")));
+                }
+                continue;
+            }
+            event = cdp.next_event(until) => event,
+        };
+        let Some(event) = event else {
+            if Instant::now() < until {
+                return Err(BrowserError::Protocol("the browser went away".into()));
+            }
+            if loaded_at.is_some() {
+                break;
+            }
+            continue;
+        };
+        if loaded_at.is_some_and(|t| event.at > t + settle) {
+            break;
+        }
+        if event.session_id.as_deref() != Some(session) {
+            continue;
+        }
+        let p = &event.params;
+        match event.method.as_str() {
+            "Fetch.requestPaused" => {
+                let id = p["requestId"].as_str().unwrap_or_default();
+                let request = &p["request"];
+                let document = p["resourceType"] == "Document";
+                if document && p["frameId"] == *main_frame {
+                    if served {
+                        // The page sends itself elsewhere; this way it stays as it is.
+                        cdp.refuse(session, id, "Aborted").await?;
+                        // No load event comes after this when there was none yet.
+                        if loaded_at.is_none() {
+                            left = true;
+                            loaded_at = Some(Instant::now());
+                        }
+                    } else {
+                        served = true;
+                        cdp.fulfil(session, id, 200, &headers, page.body).await?;
+                    }
+                    continue;
+                }
+                let url = request["url"].as_str().unwrap_or_default();
+                let asked = request["method"] == "GET"
+                    && !(document && Url::parse(url).is_ok_and(|url| url.origin() != *origin));
+                let found = if asked {
+                    part(url).map_err(BrowserError::Protocol)?
+                } else {
+                    None
+                };
+                if let Some(found) = found {
+                    let headers = fulfilled_headers(&found.headers);
+                    cdp.fulfil(session, id, 200, &headers, &found.body).await?;
+                } else {
+                    // "Other" is not drawn: the site's icon, which the browser asks for itself.
+                    if request["method"] == "GET"
+                        && p["resourceType"] != "Other"
+                        && missing.len() < MAX_MISSING
+                    {
+                        missing.insert(url.to_string());
+                    }
+                    cdp.refuse(session, id, "BlockedByClient").await?;
+                }
+            }
+            "Page.javascriptDialogOpening" => {
+                cdp.call(
+                    Some(session),
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": true }),
+                )
+                .await?;
+            }
+            "Page.loadEventFired" => {
+                loaded_at.get_or_insert_with(Instant::now);
+            }
+            _ => {}
+        }
+    }
+    if cdp.dropped_events() > 0 {
+        return Err(BrowserError::Protocol(
+            "the page sent more events than can be followed".into(),
+        ));
+    }
+    Ok((missing.len(), left))
+}
