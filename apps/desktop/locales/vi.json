@@ -5852,6 +5852,8 @@
   "scans.untested.unstable": "Câu trả lời tự thay đổi hoặc đổi theo mọi tham số",
   "scans.untested.gone": "Không còn trong History",
   "scans.untested.not_read": "Không đọc được từ History",
+  "scans.disc.marked": "Đã gửi giá trị thử của lượt crawl, server có thể đã lưu",
+  "scans.disc.marked_more": {"other": "{summary}, còn {count} request nữa đã hoặc có thể đã gửi giá trị thử"},
   "tools.cmd.invisible": "Lệnh có ký tự ẩn ({code}). Hãy bỏ nó trước.",
   "tools.cmd.fill": "Hãy điền {name}.",
   "tools.cmd.control": "{name} chứa ký tự điều khiển hoặc ký tự ẩn.",
