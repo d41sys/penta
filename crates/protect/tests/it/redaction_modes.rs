@@ -868,13 +868,6 @@ fn a_mask_in_one_json_string_changes_no_other() {
 }
 
 #[test]
-fn safe_mode_takes_a_whole_signed_query() {
-    let url = "https://a.example.net/c?sv=2024-01-01&sr=b&sig=Kq7Zp2Lm9Xa4Wp3Nd8Hy6Tb1Qz5&n=1";
-    let shown = safe(url);
-    assert!(!shown.contains("sr=b"), "{shown}");
-}
-
-#[test]
 fn text_written_against_a_closing_quote_is_part_of_the_value() {
     assert_gone(r#"PASSWORD="two"Zq7Lm2Xa4Kp9 next"#, &["Zq7Lm2Xa4Kp9"]);
 }

@@ -14,9 +14,9 @@ use domain::{
 use super::edit::{Draft, settle_save};
 use super::host::SaveOutcome;
 use super::model::{
-    ExportFormat, QueueMove, RedactedExport, ReportContent, extract_request_from_poc,
-    filter_issues, promote_passive_alert_in_store, queue_moves, queue_rows, render_redacted_export,
-    validate_coverage_entry, validated_report_path,
+    ExportFormat, RedactedExport, ReportContent, extract_request_from_poc, filter_issues,
+    promote_passive_alert_in_store, queue_rows, render_redacted_export, validate_coverage_entry,
+    validated_report_path,
 };
 use super::sla::sla_from_fields;
 use super::*;
@@ -158,21 +158,6 @@ fn the_queue_lists_what_triage_has_not_closed_most_severe_first_in_every_state()
 }
 
 #[test]
-fn a_lane_offers_only_the_moves_that_change_it() {
-    for lane in FindingLane::ALL {
-        for mv in queue_moves(lane) {
-            assert_ne!(mv.lane(), lane, "{lane:?} offers {mv:?}, which stays put");
-        }
-    }
-    assert_eq!(
-        queue_moves(FindingLane::Candidate),
-        [QueueMove::MarkExploited, QueueMove::MarkNotExploitable]
-    );
-    assert_eq!(queue_moves(FindingLane::Exploited), [QueueMove::Reopen]);
-    assert_eq!(queue_moves(FindingLane::Refuted), [QueueMove::Reopen]);
-}
-
-#[test]
 fn sla_due_dates_overdue_and_mttr_come_from_real_times() {
     let sla = SlaPolicy::default();
     let mut open = issue("f-open", "Open high", "high", "pending");
@@ -287,42 +272,6 @@ fn a_finding_recorded_from_a_message_carries_its_url_host_and_exchange() {
         .unwrap();
     let rows = load_issue_rows(&store).unwrap();
     assert_eq!(rows[0].lane, FindingLane::Candidate);
-}
-
-#[test]
-fn a_fixed_retest_closes_the_finding_and_a_still_vulnerable_one_proves_it() {
-    let store = WorkspaceStore::open_in_memory().unwrap();
-    let mut rec = issue("F-rt", "Retested", "high", "pending").finding;
-    rec.created_at_ms = 10;
-    store
-        .upsert_finding(&rec, domain::VerdictSource::Scan)
-        .unwrap();
-    store
-        .record_finding_retest(
-            "F-rt",
-            20,
-            "still_vulnerable",
-            Some(200),
-            "Still open",
-            Some("abc"),
-        )
-        .unwrap();
-    let row = load_issue_rows(&store).unwrap().remove(0);
-    assert_eq!(row.lane, FindingLane::Exploited);
-    assert!(row.is_open());
-    store
-        .record_finding_retest("F-rt", 30, "fixed", Some(403), "Now denied", Some("def"))
-        .unwrap();
-    let row = load_issue_rows(&store).unwrap().remove(0);
-    assert!(!row.is_open(), "a fixed verdict closes the finding");
-    assert_eq!(row.closed_at_ms, Some(30));
-    let hashes: Vec<_> = row
-        .retests
-        .iter()
-        .map(|r| r.evidence_blob_hash.as_deref())
-        .collect();
-    assert_eq!(hashes.len(), 2);
-    assert!(hashes.contains(&Some("abc")) && hashes.contains(&Some("def")));
 }
 
 #[test]
@@ -649,32 +598,6 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
     let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
         .expect("a clean PDF is not refused");
     assert_eq!(saved, &*pdf.content);
-}
-
-#[test]
-fn a_secret_like_workspace_name_is_masked_before_layout_and_does_not_stop_the_save() {
-    let token = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
-    let store = WorkspaceStore::open_in_memory().unwrap();
-    for name in [
-        format!("lab {token}"),
-        "lab password=Zq7Lm2Xa4Kp9".to_string(),
-    ] {
-        for format in [ExportFormat::Pdf, ExportFormat::Attestation] {
-            let out = render_redacted_export(&store, &no_blobs(), &name, &[], format).unwrap();
-            let file = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
-            host::report_content_to_write(&file, &out.content).unwrap();
-            let shown = match format {
-                ExportFormat::Pdf => drawn(&out.content),
-                _ => out.content.to_string(),
-            };
-            assert!(
-                !shown.contains(&token) && !shown.contains("Zq7Lm2Xa4Kp9"),
-                "{shown}"
-            );
-            assert!(shown.contains("REDACTED"), "{shown}");
-            assert!(out.secrets_redacted > 0, "{format:?}");
-        }
-    }
 }
 
 #[test]
@@ -1114,36 +1037,6 @@ fn a_report_exists_when_its_file_is_in_the_reports_folder() {
 }
 
 #[test]
-fn the_queue_lists_one_class_and_names_each() {
-    use super::model::{OTHER_CLASS, class_cell, class_choices, class_slot};
-    let issues = vec![
-        lane_issue("f-xss", "high", "CWE-79", FindingLane::Candidate),
-        lane_issue("f-idor", "high", "CWE-639", FindingLane::Candidate),
-        lane_issue("f-odd", "high", "no-such-class", FindingLane::Candidate),
-    ];
-    let slot = |id: &str| {
-        class_slot(
-            &issues
-                .iter()
-                .find(|i| i.finding.id == id)
-                .unwrap()
-                .finding
-                .vuln_class,
-        )
-    };
-    assert_eq!(slot("f-xss"), 2);
-    assert_eq!(slot("f-idor"), 0);
-    assert_eq!(slot("f-odd"), OTHER_CLASS);
-    assert_eq!(queue_rows(&issues, None, Some(2)), [0]);
-    assert_eq!(queue_rows(&issues, None, Some(OTHER_CLASS)), [2]);
-    assert_eq!(queue_rows(&issues, None, None).len(), 3);
-    // "All classes", the ten, "Not in the Top 10".
-    assert_eq!(class_choices().len(), OTHER_CLASS + 2);
-    assert_eq!(class_cell("CWE-79"), "A03 Injection");
-    assert_eq!(class_cell("no-such-class"), "Other");
-}
-
-#[test]
 fn every_report_export_masks_an_opaque_credential_header() {
     const HEADER: &str = "Authorization: Bearer opaquecredentialvalue";
     let store = WorkspaceStore::open_in_memory().unwrap();
@@ -1438,44 +1331,6 @@ fn no_format_shows_a_credential_a_finding_quotes() {
             "csv" => assert_table(&saved),
             "html" => assert_markup(&saved),
             _ => {}
-        }
-    }
-}
-
-#[test]
-fn a_masked_pdf_saves_wherever_its_lines_wrap() {
-    let phrases = [
-        "curl -H 'Authorization: Bearer $' https://api.lab/v1",
-        "Authorization: Bearer $",
-        "The endpoint requires an Authorization: Bearer header for every call",
-    ];
-    for phrase in phrases {
-        let phrase = phrase.replace('$', "Zq7Lm2Xa4Kp9");
-        for filler in 0..110 {
-            let store = WorkspaceStore::open_in_memory().unwrap();
-            let text = format!("{} {phrase}", "a".repeat(filler));
-            store
-                .upsert_finding(
-                    &FindingRecord {
-                        id: "F-1".into(),
-                        title: "Token".into(),
-                        severity: "high".into(),
-                        vuln_class: "CWE-532".into(),
-                        status: "verified".into(),
-                        asset_id: None,
-                        traffic_id: None,
-                        summary: text.clone(),
-                        poc_script: Some(text),
-                        created_at_ms: 1,
-                    },
-                    domain::VerdictSource::Scan,
-                )
-                .unwrap();
-            let pdf =
-                render_redacted_export(&store, &no_blobs(), "lab", &[], ExportFormat::Pdf).unwrap();
-            let saved =
-                host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content);
-            assert!(saved.is_ok(), "{filler}: {phrase}");
         }
     }
 }

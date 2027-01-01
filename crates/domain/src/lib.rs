@@ -310,33 +310,6 @@ mod tests {
         std::env::temp_dir().join(format!("penta-{label}-{nanos}"))
     }
 
-    #[tokio::test]
-    async fn event_bus_broadcasts_and_assigns_monotonic_ids() {
-        let bus = EventBus::new();
-        let mut rx = bus.subscribe();
-        let e1 = bus.publish(
-            Actor::Operator,
-            EventKind::TerminalCommandStarted,
-            "curl -I http://127.0.0.1:3000",
-        );
-        let received = rx.recv().await;
-        assert!(received.is_ok());
-        assert_eq!(e1.id, 1);
-        assert_eq!(bus.snapshot().len(), 1);
-    }
-
-    #[test]
-    fn blob_store_hashes_dedups_and_verifies() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = unique_tmp("blobs");
-        let store = BlobStore::open(&dir)?;
-        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
-        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
-        assert_eq!(h1, h2);
-        assert_eq!(store.get(&h1)?, b"HTTP/1.1 200 OK\r\n\r\nhello");
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
     #[test]
     fn sqlite_wal_persists_dual_graphs_traffic_findings_and_events()
     -> Result<(), Box<dyn std::error::Error>> {

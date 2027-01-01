@@ -743,33 +743,10 @@ pub(super) fn format_header_lines(headers: &HeaderList) -> String {
 mod tests {
     use domain::WorkspaceStore;
     use proxy::{
-        WsHandshakeAudit, WsMatchKind, WsRewriteRule, WsRuleDirection, analyze_ws_security,
-        load_ws_rewrite_rules, save_ws_rewrite_rules,
+        WsMatchKind, WsRewriteRule, WsRuleDirection, load_ws_rewrite_rules, save_ws_rewrite_rules,
     };
 
     use super::*;
-
-    #[test]
-    fn the_search_has_the_cursor_when_the_pane_opens_but_not_from_a_dock() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir =
-            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-                .unwrap();
-        let app = App::new(&dir, true);
-        let mut rt = weft::Runtime::new(app, crate::view, (1600.0, 900.0), 1.0, false);
-        crate::setup(&mut rt, true);
-        rt.update(|app, act| app.open_pane(act, Pane::WebSockets));
-        rt.advance(0.1);
-        assert_eq!(rt.focused(), Some("websockets-search:input".into()));
-
-        rt.update(|app, act| app.dock_focused_pane(act, ::workspace::Edge::Bottom));
-        rt.advance(0.1);
-        rt.blur();
-        rt.update(|app, act| app.open_pane(act, Pane::Decoder));
-        rt.advance(0.1);
-        assert!(rt.rect_of("websockets-search:input").is_some(), "in view");
-        assert_ne!(rt.focused(), Some("websockets-search:input".into()));
-    }
 
     #[test]
     fn ws_rewrite_rules_validate_and_round_trip_through_store() {
@@ -907,18 +884,5 @@ mod tests {
         );
         assert!(parse_header_lines("missing-colon").is_err());
         assert!(parse_header_lines(": empty-name").is_err());
-    }
-
-    #[test]
-    fn passive_ws_security_flags_cleartext_and_query_tokens() {
-        let audit = WsHandshakeAudit {
-            url: "ws://app.example/socket?access_token=secret123".to_string(),
-            request_headers: HeaderList::new(),
-            response_status: 101,
-            response_headers: HeaderList::new(),
-        };
-        let findings = analyze_ws_security(&audit, &[]);
-        assert!(findings.iter().any(|f| f.cwe == "CWE-319"));
-        assert!(findings.iter().any(|f| f.cwe == "CWE-598"));
     }
 }

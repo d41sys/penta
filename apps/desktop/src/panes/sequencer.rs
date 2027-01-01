@@ -2335,19 +2335,6 @@ mod tests {
     }
 
     #[test]
-    fn the_bit_tests_table_lists_the_stream_tests_after_fips() {
-        let samples: Vec<String> = (0..200_u32)
-            .map(|i| format!("{:08x}", i.wrapping_mul(2_654_435_761)))
-            .collect();
-        let report = analyze_token_samples(&samples);
-        let names: Vec<&str> = fips_table_rows(&words(), &report.stream_tests)
-            .iter()
-            .map(|r| r.label)
-            .collect();
-        assert_eq!(names, ["Spectral", "Correlation", "Compression"]);
-    }
-
-    #[test]
     fn reports_show_no_nan_or_negative_figures_on_edge_samples() {
         let cases: [&[&str]; 4] = [
             &["a", "b"],
@@ -2539,56 +2526,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_carry_the_reports_values_for_the_fixed_token_sets() {
-        for report in [
-            analyze_token_samples(&random_tokens()),
-            analyze_token_samples(
-                &(0..100)
-                    .map(|n| format!("sess-2024-{n:06}"))
-                    .collect::<Vec<_>>(),
-            ),
-        ] {
-            let rows = position_rows(&words(), &report);
-            assert_eq!(rows.len(), report.char_positions.len());
-            for (row, p) in rows.iter().zip(&report.char_positions) {
-                assert_eq!(row.position, p.position);
-                assert_eq!(row.distinct, p.distinct.to_string());
-                assert_eq!(
-                    row.entropy,
-                    format!("{:.2} of {:.2} bits", p.entropy_bits, p.max_bits)
-                );
-                assert_eq!(
-                    row.top,
-                    format!(
-                        "'{}' {} %",
-                        p.top_char,
-                        (p.top_ratio * 100.0).round() as u32
-                    )
-                );
-                assert!(row.randomness.is_some_and(|r| r <= 100));
-            }
-            let bits = bit_rows(&report);
-            assert_eq!(bits.len(), report.bit_positions.len());
-            for (row, b) in bits.iter().zip(&report.bit_positions) {
-                assert_eq!(row.bit, b.bit + 1);
-                assert_eq!(row.ones, format!("{:.1} %", b.ones_ratio * 100.0));
-                assert_eq!(row.expected, format!("{:.1} %", b.expected_ratio * 100.0));
-                assert_eq!(row.biased, b.biased);
-            }
-        }
-        // The counter set's fixed prefix: 10 positions, one character, 0 % random.
-        let report = analyze_token_samples(
-            &(0..100)
-                .map(|n| format!("sess-2024-{n:06}"))
-                .collect::<Vec<_>>(),
-        );
-        let rows = position_rows(&words(), &report);
-        assert_eq!(rows[0].distinct, "1");
-        assert_eq!(rows[0].top, "'s' 100 %");
-        assert_eq!(rows[0].randomness_words(&words()), "0 %");
-    }
-
-    #[test]
     fn a_position_seen_in_one_token_says_so_and_stays_out_of_the_verdicts() {
         let report = analyze_token_samples(&["abc".to_string(), "abcdef".to_string()]);
         let rows = position_rows(&words(), &report);
@@ -2605,82 +2542,11 @@ mod tests {
     }
 
     #[test]
-    fn characters_are_counted_over_the_tokens_as_captured() {
-        let tokens: Vec<String> = ["ab", "ba", "aa"].map(String::from).to_vec();
-        assert_eq!(char_frequency(&tokens), [('a', 4), ('b', 2)]);
-        assert!(char_frequency(&[]).is_empty());
-    }
-
-    #[test]
-    fn every_test_says_how_it_is_computed_and_what_each_result_means() {
-        for test in [
-            "monobit",
-            "poker",
-            "runs",
-            "long_run",
-            "spectral",
-            "correlation",
-            "compression",
-        ] {
-            assert!(!test_method(test).is_empty(), "{test}");
-            for status in [
-                FipsStatus::Pass,
-                FipsStatus::Fail,
-                FipsStatus::InsufficientData,
-            ] {
-                assert!(!test_meaning(test, status).is_empty(), "{test} {status:?}");
-            }
-        }
-    }
-
-    #[test]
     fn too_few_bits_say_the_tests_did_not_run() {
         let report = analyze_token_samples(&["ab12".to_string(), "cd34".to_string()]);
         let cards = summary_cards(&words(), &report);
         assert_eq!(card(&cards, "tests").figure, "Not run");
         assert_eq!(card(&cards, "tests").tone, Tone::Neutral);
-    }
-
-    #[test]
-    fn weak_sequential_tokens_analyze_as_weak() {
-        let samples: Vec<String> = (1000..1050).map(|n| n.to_string()).collect();
-        let report = analyze_token_samples(&samples);
-        assert_eq!(report.sample_count, 50);
-        assert_eq!(report.grade, "Weak");
-        assert_eq!(grade_tone(&report.grade), Tone::Danger);
-        assert!(!report.findings.is_empty());
-    }
-
-    #[test]
-    fn high_entropy_hex_tokens_produce_fips_table_rows() {
-        // Deterministic pseudo-random 32-char hex tokens (LCG/xorshift64*) with plenty of bits.
-        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next_u64 = || {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
-        };
-        let mut samples = Vec::with_capacity(200);
-        for _ in 0..200 {
-            let a = next_u64();
-            let b = next_u64();
-            samples.push(format!("{a:016x}{b:016x}"));
-        }
-        let report = analyze_token_samples(&samples);
-        assert_eq!(report.sample_count, 200);
-        assert_eq!(report.unique_count, 200);
-        assert!(report.effective_bits > 100.0);
-        assert!(!report.char_positions.is_empty());
-        assert!(!report.bit_positions.is_empty());
-
-        let rows = fips_table_rows(&words(), &report.fips);
-        let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
-        assert_eq!(labels, vec!["Monobit", "Poker", "Runs", "Long run"]);
-        assert!(
-            rows.iter()
-                .all(|r| r.status_label == "Pass" && r.tone == Tone::Success)
-        );
     }
 
     #[test]

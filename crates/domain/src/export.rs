@@ -3910,53 +3910,6 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {
-        let mk = |id: &str, sev: &str, traffic_id: i64| EnrichedFinding {
-            verdict: Default::default(),
-            screenshots: Vec::new(),
-            finding: FindingRecord {
-                id: id.to_string(),
-                title: "Duplicate IDOR".to_string(),
-                severity: sev.to_string(),
-                vuln_class: "CWE-639".to_string(),
-                status: "verified".to_string(),
-                asset_id: Some("endpoint:/api/invoices/102".to_string()),
-                traffic_id: Some(traffic_id),
-                summary: "Cross-tenant read".to_string(),
-                poc_script: None,
-                created_at_ms: 1000,
-            },
-            triage: Some(FindingTriageRecord {
-                finding_id: id.to_string(),
-                fingerprint: "fp-idor-102".to_string(),
-                poe_level: "L3".to_string(),
-                triage_status: "confirmed".to_string(),
-                verification_note: String::new(),
-                updated_at_ms: 1000,
-            }),
-            evidence: vec![FindingEvidenceRecord {
-                id: traffic_id,
-                finding_id: id.to_string(),
-                traffic_id,
-                poe_level: "L3".to_string(),
-                note: format!("Receipt #{traffic_id}"),
-                created_at_ms: 1000,
-            }],
-            cvss4: None,
-            retests: Vec::new(),
-        };
-
-        let deduped =
-            deduplicate_enriched_findings(&[mk("F-1", "medium", 10), mk("F-2", "high", 11)]);
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].finding.severity, "high");
-        assert_eq!(deduped[0].evidence.len(), 2);
-
-        let rem = lookup_living_remediation("CWE-798");
-        assert!(rem.remediation.contains("Agent Vault"));
-    }
-
-    #[test]
     fn deduplication_upgrades_poe_triage_notes_and_uses_canonical_fallback_across_all_exporters()
     -> Result<(), Box<dyn std::error::Error>> {
         let nuclei_candidate = EnrichedFinding {

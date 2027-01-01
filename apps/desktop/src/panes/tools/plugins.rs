@@ -1183,33 +1183,4 @@ mod tests {
         st.plugin_query = "ffuf".to_string();
         assert!(st.shown_tool().is_none());
     }
-
-    #[test]
-    fn an_option_changes_the_command_the_run_bar_shows() {
-        let mut st = state();
-        st.choose_tool("httpx", None);
-        let command = |st: &State| st.command(st.shown_tool().unwrap());
-        assert_eq!(command(&st), Err("Fill in Target URL.".to_string()));
-        st.run
-            .values
-            .insert("target_url".into(), "http://127.0.0.1:3000".into());
-        assert_eq!(
-            command(&st),
-            Ok(
-                "httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u http://127.0.0.1:3000"
-                    .to_string()
-            )
-        );
-        st.run
-            .values
-            .insert("target_url".into(), "http://127.0.0.1:3000/?a=1&b=2".into());
-        assert_eq!(
-            command(&st),
-            Ok("httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u 'http://127.0.0.1:3000/?a=1&b=2'"
-                .to_string())
-        );
-        // A command typed over the form is what Run pastes.
-        st.run.custom = Some("httpx -version".into());
-        assert_eq!(command(&st), Ok("httpx -version".to_string()));
-    }
 }

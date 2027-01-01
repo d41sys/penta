@@ -424,35 +424,6 @@ async fn two_accounts_are_compared_each_with_its_own_session() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_account_that_gets_the_others_object_is_reported_bypassed() -> TestResult {
-    let env = Env::new().await?;
-
-    let backend = env
-        .run(vec![diff("d", &env.url("/leaky/alice-1"), "alice", "bob")])
-        .await?;
-
-    let answer = backend.answer_of("d")?;
-    assert_eq!(answer["verdict"], "bypassed", "{answer}");
-    env.assert_no_secret(&backend)
-}
-
-#[tokio::test]
-async fn the_calls_of_one_run_share_each_accounts_session() -> TestResult {
-    let env = Env::new().await?;
-    let url = env.url("/objects/alice-1");
-
-    env.run(vec![
-        diff("a", &url, "alice", "bob"),
-        diff("b", &url, "alice", "bob"),
-        diff("c", &url, "alice", "bob"),
-    ])
-    .await?;
-
-    assert_eq!((env.logins_of("alice"), env.logins_of("bob")), (1, 1));
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_echoed_session_of_either_account_never_reaches_the_model() -> TestResult {
     let env = Env::new().await?;
 

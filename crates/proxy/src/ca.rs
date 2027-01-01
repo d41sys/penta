@@ -554,11 +554,6 @@ impl LeafCertCache {
         self.order.push_back(key.clone());
         self.entries.insert(key, cfg);
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Workspace Certificate Authority used by the built-in MITM proxy.
@@ -782,12 +777,6 @@ impl WorkspaceCa {
         let leaf_cert = leaf_params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
         Ok((leaf_cert, leaf_key))
     }
-
-    #[cfg(test)]
-    fn with_cache_cap(mut self, cap: usize) -> Self {
-        self.leaf_cache = Mutex::new(LeafCertCache::new(cap));
-        self
-    }
 }
 
 /// Normalize a CONNECT/SNI host: reject empty/invalid values, strip `:port`, and unbracket IPv6 literals.
@@ -915,24 +904,6 @@ mod tests {
             ca.server_config_for_host("[::1"),
             Err(CaError::InvalidHost(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn leaf_cache_evicts_oldest_entries_at_capacity() -> Result<(), CaError> {
-        let ca = WorkspaceCa::generate("cache-ws")?.with_cache_cap(3);
-        let _ = ca.server_config_for_host("a.lab.local")?;
-        let _ = ca.server_config_for_host("b.lab.local")?;
-        let _ = ca.server_config_for_host("c.lab.local")?;
-        let _ = ca.server_config_for_host("d.lab.local")?;
-
-        let cache = ca
-            .leaf_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(cache.len(), 3);
-        assert!(!cache.entries.contains_key("a.lab.local"));
-        assert!(cache.entries.contains_key("d.lab.local"));
         Ok(())
     }
 

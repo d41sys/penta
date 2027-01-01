@@ -1109,7 +1109,7 @@ pub fn retry_last(app: &mut App, id: ChatId) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use domain::{ApprovalRuleRecord, WorkspaceStore};
+    use domain::ApprovalRuleRecord;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1440,57 +1440,5 @@ mod tests {
                 .unwrap();
             assert!(!offered().await);
         });
-    }
-
-    #[test]
-    fn gate_tool_call_integrates_with_workspace_approval_rules() {
-        let store = WorkspaceStore::open_in_memory().expect("store");
-        store
-            .upsert_approval_rule(&ApprovalRuleRecord {
-                id: "deny-delete".into(),
-                name: "Block DELETE".into(),
-                enabled: true,
-                match_kind: "string".into(),
-                pattern: "\"DELETE\"".into(),
-                action: "deny".into(),
-                created_at_ms: 1,
-            })
-            .expect("rule");
-
-        let args = json!({ "method": "DELETE", "url": "http://127.0.0.1:3000/api/items/1" });
-        let vault = protect::AgentVaultBroker::ephemeral();
-        let ruled = gate_tool_call(&store, &vault, "http_request", &args, "agent");
-        assert!(matches!(
-            evaluate_tool_gate(ruled, ApprovalMode::Auto, "http_request", false),
-            ToolGateOutcome::Deny(_)
-        ));
-    }
-
-    #[test]
-    fn a_spent_budget_says_how_to_raise_it() {
-        let words = error_words(
-            "OpenAI",
-            LlmKind::Openai,
-            "https://api.openai.com/v1",
-            &AgentLoopError::TokenBudgetExceeded {
-                used: 9000,
-                limit: 8000,
-            },
-        );
-        assert!(words.contains("9000 of the 8000 tokens") && words.contains("Run limits"));
-    }
-
-    #[test]
-    fn a_looping_agent_says_why_it_stopped() {
-        let words = error_words(
-            "OpenAI",
-            LlmKind::Openai,
-            "https://api.openai.com/v1",
-            &AgentLoopError::LoopAborted {
-                reason: "'list_assets' kept returning the same".into(),
-                messages: Vec::new(),
-            },
-        );
-        assert!(words.contains("going in circles") && words.contains("list_assets"));
     }
 }

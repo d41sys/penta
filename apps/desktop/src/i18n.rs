@@ -41,14 +41,6 @@ pub fn sync(cx: &Cx) {
     });
 }
 
-/// Make this thread's window speak `language`.
-#[cfg(test)]
-pub(crate) fn speak(language: &str) {
-    if let Some(catalogs) = PARSED.as_ref() {
-        WORDS.with(|words| *words.borrow_mut() = catalogs.strings_for(&[language]));
-    }
-}
-
 /// The window's words, for work that goes to another thread and words what it says there.
 pub(crate) fn words() -> Strings {
     WORDS.with(|words| words.borrow().clone())

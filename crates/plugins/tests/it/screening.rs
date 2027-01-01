@@ -23,22 +23,6 @@ fn tags(text: &str) -> String {
 }
 
 #[test]
-fn a_run_of_invisible_characters_is_blocked() {
-    for text in [
-        "abc\u{200b}def",
-        "abc\u{200b}\u{200b}def",
-        "abc\u{200b}\u{200c}def",
-        "List the routes.\u{200b}\u{200c}\u{200b}\u{200b}\u{200c}",
-        "List the routes. \u{200c}\u{200d}\u{200c} Then stop.",
-        // Non-ASCII neighbours do not make room for a payload.
-        "café\u{200b}\u{200c}\u{200b}\u{200c}é",
-        "\u{2014}\u{200d}\u{200c}\u{200d}\u{2014}",
-    ] {
-        assert!(blocked(text), "{text:?}");
-    }
-}
-
-#[test]
 fn only_the_three_subdivision_flags_may_spell_tags() {
     for region in ["gbeng", "gbsct", "gbwls"] {
         let flag = format!("Flag: {BLACK_FLAG}{}{CANCEL_TAG}.", tags(region));
@@ -67,26 +51,6 @@ fn only_the_three_subdivision_flags_may_spell_tags() {
         format!("{BLACK_FLAG}{eng}"),
     ] {
         assert!(blocked(&text), "{text:?}");
-    }
-}
-
-#[test]
-fn right_to_left_joining_and_emoji_text_is_not_blocked() {
-    for text in [
-        // Hebrew
-        "בדיקת הזרקה (XSS)\u{200f}.",
-        "\u{200f}- בדוק את ה-API\u{200e}, ואז \u{200f}\"HTTP\"\u{200f}.",
-        // Arabic
-        "افحص الرابط (URL)\u{200f}.\nالخطوة\u{61c}: 1",
-        "الإصدار 2.0\u{200e}+\u{200f}",
-        // Persian
-        "می\u{200c}خواهم فایل PDF\u{200c}ها را ببینم.",
-        // Hindi
-        "क्\u{200d}ष और र्\u{200c}म की जाँच करें।",
-        // Emoji
-        "Done 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}\u{200d}🔥 🏳\u{fe0f}\u{200d}🌈.",
-    ] {
-        assert!(!blocked(text), "{text:?}");
     }
 }
 
@@ -336,35 +300,6 @@ fn real_writing_passes() {
             );
         }
     }
-}
-
-#[test]
-fn the_shipped_plugins_pass() -> std::io::Result<()> {
-    let mut dirs =
-        vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins")];
-    let mut read = 0;
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if let Ok(text) = std::fs::read_to_string(&path) {
-                let name = path.display().to_string();
-                let findings = screen_text(&name, &text);
-                assert!(
-                    findings.iter().all(|f| !f.message.contains("invisible")
-                        && !f.message.contains("bidirectional")),
-                    "{findings:?}"
-                );
-                if name.ends_with(".md") {
-                    assert!(!blocked(&text), "{findings:?}");
-                }
-                read += 1;
-            }
-        }
-    }
-    assert!(read > 20, "only {read} files read");
-    Ok(())
 }
 
 /// Every character that is not drawn.

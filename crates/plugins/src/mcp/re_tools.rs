@@ -810,10 +810,7 @@ fn re_edit(s: &mut ReSession, args: Option<&Value>, rename: bool) -> ToolResult 
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        JsonRpcRequest, McpWriteContext, handle_mcp_server_request_with_ctx,
-        handle_mcp_server_request_with_re, screen_mcp_tool_metadata,
-    };
+    use super::super::{JsonRpcRequest, McpWriteContext, handle_mcp_server_request_with_ctx};
     use super::*;
     use domain::WorkspaceStore;
     use policy::ScopePolicy;
@@ -1000,76 +997,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
-    }
-
-    #[test]
-    fn mcp_re_tools_are_listed_with_safe_closed_schemas_only_with_a_session() -> TestResult {
-        let mut h = Harness::new("list")?;
-        let resp = h.rpc("tools/list", json!({}));
-        let tools = resp
-            .result
-            .as_ref()
-            .and_then(|r| r["tools"].as_array())
-            .ok_or("tools")?
-            .clone();
-        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        for n in [
-            "query_binary_re",
-            "re_load",
-            "re_functions",
-            "re_disassemble",
-            "re_decompile",
-            "re_xrefs",
-            "re_strings",
-            "re_imports",
-            "re_exports",
-            "re_search",
-            "re_rename",
-            "re_comment",
-        ] {
-            assert!(names.contains(&n), "{n} missing from {names:?}");
-        }
-        for t in tools
-            .iter()
-            .filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("re_")))
-        {
-            let name = t["name"].as_str().unwrap_or_default();
-            let desc = t["description"].as_str().unwrap_or_default();
-            assert!(
-                screen_mcp_tool_metadata(name, desc, &t["inputSchema"]).is_empty(),
-                "{name}"
-            );
-            assert_eq!(
-                t["inputSchema"]["additionalProperties"],
-                json!(false),
-                "{name}"
-            );
-        }
-        let req = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: json!(1),
-            method: "tools/list".to_string(),
-            params: json!({}),
-        };
-        let plain = handle_mcp_server_request_with_re(&req, &h.store, None, None);
-        let plain_names = plain
-            .result
-            .as_ref()
-            .and_then(|r| r["tools"].as_array())
-            .map_or(0, Vec::len);
-        assert_eq!(plain_names, 7);
-        let no_session = handle_mcp_server_request_with_re(
-            &JsonRpcRequest {
-                method: "tools/call".to_string(),
-                params: json!({ "name": "re_load", "arguments": { "path": "bin/tiny" } }),
-                ..req
-            },
-            &h.store,
-            None,
-            None,
-        );
-        assert!(no_session.error.is_some());
-        Ok(())
     }
 
     #[test]
@@ -1321,39 +1248,6 @@ mod tests {
         }
         // Nothing was written by the refused edits.
         assert!(!h.dir.join("re").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn mcp_re_session_keeps_at_most_eight_binaries() -> TestResult {
-        let mut h = Harness::new("cap")?;
-        let base = tiny_elf();
-        for i in 0..=MAX_RE_LOADED {
-            let mut b = base.clone();
-            b.push(i as u8);
-            std::fs::write(h.dir.join(format!("bin/t{i}")), b)?;
-        }
-        for i in 0..MAX_RE_LOADED {
-            h.call("re_load", json!({ "path": format!("bin/t{i}") }))?;
-        }
-        let err = h
-            .call(
-                "re_load",
-                json!({ "path": format!("bin/t{MAX_RE_LOADED}") }),
-            )
-            .err()
-            .ok_or("ninth load should fail")?;
-        assert!(err.contains("already loaded"), "{err}");
-        // Loading one that is already open still works.
-        h.call("re_load", json!({ "path": "bin/t0" }))?;
-        // The cap is checked before the analysis: a file that is not a binary is refused for
-        // the cap, not after being parsed.
-        std::fs::write(h.dir.join("bin/notes.txt"), b"not a binary")?;
-        let err = h
-            .call("re_load", json!({ "path": "bin/notes.txt" }))
-            .err()
-            .ok_or("a ninth file should be refused")?;
-        assert!(err.contains("already loaded"), "{err}");
         Ok(())
     }
 

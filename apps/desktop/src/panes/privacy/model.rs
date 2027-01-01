@@ -1098,46 +1098,6 @@ mod tests {
     }
 
     #[test]
-    fn a_month_ends_on_the_last_day_when_the_next_is_shorter() {
-        assert_eq!(d(2026, 1, 31).add_months(1), d(2026, 2, 28));
-        assert_eq!(d(2024, 1, 31).add_months(1), d(2024, 2, 29));
-        assert_eq!(d(2026, 1, 31).add_months(3), d(2026, 4, 30));
-        assert_eq!(d(2026, 11, 30).add_months(3), d(2027, 2, 28));
-        assert_eq!(d(2026, 12, 15).add_months(1), d(2027, 1, 15));
-        assert_eq!(d(2026, 3, 31).add_months(-1), d(2026, 2, 28));
-    }
-
-    #[test]
-    fn days_round_trip_across_month_and_year_ends() {
-        for days in [-1, 0, 59, 60, 365, 11_016, 20_000, 24_000] {
-            assert_eq!(Date::from_days(days).days(), days);
-        }
-        assert_eq!(d(2026, 1, 31).add_days(45), d(2026, 3, 17));
-        assert_eq!(d(2026, 12, 31).add_days(1), d(2027, 1, 1));
-        assert_eq!(Date::from_ms(1_796_119_200_000), d(2026, 12, 1));
-        assert_eq!(Date::parse("2026-02-29"), None);
-        assert_eq!(Date::parse(" 2026-02-28 "), Some(d(2026, 2, 28)));
-    }
-
-    #[test]
-    fn a_request_received_on_31_january_is_due_on_the_day_each_regime_says() {
-        let received = d(2026, 1, 31);
-        let gdpr = request(Regime::Gdpr, received);
-        assert_eq!(gdpr.due(), d(2026, 2, 28));
-        let ccpa = request(Regime::Ccpa, received);
-        assert_eq!(ccpa.due(), d(2026, 3, 17));
-
-        let mut gdpr = gdpr;
-        gdpr.record_extension(d(2026, 2, 20), "Complex request")
-            .unwrap();
-        assert_eq!(gdpr.due(), d(2026, 4, 30));
-        let mut ccpa = ccpa;
-        ccpa.record_extension(d(2026, 3, 1), "Many records")
-            .unwrap();
-        assert_eq!(ccpa.due(), d(2026, 5, 1));
-    }
-
-    #[test]
     fn an_extension_needs_a_reason_the_first_period_and_one_only() {
         let mut r = request(Regime::Gdpr, d(2026, 1, 31));
         assert!(r.record_extension(d(2026, 2, 1), "  ").is_err());

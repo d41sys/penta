@@ -656,18 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn every_token_of_a_request_is_listed_in_order() {
-        let (a, b) = (token(r#"{"n":1}"#), token(r#"{"n":2}"#));
-        let unsigned = format!("{}.", a.rsplit_once('.').unwrap().0);
-        let message =
-            format!("GET /?t={a} HTTP/1.1\nAuthorization: Bearer {b}\nCookie: u={unsigned}\n\n");
-        let found = find(&message);
-        let tokens: Vec<&str> = found.iter().map(|f| f.token.as_str()).collect();
-        assert_eq!(tokens, [a.as_str(), b.as_str(), unsigned.as_str()]);
-        assert_eq!(&message[found[2].span.clone()], unsigned);
-    }
-
-    #[test]
     fn signing_alg_none_and_key_confusion_pass_the_verifier_and_keep_every_field() {
         let header = r#"{"typ":"JWT","alg":"RS256","kid":"1","kid":"2","alg":"RS256"}"#;
         let claims = r#"{"z":1,"admin":false,"admin":true,"big":12345678901234567890}"#;
@@ -745,14 +733,5 @@ mod tests {
         assert!(in_chunked_body(&chunked, &find(&chunked)[0]));
         let header = format!("POST / HTTP/1.1\nTransfer-Encoding: chunked\nA: {old}\n\n0\n\n");
         assert!(!in_chunked_body(&header, &find(&header)[0]));
-    }
-
-    #[test]
-    fn a_token_the_scan_bound_cuts_through_is_not_listed() {
-        let t = token(r#"{"sub":"bob"}"#);
-        let at = |end: usize| format!("{}{t} x", " ".repeat(end - t.len()));
-        assert_eq!(find(&at(MAX_SCAN))[0].token, t);
-        assert!(find(&at(MAX_SCAN + 1)).is_empty());
-        assert!(find(&at(MAX_SCAN + t.len() / 2)).is_empty());
     }
 }

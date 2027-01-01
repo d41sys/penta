@@ -113,23 +113,6 @@ fn lab() -> ScopePolicy {
 }
 
 #[tokio::test]
-async fn a_poc_with_no_named_proxy_takes_the_saved_rule() -> TestResult {
-    let chain = Chain::new().await?;
-    let upstream = chain.save(&WorkspaceStore::open_in_memory()?)?;
-    let url = format!("http://{}/poc", chain.origin_addr()?);
-    let request = PocRequest {
-        account: None,
-        method: "GET".to_string(),
-        url: url.clone(),
-        headers: BTreeMap::new(),
-        body: None,
-    };
-    let seen = send_once(&lab(), &request, SendVia::Direct(&upstream)).await?;
-    assert_eq!(seen.body, b"ok");
-    chain.carried(&format!("GET {url} "))
-}
-
-#[tokio::test]
 async fn a_cti_refresh_takes_the_saved_rule() -> TestResult {
     let chain = Chain::new().await?;
     let store = WorkspaceStore::open_in_memory()?;

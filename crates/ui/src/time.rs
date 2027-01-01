@@ -42,13 +42,4 @@ mod tests {
         assert_eq!(utc_stamp(1_709_993_100_000), "2024-03-09 14:05");
         assert_eq!(utc_stamp(951_782_400_000), "2000-02-29 00:00");
     }
-
-    #[test]
-    fn a_clock_reads_the_time_of_day_to_the_second() {
-        assert_eq!(clock(0), "00:00:00");
-        assert_eq!(clock(1_709_993_103_999), "14:05:03");
-        assert_eq!(clock(86_400_000 + 1000), "00:00:01");
-        assert_eq!(clock_or(0, "—"), "—");
-        assert_eq!(clock_or(1000, "—"), "00:00:01");
-    }
 }

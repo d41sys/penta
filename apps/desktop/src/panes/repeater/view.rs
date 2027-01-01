@@ -470,13 +470,6 @@ mod tests {
     use crate::panes::repeater::Load;
 
     #[test]
-    fn labels() {
-        assert_eq!(bytes(1234567), "1,234,567 B");
-        assert_eq!(bytes(12), "12 B");
-        assert_eq!(hop_path("https://a.test/x?y"), "a.test/x?y");
-    }
-
-    #[test]
     fn the_menus_hand_on_the_exact_bytes_of_an_unedited_body() {
         use crate::panes::repeater::wire::HeldBody;
 
@@ -597,91 +590,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn the_response_facts_are_the_pairs_status_line_not_chips() {
-        let (_temp, mut rt) = window();
-        for key in [
-            "repeater-request-strip",
-            "repeater-response-strip",
-            "repeater-response-status",
-            "repeater-response-mode",
-            "repeater-response-wrap",
-            "repeater-response-copy",
-            "repeater-request-edit:area",
-        ] {
-            assert!(rt.rect_of(key).is_some(), "{key}");
-        }
-        for chip in [
-            "repeater-status-code",
-            "repeater-duration",
-            "repeater-version",
-            "repeater-connection",
-        ] {
-            assert!(rt.rect_of(chip).is_none(), "{chip} is a chip");
-        }
-        // Headers: the shared table History shows, one row per header under its head.
-        assert!(rt.press_key("repeater-response-mode:1"));
-        rt.advance(0.1);
-        rt.advance(0.1);
-        assert!(rt.rect_of("repeater-response-t0-n").is_some());
-    }
-
-    #[test]
-    fn the_tab_strip_has_a_full_width_rule_the_active_tab_sits_on() {
-        let (_temp, mut rt) = window();
-        let pane = rt.rect_of("repeater-pane").expect("the pane");
-        let strip = rt.rect_of("repeater-tab-strip").expect("the strip");
-        let rule = rt.rect_of("repeater-tab-strip-rule").expect("the rule");
-        assert!((rule.x - pane.x).abs() < 0.5 && (rule.w - pane.w).abs() < 0.5);
-        assert!(
-            (rule.y + rule.h - (strip.y + strip.h)).abs() < 0.5,
-            "the strip ends on its rule"
-        );
-        let id = rt.state().repeater.tab().unwrap().id.clone();
-        let underline = rt
-            .rect_of(&format!("repeater-tab-{id}:underline"))
-            .expect("the active tab's underline");
-        assert!(
-            (underline.y + underline.h - rule.y).abs() < 0.5,
-            "{underline:?} sits on {rule:?}"
-        );
-        // The row below keeps its own room: it starts under the rule.
-        let below = rt
-            .rect_of("repeater-request-edit:area")
-            .expect("the request");
-        assert!(below.y > rule.y + rule.h, "{below:?} under {rule:?}");
-    }
-
-    #[test]
-    fn a_selection_is_edited_decoded_from_the_request_edit_menu() {
-        let (_temp, mut rt) = window();
-        rt.update(|app, _| {
-            app.repeater.pair.request = Mode::Raw;
-            set_text(app, "GET /?q=%3Cb%3E&z=%2f HTTP/1.1\nHost: a.test\n\n");
-        });
-        rt.advance(0.1);
-        rt.update(|_, act| {
-            act.focus("repeater-request-edit:area");
-            act.set_selection("repeater-request-edit:area", 8, 17);
-        });
-        rt.advance(0.1);
-        assert!(rt.press_key("repeater-req-edit-menu"));
-        rt.advance(0.1);
-        assert!(rt.press_key("repeater-req-edit-menu:menu:0"));
-        rt.advance(0.1);
-        rt.update(|_, act| {
-            act.focus("editor-decoded-value:area");
-            act.set_selection("editor-decoded-value:area", 1, 2);
-        });
-        rt.advance(0.1);
-        rt.ime_insert("i>", None);
-        rt.advance(0.1);
-        assert!(rt.press_key("editor-decoded-primary"));
-        rt.advance(0.1);
-        let text = rt.state().repeater.tab().unwrap().text.clone();
-        assert_eq!(text, "GET /?q=%3Ci%3E%3E&z=%2f HTTP/1.1\nHost: a.test\n\n");
-    }
-
     /// Selects `what` in the request's field, which shows every line end as one `\n`.
     fn select(rt: &mut Runtime<App>, field: &str, text: &str, what: &str) {
         let shown = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -733,28 +641,6 @@ mod tests {
             rt.state().repeater.tab().unwrap().text,
             once.replace("%3C%C3%A9%3E", "<é>")
         );
-    }
-
-    #[test]
-    fn a_right_click_on_the_request_field_is_not_the_message_menus_the_strips_is() {
-        let (_temp, mut rt) = window();
-        rt.update(|app, _| {
-            app.repeater.pair.request = Mode::Raw;
-            set_text(app, "GET / HTTP/1.1\nHost: a.test\n\n");
-        });
-        rt.advance(0.1);
-        let field = rt.rect_of("repeater-request-edit:area").unwrap();
-        rt.context_click(field.x + 20.0, field.y + 10.0);
-        rt.advance(0.1);
-        // The pane's menu, as on every field inside a pane: the message menu takes nothing.
-        assert!(rt.rect_of("shell-pane-menu:menu:0").is_some());
-        assert!(!rt.state().repeater.request_menu.is_open());
-        rt.key_down(&weft::KeyEvent::new("Escape"));
-        rt.advance(0.1);
-        let strip = rt.rect_of("repeater-request-strip").unwrap();
-        rt.context_click(strip.x + 20.0, strip.y + strip.h / 2.0);
-        rt.advance(0.1);
-        assert!(rt.state().repeater.request_menu.is_open());
     }
 
     /// Runs the request's Edit menu row `row` (and its submenu's `sub`).

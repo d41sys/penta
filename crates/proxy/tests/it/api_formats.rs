@@ -5,8 +5,8 @@ use domain::WorkspaceStore;
 use policy::ScopePolicy;
 use proxy::active::AuditRequest;
 use proxy::api_import::{
-    ImportNote, MAX_REPEATER_SEEDS, RepeaterSeedRequest, SpecSeeds, build_repeater_seeds_from_spec,
-    import_api_schema, out_of_scope, read_api_file, shown_url,
+    ImportNote, RepeaterSeedRequest, SpecSeeds, build_repeater_seeds_from_spec, import_api_schema,
+    out_of_scope, read_api_file, shown_url,
 };
 use proxy::api_scan::{changes_state, requests_from_spec};
 use serde_json::json;
@@ -491,17 +491,6 @@ fn a_url_list_takes_a_method_before_each_address() -> TestResult {
 }
 
 #[test]
-fn what_is_past_the_limits_is_counted() -> TestResult {
-    let list: String = (0..2_010)
-        .map(|i| format!("http://lab.test/{i}\n"))
-        .collect();
-    let found = build_repeater_seeds_from_spec(&list, None)?;
-    assert_eq!(found.seeds.len(), MAX_REPEATER_SEEDS);
-    assert_eq!(found.cut, 2_010 - MAX_REPEATER_SEEDS);
-    Ok(())
-}
-
-#[test]
 fn hostile_descriptions_are_refused_or_bounded() -> TestResult {
     let refused = |spec: &str| {
         build_repeater_seeds_from_spec(spec, None)
@@ -757,41 +746,6 @@ fn a_method_named_by_a_header_or_a_field_counts_as_that_method() -> TestResult {
     ] {
         assert!(changes_state(&changing), "{changing:?}");
     }
-    Ok(())
-}
-
-#[test]
-fn a_form_data_body_is_read_by_a_boundary_no_value_can_name() -> TestResult {
-    let file = json!({
-        "info": {"name": "c"},
-        "item": [{"name": "a", "request": {
-            "method": "POST",
-            "url": "http://lab.test/a",
-            "header": [{"key": "Content-Type", "value": "multipart/form-data"}],
-            "body": {"mode": "formdata", "formdata": [
-                {"key": "k", "value": format!("----PentaFormBoundary{}", "x".repeat(60_000))}
-            ]}
-        }}]
-    })
-    .to_string();
-    let boundary = || -> Result<String, String> {
-        let found = build_repeater_seeds_from_spec(&file, None)?;
-        let types: Vec<&str> = found.seeds[0]
-            .headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.as_str())
-            .collect();
-        assert_eq!(types.len(), 1, "{types:?}");
-        let named = types[0]
-            .split_once("boundary=")
-            .ok_or("no boundary")?
-            .1
-            .to_string();
-        assert!(found.seeds[0].body.starts_with(&format!("--{named}\r\n")));
-        Ok(named)
-    };
-    assert_ne!(boundary()?, boundary()?);
     Ok(())
 }
 

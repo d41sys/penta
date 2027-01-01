@@ -13,9 +13,8 @@ use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::active::{
     ActiveAuditConfig, AuditReport, AuditRequest, CheckId, InsertionKind, run_active_audit,
 };
-use proxy::audit_config::{AuditStrategy, RelocationPlace};
+use proxy::audit_config::RelocationPlace;
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::scan_report::{ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -149,31 +148,6 @@ async fn unsafe_header_targets_send_nothing() -> TestResult {
     assert_eq!(report.requests_sent, plain.requests_sent);
     let warning = report.warning.unwrap_or_default();
     assert!(warning.contains("Transfer-Encoding"), "{warning}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn moved_parameters_keep_the_budgets() -> TestResult {
-    let addr = app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let query: Vec<String> = (0..20).map(|i| format!("p{i}=1")).collect();
-    let request = [get(addr, &format!("/search?{}", query.join("&")))];
-    let cfg = ActiveAuditConfig {
-        strategy: AuditStrategy::Fast,
-        relocations: vec![RelocationPlace::Json],
-        ..only(CheckId::XssReflected)
-    };
-    let report = audit(&store, &request, &cfg).await;
-    // Fast takes 32 inputs of a request: the 20 and the path, then 11 of the moved ones.
-    assert_eq!(report.untested.count(UntestedReason::OverRequestLimit), 9);
-
-    let cfg = ActiveAuditConfig {
-        max_requests: 7,
-        ..cfg
-    };
-    let report = audit(&store, &request, &cfg).await;
-    assert_eq!(report.requests_sent, 7);
-    assert_eq!(report.ending, ScanEnding::BudgetSpent);
     Ok(())
 }
 

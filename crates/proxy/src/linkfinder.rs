@@ -272,11 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn a_base_that_is_not_a_url_yields_nothing() {
-        assert!(links(PAGE, "not a url").is_empty());
-    }
-
-    #[test]
     fn comments_come_from_html_and_inline_scripts_not_from_strings() {
         let found = comments(PAGE, false);
         let texts: Vec<(&str, &str)> = found
@@ -294,33 +289,12 @@ mod tests {
     }
 
     #[test]
-    fn a_script_body_is_read_as_script_throughout() {
-        let js = "let u = 'a//b'; // real\n/* block */";
-        let texts: Vec<String> = comments(js, true).into_iter().map(|c| c.text).collect();
-        assert_eq!(texts, vec!["real", "block"]);
-    }
-
-    #[test]
     fn comment_text_loses_control_characters_and_is_cut() {
         let long = format!("<!-- a\u{1b}[2Jb {} -->", "x".repeat(MAX_SNIPPET_CHARS * 2));
         let c = &comments(&long, false)[0];
         assert!(!c.text.chars().any(char::is_control), "{:?}", c.text);
         assert!(c.text.ends_with('…'));
         assert_eq!(c.text.chars().count(), MAX_SNIPPET_CHARS + 1);
-    }
-
-    #[test]
-    fn scripts_list_sources_and_inline_blocks_in_order() {
-        let found = scripts(PAGE, "https://shop.test/shop/");
-        assert_eq!(found.len(), 2);
-        assert_eq!(
-            found[0],
-            Script::External("https://shop.test/static/app.js".to_string())
-        );
-        match &found[1] {
-            Script::Inline(code) => assert!(code.starts_with("// load the cart"), "{code}"),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]

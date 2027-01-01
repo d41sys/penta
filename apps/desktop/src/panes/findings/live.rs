@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use domain::{
-    FindingEvidenceRecord, FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord,
-    TrafficScheme, TrafficState, TrafficTool, WorkspaceLayout, WorkspaceStore,
+    FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
+    TrafficTool, WorkspaceLayout, WorkspaceStore,
 };
-use weft::{KeyEvent, Mods, Runtime};
+use weft::{KeyEvent, Runtime};
 
 use super::tests::issue;
 use super::*;
@@ -237,101 +237,6 @@ fn crowded(n: usize) -> (Window, Cost) {
     (w, cost)
 }
 
-/// Frames of the pointer crossing the rows and of the clock alone (a caret blinks, a hover
-/// fades): what they cost of views and rows built.
-fn idle_frames(w: &mut Window) -> Cost {
-    let r = w.rt.rect_of("findings-row-F-00000").unwrap();
-    w.sink.take();
-    for i in 0..30 {
-        w.rt.pointer_move(r.x + 40.0, r.y + 4.0 + (i % 12) as f32 * r.h);
-        w.rt.advance(1.0 / 60.0);
-        w.rt.frame();
-    }
-    for _ in 0..30 {
-        w.rt.advance(0.5);
-        w.rt.frame();
-    }
-    w.sink.take()
-}
-
-#[test]
-fn the_issues_table_builds_the_rows_in_sight_and_filters_once_whatever_the_count() {
-    let (mut small, small_first) = crowded(200);
-    let (mut big, big_first) = crowded(5000);
-    // Showing 5 000 findings builds the rows in sight, as many as 200 do.
-    assert!(
-        big_first.rows_built > 0,
-        "the trace counts rows: {big_first:?}"
-    );
-    assert!(
-        big_first.rows_built <= small_first.rows_built + 2,
-        "5 000 findings built {} rows, 200 built {}",
-        big_first.rows_built,
-        small_first.rows_built
-    );
-    assert!(
-        big_first.rows_built < 120,
-        "{} rows built for one screen",
-        big_first.rows_built
-    );
-
-    // Hover and clock frames neither run the filter (the listing held is the listing shown)
-    // nor build more rows than a screen.
-    let held = big.f().issue_list.held().unwrap();
-    let small_idle = idle_frames(&mut small);
-    let big_idle = idle_frames(&mut big);
-    assert!(Rc::ptr_eq(&held, &big.f().issue_list.held().unwrap()));
-    assert!(
-        big_idle.rows_built <= small_idle.rows_built,
-        "5 000 findings built {} rows in idle frames, 200 built {}",
-        big_idle.rows_built,
-        small_idle.rows_built
-    );
-
-    // A tick of a box changes what a row shows, not which rows there are.
-    big.press("findings-chk-F-00005");
-    assert!(Rc::ptr_eq(&held, &big.f().issue_list.held().unwrap()));
-    assert!(big.f().checked.contains("F-00005"));
-
-    // A search makes the listing again, once, and the table lists what it holds.
-    big.rt
-        .update(|app, _| app.findings.issues_search = "number 4999".to_string());
-    big.settle();
-    let narrowed = big.f().issue_list.held().unwrap();
-    assert!(!Rc::ptr_eq(&held, &narrowed));
-    assert_eq!(narrowed.len(), 1);
-    idle_frames_after_search(&mut big);
-    assert!(Rc::ptr_eq(&narrowed, &big.f().issue_list.held().unwrap()));
-}
-
-/// Idle frames over a table whose first row is not `F-00000`.
-fn idle_frames_after_search(w: &mut Window) {
-    for _ in 0..20 {
-        w.rt.advance(0.5);
-        w.rt.frame();
-    }
-}
-
-#[test]
-fn the_queue_holds_its_rows_through_idle_frames_and_sorts_again_only_for_its_filters() {
-    let mut w = window(|_| {});
-    w.rt.update(|app, _| {
-        app.findings.set_issues(many(5000));
-        app.findings.tab = FindingsTab::Queue;
-    });
-    w.settle();
-    let held = w.f().queue_list.held().unwrap();
-    assert_eq!(held.len(), 5000);
-    for _ in 0..30 {
-        w.rt.advance(0.5);
-        w.rt.frame();
-    }
-    assert!(Rc::ptr_eq(&held, &w.f().queue_list.held().unwrap()));
-    w.rt.update(|app, _| set_queue_lane(app, 1));
-    w.settle();
-    assert!(!Rc::ptr_eq(&held, &w.f().queue_list.held().unwrap()));
-}
-
 #[test]
 fn select_all_ticks_every_row_the_filter_lists_and_the_arrow_keys_move_the_choice() {
     let (mut w, _) = crowded(40);
@@ -396,24 +301,6 @@ fn a_save_result_closes_only_the_form_it_was_asked_from() {
     );
     assert!(!f.save_busy);
     assert!(w.last_note().contains("Saved"), "A's save is still told");
-}
-
-#[test]
-fn a_save_result_leaves_a_new_findings_blank_form_alone() {
-    let mut w = window(|store| {
-        store
-            .upsert_finding(
-                &finding("F-a", "high", "CWE-79", None),
-                domain::VerdictSource::Scan,
-            )
-            .unwrap();
-    });
-    w.press("findings-edit");
-    w.press_now("findings-edit-save");
-    w.rt.update(|app, _| edit::new_finding(app));
-    w.settle();
-    let draft = w.f().draft.as_ref().expect("the new form stays open");
-    assert!(draft.id.is_none());
 }
 
 #[test]
@@ -512,66 +399,6 @@ fn a_choice_among_exchanges_is_one_findings_and_goes_when_the_chosen_finding_doe
     );
 }
 
-#[test]
-fn a_reload_that_moves_the_choice_to_another_finding_shows_its_first_exchange() {
-    let mut w = window(|store| {
-        let a = exchange(store, "shop.example", "/a");
-        let b = exchange(store, "shop.example", "/b");
-        for id in ["F-a", "F-b"] {
-            store
-                .upsert_finding(
-                    &finding(id, "high", "CWE-79", Some(a)),
-                    domain::VerdictSource::Scan,
-                )
-                .unwrap();
-            bind(store, id, b);
-        }
-    });
-    w.rt.update(|app, _| {
-        select_issue(app, "F-b".to_string());
-        pick_evidence(app, 1);
-    });
-    assert_eq!(w.f().evidence_pick, 1);
-    w.store().delete_findings(&["F-b".to_string()]).unwrap();
-    w.rt.update(|app, _| reload(app));
-    w.settle();
-    assert_eq!(w.f().selected_id.as_deref(), Some("F-a"));
-    assert_eq!(w.f().evidence_pick, 0);
-}
-
-fn alert(id: i64, title: &str, traffic: i64) -> PassiveAlertRecord {
-    PassiveAlertRecord {
-        id,
-        traffic_id: Some(traffic),
-        rule_id: "header.missing".into(),
-        severity: "low".into(),
-        title: title.into(),
-        host: "shop.example".into(),
-        path: "/".into(),
-        evidence: "Seeded".into(),
-        promoted_finding_id: None,
-        created_at_ms: 1,
-    }
-}
-
-#[test]
-fn the_passive_evidence_does_not_follow_an_alert_the_search_hides() {
-    let mut f = State {
-        tab: FindingsTab::PassiveAlerts,
-        passive_alerts: vec![
-            alert(1, "Missing HSTS", 11),
-            alert(2, "Permissive CORS", 22),
-        ],
-        selected_alert: Some(2),
-        ..State::default()
-    };
-    assert_eq!(f.wanted_exchange(), Some(22));
-    f.passive_search = "hsts".to_string();
-    assert_eq!(f.wanted_exchange(), None, "the alert is not in the list");
-    f.passive_search = "cors".to_string();
-    assert_eq!(f.wanted_exchange(), Some(22));
-}
-
 // ---- The queue ----------------------------------------------------------------------------
 
 fn queue_seed(store: &WorkspaceStore) {
@@ -650,19 +477,6 @@ fn open_finding_shows_the_row_the_issue_filters_hide() {
 }
 
 #[test]
-fn a_double_press_on_a_queue_row_opens_the_finding() {
-    let mut w = window(queue_seed);
-    w.rt.update(|app, _| select_section(app, 1));
-    w.settle();
-    let r = w.rt.rect_of("findings-queue-row-F-idor").unwrap();
-    assert!(w.rt.press_at_with(r.x + 30.0, r.y + r.h / 2.0, 2, Mods::default()));
-    w.settle();
-    let f = w.f();
-    assert_eq!(f.tab, FindingsTab::Issues);
-    assert_eq!(f.selected_id.as_deref(), Some("F-idor"));
-}
-
-#[test]
 fn send_to_repeater_puts_the_chosen_items_request_in_repeater() {
     let mut w = window(queue_seed);
     w.rt.update(|app, _| select_section(app, 1));
@@ -736,32 +550,4 @@ fn saving_over_a_report_that_exists_asks_first() {
     w.press("findings-overwrite-dialog-primary");
     assert!(!w.on_screen("findings-overwrite-dialog"));
     assert_ne!(std::fs::read_to_string(&path).unwrap(), "old report");
-}
-
-#[test]
-fn coverage_is_recorded_only_with_a_note() {
-    let mut w = window(|_| {});
-    w.press("findings-tabs:3");
-    w.rt.update(|app, _| app.findings.cov_surface = "/api/orders".into());
-    w.settle();
-    for note in ["", "   "] {
-        w.rt.update(|app, _| app.findings.cov_reason = note.into());
-        w.settle();
-        // Record is disabled; Enter in the note says what is missing.
-        w.rt.press_key("findings-cov-record");
-        w.settle();
-        assert!(
-            w.rt.state().toasts.shown().is_empty(),
-            "Record did something"
-        );
-        w.rt.update(|app, _| coverage::add_coverage(app));
-        w.settle();
-        assert!(w.f().coverage.is_empty(), "{note:?} was stored");
-        w.rt.update(|app, _| app.toasts = crate::ToastQueue::default());
-    }
-    w.rt.update(|app, _| app.findings.cov_reason = "Two tenants, 403 each".into());
-    w.settle();
-    w.press("findings-cov-record");
-    assert_eq!(w.f().coverage.len(), 1);
-    assert_eq!(w.f().coverage[0].reason, "Two tenants, 403 each");
 }

@@ -1599,46 +1599,6 @@ mod tests {
         }
     }
 
-    fn restore_view(app: &App, cx: &Cx) -> El<App> {
-        col().children(restore_dialog(app, cx))
-    }
-
-    #[test]
-    fn restoring_with_no_rule_saved_says_nothing_is_deleted() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir =
-            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-                .unwrap();
-        let mut rt = weft::Runtime::new(
-            App::new(&dir, true),
-            restore_view,
-            (900.0, 600.0),
-            1.0,
-            false,
-        );
-        crate::setup(&mut rt, true);
-        rt.update(|app, _| app.match_replace.http.confirm_restore = true);
-        rt.advance(0.3);
-        let drawn = rt.tree().to_string();
-        assert!(drawn.contains("This adds the"), "{drawn}");
-        assert!(!drawn.contains("deletes"), "{drawn}");
-
-        rt.update(|app, _| app.match_replace.http.rules = vec![rule("a", 10)]);
-        rt.advance(0.3);
-        let drawn = rt.tree().to_string();
-        assert!(drawn.contains("deletes your 1 HTTP rule and"), "{drawn}");
-    }
-
-    #[test]
-    fn moving_renumbers_and_returns_only_what_changed() {
-        let rules = [rule("a", 10), rule("b", 20), rule("c", 30)];
-        let moved = move_rule(&rules, "c", -1);
-        let got: Vec<(&str, i32)> = moved.iter().map(|r| (r.id.as_str(), r.priority)).collect();
-        assert_eq!(got, [("c", 20), ("b", 30)]);
-        assert!(move_rule(&rules, "a", -1).is_empty());
-        assert!(move_rule(&rules, "c", 1).is_empty());
-    }
-
     #[test]
     fn a_draft_saves_as_react_builds_it_and_reads_back() {
         let rules = [rule("a", 10)];

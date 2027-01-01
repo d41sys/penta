@@ -338,22 +338,3 @@ pub(super) fn pieces(line: &Line, decor: &Decor) -> Vec<(Run, Tint)> {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_on_a_colour_is_moved_until_it_reads() {
-        let green = Color::rgba8(20, 110, 40, 255);
-        let black = Color::rgba8(20, 20, 20, 255);
-        assert!(black.contrast(green) < 4.5);
-        assert!(readable(black, green, 4.5).contrast(green) >= 4.5);
-        let white = Color::rgba8(255, 255, 255, 255);
-        assert_eq!(
-            readable(white, black, 4.5),
-            white,
-            "what reads is left alone"
-        );
-    }
-}

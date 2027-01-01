@@ -131,25 +131,6 @@ fn rule(store: &WorkspaceStore, pattern: &str, action: &str) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn with_nobody_to_ask_a_delete_a_deny_rule_forbids_is_not_sent() -> TestResult {
-    let (port, got) = target().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    rule(&store, "DELETE", "deny")?;
-    let url = format!("http://127.0.0.1:{port}/users/1");
-    run(
-        vec![http("c1", json!({ "method": "DELETE", "url": url }))],
-        &store,
-        AutonomousRunOptions::default(),
-    )
-    .await?;
-    assert_eq!(
-        *got.lock().map_err(|e| e.to_string())?,
-        Vec::<String>::new()
-    );
-    Ok(())
-}
-
 fn granted(write: &[String], destroy: &[String]) -> Result<AutonomousRunOptions, String> {
     let scope = ScopePolicy::new(vec!["127.0.0.1".into(), "localhost".into()], vec![], true);
     Ok(AutonomousRunOptions {

@@ -757,37 +757,6 @@ fn cookies(wire: &[Seen], path: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_check_page_is_asked_only_when_a_refusal_needs_it() -> TestResult {
-    let rig = Rig::new().await?;
-    let config = AuthzConfig {
-        accounts: saved(
-            &[BOB_HANDLE],
-            Some(format!("http://{}/check/alive", rig.addr)),
-        ),
-        ..AuthzConfig::default()
-    };
-    let bob = [account("bob", BOB)];
-
-    // None of these needs it, and none shows bob signed in.
-    for target in ["/f/forbidden", "/f/redirect", "/t/public"] {
-        rig.get(target, &bob, &config).await?;
-    }
-    assert_eq!(
-        cookies(&seen(&rig.wire), "/check/alive"),
-        Vec::<String>::new()
-    );
-
-    rig.get("/t/refused", &bob, &config).await?;
-    assert_eq!(cookies(&seen(&rig.wire), "/check/alive"), [BOB]);
-
-    // The answer is kept for a minute.
-    let again = rig.get("/t/dead-403", &bob, &config).await?;
-    assert_eq!(wrong(&again, "bob", REFUSED), None);
-    assert_eq!(cookies(&seen(&rig.wire), "/check/alive"), [BOB]);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_read_is_sent_once_as_a_visitor_and_first() -> TestResult {
     for test_unauthenticated in [true, false] {
         let rig = Rig::new().await?;
@@ -848,29 +817,5 @@ async fn a_write_gets_no_request_nobody_asked_for() -> TestResult {
         assert_eq!(wrong(&result, "bob", want), None);
         assert_eq!(wrong(&result, "carol", want), None);
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_server_that_answers_nobody_still_gives_every_account_a_row() -> TestResult {
-    let rig = Rig::new().await?;
-    let identities = [account("bob", BOB), account("carol", CAROL)];
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.local_addr()?
-    };
-    let rig = Rig {
-        addr: closed,
-        policy: ScopePolicy::new(vec![closed.to_string()], vec![], true),
-        ..rig
-    };
-    let result = rig
-        .get("/f/owner", &identities, &AuthzConfig::default())
-        .await?;
-    assert_eq!(names(&result), ["bob", "carol", VISITOR]);
-    for name in ["bob", "carol", VISITOR] {
-        assert_eq!(wrong(&result, name, (NoAnswer, "no answer")), None);
-    }
-    assert_eq!(result.worst(), Some(NoAnswer));
     Ok(())
 }

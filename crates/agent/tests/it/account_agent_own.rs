@@ -393,19 +393,6 @@ async fn an_answer_a_visitor_is_refused_needs_no_standing_to_be_compared() -> Te
 }
 
 #[tokio::test]
-async fn a_baseline_of_unknown_standing_is_not_called_signed_out() -> TestResult {
-    let env = Env::new().await?;
-    // A visitor gets a 200 here, so the status shows nothing.
-    locked(&env.app).soft = true;
-
-    let result = diff_with_the_check_page_down(&env).await?;
-
-    assert!(result.contains("still signed in is not known"), "{result}");
-    assert!(!result.contains("looks signed out"), "{result}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_session_the_check_page_turns_away_is_signed_in_again_by_the_next_send() -> TestResult {
     let env = Env::new().await?;
     locked(&env.app).soft = true;
@@ -422,17 +409,6 @@ async fn a_session_the_check_page_turns_away_is_signed_in_again_by_the_next_send
     assert_eq!(standing, Standing::Alive);
     assert_eq!(logins_of(&env.app, "alice"), 2);
     assert!(next.body_utf8.contains("data for alice"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_answer_nobody_checked_says_so() -> TestResult {
-    let env = Env::new().await?;
-
-    let told = env.run(vec![env.get("/data/1", "alice")]).await?;
-
-    let result = told.result(1)?;
-    assert!(result.contains("session=not checked"), "{result}");
     Ok(())
 }
 

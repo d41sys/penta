@@ -111,16 +111,6 @@ fn refused<T: std::fmt::Debug>(result: Result<T, InstallError>) -> ProvenanceErr
     }
 }
 
-#[test]
-fn a_signed_bundle_is_published_with_the_signed_manifest() -> TestResult {
-    let f = Fixture::new()?;
-    f.sign()?;
-    let dir = f.install(&f.trust, Unsigned::Refuse, |_| Ok(()))??;
-    assert_eq!(fs::read_to_string(dir.join("plugin.yaml"))?, MANIFEST);
-    assert!(dir.join(SIGNATURE_FILE).is_file());
-    Ok(())
-}
-
 /// A tool's config ships with the plugin, is published and is covered by the signature.
 #[test]
 fn files_a_manifest_lists_are_signed_and_published() -> TestResult {

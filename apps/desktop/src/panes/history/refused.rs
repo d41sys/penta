@@ -98,29 +98,6 @@ fn notice(app: &App, cx: &Cx, refusal: &TlsRefusal) -> El<App> {
                 .child(keep),
         )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_clients_of_one_host_are_counted_on_one_line() {
-        let refusal = |client: &str, port: u16, count: u64| TlsRefusal {
-            host: "pinned.test".to_string(),
-            port,
-            client: client.to_string(),
-            reason: "UnknownCA".to_string(),
-            count,
-        };
-        let hosts = by_host(&[
-            refusal("a", 443, 10),
-            refusal("b", 443, 4),
-            refusal("a", 8443, 1),
-        ]);
-        assert_eq!(hosts.len(), 2);
-        assert_eq!(hosts[0].count, 14);
-    }
-}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod button_tests {

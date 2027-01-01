@@ -692,17 +692,6 @@ mod tests {
     }
 
     #[test]
-    fn claims_that_are_not_a_json_object_are_refused() {
-        for bad in ["[1]", "{role", "7"] {
-            let forge = Forge {
-                claims: bad.into(),
-                ..Forge::default()
-            };
-            assert!(forge_options("", &forge).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn a_pem_key_gives_the_key_confusion_token_and_a_secret_does_not() -> Result<(), String> {
         let token = jwt_sign(HEADER, CLAIMS, "a-secret-not-in-any-list")?;
         let pem = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----";

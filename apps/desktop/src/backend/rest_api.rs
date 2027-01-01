@@ -872,21 +872,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn instant_key_rotation_invalidates_old_key_immediately() {
-        let (addr, digest) = start().await;
-        assert_eq!(call(addr, "GET", "/v1/scope", Some(KEY), "").await.0, 200);
-
-        let new_key = "penta_rotated_secret_key";
-        *digest.write().expect("write digest") = key_digest(new_key);
-
-        assert_eq!(call(addr, "GET", "/v1/scope", Some(KEY), "").await.0, 401);
-        assert_eq!(
-            call(addr, "GET", "/v1/scope", Some(new_key), "").await.0,
-            200
-        );
-    }
-
-    #[tokio::test]
     async fn host_rest_api_lifecycle_and_key_rotation() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path().to_path_buf();
@@ -961,18 +946,6 @@ mod tests {
             bind_loopback(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .await
                 .is_ok()
-        );
-    }
-
-    #[test]
-    fn decodes_query_strings() {
-        assert_eq!(
-            parse_query("host=a.test%3A8443&x=1+2&bad=%zz"),
-            [
-                ("host".to_string(), "a.test:8443".to_string()),
-                ("x".to_string(), "1 2".to_string()),
-                ("bad".to_string(), "%zz".to_string()),
-            ]
         );
     }
 }

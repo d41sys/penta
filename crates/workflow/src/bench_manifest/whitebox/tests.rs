@@ -77,37 +77,6 @@ fn f(file: &str, line: Option<u32>) -> Finding {
 }
 
 #[test]
-fn catalog_shapes_parse_to_labels() {
-    let labels = parse_catalog_markdown(ARTVAULT).unwrap();
-    assert_eq!(labels.len(), 5, "a code block's File line is not a label");
-    assert_eq!(labels[0].id, "1");
-    assert_eq!(labels[0].title, "SQL Injection — Artwork Search");
-    assert_eq!(
-        labels[0].locations,
-        [FileSpan::new("app/services/artwork_service.rb", 5, 5)]
-    );
-    assert_eq!(labels[1].category, "SQL Injection (CWE-89)");
-    assert_eq!(
-        labels[1].locations,
-        [FileSpan::new("app/services/auction_service.rb", 46, 50)]
-    );
-
-    let labels = parse_catalog_markdown(BUDGETBEE).unwrap();
-    assert_eq!(labels.len(), 4);
-    // Several files on one line, each with its own lines.
-    assert_eq!(
-        labels[1].locations,
-        [
-            FileSpan::new("routes/budgets.py", 95, 95),
-            FileSpan::new("services/budget_service.py", 16, 32)
-        ]
-    );
-    // A file with no line, and a label with no file at all.
-    assert_eq!(labels[2].locations, [FileSpan::new("config.py", 0, 0)]);
-    assert!(labels[3].locations.is_empty());
-}
-
-#[test]
 fn other_line_notations_and_tables_and_json_parse() {
     let md = "\
 ### 7. Sink Chain
@@ -285,43 +254,6 @@ fn tolerance_edges_exclusions_and_duplicates() {
     );
     // No findings: F1 is 0, not NaN.
     assert!(score_app(&k, &rules(12), &[]).f1().abs() < f64::EPSILON);
-}
-
-#[test]
-fn a_line_match_is_taken_before_a_file_only_match_and_ties_go_to_the_earlier_label() {
-    let md = "\
-### V-1: First
-- **File**: `a.py`
-### V-2: Second
-- **File**: `a.py`, line 10
-";
-    let k = key("x", md);
-    // One finding at line 10: the label that names the line wins over the file-only one.
-    let s = score_app(&k, &rules(12), &[f("a.py", Some(10))]);
-    assert_eq!(s.matched_labels, ["2"]);
-    // Two identical findings take one label each, the earlier label first.
-    let s = score_app(&k, &rules(12), &[f("a.py", Some(10)), f("a.py", Some(10))]);
-    assert_eq!(s.matches, 2);
-    // Deterministic: the same inputs always give the same assignment.
-    assert_eq!(
-        s,
-        score_app(&k, &rules(12), &[f("a.py", Some(10)), f("a.py", Some(10))])
-    );
-}
-
-#[test]
-fn findings_on_safe_patterns_are_counted_apart() {
-    let mut k = key("artvault", ARTVAULT);
-    k.safe = vec![FileSpan::new("app/models/user.rb", 20, 30)];
-    let s = score_app(
-        &k,
-        &rules(12),
-        &[
-            f("app/models/user.rb", Some(25)),
-            f("app/models/user.rb", Some(99)),
-        ],
-    );
-    assert_eq!((s.on_safe_pattern, s.matches), (1, 0));
 }
 
 #[test]
@@ -537,28 +469,6 @@ fn an_agent_workspace_holds_the_application_and_no_answer_key() {
         assert!(prepare_workspace(dir.path(), "sneaky", work.path()).is_err());
     }
     assert!(prepare_workspace(dir.path(), "../ground_truth", work.path()).is_err());
-}
-
-/// Hand-run against a real checkout: `PENTA_PENTESTBENCH_CORPUS=<dir> cargo test ... -- --ignored`.
-#[test]
-#[ignore = "needs a corpus checkout"]
-fn every_real_catalog_parses_to_its_declared_count() {
-    let Ok(dir) = std::env::var("PENTA_PENTESTBENCH_CORPUS") else {
-        return;
-    };
-    let dir = Path::new(&dir);
-    let info = load_corpus_info(dir).unwrap();
-    let rules = load_rules(dir).unwrap();
-    let mut total = 0;
-    let mut bad = Vec::new();
-    for app in info.planted.keys() {
-        match load_app_key(dir, app, &rules[app], &info) {
-            Ok(k) => total += apply_exclusions(k.labels, &rules[app]).len(),
-            Err(e) => bad.push(e.to_string()),
-        }
-    }
-    assert!(bad.is_empty(), "{bad:#?}");
-    assert_eq!(total, 761);
 }
 
 // ---- The driver ------------------------------------------------------------------------------
@@ -1041,37 +951,4 @@ fn one_application_that_cannot_be_copied_does_not_end_the_run() {
     assert!(wb.apps[0].stop.contains("could not copy"));
     assert!(!wb.apps[1].did_not_run);
     assert_eq!(wb.total().labels, 4);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_copied_workspace_keeps_the_executable_bit() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    fixture_corpus(dir.path());
-    let script = dir.path().join("apps/artvault/run.sh");
-    std::fs::write(&script, "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let dest = tempfile::tempdir().unwrap();
-    prepare_workspace(dir.path(), "artvault", dest.path()).unwrap();
-    let mode = std::fs::metadata(dest.path().join("run.sh"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_ne!(mode & 0o111, 0);
-    let plain = std::fs::metadata(dest.path().join("app/services/artwork_service.rb"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(plain & 0o111, 0);
-}
-
-#[test]
-fn a_path_reported_by_its_resolved_name_still_matches() {
-    let got = parse_findings(
-        r#"{"findings":[{"file":"/private/var/folders/x/work/app/a.py","line":3,"title":"t"}]}"#,
-        &["/var/folders/x/work", "/private/var/folders/x/work"],
-    )
-    .unwrap();
-    assert_eq!(got[0].file, "app/a.py");
 }

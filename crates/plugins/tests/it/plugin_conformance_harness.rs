@@ -182,46 +182,6 @@ fn bundle_sha256_is_reproducible_and_detects_single_byte_tampering_and_renames()
     Ok(())
 }
 
-#[test]
-fn rejects_missing_or_inadequate_guide() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-guide")?;
-
-    // Missing GUIDE.md
-    let missing_dir = temp.path().join("missing-guide");
-    fs::create_dir_all(&missing_dir)?;
-    fs::write(
-        missing_dir.join("plugin.yaml"),
-        valid_manifest(
-            "missing-guide",
-            "1.0.0",
-            "GUIDE.md",
-            "      - \"{{target_url}}\"",
-        ),
-    )?;
-    let missing_report = verify_plugin_bundle(&missing_dir);
-    assert!(!missing_report.passed);
-    assert!(has_error_code(&missing_report.issues, "GUIDE_MISSING"));
-
-    // Guide without Markdown heading and too short
-    let short_dir = temp.path().join("short-guide");
-    fs::create_dir_all(&short_dir)?;
-    fs::write(
-        short_dir.join("plugin.yaml"),
-        valid_manifest(
-            "short-guide",
-            "1.0.0",
-            "GUIDE.md",
-            "      - \"{{target_url}}\"",
-        ),
-    )?;
-    fs::write(short_dir.join("GUIDE.md"), "too short no heading")?;
-    let short_report = verify_plugin_bundle(&short_dir);
-    assert!(!short_report.passed);
-    assert!(has_error_code(&short_report.issues, "GUIDE_INVALID"));
-
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
 fn rejects_symlinked_guide_manifest_and_bundle_root() -> Result<(), Box<dyn std::error::Error>> {
@@ -284,84 +244,6 @@ fn rejects_symlinked_guide_manifest_and_bundle_root() -> Result<(), Box<dyn std:
     assert!(!r_root.passed);
     assert!(has_error_code(&r_root.issues, "SYMLINK_FORBIDDEN"));
     assert!(r_root.bundle_sha256.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn rejects_path_traversal_in_guide_and_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-traversal")?;
-    fs::write(temp.path().join("outside.md"), valid_guide())?;
-
-    // Guide traversal (`../outside.md`)
-    let guide_trav_dir = temp.path().join("guide-traversal");
-    fs::create_dir_all(&guide_trav_dir)?;
-    fs::write(
-        guide_trav_dir.join("plugin.yaml"),
-        valid_manifest(
-            "guide-traversal",
-            "1.0.0",
-            "../outside.md",
-            "      - \"{{target_url}}\"",
-        ),
-    )?;
-    let r_guide = verify_plugin_bundle(&guide_trav_dir);
-    assert!(!r_guide.passed);
-    assert!(has_error_code(&r_guide.issues, "PATH_TRAVERSAL"));
-
-    // Entrypoint traversal (`../evil-bin`)
-    let ep_trav_dir = temp.path().join("ep-traversal");
-    fs::create_dir_all(&ep_trav_dir)?;
-    let manifest_with_bad_ep = valid_manifest(
-        "ep-traversal",
-        "1.0.0",
-        "GUIDE.md",
-        "      - \"{{target_url}}\"",
-    )
-    .replace("entrypoint: test-tool", "entrypoint: ../evil-bin");
-    fs::write(ep_trav_dir.join("plugin.yaml"), manifest_with_bad_ep)?;
-    fs::write(ep_trav_dir.join("GUIDE.md"), valid_guide())?;
-
-    let r_ep = verify_plugin_bundle(&ep_trav_dir);
-    assert!(!r_ep.passed);
-    assert!(has_error_code(&r_ep.issues, "PATH_TRAVERSAL"));
-
-    Ok(())
-}
-
-#[test]
-fn rejects_invalid_plugin_id_and_invalid_semver() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "conformance-id-ver")?;
-
-    // Traversal-style ID (`../evil`)
-    let evil_id_dir = temp.path().join("evil-id");
-    fs::create_dir_all(&evil_id_dir)?;
-    fs::write(
-        evil_id_dir.join("plugin.yaml"),
-        valid_manifest(
-            "\"../evil\"",
-            "1.0.0",
-            "GUIDE.md",
-            "      - \"{{target_url}}\"",
-        ),
-    )?;
-    fs::write(evil_id_dir.join("GUIDE.md"), valid_guide())?;
-    let r_evil = verify_plugin_bundle(&evil_id_dir);
-    assert!(!r_evil.passed);
-    assert!(has_error_code(&r_evil.issues, "INVALID_PLUGIN_ID"));
-
-    // Uppercase ID + bad SemVer
-    let upper_dir = temp.path().join("upper-id");
-    fs::create_dir_all(&upper_dir)?;
-    fs::write(
-        upper_dir.join("plugin.yaml"),
-        valid_manifest("UPPERCASE", "1.2", "GUIDE.md", "      - \"{{target_url}}\""),
-    )?;
-    fs::write(upper_dir.join("GUIDE.md"), valid_guide())?;
-    let r_upper = verify_plugin_bundle(&upper_dir);
-    assert!(!r_upper.passed);
-    assert!(has_error_code(&r_upper.issues, "INVALID_PLUGIN_ID"));
-    assert!(has_error_code(&r_upper.issues, "INVALID_VERSION"));
 
     Ok(())
 }

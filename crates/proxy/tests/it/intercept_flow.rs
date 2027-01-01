@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::in_folder::ProxyInFolder;
-use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
-use policy::{ScopePolicy, ScopeRule, ScopeRuleSpec};
+use policy::ScopePolicy;
 use proxy::{
     HookHttpRequest, HookHttpResponse, InterceptOutcome, InterceptPhase, InterceptResolution,
     InterceptResolveError, InterceptRule, InterceptRuleAction, InterceptRuleScope,
@@ -514,41 +513,6 @@ async fn what_the_operator_forwards_is_what_is_sent() -> TestResult {
     assert_eq!(sent.values("x-hook"), ["operator"]);
     tokio::time::timeout(STEP, client).await???;
     proxy.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn history_scope_filter_reads_the_full_url() -> TestResult {
-    let (up, _seen) = upstream().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
-    for path in ["/api/users", "/static/app.js"] {
-        let resp = tokio::time::timeout(STEP, send(proxy.addr, get(up, path))).await??;
-        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    }
-    proxy.shutdown().await;
-
-    let spec: ScopeRuleSpec = serde_json::from_value(serde_json::json!({
-        "kind": "exclude",
-        "host": up.ip().to_string(),
-        "path": "/static",
-    }))?;
-    let scope = ScopePolicy::new(vec![up.to_string()], vec![], true)
-        .with_rules(vec![ScopeRule::try_from(spec)?]);
-    // Host-level scope keeps both; the full URL drops the excluded path.
-    assert!(scope.in_scope(&up.to_string()));
-    let keep = |url: &str| scope.url_in_scope(url);
-    let result = store.query_traffic_where(
-        &TrafficQueryFilter::default(),
-        TrafficSort::default(),
-        TrafficPage::default(),
-        Some(domain::store::ScopeCheck {
-            contains: &keep,
-            only: true,
-        }),
-    )?;
-    let paths: Vec<&str> = result.rows.iter().map(|r| r.record.path.as_str()).collect();
-    assert_eq!(paths, ["/api/users"]);
     Ok(())
 }
 

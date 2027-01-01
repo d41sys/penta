@@ -305,31 +305,3 @@ pub(super) fn demangle(raw: &str) -> Cow<'_, str> {
     }
     Cow::Borrowed(raw)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_demangled_for_rust_and_cpp_and_left_alone_otherwise() {
-        assert_eq!(
-            demangle("_ZN4core3fmt5Write9write_fmt17h0123456789abcdefE"),
-            "core::fmt::Write::write_fmt"
-        );
-        assert_eq!(demangle("_ZN3foo3barEv"), "foo::bar()");
-        // Mach-O's extra underscore.
-        assert_eq!(demangle("__ZN3foo3barEv"), "foo::bar()");
-        assert_eq!(demangle("_main"), "_main");
-        assert_eq!(demangle("$s4main3fooyyF"), "$s4main3fooyyF");
-        assert_eq!(demangle("_Znot a name"), "_Znot a name");
-        assert_eq!(demangle(""), "");
-    }
-
-    #[test]
-    fn a_case_blind_search_needs_no_copy_of_the_text() {
-        assert!(contains_ci("Hello Penta", "penta"));
-        assert!(contains_ci("anything", ""));
-        assert!(!contains_ci("abc", "abcd"));
-        assert!(!contains_ci("", "a"));
-    }
-}

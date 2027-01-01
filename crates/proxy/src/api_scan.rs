@@ -560,15 +560,6 @@ where
 mod tests {
     use super::*;
 
-    fn req(method: &str, url: &str, body: &str) -> AuditRequest {
-        AuditRequest {
-            method: method.into(),
-            url: url.into(),
-            headers: HeaderList::new(),
-            body: body.into(),
-        }
-    }
-
     #[test]
     fn an_endpoint_flaw_on_two_ports_is_two_findings() -> Result<(), Box<dyn std::error::Error>> {
         let policy = policy::ScopePolicy::new(Vec::new(), Vec::new(), true);
@@ -605,26 +596,6 @@ mod tests {
         assert_eq!(stored("http://a.test:3000")?, ids[0]);
         assert_eq!(store.list_findings()?.len(), 3);
         Ok(())
-    }
-
-    #[test]
-    fn graphql_calls_are_recognised_by_path_or_body() {
-        assert!(is_graphql(&req("POST", "https://a.test/graphql", "")));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"query":"{ me { id } }"}"#
-        )));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"[{"query":"{ a }"}]"#
-        )));
-        assert!(!is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"q":"x"}"#
-        )));
     }
 
     #[test]

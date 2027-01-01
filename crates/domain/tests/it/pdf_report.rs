@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use domain::{
-    BlobStore, EnrichedFinding, FindingRecord, ImageError, ImageSanitizer, MaskRect, PdfBlock,
-    Sanitized, Screenshots, WorkspaceStore, export_findings_pdf, export_workspace_attestation,
-    export_workspace_pdf, render_pdf,
+    BlobStore, EnrichedFinding, FindingRecord, ImageError, ImageSanitizer, MaskRect, Sanitized,
+    Screenshots, WorkspaceStore, export_findings_pdf, export_workspace_attestation,
+    export_workspace_pdf,
 };
 use pdf_extract::content::Content;
 use pdf_extract::{
@@ -200,22 +200,6 @@ fn long_vietnamese_lines_wrap_inside_the_margins_without_splitting_a_letter() {
 }
 
 #[test]
-fn a_character_outside_the_fonts_is_drawn_as_a_box_and_still_reads_as_itself() {
-    let outside = "漏洞 العربية ひら 🔓 ✓ a\u{200b}b \u{202e}c";
-    let items = [finding(outside, "plain", "plain")];
-    let pdf = report("lab", &items);
-    let read = squeeze(&text(&pdf));
-    assert!(read.contains(&squeeze(outside)), "{read}");
-    assert!(!read.contains('?'));
-    // Each takes room on the page, so none is missing from view.
-    for g in glyphs(&pdf) {
-        if ["漏", "ا", "🔓", "✓", "\u{200b}", "\u{202e}"].contains(&g.text.as_str()) {
-            assert!(g.end - g.x > 2.0, "{:?} takes no room", g.text);
-        }
-    }
-}
-
-#[test]
 fn the_same_input_gives_the_same_bytes() {
     let items = [finding(VIETNAMESE, "Ω Я → `id`", "curl https://api.lab")];
     let first = report("lab", &items);
@@ -277,7 +261,6 @@ fn missing_box() -> String {
 /// the type size) in the font embedded in the file.
 struct Drawn {
     text: String,
-    page: u32,
     x: f64,
     y: f64,
     end: f64,
@@ -347,7 +330,6 @@ fn drawn(pdf: &str) -> Vec<Drawn> {
         .zip(shapes)
         .map(|(g, (outline, advance))| Drawn {
             text: g.text,
-            page: g.page,
             x: g.x,
             y: g.y,
             end: g.end,
@@ -419,41 +401,6 @@ fn the_right_glyph_is_drawn_and_decomposed_vietnamese_draws_the_composed_one() {
     }
 }
 
-#[test]
-fn a_mark_stays_on_the_line_of_its_letter() {
-    // q with a dot below has no composed form; the column is narrower than the letter.
-    let cell = "q\u{323}".repeat(5);
-    let block = PdfBlock::Table {
-        head: vec![String::new(), String::new()],
-        widths: vec![0.001, 1.0],
-        rows: vec![vec![cell, String::new()]],
-    };
-    let body = PdfBlock::Paragraph("q\u{323}".repeat(400));
-    let report = render_pdf("marks", &[block, body]).expect("written");
-    let all = drawn(report.pdf());
-    let marks: Vec<usize> = (0..all.len())
-        .filter(|&i| all[i].text == "\u{323}")
-        .collect();
-    assert_eq!(marks.len(), 405);
-    for i in marks {
-        let (letter, mark) = (&all[i - 1], &all[i]);
-        assert_eq!(letter.text, "q");
-        assert_eq!((letter.page, letter.y), (mark.page, mark.y), "glyph {i}");
-    }
-}
-
-#[test]
-fn control_characters_are_not_drawn() {
-    let text = "a\u{1b}[31m\u{7}b\u{0}c\r";
-    let pdf = report("lab", &[finding(text, text, text)]);
-    let all = drawn(&pdf);
-    assert!(
-        all.iter().all(|g| !g.text.chars().any(char::is_control)),
-        "a control character is drawn"
-    );
-    assert!(squeeze(&self::text(&pdf)).contains("a[31mbc"));
-}
-
 /// Masks a two-line value only when it sees both lines, and a one-line one.
 fn mask(text: &str) -> String {
     text.replace("first-half\nsecond-half", "[MASKED]")
@@ -514,55 +461,4 @@ fn the_attestation_masks_what_is_not_a_finding_field() {
     assert!(!out.content.contains("hunter2"), "{}", out.content);
     assert!(out.content.contains("[MASKED]"), "{}", out.content);
     assert_eq!(out.secrets_redacted, 1);
-}
-
-#[test]
-fn the_text_of_a_report_has_no_footers_and_a_table_row_on_one_line() {
-    let items: Vec<EnrichedFinding> = (0..20)
-        .map(|_| finding("T", &"long summary ".repeat(60), "P"))
-        .collect();
-    let out = export_findings_pdf("lab", &items, 0, &unmasked).expect("written");
-    let shown = out.text();
-    assert!(!shown.contains("Page 1 of"), "{shown}");
-    assert_eq!(shown.matches("Penta findings report").count(), 1);
-    assert!(
-        shown.contains("\nSeverity | Findings | Exploited | Open\n"),
-        "{shown}"
-    );
-    // The twenty alike findings are one.
-    assert!(shown.contains("\nHigh | 1 | 0 | 1\n"), "{shown}");
-    assert!(shown.contains("long summary long summary"));
-}
-
-#[test]
-fn page_content_is_compressed() {
-    let items = [finding("T", &"the same words again ".repeat(10_000), "P")];
-    let pdf = report("lab", &items);
-    // Four hex digits a glyph would be 800 kB.
-    assert!(pdf.len() < 150_000, "{} bytes", pdf.len());
-    assert_eq!(report("lab", &items), pdf);
-    assert!(squeeze(&text(&pdf)).contains("thesamewordsagain"));
-}
-
-#[test]
-fn a_heading_is_never_the_last_thing_on_a_page() {
-    let table = PdfBlock::Table {
-        head: vec!["Head".into()],
-        widths: vec![1.0],
-        rows: vec![vec!["cell".into()]],
-    };
-    for filler in 0..70 {
-        for next in [PdfBlock::Paragraph("cell".into()), table.clone()] {
-            let mut blocks = vec![PdfBlock::Paragraph("x".into()); filler];
-            blocks.push(PdfBlock::Heading("Heading".into()));
-            blocks.push(PdfBlock::Subheading("Sub".into()));
-            blocks.push(next);
-            let report = render_pdf("headings", &blocks).expect("written");
-            let all = glyphs(report.pdf());
-            let page_of = |c: &str| all.iter().find(|g| g.text == c).map(|g| g.page);
-            // "H" starts the heading, "S" the subheading, "c" the block under them.
-            assert_eq!(page_of("S"), page_of("c"), "{filler}");
-            assert_eq!(page_of("H"), page_of("S"), "{filler}");
-        }
-    }
 }

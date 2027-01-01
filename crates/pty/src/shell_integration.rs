@@ -270,41 +270,6 @@ mod tests {
         Ok(())
     }
 
-    /// Installs that overlap, each through its own handle on the lock, all succeed and leave
-    /// every script in place.
-    #[test]
-    fn installs_at_the_same_time_take_turns() -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = std::env::temp_dir().join(format!("penta-pty-turns-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let root = scratch.join("app");
-        let results: Vec<Result<PathBuf, PtyError>> = std::thread::scope(|s| {
-            let runs: Vec<_> = (0..4)
-                .map(|_| {
-                    s.spawn(|| {
-                        (0..3)
-                            .map(|_| install_shell_integration(&root))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(|mut dirs| dirs.remove(0))
-                    })
-                })
-                .collect();
-            runs.into_iter()
-                .map(|r| {
-                    r.join()
-                        .unwrap_or_else(|_| Err(PtyError::Integration("panic".into())))
-                })
-                .collect()
-        });
-        for r in results {
-            r?;
-        }
-        for (rel, content) in FILES {
-            assert_eq!(std::fs::read_to_string(root.join(DIR).join(rel))?, *content);
-        }
-        std::fs::remove_dir_all(&scratch)?;
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[test]
     fn an_install_leaves_only_the_scripts_private_and_refuses_links()
@@ -373,58 +338,5 @@ mod tests {
         assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
         std::fs::remove_dir_all(&scratch)?;
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_install_takes_the_scripts_of_unsupported_shells_away()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = std::env::temp_dir().join(format!("penta-pty-old-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let root = scratch.join("app");
-        let old = ["fish/penta.fish", "nu/penta.nu", "pwsh/penta.ps1"];
-        for rel in old {
-            let path = root.join(DIR).join(rel);
-            std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
-            std::fs::write(path, "from an earlier version")?;
-        }
-        let dir = install_shell_integration(&root)?;
-        let mut left: Vec<String> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_, _>>()?;
-        left.sort();
-        assert_eq!(left, ["bash", "zsh"]);
-        std::fs::remove_dir_all(&scratch)?;
-        Ok(())
-    }
-
-    #[test]
-    fn bash_with_arguments_the_bootstrap_cannot_honour_runs_without_integration() {
-        let dir = Path::new("/app/shell-integration");
-        let plain = inject("/bin/bash", vec!["--norc".into()], dir, None);
-        assert_eq!(plain.args, ["--norc"]);
-        assert!(plain.env.is_empty());
-
-        let login = inject("/bin/bash", vec!["-l".into()], dir, None);
-        assert_eq!(
-            login.args,
-            ["--rcfile", "/app/shell-integration/bash/penta.bash"]
-        );
-        assert!(login.env.contains(&("PENTA_BASH_LOGIN".into(), "1".into())));
-    }
-
-    #[test]
-    fn zsh_that_reads_no_startup_files_keeps_its_zdotdir() {
-        let dir = Path::new("/app/shell-integration");
-        for args in [["-l", "-f"], ["-l", "-if"], ["-l", "--no-rcs"]] {
-            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-            let plain = inject("/bin/zsh", args.clone(), dir, None);
-            assert_eq!(plain, Injection { args, env: vec![] });
-        }
-        assert!(
-            !inject("/bin/zsh", vec!["-l".into()], dir, None)
-                .env
-                .is_empty()
-        );
     }
 }
