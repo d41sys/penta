@@ -3,9 +3,10 @@
 //!
 //! A channel's address lets anyone who has it post there, so the channels are kept with the
 //! other secrets, outside the workspace (see [`crate::secret_file`]). The store queues each new
-//! finding while a channel is on; [`deliver_new_findings`] empties the queue. What may leave is
-//! an [`AlertSnapshot`] and nothing else. An address is resolved once and pinned for each try,
-//! private, link-local and metadata addresses are refused, and a redirect is not followed.
+//! finding, and one whose severity rises, while a channel is on; [`deliver_new_findings`] empties
+//! the queue. What may leave is an [`AlertSnapshot`] and nothing else. An address is resolved once
+//! and pinned for each try, private, link-local and metadata addresses are refused, and a redirect
+//! is not followed.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -17,7 +18,8 @@ use domain::{
     severity_rank, should_dispatch_alert,
 };
 use policy::stop::{self, Ticket, WorkKind};
-use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy};
+use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy, ScopeRuleKind};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
@@ -26,7 +28,7 @@ use crate::passive::secret_scanner;
 use crate::secret_file::{ALERT_CHANNELS, Secrets};
 
 const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ANSWER_WITHIN_MS: u64 = 10_000;
 
 /// Maximum number of delivery attempts permitted by `AlertRetryPolicy`.
 pub const MAX_ALERT_RETRY_ATTEMPTS: usize = 4;
@@ -47,6 +49,8 @@ const MAX_CHANNELS: usize = 20;
 /// How much of an answer is read for the error some services put in a 200.
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
 const LOCAL_ONLY: &str = "this workspace keeps its data local, so nothing was sent";
+const NOT_HTTPS: &str = "the address must be https: over http anyone on the way can read it";
+const EXCLUDED: &str = "this workspace's scope excludes that address";
 
 // ---- The channels -------------------------------------------------------------------------
 
@@ -73,12 +77,20 @@ impl std::fmt::Debug for NewAlertChannel {
     }
 }
 
+/// What the channel file holds. The folder it is in stands for a path, where another workspace
+/// may be by now: channels are only those of the workspace they name.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    workspace: String,
+    channels: Vec<AlertChannelConfig>,
+}
+
 /// The alert channels of `store`, each with its address: show [`AlertChannelConfig::masked_target`].
 ///
 /// # Errors
 /// They cannot be read.
 pub fn alert_channels(store: &WorkspaceStore) -> Result<Vec<AlertChannelConfig>, String> {
-    Secrets::of(store)?.map_or_else(|| Ok(Vec::new()), |secrets| read(&secrets))
+    Secrets::of(store)?.map_or_else(|| Ok(Vec::new()), |secrets| read(store, &secrets))
 }
 
 /// Whether the workspace had channels that are not on this computer: it was moved, copied or
@@ -209,13 +221,17 @@ fn held<'a>(
     found.ok_or_else(|| "this channel is gone".to_string())
 }
 
-fn read(secrets: &Secrets) -> Result<Vec<AlertChannelConfig>, String> {
-    match secrets.read(ALERT_CHANNELS)? {
-        // Serde's message may quote what it read.
-        Some(text) => serde_json::from_slice(&text)
-            .map_err(|e| format!("{ALERT_CHANNELS} is not valid (line {})", e.line())),
-        None => Ok(Vec::new()),
-    }
+fn read(store: &WorkspaceStore, secrets: &Secrets) -> Result<Vec<AlertChannelConfig>, String> {
+    let Some(text) = secrets.read(ALERT_CHANNELS)? else {
+        return Ok(Vec::new());
+    };
+    // Serde's message may quote what it read.
+    let kept: Kept = serde_json::from_slice(&text)
+        .map_err(|e| format!("{ALERT_CHANNELS} is not valid (line {})", e.line()))?;
+    let ours = store
+        .is_workspace(&kept.workspace)
+        .map_err(|e| e.to_string())?;
+    Ok(if ours { kept.channels } else { Vec::new() })
 }
 
 fn queue_for(store: &WorkspaceStore, channels: &[AlertChannelConfig]) -> Result<(), String> {
@@ -237,7 +253,7 @@ fn edit(
     }
     secrets.can_save()?;
     let _lock = secrets.lock(ALERT_CHANNELS)?;
-    let mut channels = read(&secrets)?;
+    let mut channels = read(store, &secrets)?;
     if channels.is_empty() {
         // What a workspace from elsewhere queued was not for the channel added now.
         store.set_alerts_on(false).map_err(|e| e.to_string())?;
@@ -246,8 +262,13 @@ fn edit(
     if channels.is_empty() {
         secrets.remove(ALERT_CHANNELS)?;
     } else {
-        let text = Zeroizing::new(serde_json::to_vec(&channels).map_err(|e| e.to_string())?);
+        let kept = Kept {
+            workspace: store.workspace_id().map_err(|e| e.to_string())?,
+            channels,
+        };
+        let text = Zeroizing::new(serde_json::to_vec(&kept).map_err(|e| e.to_string())?);
         secrets.write(ALERT_CHANNELS, &text)?;
+        channels = kept.channels;
     }
     queue_for(store, &channels)?;
     Ok(channels)
@@ -282,6 +303,12 @@ fn check_address<'a>(
     {
         return Err(refused_address(ip));
     }
+    if parsed.scheme() == "http" && !is_this_computer(host) {
+        return Err(NOT_HTTPS.to_string());
+    }
+    if excluded(scope, &parsed) {
+        return Err(EXCLUDED.to_string());
+    }
     if kind == AlertChannelKind::Telegram && !parsed.query_pairs().any(|(k, _)| k == "chat_id") {
         return Err(format!(
             "a Telegram address ends in the chat to post to: {}",
@@ -289,6 +316,23 @@ fn check_address<'a>(
         ));
     }
     Ok(address)
+}
+
+fn is_this_computer(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether the scope's exclude rules or deny list hold `address`.
+fn excluded(scope: &ScopePolicy, address: &Url) -> bool {
+    let host = address.host_str().unwrap_or_default().to_string();
+    matches!(
+        egress(scope, host).evaluate_url(address.as_str(), ActionRisk::Passive),
+        PolicyDecision::Deny { .. }
+    )
 }
 
 fn refused_address(ip: IpAddr) -> String {
@@ -360,12 +404,33 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
     text
 }
 
-/// What `channel` is sent of `alerts`: those it asks for, or one message counting them.
-fn messages(channel: &AlertChannelConfig, alerts: &[AlertSnapshot]) -> Vec<AlertSnapshot> {
-    let wanted: Vec<&AlertSnapshot> = alerts
+/// The alerts of `alerts`, each with its finding's id, that `channel` asks for and was not told
+/// of. From now on it was.
+fn claimed<'a>(
+    store: &WorkspaceStore,
+    channel: &AlertChannelConfig,
+    alerts: &'a [(String, AlertSnapshot)],
+) -> Result<Vec<&'a AlertSnapshot>, String> {
+    let wanted: Vec<&(String, AlertSnapshot)> = alerts
         .iter()
-        .filter(|alert| should_dispatch_alert(channel, alert))
+        .filter(|(_, alert)| should_dispatch_alert(channel, alert))
         .collect();
+    let ranks: Vec<(&str, u8)> = wanted
+        .iter()
+        .map(|(id, alert)| (id.as_str(), severity_rank(&alert.severity)))
+        .collect();
+    let new = store
+        .claim_finding_alerts(&channel.id, &ranks)
+        .map_err(|e| e.to_string())?;
+    Ok(wanted
+        .into_iter()
+        .zip(new)
+        .filter_map(|((_, alert), new)| new.then_some(alert))
+        .collect())
+}
+
+/// `wanted` as messages: each its own, or one counting them.
+fn messages(wanted: Vec<&AlertSnapshot>) -> Vec<AlertSnapshot> {
     if wanted.len() <= TOLD_ONE_BY_ONE {
         return wanted.into_iter().cloned().collect();
     }
@@ -389,6 +454,8 @@ pub struct AlertRetryPolicy {
     pub max_attempts: usize,
     pub initial_backoff_ms: u64,
     pub max_backoff_ms: u64,
+    /// How long a channel has to answer one try.
+    pub answer_within_ms: u64,
 }
 
 impl Default for AlertRetryPolicy {
@@ -397,6 +464,7 @@ impl Default for AlertRetryPolicy {
             max_attempts: 3,
             initial_backoff_ms: 500,
             max_backoff_ms: 2_000,
+            answer_within_ms: MAX_ANSWER_WITHIN_MS,
         }
     }
 }
@@ -407,6 +475,7 @@ impl AlertRetryPolicy {
         max_attempts: 1,
         initial_backoff_ms: 0,
         max_backoff_ms: 0,
+        answer_within_ms: MAX_ANSWER_WITHIN_MS,
     };
 
     /// Clamp retry attempts to `1..=4` and backoff bounds to `<= 5_000` ms so callers cannot hang.
@@ -419,6 +488,7 @@ impl AlertRetryPolicy {
             max_attempts,
             initial_backoff_ms,
             max_backoff_ms,
+            answer_within_ms: self.answer_within_ms.min(MAX_ANSWER_WITHIN_MS),
         }
     }
 
@@ -437,11 +507,12 @@ impl AlertRetryPolicy {
 }
 
 /// Send the findings that wait to the channels that ask for them, and keep what became of each
-/// message. Returns those. A finding is taken off the queue before it is sent: one is told of
-/// once at most, whoever else delivers.
+/// message. Returns those. A finding is taken off the queue, and each message recorded, before
+/// it is sent: a channel is told once at most, and one that was cut off is still listed.
 ///
 /// # Errors
-/// The queue or the channels cannot be read; what waits keeps waiting.
+/// The queue or the channels cannot be read, and what waits keeps waiting; or the database
+/// cannot be written once it was taken, and nothing is sent.
 pub async fn deliver_new_findings(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
@@ -452,23 +523,28 @@ pub async fn deliver_new_findings(
         return Ok(Vec::new());
     }
     let channels = alert_channels(store)?;
-    let alerts: Vec<AlertSnapshot> = store
+    let alerts: Vec<(String, AlertSnapshot)> = store
         .take_finding_alerts()
         .map_err(|e| e.to_string())?
         .iter()
         .filter(|finding| !finding_is_resolved(&finding.status, ""))
-        .map(|finding| snapshot(store, finding))
+        .map(|finding| (finding.id.clone(), snapshot(store, finding)))
         .collect();
+    let mut outgoing = Vec::with_capacity(channels.len());
+    for channel in &channels {
+        let begun: Vec<_> = messages(claimed(store, channel, &alerts)?)
+            .iter()
+            .map(|message| begin(store, channel, message))
+            .collect();
+        outgoing.push((channel, begun));
+    }
     // Beside one another: a channel that does not answer holds up no other.
-    let sends = channels.iter().map(|channel| {
-        let messages = messages(channel, &alerts);
-        async move {
-            let mut records = Vec::with_capacity(messages.len());
-            for message in &messages {
-                records.push(deliver(store, scope, channel, message, retry, ticket).await);
-            }
-            records
+    let sends = outgoing.into_iter().map(|(channel, begun)| async move {
+        let mut records = Vec::with_capacity(begun.len());
+        for message in begun {
+            records.push(deliver(store, scope, channel, message, retry, ticket).await);
         }
+        records
     });
     Ok(futures_util::future::join_all(sends)
         .await
@@ -495,7 +571,8 @@ pub async fn send_test_alert(
         asset: String::new(),
     };
     let once = AlertRetryPolicy::ONCE;
-    Ok(deliver(store, scope, channel, &message, &once, Ticket::now()).await)
+    let message = begin(store, channel, &message);
+    Ok(deliver(store, scope, channel, message, &once, Ticket::now()).await)
 }
 
 /// How one message ended.
@@ -515,17 +592,38 @@ impl End {
     }
 }
 
+/// Record `message` as on its way to `channel`.
+fn begin(
+    store: &WorkspaceStore,
+    channel: &AlertChannelConfig,
+    message: &AlertSnapshot,
+) -> (AlertDeliveryRecord, Value) {
+    let payload = render_alert_payload(channel.kind, message);
+    let mut record = AlertDeliveryRecord {
+        id: 0,
+        channel_id: channel.id.clone(),
+        channel_name: channel.name.clone(),
+        timestamp_ms: crate::now_ms(),
+        status: AlertOutcome::Sending,
+        http_status: None,
+        latency_ms: 0,
+        error_text: String::new(),
+        payload_json: payload.to_string(),
+    };
+    // A database that cannot be written loses the record and not the message.
+    record.id = store.record_alert_delivery(&record).unwrap_or_default();
+    (record, payload)
+}
+
 async fn deliver(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
     channel: &AlertChannelConfig,
-    message: &AlertSnapshot,
+    (mut record, payload): (AlertDeliveryRecord, Value),
     retry: &AlertRetryPolicy,
     ticket: Ticket,
 ) -> AlertDeliveryRecord {
-    let timestamp_ms = crate::now_ms();
     let started = Instant::now();
-    let payload = render_alert_payload(channel.kind, message);
     // A stop ends the message under way, its retries and those behind it.
     let end = if ticket.is_stopped() {
         End::without_answer(AlertOutcome::Stopped, stop::Stopped.to_string())
@@ -537,24 +635,18 @@ async fn deliver(
                 End::without_answer(AlertOutcome::Stopped, stopped.to_string())
             })
     };
-    let mut record = AlertDeliveryRecord {
-        id: 0,
-        channel_id: channel.id.clone(),
-        channel_name: channel.name.clone(),
-        timestamp_ms,
-        status: end.outcome,
-        http_status: end.http_status,
-        latency_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-        error_text: end.error,
-        payload_json: payload.to_string(),
-    };
-    // A database that cannot be written loses the record; the message is gone all the same.
-    record.id = store.record_alert_delivery(&record).unwrap_or_default();
+    record.status = end.outcome;
+    record.http_status = end.http_status;
+    record.latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    record.error_text = end.error;
+    // Not written, it reads as unsure later; the caller has what became of it.
+    let _ = store.finish_alert_delivery(&record);
     record
 }
 
 /// Try until the channel takes the message, backing off after what may pass: HTTP 429 and 5xx,
-/// a failed lookup or connection. A refused address, a redirect or another 4xx is final.
+/// a failed lookup or connection. A refused address, a redirect or another 4xx is final, and so
+/// is a missing answer: the message may have arrived.
 async fn send_with_retry(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
@@ -569,7 +661,8 @@ async fn send_with_retry(
         if store.local_only().on {
             return End::without_answer(AlertOutcome::Held, LOCAL_ONLY);
         }
-        let failure = match post(channel, payload, scope).await {
+        let within = Duration::from_millis(retry.answer_within_ms);
+        let failure = match post(channel, payload, scope, within).await {
             Ok(status) => {
                 return End {
                     outcome: AlertOutcome::Sent,
@@ -582,7 +675,7 @@ async fn send_with_retry(
         attempt += 1;
         if !failure.may_pass || attempt >= retry.max_attempts {
             return End {
-                outcome: AlertOutcome::Failed,
+                outcome: failure.outcome,
                 http_status: failure.http_status,
                 error: failure.why,
             };
@@ -592,6 +685,7 @@ async fn send_with_retry(
 }
 
 struct Failure {
+    outcome: AlertOutcome,
     http_status: Option<u16>,
     why: String,
     /// Whether another try may do better.
@@ -601,6 +695,7 @@ struct Failure {
 impl Failure {
     fn last(why: impl Into<String>) -> Self {
         Self {
+            outcome: AlertOutcome::Failed,
             http_status: None,
             why: why.into(),
             may_pass: false,
@@ -616,12 +711,20 @@ impl Failure {
 }
 
 /// The policy an alert is sent under: only the channel's own host, never one the workspace
-/// denies, and a loopback address only where the workspace has the loopback lab on.
+/// denies or excludes, and a loopback address only where the workspace has the loopback lab on.
 fn egress(scope: &ScopePolicy, host: String) -> ScopePolicy {
     ScopePolicy::new(
         vec![host],
         scope.deny_hosts().to_vec(),
         scope.allow_loopback_lab(),
+    )
+    .with_rules(
+        scope
+            .rules()
+            .iter()
+            .filter(|rule| rule.spec().kind == ScopeRuleKind::Exclude)
+            .cloned()
+            .collect(),
     )
 }
 
@@ -630,6 +733,7 @@ async fn post(
     channel: &AlertChannelConfig,
     payload: &Value,
     scope: &ScopePolicy,
+    answer_within: Duration,
 ) -> Result<u16, Failure> {
     // All that any message below may say of the address.
     let masked = mask_alert_endpoint(&channel.endpoint_url);
@@ -641,6 +745,9 @@ async fn post(
     let host = parsed
         .host_str()
         .ok_or_else(|| Failure::last("the address names no host"))?;
+    if excluded(scope, &parsed) {
+        return Err(Failure::last(EXCLUDED));
+    }
     let bare_host = host.trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().unwrap_or(443);
     let named = match parsed.port() {
@@ -653,25 +760,35 @@ async fn post(
     let addr = resolver
         .resolve_and_pin(&egress(scope, named), host, port, ActionRisk::Passive)
         .await
+        // The error's own words name the host, which may hold the secret.
         .map_err(|e| match e {
             DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. } => {
-                Failure::passing(format!("cannot look up {masked}: {e}"))
+                Failure::passing(format!("cannot look up {masked}"))
             }
             DnsPinError::ForbiddenIp { ip, .. } => Failure::last(refused_address(ip)),
-            e => Failure::last(format!("{masked} was refused: {e}")),
+            _ => Failure::last(EXCLUDED),
         })?
         .first()
         .copied()
         .ok_or_else(|| Failure::passing(format!("{masked} has no address")))?;
+    if parsed.scheme() == "http" && !addr.ip().is_loopback() {
+        return Err(Failure::last(NOT_HTTPS));
+    }
 
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(WEBHOOK_CONNECT_TIMEOUT)
-        .timeout(WEBHOOK_REQUEST_TIMEOUT)
+        .timeout(answer_within)
         .redirect(reqwest::redirect::Policy::none());
     if bare_host.parse::<IpAddr>().is_err() {
         builder = builder.resolve(bare_host, addr);
     }
+    let unsure = |http_status| Failure {
+        outcome: AlertOutcome::Unsure,
+        http_status,
+        why: format!("{masked} did not answer; the message may have arrived"),
+        may_pass: false,
+    };
     let client = builder
         .build()
         .map_err(|e| Failure::last(format!("cannot send: {}", e.without_url())))?;
@@ -680,10 +797,21 @@ async fn post(
         .json(payload)
         .send()
         .await
-        .map_err(|e| Failure::passing(format!("{masked} did not answer: {}", e.without_url())))?;
+        .map_err(|e| {
+            if e.is_connect() {
+                Failure::passing(format!("cannot connect to {masked}"))
+            } else {
+                unsure(None)
+            }
+        })?;
     let status = answer.status().as_u16();
+    // A gateway that gave up waiting may have passed it on.
+    if status == 504 {
+        return Err(unsure(Some(status)));
+    }
     if !answer.status().is_success() {
         return Err(Failure {
+            outcome: AlertOutcome::Failed,
             http_status: Some(status),
             why: format!("{masked} answered HTTP {status}"),
             may_pass: matches!(status, 429 | 500..=599),
@@ -698,6 +826,7 @@ async fn post(
     }
     match refusal_in(channel.kind, &body) {
         Some(why) => Err(Failure {
+            outcome: AlertOutcome::Failed,
             http_status: Some(status),
             why: format!("{masked} refused the message: {why}"),
             may_pass: false,

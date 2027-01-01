@@ -1,9 +1,9 @@
 //! Which findings wait for an alert, and what became of the alerts sent (`finding_alerts`).
 //!
-//! Every way of recording a finding, in any process, ends in an insert into `findings`, so a
-//! trigger there is the one place that queues. An update of a known finding fires nothing, and
-//! `finding_alerts` keeps a row for each finding ever queued: one that is deleted and found
-//! again is not told of twice.
+//! Every way of recording a finding, in any process, ends in an insert into `findings` or an
+//! update of it, so triggers there are the one place that queues: a new finding, and one whose
+//! severity rises. `finding_alerts_told` keeps the severity each channel was told a finding at, so
+//! a channel hears of it once at each: also when it is deleted and found again.
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -12,17 +12,36 @@ use super::{FindingRecord, StoreError, WorkspaceStore, clamp_query_limit, unix_m
 use crate::text_enum::text_enum;
 
 pub(super) const MIGRATION_NAME: &str = "0048_finding_alerts";
-// `WHERE NOT EXISTS` and not `OR IGNORE`: an `OR REPLACE` of the outer insert would win over it.
+// The ranks are those of `notify::severity_rank`. `WHERE NOT EXISTS` and not `OR IGNORE`: an
+// `OR REPLACE` of the outer insert would win over it.
 pub(super) const MIGRATION_SQL: &str = r#"
 CREATE TABLE finding_alerts (
     finding_id TEXT PRIMARY KEY,
     queued_at_ms INTEGER NOT NULL,
     taken_at_ms INTEGER
 );
+CREATE TABLE finding_alerts_told (
+    finding_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    severity_rank INTEGER NOT NULL,
+    PRIMARY KEY (finding_id, channel_id)
+);
 CREATE INDEX idx_finding_alerts_waiting ON finding_alerts(queued_at_ms) WHERE taken_at_ms IS NULL;
 CREATE TRIGGER trg_findings_queue_alert AFTER INSERT ON findings
 WHEN EXISTS (SELECT 1 FROM workspace_kv WHERE key = 'alert_channels' AND value = 'on')
 BEGIN
+    INSERT INTO finding_alerts (finding_id, queued_at_ms)
+    SELECT NEW.id, CAST(strftime('%s', 'now') AS INTEGER) * 1000
+    WHERE NOT EXISTS (SELECT 1 FROM finding_alerts WHERE finding_id = NEW.id);
+END;
+CREATE TRIGGER trg_findings_requeue_alert AFTER UPDATE OF severity ON findings
+WHEN CASE lower(trim(NEW.severity)) WHEN 'critical' THEN 4 WHEN 'high' THEN 3
+        WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END
+    > CASE lower(trim(OLD.severity)) WHEN 'critical' THEN 4 WHEN 'high' THEN 3
+        WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END
+    AND EXISTS (SELECT 1 FROM workspace_kv WHERE key = 'alert_channels' AND value = 'on')
+BEGIN
+    UPDATE finding_alerts SET taken_at_ms = NULL WHERE finding_id = NEW.id;
     INSERT INTO finding_alerts (finding_id, queued_at_ms)
     SELECT NEW.id, CAST(strftime('%s', 'now') AS INTEGER) * 1000
     WHERE NOT EXISTS (SELECT 1 FROM finding_alerts WHERE finding_id = NEW.id);
@@ -36,11 +55,19 @@ const ALERTS_KV: &str = "alert_channels";
 /// How many deliveries are kept.
 const DELIVERIES_KEPT: i64 = 200;
 
+/// Longer than any send takes. One still under way after that was left by a Penta that ended.
+const SENDING_AT_MOST_MS: i64 = 5 * 60 * 1000;
+const LEFT_UNSENT: &str = "Penta ended while this was being sent, so it may not have arrived";
+
 text_enum! {
     /// What became of an alert.
     AlertOutcome {
+        /// Under way.
+        Sending = "sending",
         Sent = "sent",
         Failed = "failed",
+        /// Sent without an answer, so it may have arrived. It is not sent again.
+        Unsure = "unsure",
         /// Held back because the workspace's data is kept local.
         Held = "held",
         /// Ended by Stop all.
@@ -149,7 +176,66 @@ impl WorkspaceStore {
         Ok(findings)
     }
 
-    /// Keep what became of an alert, and let go of the oldest beyond the newest 200.
+    /// Mark `channel` as told of `findings`, each with its [`crate::severity_rank`], and return
+    /// for each whether it had not been told of it at that severity or a worse one.
+    ///
+    /// # Errors
+    /// The database cannot be written; then none is marked.
+    pub fn claim_finding_alerts(
+        &self,
+        channel: &str,
+        findings: &[(&str, u8)],
+    ) -> Result<Vec<bool>, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = {
+            let mut claim = tx.prepare(
+                "INSERT INTO finding_alerts_told (finding_id, channel_id, severity_rank)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(finding_id, channel_id) DO UPDATE SET
+                     severity_rank = excluded.severity_rank
+                 WHERE excluded.severity_rank > finding_alerts_told.severity_rank",
+            )?;
+            findings
+                .iter()
+                .map(|(finding, rank)| {
+                    let told = claim.execute(params![finding, channel, i64::from(*rank)])?;
+                    Ok::<bool, StoreError>(told > 0)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Keep what became of the alert recorded as `rec.id`.
+    ///
+    /// # Errors
+    /// The database cannot be written.
+    pub fn finish_alert_delivery(&self, rec: &AlertDeliveryRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE alert_deliveries SET status = ?2, http_status = ?3, latency_ms = ?4,
+                 error_text = ?5
+             WHERE id = ?1",
+            params![
+                rec.id,
+                rec.status.as_str(),
+                rec.http_status.map(i64::from),
+                rec.latency_ms,
+                rec.error_text
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Keep an alert, and let go of the oldest beyond the newest 200.
     ///
     /// # Errors
     /// The database cannot be written.
@@ -181,7 +267,7 @@ impl WorkspaceStore {
         Ok(id)
     }
 
-    /// The newest deliveries first.
+    /// The newest deliveries first. One that was never finished reads as unsure.
     ///
     /// # Errors
     /// The database cannot be read.
@@ -193,6 +279,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left_before = unix_ms() - SENDING_AT_MOST_MS;
         let rows = conn
             .prepare(
                 "SELECT id, channel_id, channel_name, timestamp_ms, status, http_status,
@@ -202,15 +289,22 @@ impl WorkspaceStore {
             .query_map([clamp_query_limit(limit)], |row| {
                 let status: String = row.get(4)?;
                 let http_status: Option<i64> = row.get(5)?;
+                let timestamp_ms: i64 = row.get(3)?;
+                let mut status = AlertOutcome::from_stored(&status);
+                let mut error_text: String = row.get(7)?;
+                if status == AlertOutcome::Sending && timestamp_ms < left_before {
+                    status = AlertOutcome::Unsure;
+                    error_text = LEFT_UNSENT.to_string();
+                }
                 Ok(AlertDeliveryRecord {
                     id: row.get(0)?,
                     channel_id: row.get(1)?,
                     channel_name: row.get(2)?,
-                    timestamp_ms: row.get(3)?,
-                    status: AlertOutcome::from_stored(&status),
+                    timestamp_ms,
+                    status,
                     http_status: http_status.and_then(|v| u16::try_from(v).ok()),
                     latency_ms: row.get(6)?,
-                    error_text: row.get(7)?,
+                    error_text,
                     payload_json: row.get(8)?,
                 })
             })?

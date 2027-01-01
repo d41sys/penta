@@ -3190,6 +3190,14 @@ impl WorkspaceStore {
         )?)
     }
 
+    /// Whether `id` is the [`Self::workspace_id`] of this workspace, without giving it one.
+    ///
+    /// # Errors
+    /// When the settings cannot be read.
+    pub fn is_workspace(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.get_kv("workspace_id")?.is_some_and(|ours| ours == id))
+    }
+
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
         let (value, refused) = match self.refuse_over_inactive(key, value)? {
             Some((rest, refusal)) => (Cow::Owned(rest), Err(refusal)),

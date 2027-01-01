@@ -19,6 +19,8 @@ pub(crate) struct AlertsView {
     pub left_behind: bool,
     /// Nothing is sent, because the workspace's data is kept local.
     pub held: bool,
+    /// The passive-only lock is on, which does not hold alerts back.
+    pub passive_only: bool,
 }
 
 /// A change to the channels.
@@ -56,7 +58,7 @@ pub(super) async fn watch(store: WorkspaceStore, scope: Arc<tokio::sync::Mutex<S
     }
 }
 
-fn view(store: &WorkspaceStore) -> Result<AlertsView, String> {
+fn view(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<AlertsView, String> {
     let channels = alerts::alert_channels(store)?;
     Ok(AlertsView {
         deliveries: store
@@ -64,6 +66,7 @@ fn view(store: &WorkspaceStore) -> Result<AlertsView, String> {
             .map_err(|e| e.to_string())?,
         left_behind: alerts::alert_channels_left_behind(store, &channels),
         held: store.local_only().on,
+        passive_only: scope.passive_only_lock(),
         channels,
     })
 }
@@ -73,8 +76,10 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<AlertsView, String>> + Send + 'static {
         let store = self.store.clone();
+        let scope = self.scope_snapshot();
         async move {
-            tokio::task::spawn_blocking(move || view(&store))
+            let scope = scope.await;
+            tokio::task::spawn_blocking(move || view(&store, &scope))
                 .await
                 .map_err(|e| e.to_string())?
         }
@@ -101,7 +106,7 @@ impl Host {
                         Vec::new()
                     }
                 };
-                view(&store)
+                view(&store, &scope)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -117,8 +122,9 @@ impl Host {
         let store = self.store.clone();
         let scope = self.scope_snapshot();
         async move {
-            let sent = alerts::send_test_alert(&store, &scope.await, &id).await?;
-            Ok((sent, view(&store)?))
+            let scope = scope.await;
+            let sent = alerts::send_test_alert(&store, &scope, &id).await?;
+            Ok((sent, view(&store, &scope)?))
         }
     }
 }

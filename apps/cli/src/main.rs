@@ -2527,8 +2527,9 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let signed = match &key {
                 Some(key) => {
-                    let receipt =
-                        archive_receipt::sign(&out, key, now_epoch_ms()).map_err(|e| {
+                    let exported = &summary.archive_blake3;
+                    let receipt = archive_receipt::sign(&out, exported, key, now_epoch_ms())
+                        .map_err(|e| {
                             format!("{} was exported, but not signed: {e}", out.display())
                         })?;
                     Some((receipt, key.public_key_hex()))
@@ -5393,6 +5394,9 @@ enum Stoppable {
     Itself,
     /// It is dropped where it stands.
     Dropped,
+    /// It reads what it was given to the end; only the alerts it sends meanwhile end. A signal
+    /// ends it at once.
+    OnlyAlerts,
 }
 
 fn stoppable(command: &Commands) -> Stoppable {
@@ -5413,6 +5417,11 @@ fn stoppable(command: &Commands) -> Stoppable {
         | Commands::Mcp { .. }
         | Commands::Alerts { .. }
         | Commands::Bench { .. } => Stoppable::Dropped,
+        Commands::Ingest { .. }
+        | Commands::IngestCapture { .. }
+        | Commands::ImportHar { .. }
+        | Commands::ImportBurp { .. }
+        | Commands::ImportApi { .. } => Stoppable::OnlyAlerts,
         _ => Stoppable::No,
     }
 }
@@ -5452,7 +5461,7 @@ fn heed_termination(how: Stoppable) -> std::io::Result<()> {
     policy::stop::on_termination(move |signal| {
         // Before anything ends: the command, returning because its work did, reads it.
         SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
-        if asked || how == Stoppable::No {
+        if asked || matches!(how, Stoppable::No | Stoppable::OnlyAlerts) {
             end_now(signal);
         }
         asked = true;

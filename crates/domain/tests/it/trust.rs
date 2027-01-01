@@ -385,6 +385,7 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
         "finding_alerts",
         Err("which findings wait; sent only to channels kept outside the workspace"),
     ),
+    ("finding_alerts_told", Err("what was told already")),
     ("approval_history", Err("a log")),
     ("command_audit_log", Err("a log")),
     ("protection_audit_log", Err("a log")),

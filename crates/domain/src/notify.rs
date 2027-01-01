@@ -3,6 +3,7 @@
 //! inspired by ARTEX (`notify/`). Delivery and where channels are kept: `proxy::alerts`.
 
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -177,7 +178,33 @@ fn contains_any_keyword(text: &str, keywords: &[String]) -> bool {
         .any(|k| !k.is_empty() && lower.contains(&k))
 }
 
-/// Mask webhook URL credentials, paths, query tokens, and fragments for safe display
+/// The services' own hosts, which are the same for everybody.
+const SERVICE_HOSTS: [&str; 9] = [
+    "hooks.slack.com",
+    "discord.com",
+    "discordapp.com",
+    "api.telegram.org",
+    "oapi.dingtalk.com",
+    "open.feishu.cn",
+    "open.larksuite.com",
+    "qyapi.weixin.qq.com",
+    "localhost",
+];
+
+/// `host` without the part before its last two names: some services put the secret there
+/// (`https://<secret>.hooks.example`).
+fn mask_host(host: &str) -> String {
+    if SERVICE_HOSTS.contains(&host) || host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let mut names = host.trim_end_matches('.').rsplitn(3, '.');
+    match (names.next(), names.next(), names.next()) {
+        (Some(last), Some(own), Some(_)) => format!("•••.{own}.{last}"),
+        _ => host.to_string(),
+    }
+}
+
+/// Mask webhook URL credentials, subdomains, paths, query tokens, and fragments for safe display
 /// in UI and event logs, emitting strictly `{scheme}://{host}[:{port}]/•••` or `"•••"`
 /// if unparseable.
 #[must_use]
@@ -185,6 +212,7 @@ pub fn mask_alert_endpoint(url: &str) -> String {
     let Some((scheme, host, port)) = parse_endpoint_origin(url) else {
         return "•••".to_string();
     };
+    let host = mask_host(&host);
     let is_default_port = matches!(
         (scheme.as_str(), port),
         ("http", Some(80)) | ("https", Some(443))
@@ -380,13 +408,13 @@ pub fn render_alert_payload(kind: AlertChannelKind, alert: &AlertSnapshot) -> Va
             })
         }
         AlertChannelKind::Discord => json!({
-            "content": truncate_chars(&line, DISCORD_MAX_CONTENT_CHARS),
+            "content": truncate_chars(&sanitize_markdown(&line), DISCORD_MAX_CONTENT_CHARS),
             "embeds": [{
-                "title": truncate_chars(&title_clean, DISCORD_MAX_TITLE_CHARS),
+                "title": truncate_chars(&sanitize_markdown(&title_clean), DISCORD_MAX_TITLE_CHARS),
                 "fields": [
                     { "name": "Severity", "value": non_empty_field_value(&sev, MAX_FIELD_VALUE_CHARS), "inline": true },
-                    { "name": "Class", "value": non_empty_field_value(&vuln_clean, MAX_FIELD_VALUE_CHARS), "inline": true },
-                    { "name": "Asset", "value": non_empty_field_value(&asset_clean, MAX_FIELD_VALUE_CHARS), "inline": true }
+                    { "name": "Class", "value": non_empty_field_value(&sanitize_markdown(&vuln_clean), MAX_FIELD_VALUE_CHARS), "inline": true },
+                    { "name": "Asset", "value": non_empty_field_value(&sanitize_markdown(&asset_clean), MAX_FIELD_VALUE_CHARS), "inline": true }
                 ]
             }],
             // A title cannot ping a channel.
@@ -539,11 +567,11 @@ mod tests {
         );
         assert_eq!(
             mask_alert_endpoint("https://user:s3cr3t@hooks.example.com:8443/v1?token=abc#frag"),
-            "https://hooks.example.com:8443/•••"
+            "https://•••.example.com:8443/•••"
         );
         assert_eq!(
             mask_alert_endpoint("https://api.example.com?access_token=topsecret"),
-            "https://api.example.com/•••"
+            "https://•••.example.com/•••"
         );
         assert_eq!(
             mask_alert_endpoint("https://[::1]:8443/webhook?secret=1"),
@@ -551,7 +579,11 @@ mod tests {
         );
         assert_eq!(
             mask_alert_endpoint("https://hooks.example.com:443/secret"),
-            "https://hooks.example.com/•••"
+            "https://•••.example.com/•••"
+        );
+        assert_eq!(
+            mask_alert_endpoint("https://s3cr3t.eu.relay.test/in"),
+            "https://•••.relay.test/•••"
         );
         // Unparseable / hostile inputs must never leak credentials
         assert_eq!(mask_alert_endpoint("not-a-url-secret"), "•••");
@@ -581,6 +613,10 @@ mod tests {
         let content = discord["content"].as_str().ok_or("missing content")?;
         assert!(title.chars().count() <= DISCORD_MAX_TITLE_CHARS);
         assert!(content.chars().count() <= DISCORD_MAX_CONTENT_CHARS);
+        assert!(
+            !content.contains("[phish](") && !title.contains("[phish]("),
+            "a title must not become a link in Discord"
+        );
 
         let slack = render_alert_payload(AlertChannelKind::Slack, &hostile);
         let slack_text = slack["blocks"][0]["text"]["text"]

@@ -4,6 +4,7 @@
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use domain::{
@@ -21,6 +22,8 @@ use crate::{open_guest_store, open_reader, printable, scope_policy};
 /// How many deliveries `list` shows.
 const DELIVERIES_SHOWN: usize = 10;
 const MAX_ADDRESS_BYTES: u64 = 8 * 1024;
+/// How long a command that is done waits for its last alerts.
+const FINISH_WITHIN: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Kind {
@@ -244,7 +247,10 @@ fn delivery_line(record: &AlertDeliveryRecord) -> String {
 }
 
 fn list(workspace: &Path, json: bool) -> Result<(), String> {
-    let store = open_reader(&WorkspaceLayout::from_root(workspace))?;
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = open_reader(&layout)?;
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let passive_only = scope_policy(&manifest, &store)?.passive_only_lock();
     let channels = alerts::alert_channels(&store)?;
     let deliveries = store
         .list_alert_deliveries(DELIVERIES_SHOWN)
@@ -270,6 +276,7 @@ fn list(workspace: &Path, json: bool) -> Result<(), String> {
             "channels": channels,
             "channels_left_behind": left_behind,
             "held_by_local_only": held,
+            "passive_only": passive_only,
             "deliveries": deliveries,
         });
         let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
@@ -289,6 +296,10 @@ fn list(workspace: &Path, json: bool) -> Result<(), String> {
     }
     if held && !channels.is_empty() {
         println!("This workspace keeps its data local, so no alert is sent.");
+    } else if passive_only && !channels.is_empty() {
+        println!(
+            "The passive-only lock does not hold alerts back: they go to your channels, never to a target."
+        );
     }
     if !deliveries.is_empty() {
         println!("Last deliveries:");
@@ -318,8 +329,18 @@ impl Sending {
     /// the next command or in the desktop app.
     pub async fn finish(self) {
         drop(self.ended);
+        let sending = self.task.abort_handle();
         // It only ends early by a panic, which has been reported.
-        let _ = self.task.await;
+        if tokio::time::timeout(FINISH_WITHIN, self.task)
+            .await
+            .is_err()
+        {
+            sending.abort();
+            eprintln!(
+                "warning: an alert channel does not answer, so some alerts may not have been \
+                 sent: see `penta-cli alerts list`"
+            );
+        }
     }
 }
 
@@ -327,6 +348,8 @@ async fn send_until(workspace: PathBuf, end: oneshot::Receiver<()>) {
     let layout = WorkspaceLayout::from_root(&workspace);
     let mut end = pin!(end);
     let mut store = None;
+    // Said once while it lasts.
+    let mut failing = false;
     loop {
         let last = tokio::select! {
             _ = &mut end => true,
@@ -342,10 +365,14 @@ async fn send_until(workspace: PathBuf, end: oneshot::Receiver<()>) {
                 eprintln!("warning: alerts for new findings: {}", printable(&err));
             }
         }
-        if let Some(store) = &store
-            && let Err(err) = send_waiting(&layout, store).await
-        {
-            eprintln!("warning: alerts for new findings: {}", printable(&err));
+        if let Some(store) = &store {
+            let sent = send_waiting(&layout, store).await;
+            if let Err(err) = &sent
+                && !failing
+            {
+                eprintln!("warning: alerts for new findings: {}", printable(err));
+            }
+            failing = sent.is_err();
         }
         if last {
             return;

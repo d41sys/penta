@@ -32,10 +32,19 @@ pub fn signing_key(file: &Path) -> Result<SigningKeyPair, String> {
         .map_err(|e| format!("{} is not a 32-byte hex seed: {e}", file.display()))
 }
 
-/// Write the receipt of `archive` beside it, signed with `key`.
-pub fn sign(archive: &Path, key: &SigningKeyPair, now_ms: i64) -> Result<PathBuf, String> {
+/// Write the receipt of `archive` beside it, signed with `key`. `exported` is the BLAKE3 of what
+/// was written there: another file in its place since is not signed for.
+pub fn sign(
+    archive: &Path,
+    exported: &str,
+    key: &SigningKeyPair,
+    now_ms: i64,
+) -> Result<PathBuf, String> {
     let receipt = compute_archive_integrity_receipt(archive, &key.public_key_hex(), now_ms)
         .map_err(|e| e.to_string())?;
+    if receipt.archive_blake3 != exported {
+        return Err("the file there is no longer the archive that was exported".to_string());
+    }
     let signature = sign_domain_payload(
         key.signing_key(),
         ARCHIVE_RECEIPT_DOMAIN,
@@ -83,4 +92,30 @@ pub fn check(archive: &Path, file: &Path, key: &str) -> Result<ArchiveIntegrityR
         ));
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_put_in_the_place_of_the_exported_one_is_not_signed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("workspace");
+        domain::init_workspace(&workspace, "lab", &[])?;
+        let export = |name: &str, now| {
+            let to = dir.path().join(name);
+            domain::archive::export_workspace_archive(&workspace, &to, now).map(|made| (to, made))
+        };
+        let (ours, summary) = export("ours.tar.gz", 1)?;
+        fs::write(workspace.join("notes.md"), "somebody else's")?;
+        let (theirs, _) = export("theirs.tar.gz", 2)?;
+        let key = SigningKeyPair::from_seed_hex(&"11".repeat(32))?;
+
+        fs::rename(&theirs, &ours)?;
+        assert!(sign(&ours, &summary.archive_blake3, &key, 3).is_err());
+        assert!(!beside(&ours).exists());
+        Ok(())
+    }
 }

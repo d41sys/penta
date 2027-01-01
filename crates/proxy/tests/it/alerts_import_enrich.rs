@@ -6,10 +6,11 @@ use domain::{
     AlertChannelKind, AlertOutcome, AssetInterceptRuleRecord, AssetKind, AssetNode, EventBus,
     FindingRecord, VerdictSource, WorkspaceStore,
 };
-use policy::ScopePolicy;
+use policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 use proxy::ProxyPipelineControls;
 use proxy::alerts::{
-    AlertRetryPolicy, NewAlertChannel, add_alert_channel, deliver_new_findings, send_test_alert,
+    AlertRetryPolicy, NewAlertChannel, add_alert_channel, alert_channels, deliver_new_findings,
+    send_test_alert, sync_alert_channels,
 };
 use proxy::api_import::{MAX_REPEATER_SEEDS, build_repeater_seeds_from_spec, import_api_schema};
 use proxy::enrich::{AutoEnricher, AutoEnricherConfig, enrich_asset_target};
@@ -18,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// A webhook that answers each request with the next of `statuses`, then 200, and keeps the
-/// bodies it was sent.
+/// bodies it was sent. It takes a message whose status is [`NO_ANSWER`] and says nothing.
 async fn webhook(
     statuses: &[u16],
 ) -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
@@ -28,6 +29,7 @@ async fn webhook(
     let (kept, statuses) = (Arc::clone(&got), statuses.to_vec());
     tokio::spawn(async move {
         let mut statuses = statuses.into_iter();
+        let mut silent = Vec::new();
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut request = Vec::new();
             let mut buf = vec![0_u8; 4096];
@@ -44,8 +46,14 @@ async fn webhook(
                 kept.push(body.unwrap_or_default().to_string());
             }
             let status = statuses.next().unwrap_or(200);
-            let answer =
-                format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            if status == NO_ANSWER {
+                silent.push(sock);
+                continue;
+            }
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\
+                 Connection: close\r\n\r\nok"
+            );
             let _ = sock.write_all(answer.as_bytes()).await;
         }
     });
@@ -92,10 +100,12 @@ const FAST: AlertRetryPolicy = AlertRetryPolicy {
     max_attempts: 3,
     initial_backoff_ms: 5,
     max_backoff_ms: 20,
+    answer_within_ms: 5_000,
 };
+const NO_ANSWER: u16 = 0;
 
 #[tokio::test]
-async fn a_new_finding_is_told_of_once_and_only_from_the_chosen_severity()
+async fn a_finding_is_told_of_once_at_each_severity_from_the_chosen_one()
 -> Result<(), Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
     let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
@@ -114,15 +124,22 @@ async fn a_new_finding_is_told_of_once_and_only_from_the_chosen_severity()
     assert!(bodies[2].contains("Finding first") && bodies[2].contains("shop.test"));
     assert!(!bodies[2].contains("hunter2"), "{}", bodies[2]);
 
-    // A second scan finds both again, one of them worse.
+    // A second scan finds both again.
     record(&store, "first", "high")?;
-    record(&store, "minor", "critical")?;
+    record(&store, "minor", "medium")?;
     assert!(
         deliver_new_findings(&store, &lab(), &FAST)
             .await?
             .is_empty()
     );
-    assert_eq!(hits(&got).len(), 3);
+    // One turns out worse, and is found so again, also after a scan that thought less of it.
+    for severity in ["critical", "critical", "low", "critical"] {
+        record(&store, "minor", severity)?;
+        deliver_new_findings(&store, &lab(), &FAST).await?;
+    }
+    let bodies = hits(&got);
+    assert_eq!(bodies.len(), 4, "{bodies:?}");
+    assert!(bodies[3].contains("Finding minor") && bodies[3].contains("critical"));
 
     // The address is in no file of the workspace, and no record of a delivery shows it.
     for file in std::fs::read_dir(folder.path())? {
@@ -133,6 +150,55 @@ async fn a_new_finding_is_told_of_once_and_only_from_the_chosen_severity()
             assert!(!held, "{}", file.display());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_workspace_at_an_old_path_tells_nobody() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("ws");
+    std::fs::create_dir(&path)?;
+    let (address, got) = webhook(&[]).await?;
+    let store = WorkspaceStore::open(path.join("workspace.sqlite"))?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    drop(store);
+    std::fs::remove_dir_all(&path)?;
+    std::fs::create_dir(&path)?;
+
+    let store = WorkspaceStore::open(path.join("workspace.sqlite"))?;
+    assert!(alert_channels(&store)?.is_empty());
+    sync_alert_channels(&store)?;
+    record(&store, "other-client", "critical")?;
+    assert!(
+        deliver_new_findings(&store, &lab(), &FAST)
+            .await?
+            .is_empty()
+    );
+    assert!(hits(&got).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_that_may_have_arrived_or_was_redirected_is_not_sent_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[NO_ANSWER, 302]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "slow", "high")?;
+    let impatient = AlertRetryPolicy {
+        answer_within_ms: 500,
+        ..FAST
+    };
+    let sent = deliver_new_findings(&store, &lab(), &impatient).await?;
+    assert_eq!(sent[0].status, AlertOutcome::Unsure);
+    assert_eq!(hits(&got).len(), 1);
+
+    record(&store, "redirected", "high")?;
+    let sent = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert_eq!(sent[0].status, AlertOutcome::Failed);
+    assert_eq!(sent[0].http_status, Some(302));
+    assert_eq!(hits(&got).len(), 2, "the redirect was followed");
     Ok(())
 }
 
@@ -164,6 +230,7 @@ async fn an_alert_goes_to_no_private_or_metadata_address() -> Result<(), Box<dyn
         "http://10.0.0.5/hook",
         "http://[::ffff:192.168.1.1]/hook",
         "file:///etc/passwd",
+        "http://hooks.example.com/hook",
         &address,
     ] {
         let added = add_alert_channel(&store, &outside, channel(refused));
@@ -175,7 +242,20 @@ async fn an_alert_goes_to_no_private_or_metadata_address() -> Result<(), Box<dyn
     let test = send_test_alert(&store, &outside, &channels[0].id).await?;
     assert_eq!(test.status, AlertOutcome::Failed);
     assert!(!test.error_text.contains("S3CRET"), "{}", test.error_text);
-    // Nor one the workspace denies.
+    // Nor one the workspace excludes or denies.
+    let exclude = ScopeRule::try_from(ScopeRuleSpec {
+        kind: ScopeRuleKind::Exclude,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "localhost".to_string(),
+        host_regex: false,
+        port: None,
+        path: "/hook".to_string(),
+    })?;
+    let excluding = lab().with_rules(vec![exclude]);
+    assert!(add_alert_channel(&store, &excluding, channel(&named)).is_err());
+    let test = send_test_alert(&store, &excluding, &channels[0].id).await?;
+    assert_eq!(test.status, AlertOutcome::Failed);
     let denied = ScopePolicy::new(vec![], vec!["localhost".to_string()], true);
     let test = send_test_alert(&store, &denied, &channels[0].id).await?;
     assert_eq!(test.status, AlertOutcome::Failed);

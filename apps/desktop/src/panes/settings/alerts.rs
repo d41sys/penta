@@ -323,6 +323,8 @@ fn delivery_row(cx: &Cx, i: usize, sent: &AlertDeliveryRecord) -> El<App> {
         AlertOutcome::Sent => ("settings.alerts.sent", Tone::Success),
         AlertOutcome::Held => ("settings.alerts.held", Tone::Neutral),
         AlertOutcome::Stopped => ("settings.alerts.stopped", Tone::Neutral),
+        AlertOutcome::Sending => ("settings.alerts.sending", Tone::Neutral),
+        AlertOutcome::Unsure => ("settings.alerts.unsure", Tone::Warning),
         _ => ("settings.word.failed", Tone::Danger),
     };
     let line = format!(
@@ -409,5 +411,9 @@ pub(super) fn group(app: &App, cx: &Cx) -> Group<App> {
             col().w_full().gap(space::SM).children(list),
         ));
     }
-    Group::new(cx.text("settings.alerts.title"), rows).notes([cx.text("settings.alerts.carries")])
+    let passive_only = view.is_some_and(|view| view.passive_only);
+    let notes = [cx.text("settings.alerts.carries")]
+        .into_iter()
+        .chain(passive_only.then(|| cx.text("settings.alerts.passive_only")));
+    Group::new(cx.text("settings.alerts.title"), rows).notes(notes)
 }
