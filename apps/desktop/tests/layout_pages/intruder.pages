@@ -202,6 +202,35 @@ select-all
 type oops
 tick 100
 settle
+== tags-menu
+focus intruder-template-code:area
+select-all
+type POST /login HTTP/1.1
+key Enter
+type Host: 127.0.0.1
+key Enter
+key Enter
+type user=<@base64_encode>§admin§</@base64_encode>
+press intruder-tags
+tick 100
+settle
+== tags-on
+press intruder-tags:menu:6
+tick 100
+settle
+== tags-preview
+press intruder-tags
+tick 100
+press intruder-tags:menu:7
+tick 100
+settle
+== tags-unclosed
+press tag-preview-dismiss
+tick 100
+focus intruder-template-code:area
+type <@md5>
+tick 100
+settle
 == payloads-preview
 press intruder-node-type
 tick 100

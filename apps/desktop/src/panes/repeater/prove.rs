@@ -8,11 +8,12 @@ use agent::proof_gate::person::{self, Claim, Seen, Shows, Unproven};
 use agent::verifier::PocRequest;
 use proxy::ReplayRequest;
 use proxy::authz::roles::ANONYMOUS;
+use proxy::tags::{Piece, check};
 use tokio::sync::oneshot;
 use weft::kit::Tone;
 use weft::{Cx, El};
 
-use super::wire::{origin_of, prepare};
+use super::wire::{Draft, origin_of};
 use super::{Busy, Restored, Sent, Tab};
 use crate::App;
 use crate::panes::findings::words::severity_key;
@@ -92,10 +93,22 @@ pub struct Form {
 }
 
 /// The control offered first: a tab of the same group, else an earlier send that differs, else
-/// another tab.
+/// another tab, else the first there is. One with a tag that makes a new value each time is never
+/// it, since a proof refuses it.
 fn first_control(tabs: &[Tab], tab: &Tab, controls: &[Control]) -> usize {
-    let at = |wanted: &dyn Fn(&Control) -> bool| controls.iter().position(wanted);
     let other_tab = |id: &String| tabs.iter().find(|t| t.id == *id);
+    let fixed = |text: &str, tags: bool| !tags || matches!(check(&[Piece::Text(text)]), Ok(None));
+    let offered = |control: &Control| match control {
+        Control::Tab(id) => other_tab(id).is_some_and(|t| fixed(&t.text, t.tags)),
+        Control::Send(at) => tab
+            .sends
+            .iter()
+            .find(|sent| sent.sent_at_ms == *at)
+            .is_some_and(|sent| fixed(&sent.raw, sent.tags)),
+        Control::NoLogin | Control::Role(_) => true,
+    };
+    let at =
+        |wanted: &dyn Fn(&Control) -> bool| controls.iter().position(|c| wanted(c) && offered(c));
     at(&|c| {
         matches!(c, Control::Tab(id)
             if tab.group.is_some() && other_tab(id).is_some_and(|t| t.group == tab.group))
@@ -105,10 +118,11 @@ fn first_control(tabs: &[Tab], tab: &Tab, controls: &[Control]) -> usize {
         tab.sends
             .iter()
             .rev()
-            .filter(|sent| sent.raw != tab.text)
+            .filter(|sent| sent.raw != tab.text || sent.tags != tab.tags)
             .find_map(|sent| at(&|c| *c == Control::Send(sent.sent_at_ms)))
     })
     .or_else(|| at(&|c| matches!(c, Control::Tab(_))))
+    .or_else(|| at(&|_| true))
     .unwrap_or(0)
 }
 
@@ -171,12 +185,17 @@ fn open_with(app: &mut App, shows: usize, value: String) {
         return;
     };
     let id = tab.id.clone();
-    let roles = host.proof_roles(tab_request(tab).ok());
+    let request = tab.draft().prepare().and_then(|sent| poc(sent.request));
+    let roles = host.proof_roles(request.ok());
     app.spawn(roles, move |app, _, read| {
         let (roles, held) = read.unwrap_or_default();
         // Only where it was asked for, and never over a dialog the person already fills in.
         let r = &app.repeater;
-        if r.busy.is_none() && r.prove.is_none() && r.tab().is_some_and(|tab| tab.id == id) {
+        let free = r.prove.is_none()
+            && r.curl.is_none()
+            && app.tag_preview.is_none()
+            && app.decoded.is_none();
+        if free && r.busy.is_none() && r.tab().is_some_and(|tab| tab.id == id) {
             show(app, shows, value, roles, held);
         }
     });
@@ -285,8 +304,18 @@ fn poc(request: ReplayRequest) -> Result<PocRequest, String> {
     })
 }
 
-fn tab_request(tab: &Tab) -> Result<PocRequest, String> {
-    poc(prepare(&tab.text, &tab.target, tab.auto_length, tab.held.as_ref())?.request)
+/// The refusals of a tag that makes a new value each time, for the attack and for the control.
+const ATTACK_VARIES: &str = "repeater.prove.error.varies";
+const CONTROL_VARIES: &str = "repeater.prove.error.control_varies";
+
+/// The request `draft` is sent as. A proof sends the same request again, so one with a tag that
+/// makes a new value each time proves nothing: `varies` says so.
+fn request_of(draft: Draft, varies: &str) -> Result<PocRequest, String> {
+    let prepared = draft.prepare()?;
+    match prepared.varies {
+        Some(tag) => Err(crate::i18n::format(varies, &[("tag", &tag)])),
+        None => poc(prepared.request),
+    }
 }
 
 /// The answer `sent` got, when it is held.
@@ -326,7 +355,7 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
         .iter()
         .find(|t| t.id == form.tab)
         .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
-    let attack = tab_request(tab)?;
+    let attack = request_of(tab.draft(), ATTACK_VARIES)?;
     let mut control_role = None;
     let mut control_seen = None;
     let control = match form.controls.get(form.control) {
@@ -335,11 +364,12 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .iter()
                 .find(|t| t.id == *id)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
+            // An earlier answer is this request's only when it was the same request.
             control_seen = other
                 .shown()
-                .filter(|sent| sent.raw == other.text && sent.target == other.target)
+                .filter(|sent| other.holds(sent))
                 .and_then(answer);
-            tab_request(other)?
+            request_of(other.draft(), CONTROL_VARIES)?
         }
         Some(Control::Send(at)) => {
             let sent = tab
@@ -348,7 +378,13 @@ fn claim(app: &App, form: &Form) -> Result<Claim, String> {
                 .find(|sent| sent.sent_at_ms == *at)
                 .ok_or_else(|| crate::i18n::text("repeater.prove.error.gone"))?;
             control_seen = answer(sent);
-            poc(prepare(&sent.raw, &sent.target, tab.auto_length, tab.held.as_ref())?.request)?
+            let draft = Draft {
+                text: &sent.raw,
+                target: &sent.target,
+                tags: sent.tags,
+                ..tab.draft()
+            };
+            request_of(draft, CONTROL_VARIES)?
         }
         Some(Control::NoLogin) => {
             control_role = Some(ANONYMOUS.to_string());
