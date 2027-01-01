@@ -320,6 +320,7 @@ impl Sender<'_, '_> {
                 options,
             ))
             .await
+            .and_then(ReplayResponse::whole)
         {
             Ok(resp) => resp,
             Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {

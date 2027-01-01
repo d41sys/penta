@@ -8860,6 +8860,7 @@
   "repeater.prove.typed_secret": "Retest keeps the cookie or token you typed in the workspace, as it is. Treat the workspace as secret, or prove with a saved account.",
   "repeater.prove.confirm.title_most": "This proof changes data. Send up to {count} requests?",
   "repeater.prove.confirm.body_most": "{method} {url}\nIt changes data on the target. The proof sends up to {count} requests: the attack, the control and the attack again.",
+  "repeater.response.cut": "Only the start of this response arrived, so it may be missing what you look for: {why}",
   "organizer.status.new": "New",
   "organizer.status.in_progress": "In progress",
   "organizer.status.postponed": "Postponed",

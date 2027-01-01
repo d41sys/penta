@@ -444,6 +444,8 @@ impl Run {
             &self.host.store,
             options,
         ))
+        // A script cannot tell the start of an answer from all of it.
+        .map(|sent| sent.and_then(ReplayResponse::whole))
     }
 
     fn count_sent(&self) {

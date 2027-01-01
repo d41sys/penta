@@ -476,6 +476,10 @@ async fn run_steps(
         )
         .await;
         let (response, received) = match sent {
+            // A token may be in the part that never came.
+            Ok(Ok((response, _))) if response.cut.is_some() => {
+                return Err(SignInWhy::NoAnswer { step: number });
+            }
             Ok(Ok(answer)) => answer,
             Ok(Err(
                 ReplayError::PolicyDenied(_) | ReplayError::Vault(_) | ReplayError::InvalidUrl(..),
@@ -575,6 +579,9 @@ pub(crate) async fn ask(
     let Ok(Ok((response, received))) = sent else {
         return CheckResult::Unknown;
     };
+    if response.cut.is_some() {
+        return CheckResult::Unknown;
+    }
     // Judged as it came: the text the page holds may be a value the record masks.
     let received = received.unwrap_or_default();
     let body = String::from_utf8_lossy(&received.body);

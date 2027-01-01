@@ -79,6 +79,9 @@ pub struct GroupHop {
     pub traffic_id: i64,
     pub duration_ms: u64,
     pub http_version: HttpVersion,
+    /// Why the body is only the start of the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
 }
 
 impl GroupHop {
@@ -90,6 +93,7 @@ impl GroupHop {
             traffic_id: resp.traffic_id,
             duration_ms: resp.duration_ms,
             http_version: resp.http_version,
+            cut: resp.cut.clone(),
         }
     }
 }
@@ -134,6 +138,7 @@ impl GroupSendOutcome {
                     traffic_id: h.response.traffic_id,
                     duration_ms: h.response.duration_ms,
                     http_version: h.response.http_version,
+                    cut: h.response.cut.clone(),
                 })
                 .collect(),
             stop: chain.stop,
@@ -276,9 +281,12 @@ pub async fn send_group(
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
             for o in raced {
-                let (Some(req), Some(status_code), Some(traffic_id), None) =
-                    (requests.get(o.index), o.status_code, o.traffic_id, &o.error)
-                else {
+                let (Some(req), Some(status_code), Some(traffic_id), true) = (
+                    requests.get(o.index),
+                    o.status_code,
+                    o.traffic_id,
+                    o.error.is_none() || o.cut,
+                ) else {
                     let mut failed = GroupSendOutcome::failed(
                         o.index,
                         o.error.unwrap_or_else(|| "no response".to_string()),
@@ -297,6 +305,7 @@ pub async fn send_group(
                     http_version: version,
                     connection_reused: false,
                     withheld: None,
+                    cut: o.error,
                 };
                 let mut outcome = follow_raced(o.index, req, first, policy, store, &options)
                     .await
@@ -435,6 +444,7 @@ async fn exchange(
                 traffic_id,
                 duration_ms,
                 http_version: HttpVersion::Http11,
+                cut: resp.cut,
             },
             resp.headers,
         )

@@ -25,8 +25,8 @@ use proxy::Upstream;
 use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
-    HookHttpRequest, ProxyPipelineControls, ReplayOptions, ReplayRequest, ReplayResponse,
-    ToolSource, redact_response_with_vault, replay_with_options,
+    HookHttpRequest, ListenerSettings, ProxyPipelineControls, ReplayOptions, ReplayRequest,
+    ReplayResponse, ToolSource, redact_response_with_vault, replay_with_options,
 };
 use regex::{Regex, RegexBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -1564,8 +1564,21 @@ pub(crate) fn holds_handle(req: &PocRequest) -> bool {
         .any(|text| !extract_vault_handles(text).is_empty())
 }
 
+/// The time for all of a recorded send: `built_in`, or longer where the workspace's limits are.
+fn time_for(built_in: Duration, store: &WorkspaceStore, upstream: Option<&Upstream>) -> Duration {
+    match upstream {
+        Some(upstream) => upstream.timeouts(),
+        // Settings that cannot be read stop the send itself.
+        None => ListenerSettings::load(store)
+            .map(|settings| settings.timeouts)
+            .unwrap_or_default(),
+    }
+    .total(built_in)
+}
+
 /// Send `req` straight to its target as Repeater does: the vault fills the handles in, and
-/// History keeps the exchange with the handles.
+/// History keeps the exchange with the handles. It may take `built_in`, or what the limits of
+/// the workspace add up to when that is longer.
 pub(crate) async fn send_recorded(
     policy: &ScopePolicy,
     req: &PocRequest,
@@ -1573,8 +1586,9 @@ pub(crate) async fn send_recorded(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     upstream: Option<&Upstream>,
-    limit: Duration,
+    built_in: Duration,
 ) -> Result<(Observation, i64), VerifyError> {
+    let limit = time_for(built_in, store, upstream);
     let request = wire_request(req);
     let options = ReplayOptions {
         blobs,
@@ -1608,7 +1622,7 @@ fn wire_request(req: &PocRequest) -> ReplayRequest {
 
 /// What an oracle reads of an answer the replay engine got, with its History row.
 fn observed(resp: ReplayResponse) -> Result<(Observation, i64), VerifyError> {
-    if let Some(reason) = resp.withheld {
+    if let Some(reason) = resp.withheld.or(resp.cut) {
         return Err(unverifiable(&reason));
     }
     if resp.body.len() > MAX_POC_RESPONSE_BYTES {
@@ -1650,7 +1664,8 @@ fn account_behind_proxy() -> VerifyError {
     )
 }
 
-/// An oracle run on the placeholder would prove or clear a finding on nothing.
+/// An oracle run on a placeholder or on part of an answer would prove or clear a finding on
+/// nothing.
 fn unverifiable(reason: &str) -> VerifyError {
     VerifyError::PolicyDenied(format!("the response cannot be verified: {reason}"))
 }
@@ -3643,6 +3658,26 @@ mod tests {
         )
         .await;
         assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_recorded_proof_waits_as_long_as_the_workspaces_limits_say() -> TestResult {
+        let addr = serve(|_, _| (200, "ok".to_string(), Duration::from_millis(900))).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = local_policy(addr);
+        let request = get(format!("http://{addr}/"));
+        let built_in = Duration::from_millis(300);
+        let send = || send_recorded(&policy, &request, None, &store, None, None, built_in);
+        let Err(VerifyError::Replay(why)) = send().await else {
+            return Err("the built-in limit did not hold".into());
+        };
+        assert!(why.contains("timed out"), "{why}");
+
+        let mut settings = ListenerSettings::default();
+        settings.timeouts.first_byte = Some(5);
+        settings.save(&store, proxy::SecretChanges::default())?;
+        assert_eq!(send().await?.0.status, 200);
         Ok(())
     }
 

@@ -372,7 +372,10 @@ async fn run_abuse_control_test_with_pacer_now(
 
         // Pass `None` for the per-probe EventBus so raw query strings/credentials
         // never leak onto live audit streams; `publish_ace_event` emits the redacted summary.
-        let resp = match replay_request(&probe_req, policy, store, blobs, None).await {
+        let resp = match replay_request(&probe_req, policy, store, blobs, None)
+            .await
+            .and_then(ReplayResponse::whole)
+        {
             Ok(resp) => resp,
             Err(err) => {
                 if matches!(err, ReplayError::Transport(_) | ReplayError::TimedOut(_)) {

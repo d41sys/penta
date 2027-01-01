@@ -289,12 +289,12 @@ fn tab_request(tab: &Tab) -> Result<PocRequest, String> {
     poc(prepare(&tab.text, &tab.target, tab.auto_length, tab.held.as_ref())?.request)
 }
 
-/// The answer `sent` got, when it is held.
+/// The answer `sent` got, when all of it is held.
 fn answer(sent: &Sent) -> Option<Seen> {
     let hop = sent
         .hops
         .first()
-        .filter(|hop| hop.restored == Restored::Live)?;
+        .filter(|hop| hop.restored == Restored::Live && hop.cut.is_none())?;
     Some(Seen {
         status: hop.status,
         headers: hop

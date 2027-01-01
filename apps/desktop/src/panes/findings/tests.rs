@@ -1091,6 +1091,7 @@ fn every_report_export_masks_an_opaque_credential_header() {
         http_version: Default::default(),
         connection_reused: false,
         withheld: None,
+        cut: None,
     });
     written.push(String::from_utf8(blob).unwrap());
     for copy in written {

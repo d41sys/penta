@@ -1085,6 +1085,8 @@ impl SearchedBody {
         let limit = MAX_PRIVACY_AUDIT_BODY_BYTES;
         let unread = if let Some(reason) = &resp.withheld {
             Some(format!("the body was withheld: {reason}"))
+        } else if let Some(reason) = &resp.cut {
+            Some(format!("the answer is not whole: {reason}"))
         } else if resp.status_code == 206 {
             Some("answered with a part of the page".to_string())
         } else if crate::egress::is_sse_response(&resp.headers) {
@@ -2252,6 +2254,7 @@ mod tests {
             http_version: crate::replay::HttpVersion::Http11,
             connection_reused: false,
             withheld: Some("response body withheld: made up".to_string()),
+            cut: None,
         };
         let body = SearchedBody::of(&resp);
         let (result, reason) = judge_surface(Some(true), None, 200, None, body.unread);

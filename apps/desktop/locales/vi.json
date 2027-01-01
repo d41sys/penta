@@ -8893,6 +8893,7 @@
   "repeater.prove.typed_secret": "Kiểm tra lại lưu nguyên cookie hoặc token bạn gõ trong workspace. Hãy giữ kín workspace, hoặc chứng minh bằng tài khoản đã lưu.",
   "repeater.prove.confirm.title_most": "Lần chứng minh này đổi dữ liệu. Gửi tối đa {count} request?",
   "repeater.prove.confirm.body_most": "{method} {url}\nRequest này làm thay đổi dữ liệu trên đích. Lần chứng minh gửi tối đa {count} request: tấn công, đối chứng và tấn công lặp lại.",
+  "repeater.response.cut": "Chỉ nhận được phần đầu của response này, nên có thể thiếu thứ bạn tìm: {why}",
   "organizer.status.new": "Mới",
   "organizer.status.in_progress": "Đang xử lý",
   "organizer.status.postponed": "Hoãn",

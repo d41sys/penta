@@ -461,6 +461,7 @@ pub async fn crawl_targets(
             continue;
         };
         if state.timed_out_hosts.contains(&host_key) {
+            state.miss(&url, TOO_SLOW);
             continue;
         }
 
@@ -482,6 +483,7 @@ pub async fn crawl_targets(
         }
 
         if state.timed_out_hosts.contains(&host_key) {
+            state.miss(&url, TOO_SLOW);
             continue;
         }
 
@@ -522,6 +524,9 @@ pub async fn crawl_targets(
 
     Ok(state.into_report())
 }
+
+/// Why an address of a host in [`CrawlReport::timed_out_hosts`] was not asked for.
+const TOO_SLOW: &str = "not asked for: its host did not answer in time too often";
 
 struct CrawlState<'a> {
     policy: &'a ScopePolicy,
@@ -989,6 +994,7 @@ impl<'a> CrawlState<'a> {
         };
         let host_key = format!("{}:{port}", host.to_ascii_lowercase());
         if self.timed_out_hosts.contains(&host_key) {
+            self.unread = Some(TOO_SLOW.to_string());
             return FetchOutcome::TimedOut;
         }
 
@@ -1292,7 +1298,9 @@ impl<'a> CrawlState<'a> {
         }
         let response = answer.response;
         let mut body = response.body_utf8.into_bytes();
-        let body_truncated = response.withheld.is_some() || body.len() > self.cfg.max_body_bytes;
+        let body_truncated = response.withheld.is_some()
+            || response.cut.is_some()
+            || body.len() > self.cfg.max_body_bytes;
         body.truncate(self.cfg.max_body_bytes);
         Ok(Fetched {
             status_code: response.status_code,

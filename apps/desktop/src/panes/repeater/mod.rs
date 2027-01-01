@@ -78,6 +78,8 @@ pub struct Hop {
     /// The request went out on the tab's kept connection; `None` when not known (a group
     /// send, or a send saved before this was kept).
     pub reused: Option<bool>,
+    /// Why the body is only the start of the answer.
+    pub cut: Option<String>,
     pub restored: Restored,
 }
 
@@ -111,6 +113,7 @@ impl Sent {
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
                     reused: Some(r.connection_reused),
+                    cut: r.cut,
                     restored: Restored::Live,
                 })
             })
@@ -695,6 +698,7 @@ fn restore_shown(app: &mut App) {
                         h.body_len = stored.body.len();
                         h.body = Arc::new(stored.body);
                         h.body_text = stored.body_text;
+                        h.cut = stored.cut;
                         h.restored = Restored::Live;
                     }
                     None => h.restored = Restored::Missing,

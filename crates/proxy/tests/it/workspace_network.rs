@@ -11,9 +11,13 @@ use std::time::{Duration, Instant};
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, CUT_BODY_REASON, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use policy::{ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
+use proxy::active::{ActiveAuditConfig, AuditRequest, CheckId, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, requests_from_spec, run_api_scan};
+use proxy::desync::{DesyncOptions, run_desync_scan};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
-use proxy::intruder::{AttackContext, AttackControl};
+use proxy::intruder::{
+    AttackContext, AttackControl, IntruderConfig, IntruderMode, run_intruder_batch,
+};
 use proxy::race::run_last_byte_race;
 use proxy::replay::{
     ConnectionSlot, RedirectMode, ReplayInput, ReplayOptions, ReplayRequest,
@@ -804,6 +808,38 @@ async fn an_api_audit_lists_a_request_the_limit_ended_as_unanswered() -> TestRes
 }
 
 #[tokio::test]
+async fn a_desync_check_lists_an_endpoint_that_stays_silent_as_unanswered() -> TestResult {
+    let (addr, log) = plain(b"").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let report = run_desync_scan(
+        &[get(format!("http://127.0.0.1:{}/", addr.port()))],
+        DesyncOptions {
+            timeout_ms: 1_000,
+            probe_cl_te: true,
+            probe_te_cl: true,
+            probe_cl_0: true,
+        },
+        AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert!(!logged(&log).is_empty(), "the request left");
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
+    assert_eq!(report.untested.total(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_first_answer_limit_ends_a_request_nobody_answers() -> TestResult {
     let (addr, log) = plain(b"").await?;
     let (store, _) = saved(&limits(|t| t.first_byte = Some(1)))?;
@@ -879,6 +915,177 @@ async fn an_answer_that_broke_off_is_never_recorded_as_whole() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// A server that echoes the request line: whole when it holds `whole`, and broken off before
+/// the echo otherwise.
+async fn breaking(whole: &'static str) -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(head) = head(&mut sock).await else {
+                    return;
+                };
+                let line = head.lines().next().unwrap_or_default();
+                let page = format!("data: you asked for {line}\n\n");
+                let sent = if line.contains(whole) {
+                    page.as_str()
+                } else {
+                    "data: you asked"
+                };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{sent}",
+                    page.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn a_scan_leaves_an_input_untested_when_the_answer_to_its_probe_broke_off() -> TestResult {
+    let addr = breaking("q=shoes ").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let report = run_active_audit(
+        &[AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/search?q=shoes"),
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        }],
+        &ActiveAuditConfig {
+            checks: vec![CheckId::XssReflected],
+            test_headers: Vec::new(),
+            ..ActiveAuditConfig::default()
+        },
+        AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(report.items_done, 0, "not clean");
+    let listed = report.untested.listed();
+    assert!(
+        listed.iter().any(|input| {
+            input.reason == UntestedReason::NoAnswer
+                && input.input.as_ref().is_some_and(|(_, name)| name == "q")
+        }),
+        "{listed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn intruder_keeps_a_cut_answer_and_compares_nothing_with_it() -> TestResult {
+    let addr = breaking("/whole").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let result = run_intruder_batch(
+        &IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/§n§"),
+            headers: HeaderList::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![vec!["part".to_string(), "whole".to_string()]],
+            max_requests: 10,
+        },
+        &policy,
+        &pacer,
+        &store,
+        None,
+        None,
+    )
+    .await;
+    let [part, whole] = result.rows.as_slice() else {
+        return Err(format!("{:?}", result.rows).into());
+    };
+    assert_eq!(part.status_code, Some(200));
+    assert!(part.traffic_id.is_some());
+    assert!(
+        part.error
+            .as_deref()
+            .is_some_and(|why| why.starts_with(CUT_BODY_REASON)),
+        "{part:?}"
+    );
+    assert_eq!(whole.error, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_keeps_the_status_and_history_of_a_cut_answer() -> TestResult {
+    let (addr, _) = plain(b"HTTP/1.1 200 OK\r\n\r\nhalf").await?;
+    for mode in [GroupSendMode::SingleConnection, GroupSendMode::Parallel] {
+        let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+        let one = GroupRequest {
+            request: get(format!("http://{NAME}:{}/x", addr.port())),
+            redirect: RedirectMode::Never,
+            redirect_cookies: false,
+        };
+        let sent = send_group(
+            &[one.clone(), one],
+            mode,
+            &scope(),
+            &store,
+            ReplayOptions::default(),
+        )
+        .await;
+        let hop = sent
+            .first()
+            .and_then(|outcome| outcome.hops.first())
+            .ok_or_else(|| format!("{mode:?}: {sent:?}"))?;
+        assert_eq!(hop.status_code, 200, "{mode:?}");
+        assert!(
+            hop.cut
+                .as_deref()
+                .is_some_and(|why| why.starts_with(CUT_BODY_REASON)),
+            "{mode:?}: {hop:?}"
+        );
+        assert!(store.get_traffic_by_id(hop.traffic_id)?.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_crawl_lists_the_addresses_it_gave_up_on() -> TestResult {
+    let (silent, _) = plain(b"").await?;
+    let report = proxy::crawl_targets(
+        &[1, 2, 3].map(|n| format!("http://{silent}/{n}")),
+        &scope(),
+        &Upstream::direct(),
+        &CrawlConfig {
+            request_timeout_ms: 150,
+            max_consecutive_timeouts_per_host: 1,
+            respect_robots_txt: false,
+            parse_sitemap_xml: false,
+            ..CrawlConfig::default()
+        },
+        &CrawlOptions::default(),
+    )
+    .await?;
+    assert_eq!(report.not_visited_count, 3);
+    let given_up = report
+        .not_visited
+        .iter()
+        .filter(|n| n.why.contains("did not answer in time too often"))
+        .count();
+    assert_eq!(given_up, 2, "{:?}", report.not_visited);
     Ok(())
 }
 

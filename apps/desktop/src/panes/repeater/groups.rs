@@ -407,6 +407,7 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
                 duration_ms: h.duration_ms,
                 version: Some(h.http_version),
                 reused: None,
+                cut: h.cut,
                 restored: Restored::Pending,
             })
         })
@@ -529,6 +530,7 @@ mod tests {
             traffic_id,
             duration_ms: 3,
             http_version: HttpVersion::Http2,
+            cut: None,
         };
         let ok = sent_of(
             1,

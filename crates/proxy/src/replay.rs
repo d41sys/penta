@@ -150,10 +150,26 @@ pub struct ReplayResponse {
     /// kept open, rather than a new one.
     #[serde(default)]
     pub connection_reused: bool,
-    /// Why the body is not the whole answer: it is a placeholder, as it could not be scrubbed
-    /// of an injected secret, or it broke off or was cut.
+    /// Why the body is a placeholder: it could not be scrubbed of an injected secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<String>,
+    /// Why the body is only the start of the answer: it broke off, or is longer than what is
+    /// read. Nothing may be concluded from what is missing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
+}
+
+impl ReplayResponse {
+    /// This answer for a reader that judges by its body: one that was cut counts as none.
+    ///
+    /// # Errors
+    /// [`ReplayError::Transport`] with why it was cut.
+    pub fn whole(self) -> Result<Self, ReplayError> {
+        match self.cut {
+            Some(why) => Err(ReplayError::Transport(why)),
+            None => Ok(self),
+        }
+    }
 }
 
 /// Protocol a response came back over.
@@ -952,7 +968,7 @@ async fn exchange(
         .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
             (p.sse_capture_max_bytes, p.sse_capture_duration)
         });
-    let mut cut_note = None;
+    let mut cut = None;
     // The answer broke off: what there is of it is kept, as a failed exchange.
     let mut broke_off = false;
     let network = async {
@@ -1001,12 +1017,12 @@ async fn exchange(
                     ))
                     .await?;
                     if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
-                        cut_note = Some(format!(
+                        cut = Some(format!(
                             "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
                         ));
                     }
-                    if let Some(cut) = &resp.cut {
-                        cut_note = Some(cut.clone());
+                    if resp.cut.is_some() {
+                        cut.clone_from(&resp.cut);
                         broke_off = true;
                     }
                     Answer::Own(resp)
@@ -1047,7 +1063,7 @@ async fn exchange(
                             .await
                             .map_err(|why| broken(&resp_body, why))?;
                     if let Some(why) = captured.broke_off {
-                        cut_note = Some(format!(
+                        cut = Some(format!(
                             "{CUT_BODY_REASON} after {} bytes: {why}",
                             captured.bytes.len()
                         ));
@@ -1155,12 +1171,9 @@ async fn exchange(
 
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
     // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
-    let withheld = injected
-        .as_ref()
-        .and_then(|inj| {
-            crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
-        })
-        .or(cut_note);
+    let withheld = injected.as_ref().and_then(|inj| {
+        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+    });
     let withheld = session_redactor
         .as_ref()
         .and_then(|redactor| {
@@ -1231,7 +1244,11 @@ async fn exchange(
         } else {
             domain::TrafficState::Complete
         },
-        state_reason: withheld.clone().unwrap_or_default(),
+        state_reason: [cut.as_deref(), withheld.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; "),
     };
     let (traffic_id, unstored) = record_sent(
         store,
@@ -1332,6 +1349,7 @@ async fn exchange(
         http_version,
         connection_reused,
         withheld,
+        cut,
     };
     Ok((response, received))
 }

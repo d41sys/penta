@@ -865,7 +865,8 @@ pub(crate) async fn send_verbatim(
             duration_ms,
             http_version: HttpVersion::Http11,
             connection_reused: false,
-            withheld: resp.cut,
+            withheld: None,
+            cut: resp.cut,
         },
     ))
 }

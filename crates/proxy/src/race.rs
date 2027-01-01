@@ -228,7 +228,7 @@ async fn run_race_burst_with_config_now(
                     body_len: resp.body.len(),
                     duration_ms: resp.duration_ms,
                     traffic_id: resp.traffic_id,
-                    error: None,
+                    error: resp.cut,
                     timed_out: false,
                 },
                 Ok(Err(err)) => RaceAttemptOutcome {
@@ -403,6 +403,9 @@ pub struct LastByteOutcome {
     /// Time from releasing this request's last byte to the end of its response.
     pub response_ms: u64,
     pub error: Option<String>,
+    /// `error` is why the body broke off: the status came, and what came is in History.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 /// How a race's requests were released.
@@ -595,6 +598,7 @@ async fn run_last_byte_race_now(
                         traffic_id: None,
                         response_ms,
                         error: Some(why),
+                        cut: false,
                     });
                     continue;
                 }
@@ -610,9 +614,9 @@ async fn run_last_byte_race_now(
                     response_ms,
                     String::new(),
                 );
-                let (traffic_id, error) = match recorded {
-                    Ok(id) => (Some(id), resp.cut),
-                    Err(err) => (err.traffic_id(), Some(err.to_string())),
+                let (traffic_id, error, cut) = match recorded {
+                    Ok(id) => (Some(id), resp.cut.clone(), resp.cut.is_some()),
+                    Err(err) => (err.traffic_id(), Some(err.to_string()), false),
                 };
                 LastByteOutcome {
                     index,
@@ -621,6 +625,7 @@ async fn run_last_byte_race_now(
                     traffic_id,
                     response_ms,
                     error,
+                    cut,
                 }
             }
             Err(err) => LastByteOutcome {
@@ -630,6 +635,7 @@ async fn run_last_byte_race_now(
                 traffic_id: None,
                 response_ms,
                 error: Some(err),
+                cut: false,
             },
         };
         outcomes.push(outcome);
