@@ -911,13 +911,29 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .on_dismiss(|s: &mut App, _| s.target_scope.signed_remove = false)
             .build(cx);
     }
-    if app.target_scope.signed_clock {
-        let now = scope_time_text(now_ms());
+    if app.target_scope.signed_clock
+        && let Some(HeldTo {
+            scope,
+            refusal: Some(SignedRefusal::ClockBehind { seen_ms, .. }),
+            ..
+        }) = &app.target_scope.signed
+    {
+        let (now, seen) = (scope_time_text(now_ms()), scope_time_text(*seen_ms));
+        let ended = scope
+            .scope()
+            .and_then(|signed| signed.outside_dates(*seen_ms));
+        let mut about = cx.format(
+            "scope.signed.clock_about",
+            &[("time", &now), ("seen", &seen)],
+        );
+        if matches!(ended, Some(SignedRefusal::Ended { .. })) {
+            about = format!("{} {about}", cx.text("scope.signed.clock_ended"));
+        }
         return ui::dialog(
             "scope-signed-clock-ask",
             cx.text("scope.signed.clock_title"),
         )
-        .field(ui::text::body(t, cx.format("scope.signed.clock_about", &[("time", &now)])).w_full())
+        .field(ui::text::body(t, about).w_full())
         .primary(cx.text("scope.signed.clock_yes"), |s: &mut App, _| {
             accept_clock(s);
         })
@@ -929,6 +945,9 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     let held = app.target_scope.signed.as_ref().map(|held| &held.scope);
     let running = match held {
+        None if found.signed.outside_dates(now_ms()).is_some() => {
+            Some("scope.signed.take_first_waits")
+        }
         None => Some("scope.signed.take_first"),
         Some(held)
             if held

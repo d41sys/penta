@@ -509,15 +509,12 @@ impl SignedWatch {
         self.held
     }
 
-    /// Look at the policy as it is now. A first signed scope stops nothing: what was started
-    /// before it was never under its dates, and everything started from now on is.
+    /// Look at the policy as it is now. A first signed scope that is in force stops nothing: what
+    /// was started before it goes on under the scope it was started with.
     pub fn look(&mut self, policy: &ScopePolicy) -> Option<SignedStop> {
         let why = policy.signed_refusal_why();
         let now = Self::seen(policy, why.is_some());
         let before = std::mem::replace(self, now);
-        if !before.held {
-            return None;
-        }
         if let Some(why) = why.filter(|_| !before.refused) {
             return Some(SignedStop::Refused(why));
         }
@@ -799,9 +796,14 @@ pub fn release_workspace(workspace: &Path, damaged: Damaged) -> io::Result<bool>
 }
 
 /// The person says that the clock is right now, after it ran ahead: times seen before no longer
-/// count.
+/// count. Refused for a workspace that is not recorded as held.
 pub fn accept_clock(workspace: &Path) -> io::Result<()> {
     let name = record_name(workspace);
+    if !held_records()?.contains_key(&name) {
+        return Err(io::Error::other(
+            "Penta has no record that this workspace is held to a signed scope",
+        ));
+    }
     let now = clock()?;
     change_own(
         &signers_dir()?,
@@ -1118,6 +1120,7 @@ mod tests {
 
         assert!(release_workspace(workspace.path(), Damaged::Refuse).unwrap());
         assert_eq!(stored(None), ALLOW);
+        assert!(accept_clock(workspace.path()).is_err(), "nothing is held");
     }
 
     #[test]
@@ -1163,7 +1166,8 @@ mod tests {
     }
 
     #[test]
-    fn running_work_stops_at_the_end_and_for_another_signed_scope_but_not_for_the_first() {
+    fn running_work_stops_when_nothing_may_be_sent_and_for_another_signed_scope_but_not_for_the_first()
+     {
         let free = ScopePolicy::new(vec!["app.example".to_string()], Vec::new(), false);
         let (now, other, over) = (held(spec(-1, 1)), held(spec(-1, 2)), held(spec(-2, -1)));
         let mut watch = SignedWatch::new(&free);
@@ -1176,11 +1180,10 @@ mod tests {
         ));
         assert_eq!(watch.look(&over), None, "said once");
         assert_eq!(watch.look(&free), None, "removing it stops nothing");
-        assert_eq!(
+        assert!(matches!(
             watch.look(&held(spec(1, 2))),
-            None,
-            "a first one, not begun"
-        );
+            Some(SignedStop::Refused(SignedRefusal::NotStarted { .. }))
+        ));
     }
 
     #[test]

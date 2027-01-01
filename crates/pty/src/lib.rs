@@ -1078,9 +1078,12 @@ impl PtyIo {
     fn end_network_job(&self) {
         let network_job = |io: &Self| {
             io.foreground_job().filter(|job| {
-                leader_of(*job)
-                    .and_then(arguments)
-                    .is_some_and(|argv| policy::is_network_command(&argv))
+                u32::try_from(job.as_raw()).is_ok_and(|group| {
+                    policy::stop::pipeline(group)
+                        .into_iter()
+                        .filter_map(|pid| arguments(sysinfo::Pid::from_u32(pid)))
+                        .any(|argv| policy::is_network_command(&argv))
+                })
             })
         };
         let Some(mut job) = network_job(self) else {

@@ -289,6 +289,16 @@ pub struct AttackControl {
 }
 
 impl AttackControl {
+    /// For a switch that stays on: only a stop of everything ends it
+    /// ([`policy::stop::Ticket::for_switch`]).
+    #[must_use]
+    pub fn for_switch() -> Self {
+        Self {
+            ticket: policy::stop::Ticket::for_switch(),
+            ..Self::default()
+        }
+    }
+
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
     }

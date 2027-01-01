@@ -201,6 +201,13 @@ impl Ticket {
         Self::of(true)
     }
 
+    /// For a switch that stays on, such as the live checks: only a stop of everything ends it.
+    /// What it sends while it is on needs a ticket of its own.
+    #[must_use]
+    pub fn for_switch() -> Self {
+        Self::of(false)
+    }
+
     fn of(sends: bool) -> Self {
         Self {
             at: EPOCH.borrow().told(sends),
@@ -542,6 +549,34 @@ fn note_descendants() {
                 .unwrap_or_else(PoisonError::into_inner) = descendants(pid, &parents);
         }
     }
+}
+
+/// The processes a shell started together as the process group `group`: the parts of a pipeline,
+/// without what those started. An editor is not taken for the network program it runs.
+#[cfg(unix)]
+#[must_use]
+pub fn pipeline(group: u32) -> Vec<u32> {
+    let listed = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,ppid=,pid="])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let members: Vec<(u32, u32)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<u32>);
+            let (of, parent, pid) = (ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?);
+            (of == group).then_some((parent, pid))
+        })
+        .collect();
+    if members.is_empty() {
+        return vec![group];
+    }
+    members
+        .iter()
+        .filter(|(parent, _)| !members.iter().any(|(_, pid)| pid == parent))
+        .map(|(_, pid)| *pid)
+        .collect()
 }
 
 /// `(pid, parent)` of every process.

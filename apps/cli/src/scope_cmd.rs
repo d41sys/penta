@@ -278,8 +278,11 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
          the network programs it knows in its terminals. Nothing else is stopped.",
         if replaces {
             "Work that runs under the signed scope it replaces is stopped now."
+        } else if signed.outside_dates(now_ms()).is_some() {
+            "This scope is not in force yet, so what Penta is sending now is stopped."
         } else {
-            "Work that is already running goes on under the scope it was started with."
+            "Work that is already running goes on under the scope it was started with, also to hosts \
+             this scope does not name."
         }
     );
     let mut question = String::new();
@@ -366,11 +369,34 @@ pub fn run(command: ScopeCommands) -> Result<(), String> {
             Ok(())
         }
         ScopeCommands::ClockIsRight { workspace } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = crate::open_store(&layout.db_file)?;
+            let policy = ScopePolicy::default()
+                .with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY));
+            let Some(SignedRefusal::ClockBehind { seen_ms, .. }) = policy.signed_refusal_why()
+            else {
+                return Err(
+                    "the clock is not what keeps this workspace from sending; see 'penta-cli \
+                     scope show'"
+                        .to_string(),
+                );
+            };
+            println!("Penta already saw {} here.", scope_time_text(seen_ms));
+            let ended = policy
+                .signed_scope()
+                .and_then(SignedScope::scope)
+                .and_then(|signed| signed.outside_dates(seen_ms));
+            if matches!(ended, Some(SignedRefusal::Ended { .. })) {
+                println!(
+                    "The signed scope had ended by then. If that time was right, answer no and ask \
+                     for a new signed scope."
+                );
+            }
             ask(&format!(
                 "This computer's clock says {}. Is that right?",
                 scope_time_text(now_ms())
             ))?;
-            policy::accept_clock(&workspace).map_err(|e| e.to_string())?;
+            policy::accept_clock(&layout.root).map_err(|e| e.to_string())?;
             println!("The clock counts from now on.");
             Ok(())
         }
