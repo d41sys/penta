@@ -178,6 +178,9 @@ pub(super) struct Screen {
     history: VecDeque<HRow>,
     /// How many rows have left the front of `history`: the absolute number of `history[0]`.
     gone: u64,
+    /// The last row that left was (or may have been) wrapped: the oldest row kept is the rest of
+    /// a line whose start is gone.
+    cut: bool,
     /// The emulator's main scrollback length when `history` was last brought in line with it.
     /// While the alternate screen is up the emulator reports that screen's (none), so the main
     /// screen's is caught up with when it comes back.
@@ -227,6 +230,7 @@ impl Screen {
             blocks: Blocks::default(),
             history: VecDeque::new(),
             gone: 0,
+            cut: false,
             main_len: 0,
             held: Vec::new(),
         }
@@ -491,6 +495,9 @@ impl Screen {
         }
         self.parser.screen_mut().clear_scrollback();
         self.parser.callbacks_mut().dropped = 0;
+        if let Some(last) = self.history.back() {
+            self.cut = last.wrapped;
+        }
         self.gone += self.history.len() as u64;
         self.parser.callbacks_mut().gone = self.gone;
         self.history.clear();
@@ -514,7 +521,14 @@ impl Screen {
             let entered = (len + dropped).saturating_sub(self.main_len);
             let fresh = entered.min(len);
             let stale = (self.history.len() + fresh).saturating_sub(len);
-            self.history.drain(..stale.min(self.history.len()));
+            let leaving = stale.min(self.history.len());
+            if entered > fresh {
+                // Rows went by unseen: how the last of them ended is not known.
+                self.cut = true;
+            } else if let Some(last) = leaving.checked_sub(1).and_then(|i| self.history.get(i)) {
+                self.cut = last.wrapped;
+            }
+            self.history.drain(..leaving);
             self.gone += (stale + entered - fresh) as u64;
             let rows = self.scrollback_rows(len - fresh, len);
             self.history.extend(rows);
@@ -611,6 +625,60 @@ impl Screen {
             let r = at - hist;
             (r < usize::from(self.size().1)).then(|| line_text(&self.line(r as u16, None)))
         }
+    }
+
+    /// The text of rows `from..to` with the rows the terminal wrapped put together again, so
+    /// that what was printed as one line is one line.
+    pub fn unwrapped(&self, from: u64, to: u64) -> String {
+        let screen = self.parser.screen();
+        let first_screen = self.first_screen_row();
+        let end = (first_screen + u64::from(self.size().1)).min(to);
+        let mut out = String::new();
+        let mut line_start = 0;
+        for abs in from.max(self.gone)..end {
+            let on_screen;
+            let (line, wrapped) = match abs.checked_sub(first_screen) {
+                Some(r) => {
+                    let r = r as u16;
+                    let wrapped = screen.row_wrapped(r);
+                    on_screen = line_of(screen, r, None, wrapped);
+                    (&on_screen, wrapped)
+                }
+                None => match self.history.get((abs - self.gone) as usize) {
+                    Some(row) => (&row.line, row.wrapped),
+                    None => break,
+                },
+            };
+            out.extend(line.iter().map(|run| run.text.as_str()));
+            if !wrapped {
+                let kept = out[line_start..].trim_end().len();
+                out.truncate(line_start + kept);
+                out.push('\n');
+                line_start = out.len();
+            }
+        }
+        out.truncate(out.trim_end().len());
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The oldest row kept that starts a line: the end of a longer line is no line (half a
+    /// secret would not be known for one).
+    pub fn first_whole_row(&self) -> u64 {
+        if !self.cut {
+            return self.gone;
+        }
+        let screen = self.parser.screen();
+        let rest = self
+            .history
+            .iter()
+            .map(|row| row.wrapped)
+            .chain((0..self.size().1).map(|r| screen.row_wrapped(r)))
+            .take_while(|wrapped| *wrapped)
+            .count();
+        self.gone + rest as u64 + 1
     }
 
     /// The screen's rows down to the last one with something on it (at least one): what is
