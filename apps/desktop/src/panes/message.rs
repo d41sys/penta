@@ -807,9 +807,9 @@ pub(crate) fn ask_agent(app: &mut App, id: i64, what: Agent) {
 }
 
 /// Engagement tools › a passive scan (the passive rules over the response, nothing sent) and
-/// an active scan (the audit checks against the request), each a task in Scans; the CSRF and
-/// clickjacking PoCs; Find references, comments and scripts; then the response and the
-/// request in the testing browser.
+/// an active scan (the audit checks against the request), each a task in Scans; the test of an
+/// AI feature, set up in Scans; the CSRF and clickjacking PoCs; Find references, comments and
+/// scripts; then the response and the request in the testing browser.
 fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let has_response = msg.response.is_some() || !msg.is_read();
     let scan = |key: &str, active: bool| {
@@ -840,11 +840,14 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
             .on_press(move |s: &mut App, act| find_in(s, act, &msg, what))
     };
     let for_show = Rc::clone(msg);
+    let for_ai = Rc::clone(msg);
     let url = msg.url.clone();
     let method = msg.method.clone();
     vec![
         scan("message.passive_scan", false),
         scan("message.active_scan", true),
+        MenuOption::new(app.text("message.ai_app"))
+            .on_press(move |s: &mut App, act| scans::test_as_ai_app(s, act, &for_ai)),
         MenuOption::separator(),
         poc_item("message.csrf_poc", PocTab::Csrf),
         poc_item("message.clickjack_poc", PocTab::Clickjack),

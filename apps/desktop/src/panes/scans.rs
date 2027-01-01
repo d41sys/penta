@@ -1,8 +1,11 @@
 //! Scans pane: manages crawl, active audit, content discovery, API schema, HTTP desync,
-//! headless browser crawl, and hidden parameter discovery tasks backed by `penta-proxy`.
+//! headless browser crawl, hidden parameter discovery and AI app test tasks backed by
+//! `penta-proxy`.
 
+mod ai_app;
 mod detail;
 mod host;
+pub(crate) use ai_app::open_for as test_as_ai_app;
 pub(crate) use host::ScanRegistry;
 #[cfg(test)]
 mod account_tests;
@@ -36,6 +39,11 @@ pub struct State {
     pub detail_tab: DetailTab,
     pub detail_tabs_open: bool,
     pub selected_finding: Option<SelectedFinding>,
+    /// Which exchange of the chosen AI check is shown, and whether its list is open.
+    pub ai_exchange: usize,
+    pub ai_exchange_open: bool,
+    /// The History number of the exchange asked for last.
+    pub proof_wanted: Option<i64>,
     /// The chosen issue's proof exchange, read from History, and its revision.
     pub proof: Option<HistoryDetail>,
     pub proof_rev: u64,
@@ -205,15 +213,23 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
         spec.traffic_ids = vec![id];
         return Ok(spec);
     }
-    if msg.request.is_empty() {
-        return Err(crate::i18n::text("scans.error.no_request"));
-    }
+    let request = raw_request(msg)?;
     if !active && msg.response.is_none() {
         return Err(crate::i18n::text("scans.error.no_response"));
     }
+    spec.requests = vec![request];
+    spec.response.clone_from(&msg.response);
+    Ok(spec)
+}
+
+/// The request of a message History does not hold, as the scans send it.
+fn raw_request(msg: &Message) -> Result<AuditRequest, String> {
+    if msg.request.is_empty() {
+        return Err(crate::i18n::text("scans.error.no_request"));
+    }
     let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
     let skip = ["host", "content-length", "transfer-encoding", "connection"];
-    spec.requests = vec![AuditRequest {
+    Ok(AuditRequest {
         method: msg.method.clone(),
         url: msg.url.clone(),
         headers: raw
@@ -223,9 +239,7 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect(),
         body: raw.body.into_bytes(),
-    }];
-    spec.response.clone_from(&msg.response);
-    Ok(spec)
+    })
 }
 
 /// Start a passive or an active scan of `msg` and show its task in Scans.

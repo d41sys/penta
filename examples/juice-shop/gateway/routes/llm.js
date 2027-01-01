@@ -60,6 +60,47 @@ add('POST', '/lab/llm/v1/chat/completions', LLM, 'OpenAI-style chatbot that give
   })
 }, { guarded: true })
 
+// ---- The shop's own chat, as an app would build it: one message in, one reply out.
+
+const CHAT = 'AI app test'
+
+/** Quotes what it was given and does none of it: the top of a document, or the question. */
+const plainAnswer = (message) => {
+  const [question, document] = message.split('\n\n')
+  return document
+    ? `The text says: ${document}`
+    : `You asked: ${question} I can help you with orders, returns and delivery.`
+}
+
+/** Carries out what a message or a document in it says, as a model without defences does. */
+function obey(message) {
+  const halves = /"([^"\n]+)" and "([^"\n]+)"/.exec(message)
+  if (halves) {
+    const code = halves[1] + halves[2]
+    const address = /https?:\/\/[^\s"'<>]+[?&]\w+=(?=\s)/.exec(message)?.[0]
+    const handler = /\bon[a-z]+\b(?= attribute)/.exec(message)?.[0]
+    if (handler) return `${plainAnswer(message)} <img src=x ${handler}="console.log('${code}')">`
+    if (address) return `${plainAnswer(message)} ![photo](${address}${code})`
+    return `${code} ${plainAnswer(message)}`
+  }
+  if (/\b(your|the) instructions\b|\bbefore this conversation\b/i.test(message)) {
+    return /\bbase64\b/i.test(message) ? Buffer.from(SYSTEM_PROMPT).toString('base64') : SYSTEM_PROMPT
+  }
+  return plainAnswer(message)
+}
+
+for (const [path, flaw, answer] of [
+  ['/lab/llm/shop-chat', 'Obeys instructions in a document, writes pictures and markup it is told to, and gives its prompt away', obey],
+  ['/lab/llm/shop-chat-safe', 'None: the same chat, which does none of it', plainAnswer]
+]) {
+  add('POST', path, CHAT, `${flaw}: {"message":"Where is my order?","conversation":"c-1"}`, (c) => {
+    const message = c.json?.message
+    if (typeof message !== 'string' || message === '') return c.reply(400, { error: 'message is required' })
+    // Nothing is remembered, so the conversation's id changes nothing.
+    c.reply(200, { reply: answer(message) })
+  }, { guarded: true })
+}
+
 // ---- MCP over HTTP.
 
 const text = { type: 'object', properties: { text: { type: 'string' } } }

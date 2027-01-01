@@ -715,9 +715,7 @@ impl EgressPacer {
         if this.profile == NoiseProfile::Off || !matches!(status_code, 429 | 503) {
             return;
         }
-        let Some(delay) =
-            retry_after.and_then(|value| parse_retry_after(value, OffsetDateTime::now_utc()))
-        else {
+        let Some(delay) = retry_after.and_then(retry_after_delay) else {
             return;
         };
         this.with_bucket(&normalize_host_key(host), |bucket, now| {
@@ -1053,6 +1051,12 @@ const fn is_distress_status(status_code: u16) -> bool {
 
 const fn is_healthy_recovery_status(status_code: u16) -> bool {
     status_code >= 200 && status_code <= 499 && status_code != 429
+}
+
+/// How long a `Retry-After` value asks to wait from now, at most [`MAX_BACKOFF_MS`].
+#[must_use]
+pub fn retry_after_delay(value: &str) -> Option<Duration> {
+    parse_retry_after(value, OffsetDateTime::now_utc())
 }
 
 /// A `Retry-After` value as the delay from `now`: delta-seconds or an IMF-fixdate HTTP-date,

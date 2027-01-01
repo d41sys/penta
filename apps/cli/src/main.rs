@@ -4,6 +4,7 @@
 #[macro_use]
 mod out;
 
+mod ai_test_cmd;
 mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
@@ -223,6 +224,9 @@ enum Commands {
         #[command(subcommand)]
         action: script_cmd::ScriptAction,
     },
+    /// Attack the chatbot behind a recorded request: how often each attack works, beside a
+    /// control. Exits with 1 when a check could not be tested.
+    AiTest(ai_test_cmd::AiTestArgs),
     /// Rules that refuse hosts and addresses inside the scope.
     HostRule {
         #[command(subcommand)]
@@ -3426,6 +3430,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         Commands::Hook { action } => action.writes().map(Existing),
         Commands::Script { action } => Some(Existing(action.workspace())),
         Commands::Scope { action } => action.writes().map(Existing),
+        Commands::AiTest(args) => Some(Existing(&args.workspace)),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3717,6 +3722,7 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Retest { .. }
         | Commands::Agent(_)
         | Commands::Script { .. }
+        | Commands::AiTest(_)
         | Commands::Ingest { .. }
         | Commands::ImportApi { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
@@ -3987,6 +3993,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Hook { action } => traffic_cmd::hook(action),
         Commands::Script { action } => script_cmd::run(action).await,
+        Commands::AiTest(args) => ai_test_cmd::run(args).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
         Commands::Scope { action } => scope_cmd::run(action),
@@ -5453,6 +5460,7 @@ fn stoppable(command: &Commands) -> Stoppable {
         | Commands::Proxy { .. }
         // Its run is work of its own, which ends at a stop and says what it had done.
         | Commands::Script { .. }
+        | Commands::AiTest(_)
         | Commands::Lab {
             action: LabCommands::Start { .. },
         } => Stoppable::Itself,

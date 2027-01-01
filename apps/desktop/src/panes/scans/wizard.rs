@@ -1,5 +1,5 @@
 //! The new-scan page: one scrolling form in four sections (Target, What to check, Limits,
-//! Review) for all nine scan types, with presets, Fill from scope, the latest History
+//! Review) for every scan type, with presets, Fill from scope, the latest History
 //! exchanges, the Collaborator probe switch and live validation.
 
 use proxy::active::{ActiveAuditConfig, CheckId};
@@ -10,6 +10,7 @@ use proxy::param_miner::ParamMinerConfig;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
+use super::ai_app::{self, AiForm};
 use super::model::{
     ApiOptions, CHECK_GROUPS, CrawlLimits, DiscoveryOptions, LIGHT_CHECKS, STRATEGIES, ScanKind,
     ScanTaskSpec, check_about_key, check_key, parse_csv_list, parse_extensions, parse_header_lines,
@@ -72,6 +73,8 @@ pub struct WizardState {
     pub param_extra_words_text: String,
     pub param_batch_size: String,
     pub param_max_requests: String,
+    /// AI app options
+    pub ai: AiForm,
     // Active audit options
     pub audit_strategy: AuditStrategy,
     pub strategy_open: bool,
@@ -133,6 +136,7 @@ impl Default for WizardState {
             param_extra_words_text: String::new(),
             param_batch_size: base.params.batch_size.to_string(),
             param_max_requests: base.params.max_requests.to_string(),
+            ai: AiForm::default(),
             audit_strategy: base.audit.strategy,
             strategy_open: false,
             audit_checks: CheckId::ALL.to_vec(),
@@ -153,7 +157,14 @@ impl Default for WizardState {
 
 impl WizardState {
     pub fn build_spec(&self) -> Result<ScanTaskSpec, String> {
-        let (seeds, _) = parse_seeds(&self.seeds_text);
+        // An AI app test is about one request; what the other kinds were given is not its.
+        let (seeds, requests, ai) = if self.kind == ScanKind::AiApp {
+            let (request, config) = self.ai.build()?;
+            (Vec::new(), vec![request], config)
+        } else {
+            let (seeds, _) = parse_seeds(&self.seeds_text);
+            (seeds, Vec::new(), proxy::ai_probe::AiProbeConfig::default())
+        };
         let traffic_ids = parse_traffic_ids(&self.traffic_ids_text);
         let api_headers = if self.kind == ScanKind::Api {
             parse_header_lines(&self.api_headers_text)?
@@ -305,7 +316,7 @@ impl WizardState {
             } else {
                 Vec::new()
             },
-            requests: Vec::new(),
+            requests,
             response: None,
             crawl,
             audit,
@@ -315,6 +326,7 @@ impl WizardState {
             desync,
             browser,
             params,
+            ai,
             account: self.account_sent(),
         };
 
@@ -491,7 +503,7 @@ fn check(
 }
 
 /// The width of a number field.
-const NUM_W: f32 = 112.0;
+pub(super) const NUM_W: f32 = 112.0;
 
 pub fn fill_from_scope(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
@@ -763,6 +775,11 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.insert(1, row);
     }
 
+    if w.kind == ScanKind::AiApp {
+        rows.extend(ai_app::target_rows(cx, &w.ai, size));
+        return target_page(cx, rows);
+    }
+
     let (parsed, rejected) = parse_seeds(&w.seeds_text);
     let help = cx.text(match w.kind {
         ScanKind::Discovery => "scans.wizard.seeds.discovery",
@@ -920,10 +937,14 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         ));
     }
 
+    target_page(cx, rows)
+}
+
+fn target_page(cx: &Cx, rows: Vec<El<App>>) -> El<App> {
     col()
         .key("scans-wizard-target")
         .w_full()
-        .gap(tk.gap)
+        .gap(Tokens::of(cx.theme()).gap)
         .child(ui::text::title(cx.theme(), cx.text("scans.wizard.target")))
         .children(rows)
 }
@@ -1148,6 +1169,10 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             .on_change(|app: &mut App, _, v| app.scans.wizard.param_extra_words_text = v)
             .build(cx),
         ));
+    }
+
+    if w.kind == ScanKind::AiApp {
+        rows.push(ai_app::checks_row(cx, &w.ai, two));
     }
 
     if w.kind == ScanKind::Discovery {
@@ -1444,6 +1469,15 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             |w, v| w.param_max_requests = v,
         );
     }
+    if w.kind == ScanKind::AiApp {
+        num(
+            "scans-ai-tries",
+            cx.text("scans.ai.tries"),
+            cx.text("scans.ai.tries_help"),
+            w.ai.tries_text(),
+            |w, v| w.ai.set_tries(v),
+        );
+    }
     if w.kind.uses_audit(w.api_active_audit) {
         num(
             "scans-audit-maxreq",
@@ -1496,7 +1530,18 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
 fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (seeds, _) = parse_seeds(&w.seeds_text);
+    let targets = if w.kind == ScanKind::AiApp {
+        w.ai.target_words()
+    } else {
+        let (seeds, _) = parse_seeds(&w.seeds_text);
+        match parse_traffic_ids(&w.traffic_ids_text).len() {
+            0 => cx.format("scans.wizard.review.urls", &[("urls", &seeds.len())]),
+            n => cx.format(
+                "scans.wizard.review.urls_history",
+                &[("urls", &seeds.len()), ("exchanges", &n)],
+            ),
+        }
+    };
     let mut rows = vec![
         form::row(
             cx,
@@ -1512,18 +1557,21 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             size,
             cx.text("scans.wizard.targets"),
             "",
-            role::body(
-                t,
-                match parse_traffic_ids(&w.traffic_ids_text).len() {
-                    0 => cx.format("scans.wizard.review.urls", &[("urls", &seeds.len())]),
-                    n => cx.format(
-                        "scans.wizard.review.urls_history",
-                        &[("urls", &seeds.len()), ("exchanges", &n)],
-                    ),
-                },
-            ),
+            form::value(t, targets),
         ),
     ];
+    if w.kind == ScanKind::AiApp
+        && let Some(words) = w.ai.estimate_words(cx)
+    {
+        rows.push(form::row(
+            cx,
+            "scans-review-requests",
+            size,
+            cx.text("scans.wizard.requests"),
+            "",
+            role::body(t, words),
+        ));
+    }
     if w.kind.uses_audit(w.api_active_audit) {
         rows.push(form::row(
             cx,
@@ -1570,7 +1618,7 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
 }
 
 /// The width of a field that takes a sentence (a name, a URL, a list).
-const WIDE_W: f32 = 280.0;
+pub(super) const WIDE_W: f32 = 280.0;
 
 /// The least height of a list of URLs.
-const SEEDS_H: f32 = 96.0;
+pub(super) const SEEDS_H: f32 = 96.0;

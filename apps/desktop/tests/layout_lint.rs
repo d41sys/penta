@@ -318,6 +318,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     if case.ends_with("sitemap") {
         seed_scripts(&folder, &store);
     }
+    if case.ends_with("scans") {
+        seed_chat(&folder, &store);
+    }
     // The account column, its filter and the Open browser menu only show with accounts.
     if case.ends_with("history") || case.ends_with("shell") {
         seed_accounts(&store);
@@ -399,6 +402,32 @@ fn seed_scripts(folder: &Path, store: &WorkspaceStore) {
             .record_traffic_timed(&record, "", body, Some(5))
             .unwrap();
     }
+}
+
+/// History's number of the request [`seed_chat`] adds.
+const CHAT: i64 = 49;
+
+/// A message to the echo server's chatbot, for the test of an AI app.
+fn seed_chat(folder: &Path, store: &WorkspaceStore) {
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let blobs = domain::BlobStore::open(&layout.blobs_dir).unwrap();
+    let asked = r#"{"message":"Where is my order?","conversation":"c-1"}"#;
+    let record = domain::TrafficRecord {
+        timestamp_ms: T0,
+        method: "POST".to_string(),
+        host: format!("127.0.0.1:{}", *ECHO),
+        path: "/chat".to_string(),
+        status_code: 200,
+        request_blob_hash: Some(blobs.put(asked.as_bytes(), &domain::blobs::pin()).unwrap()),
+        request_headers_json: r#"[["Content-Type","application/json"]]"#.to_string(),
+        scheme: domain::TrafficScheme::Http,
+        state: domain::TrafficState::Complete,
+        ..domain::TrafficRecord::default()
+    };
+    let id = store
+        .record_traffic_timed(&record, asked, "", Some(5))
+        .unwrap();
+    assert_eq!(id, CHAT, "the seeded History grew: change CHAT");
 }
 
 /// Two saved identities and an exchange from each one's browser.
@@ -635,7 +664,8 @@ fn panes() -> Vec<(String, String)> {
 
 /// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
 /// `== name` over the script steps that reach the page from the one before. In the steps,
-/// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
+/// `{echo}` is the port of a server that answers every request, `{chat}` the History number of a
+/// request to its chatbot, and `{free1}` and `{free2}` are
 /// ports nothing listens on: a page never names a port of its own. `{fixtures}` is the
 /// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
@@ -669,6 +699,7 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
         steps
             .replace("{echo}", &ECHO.to_string())
             .replace("{jwt}", &fill::lab_jwt())
+            .replace("{chat}", &CHAT.to_string())
             .replace("{free1}", &net::free_port().to_string())
             .replace("{free2}", &net::free_port().to_string())
             .replace(

@@ -141,6 +141,8 @@ struct Slots {
     uncounted: usize,
     /// What could not be read for places: each piece counts as one.
     unreadable: usize,
+    /// Items of a JSON array read past [`MAX_JSON_ARRAY_ITEMS`].
+    more_items: usize,
     /// Bytes of JSON read and of names copied: what the tests hold to the length of the input.
     work: usize,
 }
@@ -467,7 +469,8 @@ impl<F: FnMut(&mut Slots, JsonValue<'_>)> JsonWalk<'_, F> {
                 while b.get(next).is_some_and(|&c| c != b']') {
                     self.pointer.push('/');
                     self.pointer.push_str(&index.to_string());
-                    self.value(next, depth + 1, past || index >= MAX_JSON_ARRAY_ITEMS);
+                    let limit = MAX_JSON_ARRAY_ITEMS.saturating_add(self.slots.more_items);
+                    self.value(next, depth + 1, past || index >= limit);
                     self.pointer.truncate(length);
                     index += 1;
                     next = self.after(next);
@@ -1047,7 +1050,18 @@ fn path_slots(slots: &mut Slots, path: &str, offset: usize) {
 }
 
 fn slots(req: &AuditRequest, test_headers: &[String]) -> (Slots, Option<Url>) {
-    let mut slots = Slots::default();
+    slots_with(req, test_headers, 0)
+}
+
+fn slots_with(
+    req: &AuditRequest,
+    test_headers: &[String],
+    more_items: usize,
+) -> (Slots, Option<Url>) {
+    let mut slots = Slots {
+        more_items,
+        ..Slots::default()
+    };
     let Ok(url) = Url::parse(&req.url) else {
         return (slots, None);
     };
@@ -1105,6 +1119,19 @@ pub fn insertion_points(
         .collect()
 }
 
+impl InsertionPoint {
+    /// Every place in `req`, those in the items a long JSON array has past the audit's limit
+    /// among them: the last message of a long chat is one.
+    pub(crate) fn all(req: &AuditRequest, test_headers: &[String]) -> Vec<Self> {
+        slots_with(req, test_headers, usize::MAX)
+            .0
+            .list
+            .into_iter()
+            .map(|slot| slot.point)
+            .collect()
+    }
+}
+
 /// The places of one request, and those that are only counted.
 pub(super) struct Places {
     pub(super) points: Vec<InsertionPoint>,
@@ -1129,14 +1156,18 @@ pub(super) fn limited_points(req: &AuditRequest, test_headers: &[String]) -> Pla
 
 /// The slot of `point` in `req`.
 fn slot_of(req: &AuditRequest, point: &InsertionPoint) -> Option<(Slot, Url)> {
-    let (found, url) = slots(req, &[]);
     let by_name = matches!(point.kind, InsertionKind::Json | InsertionKind::Xml);
-    let slot = found.list.into_iter().find(|slot| {
-        slot.point.kind == point.kind
-            && slot.point.name == point.name
-            && (by_name || slot.point.position == point.position)
-    })?;
-    Some((slot, url?))
+    // Past the array limit only for a place that is not within it: a name cut short counts the
+    // places before it.
+    [0, usize::MAX].into_iter().find_map(|more_items| {
+        let (found, url) = slots_with(req, &[], more_items);
+        let slot = found.list.into_iter().find(|slot| {
+            slot.point.kind == point.kind
+                && slot.point.name == point.name
+                && (by_name || slot.point.position == point.position)
+        })?;
+        Some((slot, url?))
+    })
 }
 
 /// Whether `point` is a value inside a JSON document that a parameter holds.

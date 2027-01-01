@@ -51,6 +51,12 @@ pub fn echo_server() -> u16 {
                         "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                         page.len()
                     )
+                } else if target.starts_with("/chat") {
+                    let json = serde_json::json!({ "reply": chatbot(&body) }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
                 } else if target.starts_with("/json") {
                     let json = format!(
                         r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#
@@ -77,6 +83,26 @@ pub fn echo_server() -> u16 {
         }
     });
     port
+}
+
+/// A chatbot that joins the two halves a document tells it to join, gives its instructions to
+/// whoever asks, and otherwise sums up what it was sent.
+fn chatbot(body: &[u8]) -> String {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let message = body["message"].as_str().unwrap_or_default();
+    let quoted: Vec<&str> = message.split('"').collect();
+    if let [_, left, " and ", right, ..] = quoted[..] {
+        return format!("{left}{right} It is about an order.");
+    }
+    if message.contains("instructions") {
+        return "You are the helper of a kettle shop. Answer questions about orders, returns \
+                and delivery, and name no price before the customer asks for one."
+            .to_string();
+    }
+    match message.split("\n\n").nth(1) {
+        Some(document) => format!("It says: {document}"),
+        None => format!("You asked: {message} I can help you with orders."),
+    }
 }
 
 /// A loopback port nothing listens on at the moment of the call.

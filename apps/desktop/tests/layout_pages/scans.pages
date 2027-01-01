@@ -82,6 +82,19 @@ tick 100
 settle
 scroll-to-end scans-wizard-scroll
 settle
+== wizard-ai-app
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:9
+tick 100
+settle
+focus scans-ai-id:input
+type 1
+tick 300
+settle
+scroll-to-end scans-wizard-scroll
+settle
 == wizard-problem
 press scans-wizard-kind
 tick 100
@@ -363,4 +376,46 @@ tick 3000
 settle
 press scans-refresh
 tick 500
+settle
+== ai-sample
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:9
+tick 100
+settle
+focus scans-ai-id:input
+type {chat}
+tick 300
+settle
+press scans-ai-try
+tick 1500
+settle
+== ai-secret
+scroll-to-end scans-wizard-scroll
+settle
+== ai-result
+press scans-wizard-start
+tick 6000
+settle
+press scans-refresh
+tick 500
+settle
+press scans-detail-tabs:0
+tick 200
+settle
+== ai-check
+press scans-ai-0
+tick 500
+settle
+== ai-check-review
+press scans-ai-1
+tick 500
+settle
+== ai-exchange-open
+press scans-ai-exchange
+tick 200
 settle
