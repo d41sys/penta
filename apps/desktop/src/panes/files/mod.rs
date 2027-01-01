@@ -24,7 +24,7 @@ use crate::panes::notes::{
 };
 use ui::SubTab;
 
-pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
+pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view, size_words};
 pub(crate) use leave::{Leave, close, dialog, forget_answers, is_asking, may_leave};
 use tree::{Entry, Git};
 

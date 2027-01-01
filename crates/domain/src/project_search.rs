@@ -161,6 +161,16 @@ fn should_scan_path(rel: &str, opts: &ProjectSearchOptions) -> bool {
     includes.iter().any(|g| glob_matches(g, rel))
 }
 
+/// Whether `dir`'s folder `name` holds a workspace's recorded bodies. They are evidence, named by
+/// what is in them, and may be compressed: text search in History reads them, and nothing may
+/// rewrite them.
+fn holds_recorded_bodies(dir: &Dir, name: &str) -> bool {
+    name == "blobs"
+        && ["workspace.sqlite", "workspace.db"]
+            .iter()
+            .any(|database| dir.is_file(database))
+}
+
 fn walk_confined(
     dir: &Dir,
     prefix: &str,
@@ -187,6 +197,9 @@ fn walk_confined(
             continue;
         }
         if meta.is_dir() {
+            if holds_recorded_bodies(dir, &name) {
+                continue;
+            }
             if opts
                 .exclude_globs
                 .iter()
@@ -364,5 +377,27 @@ mod tests {
         let updated = std::fs::read_to_string(dir.join("src/app.rs")).expect("read");
         assert_eq!(updated, "let token = new_api();\nnew_api();\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorded_bodies_are_never_rewritten_and_a_folder_named_like_theirs_is() {
+        let root = tempfile::tempdir().unwrap();
+        for place in ["app/blobs/ab", "work/blobs/ab"] {
+            std::fs::create_dir_all(root.path().join(place)).unwrap();
+            std::fs::write(root.path().join(place).join("abc"), "old_api").unwrap();
+        }
+        std::fs::write(root.path().join("work/workspace.sqlite"), "").unwrap();
+        // The folder itself may be the workspace, and the globs are the caller's.
+        let opts = ProjectSearchOptions {
+            query: "old_api".to_string(),
+            exclude_globs: Vec::new(),
+            ..ProjectSearchOptions::default()
+        };
+        let done = replace_in_project(root.path(), &opts, "new_api", false).unwrap();
+        assert_eq!(done.paths, ["app/blobs/ab/abc"]);
+        let found = search_project(&root.path().join("work"), &opts).unwrap();
+        assert!(found.matches.is_empty());
+        let kept = std::fs::read_to_string(root.path().join("work/blobs/ab/abc")).unwrap();
+        assert_eq!(kept, "old_api");
     }
 }
