@@ -12,7 +12,7 @@ use weft::{Builtin, Cx, El, col, row, wrap_row};
 
 use super::{
     Busy, Open, RACE_MAX, RACE_MIN, Tab, add_cookie, probe, race, run_macro, save_macro,
-    set_redirect, toggle_auto_length, toggle_http2, toggle_redirect_cookies,
+    set_redirect, toggle_auto_length, toggle_http2, toggle_race_http1, toggle_redirect_cookies,
     toggle_reuse_connection, toggle_unpack,
 };
 use crate::App;
@@ -63,7 +63,8 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
         || !tab.reuse_connection
         || !tab.auto_length
         || !tab.redirect_cookies
-        || !tab.unpack;
+        || !tab.unpack
+        || tab.race_http1;
 
     let redirects = form::section_notes(
         cx,
@@ -179,6 +180,19 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             ),
             form::inline(
                 cx,
+                "repeater-set-race-http1-row",
+                cx.text("repeater.settings.race_http1"),
+                cx.text("repeater.settings.race_http1_note"),
+                switch(
+                    cx,
+                    "repeater-race-http1",
+                    tab.race_http1,
+                    false,
+                    toggle_race_http1,
+                ),
+            ),
+            form::inline(
+                cx,
                 "repeater-set-probe-row",
                 cx.text("repeater.settings.probe_target"),
                 cx.text("repeater.settings.probe_note"),
@@ -230,6 +244,9 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
         }
         if s.repeater.tab().is_some_and(|t| !t.unpack) {
             toggle_unpack(s);
+        }
+        if s.repeater.tab().is_some_and(|t| t.race_http1) {
+            toggle_race_http1(s);
         }
     })
     .on_close(|s: &mut App, _| s.repeater.open = None)

@@ -690,6 +690,8 @@ impl App {
         // The log names the targets worked on, and an export of it goes into the open
         // workspace: nothing of the one left behind stays.
         self.shell.app_logs.clear();
+        // What was opening is ended with the workspace left, and its answer is not waited for.
+        self.shell.opening_browser = false;
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
@@ -697,6 +699,7 @@ impl App {
         self.shell.workspace_create_name.clear();
 
         shell::footer::refresh(self);
+        shell::refresh_accounts(self);
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
             if !self.inline {
@@ -817,6 +820,8 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
 /// before dropping it on the calling (non-Tokio) thread.
 fn shutdown_host_services(old_host: Arc<Host>) {
     old_host.runtime().block_on(async {
+        // Before the proxy goes, so that what they send last is still recorded.
+        old_host.account_browsers.end().await;
         if let Some(proxy) = old_host.proxy.lock().await.take() {
             proxy.shutdown().await;
         }
@@ -1304,6 +1309,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             crash_notice::check(app);
         }
         shell::footer::refresh(app);
+        shell::refresh_accounts(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
         }

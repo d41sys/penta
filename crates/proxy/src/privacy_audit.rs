@@ -1010,6 +1010,7 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
         ReplayError::PolicyDenied(reason) => PrivacyAuditError::PolicyDenied(reason),
         ReplayError::Dns(reason) => PrivacyAuditError::DnsBlocked(reason),
         ReplayError::Transport(reason) => PrivacyAuditError::Transport(reason),
+        err @ ReplayError::Http2(_) => PrivacyAuditError::Transport(err.to_string()),
         ReplayError::Store(reason) => PrivacyAuditError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => PrivacyAuditError::Store(err.to_string()),
         err @ (ReplayError::Vault(_) | ReplayError::Upstream(_) | ReplayError::SignIn { .. }) => {

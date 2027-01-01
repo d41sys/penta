@@ -146,6 +146,19 @@ impl Host {
     }
 
     /// A saved History setting (filters, columns), `None` when never saved.
+    /// The accounts whose browsers History has exchanges from.
+    pub fn history_accounts(
+        &self,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || store.list_traffic_accounts())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn history_setting(
         &self,
         key: String,

@@ -106,6 +106,8 @@ pub struct HistoryFilter {
     pub search_case_sensitive: bool,
     pub search_negate: bool,
     pub tools: Vec<TrafficTool>,
+    /// Only what these accounts' testing browsers sent. Empty: everything.
+    pub accounts: Vec<String>,
     pub methods: Vec<String>,
     pub colors: Vec<String>,
     pub has_note: bool,
@@ -164,6 +166,7 @@ impl HistoryFilter {
                 negate: self.search_negate,
             }),
             tools: self.tools.clone(),
+            accounts: self.accounts.clone(),
             methods: self.methods.clone(),
             colors: self.colors.clone(),
             has_note: self.has_note,
@@ -253,6 +256,9 @@ impl HistoryFilter {
         if !self.tools.is_empty() {
             let t: Vec<&str> = self.tools.iter().map(|&t| tool_name(t)).collect();
             parts.push(t.join("/"));
+        }
+        if !self.accounts.is_empty() {
+            parts.push(format!("account {}", self.accounts.join("/")));
         }
         if !self.methods.is_empty() {
             parts.push(self.methods.join("/"));
@@ -398,6 +404,7 @@ fn normalize_filter(raw: &serde_json::Value) -> HistoryFilter {
             .into_iter()
             .filter(|t| *t != TrafficTool::Unknown)
             .collect(),
+        accounts: list(raw, "accounts"),
         methods: list(raw, "methods"),
         colors: list(raw, "colors"),
         has_note: b("hasNote", false),

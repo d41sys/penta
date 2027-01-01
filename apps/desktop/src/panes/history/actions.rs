@@ -592,6 +592,12 @@ pub fn load_settings(app: &mut App, log: Log) {
     let columns = host.history_setting(filter::columns_key(log));
     let presets = host.history_setting(filter::presets_key(log, &ws));
     let expressions = host.history_setting(filter::expressions_key(log, &ws));
+    // Every account recorded, not only those in the loaded page.
+    app.spawn(host.history_accounts(), move |app, _, accounts| {
+        if let Ok(accounts) = accounts {
+            log.of_mut(app).accounts.extend(accounts);
+        }
+    });
     app.spawn(
         async move { (columns.await, presets.await, expressions.await) },
         move |app, _, (columns, presets, expressions)| {

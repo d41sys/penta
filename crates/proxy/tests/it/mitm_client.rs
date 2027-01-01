@@ -134,7 +134,17 @@ pub async fn connect(
     port: u16,
     alpn: &[u8],
 ) -> Result<ClientStream, Box<dyn Error>> {
-    let mut tcp = TcpStream::connect(proxy.addr).await?;
+    connect_at(proxy.addr, &proxy.ca_pem, port, alpn).await
+}
+
+/// [`connect`] through the listener at `at`, whose certificates the CA `ca_pem` signs.
+pub async fn connect_at(
+    at: SocketAddr,
+    ca_pem: &str,
+    port: u16,
+    alpn: &[u8],
+) -> Result<ClientStream, Box<dyn Error>> {
+    let mut tcp = TcpStream::connect(at).await?;
     let target = format!("localhost:{port}");
     tcp.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
@@ -144,7 +154,7 @@ pub async fn connect(
     }
     assert!(head.starts_with(b"HTTP/1.1 200"));
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_slice(proxy.ca_pem.as_bytes())?)?;
+    roots.add(CertificateDer::from_pem_slice(ca_pem.as_bytes())?)?;
     let mut config = rustls::ClientConfig::builder_with_provider(crypto())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)

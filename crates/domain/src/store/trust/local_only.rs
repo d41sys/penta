@@ -87,7 +87,7 @@ impl WorkspaceStore {
             Err(err) => (true, Some(format!("the workspace cannot be read ({err})"))),
         };
         // A database that lives only in this process has no record.
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return LocalOnly {
                 on: here,
                 allowed: LetThrough::default(),
@@ -158,7 +158,7 @@ impl WorkspaceStore {
     }
 
     fn keep_local_only(&self, change: impl FnOnce(&mut Kept)) -> Result<(), StoreError> {
-        let Some(key) = self.trust_key() else {
+        let Some(key) = self.local_key() else {
             return Ok(());
         };
         let dir = trust_dir().ok_or_else(no_record)?;

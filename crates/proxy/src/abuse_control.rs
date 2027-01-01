@@ -650,6 +650,7 @@ fn map_replay_error(err: ReplayError) -> AceError {
         ReplayError::PolicyDenied(reason) => AceError::PolicyDenied(reason),
         ReplayError::Dns(reason) => AceError::DnsBlocked(reason),
         ReplayError::Transport(reason) => AceError::Transport(reason),
+        err @ ReplayError::Http2(_) => AceError::Transport(err.to_string()),
         ReplayError::Store(reason) => AceError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),
         err @ (ReplayError::Vault(_) | ReplayError::Upstream(_) | ReplayError::SignIn { .. }) => {
