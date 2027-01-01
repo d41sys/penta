@@ -3575,6 +3575,62 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    pub fn record_alert_delivery(&self, rec: &AlertDeliveryRecord) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO alert_deliveries (channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.channel_id,
+                rec.channel_name,
+                rec.timestamp_ms,
+                rec.status,
+                rec.http_status.map(i64::from),
+                rec.latency_ms,
+                rec.error_text,
+                rec.payload_json
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_alert_deliveries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AlertDeliveryRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lim = clamp_query_limit(limit);
+        let mut stmt = conn.prepare(
+            "SELECT id, channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json
+             FROM alert_deliveries ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            let status_code: Option<i64> = row.get(5)?;
+            Ok(AlertDeliveryRecord {
+                id: row.get(0)?,
+                channel_id: row.get(1)?,
+                channel_name: row.get(2)?,
+                timestamp_ms: row.get(3)?,
+                status: row.get(4)?,
+                http_status: status_code.and_then(|v| u16::try_from(v).ok()),
+                latency_ms: row.get(6)?,
+                error_text: row.get(7)?,
+                payload_json: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn bind_finding_evidence(&self, rec: &FindingEvidenceRecord) -> Result<i64, StoreError> {
         self.insert_finding_evidence(rec, false)
     }
@@ -5103,6 +5159,19 @@ pub struct CommandAuditRecord {
     pub risk_reasons: Vec<String>,
     pub decision: String,
     pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertDeliveryRecord {
+    pub id: i64,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub timestamp_ms: i64,
+    pub status: String,
+    pub http_status: Option<u16>,
+    pub latency_ms: i64,
+    pub error_text: String,
+    pub payload_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
