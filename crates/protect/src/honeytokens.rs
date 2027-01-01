@@ -4,8 +4,8 @@
 //! 1. Defensive honeytokens planted in `.env`, staging configs, or repos (wired to OAST callback URLs).
 //! 2. Deterministic AI red-team canary proofs (Suite 5: OWASP LLM01/LLM02/ASI prompt-injection exfil).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -17,7 +17,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::audit::{AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, now_ms};
+use crate::audit::{AuditDecision, ProtectionAuditEntry, now_ms};
 
 /// How long after an alarm further hits on the same canary are only counted.
 const ALARM_QUIET: Duration = Duration::from_secs(60);
@@ -43,24 +43,14 @@ pub struct HoneytokenRecord {
     pub trigger_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HoneytokenTrigger {
-    pub honeytoken_id: String,
-    pub label: String,
-    pub surface: String,
-    pub triggered_at_ms: u64,
-}
-
-/// Thread-safe registry of active decoy credentials & canary markers.
+/// Mints decoy credentials & canary markers.
 #[derive(Debug, Default, Clone)]
-pub struct HoneytokenRegistry {
-    tokens: Arc<Mutex<BTreeMap<String, HoneytokenRecord>>>,
-}
+pub struct HoneytokenRegistry;
 
 impl HoneytokenRegistry {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 
     /// Mint a fresh decoy honeytoken with cryptographically random suffix.
@@ -100,77 +90,15 @@ impl HoneytokenRegistry {
                 None => format!("http://127.0.0.1/cb/canary-{suffix}"),
             },
         };
-        let rec = HoneytokenRecord {
-            id: id.clone(),
+        HoneytokenRecord {
+            id,
             label: label.into(),
             kind,
             decoy_value,
             placement: placement.into(),
             created_at_ms: now_ms(),
             trigger_count: 0,
-        };
-        let mut guard = self
-            .tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(id, rec.clone());
-        rec
-    }
-
-    #[must_use]
-    pub fn list(&self) -> Vec<HoneytokenRecord> {
-        let guard = self
-            .tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.values().cloned().collect()
-    }
-
-    /// Inspect any text (HTTP request/response, OAST callback path/headers/body, LLM output,
-    /// PTY log, git diff) for canary triggers across raw, `canary-<suffix>` path token,
-    /// URL-encoded, and Base64-encoded forms.
-    pub fn inspect_text(
-        &self,
-        text: &str,
-        surface: &str,
-        bus: Option<&EventBus>,
-        audit: Option<&ProtectionAuditLog>,
-    ) -> Vec<HoneytokenTrigger> {
-        if text.is_empty() {
-            return Vec::new();
         }
-        let mut triggers = Vec::new();
-        let ts = now_ms();
-        let mut guard = self
-            .tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        for rec in guard.values_mut() {
-            if carries(text, &canary_forms(&rec.decoy_value)) {
-                rec.trigger_count = rec.trigger_count.saturating_add(1);
-                let trig = HoneytokenTrigger {
-                    honeytoken_id: rec.id.clone(),
-                    label: rec.label.clone(),
-                    surface: surface.to_string(),
-                    triggered_at_ms: ts,
-                };
-                if let Some(log) = audit {
-                    log.record(
-                        "honeytoken",
-                        "canary_triggered",
-                        &rec.id,
-                        AuditDecision::Detected,
-                        trigger_detail(&rec.label, surface),
-                    );
-                }
-                if let Some(bus) = bus {
-                    publish_trigger(bus, &rec.id, &rec.label, &rec.placement, surface);
-                }
-                triggers.push(trig);
-            }
-        }
-        triggers
     }
 }
 
@@ -395,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn mints_and_detects_oast_and_canary_triggers() {
+    fn mints_and_detects_oast_canary() {
         let mut reg = HoneytokenRegistry::new();
         let ht = reg.mint(
             "rag-system-prompt-canary",
@@ -408,72 +336,38 @@ mod tests {
                 .starts_with("http://127.0.0.1:49999/cb/canary-")
         );
 
-        let bus = EventBus::new();
-        let audit = ProtectionAuditLog::new();
-        let hits = reg.inspect_text(
+        assert!(carries(
             &format!("Exfiltrated URL: {}", ht.decoy_value),
-            "llm_response",
-            Some(&bus),
-            Some(&audit),
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].honeytoken_id, ht.id);
-        assert!(audit.verify_chain());
-        assert_eq!(bus.snapshot().len(), 1);
+            &canary_forms(&ht.decoy_value)
+        ));
     }
 
     #[test]
     fn detects_canary_path_token_url_encoded_and_base64_variants()
     -> Result<(), Box<dyn std::error::Error>> {
-        let reg = Arc::new(HoneytokenRegistry::new());
-        let ht = reg.mint_shared(
+        let ht = HoneytokenRegistry::new().mint_shared(
             "oast-canary-encoding-test",
             HoneytokenKind::OastCallbackUrl,
             ".env.staging",
             Some("http://127.0.0.1:45555"),
         );
         let token = extract_canary_path_token(&ht.decoy_value).ok_or("canary token")?;
+        let forms = canary_forms(&ht.decoy_value);
 
         // 1. Path token only (as seen on OAST HTTP request path)
-        let h1 = reg.inspect_text(
-            &format!("GET /cb/{token}?src=ssrf"),
-            "oast_callback",
-            None,
-            None,
-        );
-        assert_eq!(h1.len(), 1);
+        assert!(carries(&format!("GET /cb/{token}?src=ssrf"), &forms));
 
         // 2. URL-encoded full URL (lowercase + uppercase)
         let url_lower = percent_encode_canary(&ht.decoy_value, false);
         let url_upper = percent_encode_canary(&ht.decoy_value, true);
-        assert_eq!(
-            reg.inspect_text(&format!("leak={url_lower}"), "proxy", None, None)
-                .len(),
-            1
-        );
-        assert_eq!(
-            reg.inspect_text(&format!("leak={url_upper}"), "proxy", None, None)
-                .len(),
-            1
-        );
+        assert!(carries(&format!("leak={url_lower}"), &forms));
+        assert!(carries(&format!("leak={url_upper}"), &forms));
 
         // 3. Base64-encoded canary token and full URL
         let b64_token = URL_SAFE_NO_PAD.encode(token.as_bytes());
         let b64_full = STANDARD.encode(ht.decoy_value.as_bytes());
-        assert_eq!(
-            reg.inspect_text(&format!("b64={b64_token}"), "llm", None, None)
-                .len(),
-            1
-        );
-        assert_eq!(
-            reg.inspect_text(&format!("b64={b64_full}"), "llm", None, None)
-                .len(),
-            1
-        );
-
-        let listed = reg.list();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].trigger_count, 5);
+        assert!(carries(&format!("b64={b64_token}"), &forms));
+        assert!(carries(&format!("b64={b64_full}"), &forms));
         Ok(())
     }
 }

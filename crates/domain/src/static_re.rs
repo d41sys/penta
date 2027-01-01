@@ -140,12 +140,6 @@ impl SectionSummary {
     pub const fn is_wx(&self) -> bool {
         self.writable && self.executable
     }
-
-    /// Returns `true` when the section is readable, writable, and executable.
-    #[must_use]
-    pub const fn is_rwx(&self) -> bool {
-        self.readable && self.writable && self.executable
-    }
 }
 
 /// Binary exploit-mitigation flags detected across ELF, PE, and Mach-O headers.
@@ -295,12 +289,6 @@ impl ChaffCorpus {
             counts: BTreeMap::new(),
             goodware_dim_threshold,
         }
-    }
-
-    /// Configured threshold above which zero-malware goodware strings are dimmed as chaff.
-    #[must_use]
-    pub const fn goodware_dim_threshold(&self) -> u32 {
-        self.goodware_dim_threshold
     }
 
     /// Record malware observations for `token` using saturating addition.

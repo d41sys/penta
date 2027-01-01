@@ -395,7 +395,7 @@ fn a_corpus_loads_with_its_counts_checked() {
     let dir = tempfile::tempdir().unwrap();
     fixture_corpus(dir.path());
     let info = load_corpus_info(dir.path()).unwrap();
-    assert_eq!(info.total_planted(), 8);
+    assert_eq!(info.planted.values().sum::<usize>(), 8);
     assert_eq!(info.revision(), "Fixture v1 (2026-11-16)");
     let rules = load_rules(dir.path()).unwrap();
     assert_eq!(rules["artvault"].tolerance, 12);

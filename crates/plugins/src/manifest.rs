@@ -365,12 +365,6 @@ impl LicenseClass {
             Self::NonCommercial => "Non-commercial",
         }
     }
-
-    /// Whether installing should stop on a warning first.
-    #[must_use]
-    pub const fn needs_warning(self) -> bool {
-        !matches!(self, Self::Permissive)
-    }
 }
 
 /// Classify an SPDX licence expression. `OR` takes the most permissive choice, `AND` the most

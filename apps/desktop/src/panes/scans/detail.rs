@@ -193,6 +193,16 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                 if b.truncated {
                     summary = cx.format("scans.disc.page_limit", &[("summary", &summary)]);
                 }
+                if b.marked_requests_unlisted > 0 {
+                    summary = cx.plural(
+                        "scans.disc.marked_more",
+                        b.marked_requests_unlisted as f64,
+                        &[
+                            ("summary", &summary),
+                            ("count", &b.marked_requests_unlisted),
+                        ],
+                    );
+                }
                 for p in &b.pages {
                     let note = cx.format("scans.disc.page", &[("title", &p.title)]);
                     rows.push(get(&p.url, String::new(), note));
@@ -206,6 +216,21 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                             "scans.disc.from",
                             &[("kind", &r.kind), ("page", &r.page_url)],
                         ),
+                        record: None,
+                    });
+                }
+                for r in &b.marked_requests {
+                    rows.push(RequestRow {
+                        method: r.method.clone(),
+                        url: r.url.clone(),
+                        status: String::new(),
+                        note: cx
+                            .text(if r.body_unread {
+                                "scans.disc.marked_unsure"
+                            } else {
+                                "scans.disc.marked"
+                            })
+                            .to_string(),
                         record: None,
                     });
                 }

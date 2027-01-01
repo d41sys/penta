@@ -381,28 +381,6 @@ pub fn save_session_rules(store: &WorkspaceStore, rules: &[SessionRule]) -> Resu
     Ok(())
 }
 
-/// Enabled rules bound to `source` whose URL scope matches `url`, in order. Sources that
-/// session rules never cover return early without reading the store.
-pub fn rules_for(
-    store: &WorkspaceStore,
-    source: &ToolSource,
-    url: &str,
-) -> Result<Vec<SessionRule>, ReplayError> {
-    let Some(tool) = SessionRuleTool::of(source) else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for rule in load_session_rules(store).map_err(ReplayError::Store)? {
-        if rule
-            .applies_to(tool, url)
-            .map_err(|e| ReplayError::Store(format!("session rule '{}': {e}", rule.name)))?
-        {
-            out.push(rule);
-        }
-    }
-    Ok(out)
-}
-
 fn set_header_ci(headers: &mut HeaderList, name: &str, value: &str) {
     headers.remove(name);
     headers.push(name, value);

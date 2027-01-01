@@ -135,26 +135,6 @@ impl CvssV4Metrics {
         }
         Self::try_from(&Value::Object(map))
     }
-
-    /// All three of C/I/A (vulnerable system) at `High` is a total technical impact.
-    #[must_use]
-    pub fn technical_impact_is_total(&self) -> bool {
-        [self.vc, self.vi, self.va]
-            .iter()
-            .filter(|i| **i == Impact::High)
-            .count()
-            == 3
-    }
-
-    /// Exploitable remotely with no preconditions and no user: a script can run it at scale.
-    #[must_use]
-    pub fn is_automatable(&self) -> bool {
-        self.av == AttackVector::Network
-            && self.ac == AttackComplexity::Low
-            && self.at == AttackRequirements::None
-            && self.pr == PrivilegesRequired::None
-            && self.ui == UserInteraction::None
-    }
 }
 
 impl TryFrom<&Value> for CvssV4Metrics {
@@ -388,23 +368,6 @@ mod tests {
         assert!(joined.contains("missing metric AT"), "{joined}");
         assert!(joined.contains("unknown metric 'E'"), "{joined}");
         assert_eq!(err.problems.len(), 3, "{joined}");
-        Ok(())
-    }
-
-    #[test]
-    fn automatable_and_total_impact_follow_the_metrics() -> TestResult {
-        let total = CvssV4Metrics::from_vector(
-            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-        )?;
-        assert!(total.is_automatable() && total.technical_impact_is_total());
-        let partial = CvssV4Metrics::from_vector(
-            "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
-        )?;
-        assert!(!partial.is_automatable() && !partial.technical_impact_is_total());
-        let two_of_three = CvssV4Metrics::from_vector(
-            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
-        )?;
-        assert!(!two_of_three.technical_impact_is_total());
         Ok(())
     }
 }

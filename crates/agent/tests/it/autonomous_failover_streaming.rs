@@ -423,7 +423,8 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
     let vault = AgentVaultBroker::ephemeral();
-    let cfg = AutonomousConfig::new("sess-stagnation").with_stagnation_threshold(4);
+    let mut cfg = AutonomousConfig::new("sess-stagnation");
+    cfg.stagnation_threshold = 4;
     let ctx = AutonomousContext {
         logins: &agent::RunLogins::default(),
         policy: &policy,
@@ -858,10 +859,10 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
         vault: &vault,
         proxy: None,
     };
-    let options = AutonomousRunOptions::new()
+    let mut options = AutonomousRunOptions::new()
         .with_workspace_dir(&ws_dir)
-        .with_pacer(shared_pacer)
-        .with_stream_callback(cb);
+        .with_pacer(shared_pacer);
+    options.stream_callback = Some(cb);
 
     let summary =
         run_autonomous_loop_with_options(&pool, &cfg, "Assess workspace targets", &ctx, &options)

@@ -700,11 +700,6 @@ impl EgressPacer {
         self.current().profile
     }
 
-    #[must_use]
-    pub fn governor_config(&self) -> GovernorConfig {
-        self.current().governor
-    }
-
     /// Record an HTTP response from `host`: its status, as [`Self::record_outcome`] with no
     /// latency, and its `Retry-After` header, as [`Self::honor_retry_after`].
     pub fn record_status(&self, host: &str, status_code: u16, retry_after: Option<&str>) {
