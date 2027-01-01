@@ -1,5 +1,5 @@
 //! Unit and live loopback wire-inspection tests for selectable browser TLS profiles (`caido#523`),
-//! JA3/JA4 self-inspection, `SessionClientProfile` composition, certificate verification, and
+//! JA3/JA4 self-inspection, certificate verification, and
 //! `PinnedResolver` / `ScopePolicy` SSRF enforcement.
 
 use std::io::Cursor;

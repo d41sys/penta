@@ -13,6 +13,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
 - **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
 - **Use Penta for this Mac.** A switch in the proxy menu and under Settings › Proxy and TLS sends every app that follows the macOS proxy settings through Penta. Your old settings come back when you turn it off, stop the proxy, press Stop all or quit, and at the next start after a crash.
+- A browser crawl now reports a page script that sends the visitor to a `javascript:` address taken from the page's input, as script that runs, and names the frame it happened in.
+- When a browser crawl opens a page a second time, the scan now lists the requests that sent its test value to the server, or may have, so you can check what was saved. The listed addresses show the names of their parameters and leave out the values. What a page sends over a WebSocket, from a worker, from another window or another site's frame, or while it is left is not seen, and the scan log says so.
 
 ### Changed
 
@@ -32,6 +34,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A later scan that proves a finding with more certainty updates its text and adds the new evidence.
 - A rescan no longer makes the text of a finding name other requests than its evidence.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
+- After a second visit a browser crawl leaves a page with an open dialog at once, a very large request no longer ends the crawl, and a late load of the page before is no longer mistaken for the next page's.
 - Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.
 - A SARIF run without results shows the error it logged.
 - A proof takes a page's script from the newest answer to a request with a browser's usual headers only, no longer from the answer to a probe with a header such as `X-Forwarded-Host`.

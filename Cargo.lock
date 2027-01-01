@@ -229,7 +229,6 @@ dependencies = [
 name = "agent"
 version = "0.1.1"
 dependencies = [
- "aes-gcm 0.10.3",
  "aho-corasick",
  "base64 0.22.1",
  "blake3",
@@ -256,7 +255,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
- "zeroize",
  "zip",
 ]
 
@@ -2724,7 +2722,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "settings",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

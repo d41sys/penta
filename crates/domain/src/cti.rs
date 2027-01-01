@@ -270,17 +270,6 @@ pub struct CtiCorrelationReport {
     pub stix_vuln_hit_count: usize,
 }
 
-/// Validate that an EPSS score is finite and inside `[0.0, 1.0]`.
-pub fn validate_epss_probability(cve_id: &str, value: f64) -> Result<f64, CtiError> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(CtiError::InvalidEpssScore {
-            cve_id: cve_id.to_string(),
-            value,
-        });
-    }
-    Ok(value)
-}
-
 /// Parse a bounded CISA Known Exploited Vulnerabilities (KEV) JSON catalog.
 ///
 /// Accepts either the standard CISA wrapper object (`{ "vulnerabilities": [...] }`)
@@ -1707,13 +1696,6 @@ mod tests {
         assert!((entries[0].epss - 0.42).abs() < 1e-9);
         assert_eq!(entries[1].cve_id, "CVE-2024-3400");
         assert!((entries[1].epss - 0.97210).abs() < 1e-9);
-
-        // Direct f64 validation rejects NaN, +/-Inf, negative, > 1.0
-        assert!(validate_epss_probability("CVE-2024-0001", f64::NAN).is_err());
-        assert!(validate_epss_probability("CVE-2024-0001", f64::INFINITY).is_err());
-        assert!(validate_epss_probability("CVE-2024-0001", f64::NEG_INFINITY).is_err());
-        assert!(validate_epss_probability("CVE-2024-0001", -0.001).is_err());
-        assert!(validate_epss_probability("CVE-2024-0001", 1.001).is_err());
 
         for bad_epss in [json!("NaN"), json!("Infinity"), json!("-0.1"), json!(1.25)] {
             let payload = json!({

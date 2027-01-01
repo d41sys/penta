@@ -227,22 +227,6 @@ impl ExplorationGraph {
         true
     }
 
-    /// Count open (`Pending` or `Running`) `Goal` and `Intent` nodes to detect
-    /// quiet/stagnation states.
-    #[must_use]
-    pub fn open_work_count(&self) -> usize {
-        self.graph
-            .node_weights()
-            .filter(|n| {
-                matches!(n.kind, ExplorationKind::Goal | ExplorationKind::Intent)
-                    && matches!(
-                        n.status,
-                        ExplorationStatus::Pending | ExplorationStatus::Running
-                    )
-            })
-            .count()
-    }
-
     #[must_use]
     pub fn export_snapshot(&self) -> GraphSnapshot<ExplorationNode> {
         let nodes = self.graph.node_weights().cloned().collect();

@@ -17,6 +17,7 @@ pub mod ca;
 mod ca_store;
 mod client_key;
 mod xml;
+pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
@@ -124,7 +125,6 @@ pub use abuse_control::{
     default_ace_block_body_markers, default_ace_block_statuses, redact_ace_target_url,
     run_abuse_control_test, run_abuse_control_test_with_pacer,
 };
-pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_audit::{
     API4_ARRAY_ITEM_THRESHOLD, API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditFinding,
     ApiAuditSeverity, ApiExchange, ApiProbeConfig, ApiProbeReport, DEFAULT_API_PROBE_TIMEOUT_MS,
@@ -148,15 +148,15 @@ pub use audit_config::{
     apply_payload_relocation, is_forbidden_hop_by_hop_header, validate_custom_header_name,
 };
 pub use ca::{
-    CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError,
-    ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN,
-    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, WorkspaceCa,
+    CA_CERT_FILE, CA_DOWNLOAD_HOST, CaCertFormat, CaDownload, CaError, ClientCertError,
+    ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN, MAX_CLIENT_CERT_INPUT_BYTES,
+    PrivateKeyFormat, WorkspaceCa,
 };
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
     ByteDiffRange, ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, DiffSpan,
     WordDiffResult, compute_byte_diff, compute_text_diff, compute_text_diff_masked,
-    compute_word_diff, compute_word_diff_masked,
+    compute_word_diff_masked,
 };
 pub use crawler::{
     CrawlConfig, CrawlError, CrawlOptions, CrawlReport, CrawlStrategy, Crawler,
@@ -228,8 +228,7 @@ pub use oast::{
 };
 pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
-    extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
-    scan_and_persist_passive_alerts_with_context, scan_exchange_passively,
+    extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts_with_context,
 };
 pub use phone::{
     Ended as PhoneEnded, LanAddress, PairedPhone, PhoneCapture, PhoneError, PhoneOptions,
@@ -279,12 +278,10 @@ pub use socks5::{
     start_socks5_proxy_with_config,
 };
 pub use suite::{
-    DEFAULT_MAX_INSERTION_BODY_BYTES, DEFAULT_MAX_INSERTION_DEPTH, DEFAULT_MAX_INSERTION_POINTS,
-    DEFAULT_MAX_LOG_ENTRIES, ExtractionReport, HttpExchange, InsertionPoint, InsertionPointConfig,
-    InsertionPointKind, MAX_PARAMS_PER_NODE, MAX_SINK_QUEUE, MAX_SITEMAP_DEPTH, MAX_SITEMAP_NODES,
-    MessageSinkRegistry, ResourceKind, Severity, SinkDescriptor, SinkDispatchError, SinkMessage,
-    SiteMapFindingSummary, SiteMapNode, SiteMapOrigin, SiteMapTree, SuiteLogEntry, SuiteLogFilter,
-    SuiteLogger, ToolSource, extract_insertion_points,
+    DEFAULT_MAX_INSERTION_BODY_BYTES, DEFAULT_MAX_INSERTION_DEPTH, DEFAULT_MAX_LOG_ENTRIES,
+    HttpExchange, MAX_PARAMS_PER_NODE, MAX_SITEMAP_DEPTH, MAX_SITEMAP_NODES, ResourceKind,
+    SiteMapNode, SiteMapOrigin, SiteMapTree, SuiteLogEntry, SuiteLogFilter, SuiteLogger,
+    ToolSource,
 };
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,

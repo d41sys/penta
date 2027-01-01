@@ -406,14 +406,6 @@ pub fn parse_privacy_lineage_input_json(
     Ok(parsed)
 }
 
-/// Parse and analyze a bounded JSON privacy lineage payload in one step.
-pub fn analyze_privacy_lineage_json(
-    raw: &str,
-) -> Result<PrivacyLineageReport, PrivacyLineageError> {
-    let input = parse_privacy_lineage_input_json(raw)?;
-    analyze_privacy_lineage(&input)
-}
-
 /// Execution accumulator passed across surface analyzers.
 struct LineageAccumulator {
     scanner: SecretScanner,
@@ -2956,7 +2948,7 @@ mod tests {
                 }
             ]
         }"#;
-        let report = analyze_privacy_lineage_json(valid_json)?;
+        let report = analyze_privacy_lineage(&parse_privacy_lineage_input_json(valid_json)?)?;
         assert_eq!(report.workspace_name, "json-lineage-demo");
         assert_eq!(report.surfaces_analyzed, 1);
         assert_eq!(report.shadow_pii_flow_count, 1);
@@ -2970,7 +2962,7 @@ mod tests {
 
         let raw_ssn = format!("{}-{}-{}", "123", "45", "6789");
         let malformed = format!("{{\"surfaces\": [\"broken {raw_ssn}\"]}}");
-        let err = analyze_privacy_lineage_json(&malformed)
+        let err = parse_privacy_lineage_input_json(&malformed)
             .err()
             .ok_or("expected InvalidJson error")?;
         assert!(matches!(err, PrivacyLineageError::InvalidJson(_)));

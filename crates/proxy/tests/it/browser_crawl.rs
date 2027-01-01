@@ -731,6 +731,97 @@ fn source_page(path: &str) -> &'static str {
             "<script>if (localStorage.getItem('user'))
                setTimeout(() => location.href = '/slow', 350);</script>"
         }
+        // What a script sends the page to, and runs.
+        "/script-address" => {
+            "<script>location.href = 'javascript:' + location.hash.slice(1);</script>"
+        }
+        "/script-address-stored" => {
+            "<script>const next = localStorage.getItem('next');
+             if (next) location.assign('javascript:go(\"' + encodeURIComponent(next) + '\")');</script>"
+        }
+        "/script-address-fixed" => {
+            "<script>const a = location.hash; location.href = 'javascript:void(0)';</script>"
+        }
+        // Hands its marker to a frame of another origin, which runs it in itself.
+        "/framer" => {
+            "<body><script>const port = parseInt(new URLSearchParams(location.search).get('port'));
+             const frame = document.createElement('iframe');
+             frame.onload = () => {
+               frame.contentWindow.postMessage(location.hash, '*');
+               setTimeout(() => fetch('/framer-told'), 200);
+             };
+             frame.src = `http://127.0.0.1:${port}/framed`; document.body.append(frame);</script>"
+        }
+        // Each frame sends itself, or is sent, to what the page was given.
+        "/outer" => "<iframe src=/inner></iframe>",
+        "/inner" => {
+            "<script>if (parent !== window)
+               location.href = 'javascript:' + parent.location.hash.slice(1);</script>"
+        }
+        "/outer-blank" => {
+            "<iframe id=f></iframe><script>
+             f.contentWindow.location.href = 'javascript:' + location.hash.slice(1);</script>"
+        }
+        "/framed" => {
+            "<script>addEventListener('message', (e) => {
+               location.href = 'javascript:void(0)//' + e.data; });</script>"
+        }
+        // Each sends a value it read to the server, in the ways a page can.
+        "/saves" => {
+            "<form id=f method=post action=/form><input name=v></form><script>
+             const v = localStorage.getItem('token');
+             fetch('/again', { method: 'POST', body: `v=${v}` });
+             if (v === null) localStorage.setItem('token', 'real-secret');
+             else {
+               const encoded = encodeURIComponent(v);
+               navigator.sendBeacon('/beacon', new Blob([encoded]));
+               const post = (to, body) => fetch(to, { method: 'POST', body });
+               const pixel = (src) => new Promise((done) => {
+                 const image = new Image(); image.onload = image.onerror = done; image.src = src;
+               });
+               Promise.all([
+                 post('/json', JSON.stringify({ v })), post('/json', JSON.stringify({ v, n: 2 })),
+                 post('/blob', new Blob([v])), post('/clean', 'nothing'), post('/clean', new Blob(['-'])),
+                 pixel('/pixel?v=' + encoded), pixel('/name-pixel?' + encoded),
+                 pixel(`/path/${encoded}/end`), pixel('/clean-pixel'),
+                 pixel('/app?action=save&v=' + encoded), pixel('/app?action=add&v=' + encoded),
+                 pixel('/app?note=' + encoded),
+                 fetch('/header', { headers: { 'X-Note': encoded } }),
+                 fetch('/method', { method: v.replace(/[<>\"]/g, '') }),
+                 new Promise((done) => {
+                   const x = new XMLHttpRequest(); x.onloadend = done; x.open('PUT', '/put'); x.send(v);
+                 }),
+               ]).then(() => { f.v.value = v; f.submit(); });
+             }</script>"
+        }
+        // The server sends the visitor on to it from /moved, with the query.
+        "/landed" => {
+            "<script>const v = localStorage.getItem('never-set');
+             if (v !== null) fetch('/landed-saves', { method: 'POST', body: v });</script>"
+        }
+        // Says it saved in a dialog, which stops the page while its upload is looked at.
+        "/saves-and-says-so" => {
+            "<script>const v = localStorage.getItem('never-set');
+             const post = (to, body) => fetch(to, { method: 'POST', body });
+             if (v !== null) addEventListener('load', () => setTimeout(() => {
+               post('/before', new Blob([v])); post('/clean', new Blob(['-'])); alert('Saved');
+               setTimeout(() => post('/after', new Blob([v])), 300);
+             }, 200));</script>"
+        }
+        // Opens one dialog after another.
+        "/says-much" => {
+            "<script>if (localStorage.getItem('never-set') !== null)
+               setInterval(() => alert('Still here'), 20);</script>"
+        }
+        "/saves-much" => {
+            "<script>const v = localStorage.getItem('never-set');
+             if (v !== null) for (let i = 0; i < 60; i++) fetch(`/many/${i < 2 ? 'a'.repeat(600) : ''}${i}`, { headers: { v: encodeURIComponent(v) } });</script>"
+        }
+        // Keeps the browser from telling what it sent.
+        "/saves-and-hangs" => {
+            "<script>const v = localStorage.getItem('never-set');
+             if (v !== null) { navigator.sendBeacon('/unread', new Blob(['-'])); for (;;); }</script>"
+        }
         // Asks its server again and again, and stays where it is.
         "/poll" => {
             "<script>localStorage.getItem('user'); setInterval(() => fetch('/ping'), 300);</script>"
@@ -773,9 +864,15 @@ async fn source_app()
                             source_page(req.uri().path())
                                 .replace("{query}", req.uri().query().unwrap_or_default())
                         );
+                        let mut answer = Response::builder().header("content-type", "text/html");
+                        if req.uri().path() == "/moved" {
+                            let query = req.uri().query().unwrap_or_default();
+                            answer = answer
+                                .status(302)
+                                .header("location", format!("/landed?{query}"));
+                        }
                         Ok::<_, Infallible>(
-                            Response::builder()
-                                .header("content-type", "text/html")
+                            answer
                                 .body(Full::new(Bytes::from(body)))
                                 .unwrap_or_default(),
                         )
@@ -1010,6 +1107,163 @@ async fn navigations_to_a_tainted_address_are_reported_and_the_crawl_goes_on() -
         "{asked:?}"
     );
     assert_eq!(report.skipped_out_of_scope, 1, "{:?}", report.pages);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_script_navigation_to_a_javascript_address_is_reported_as_script() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, asked) = source_app().await?;
+    let (other, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let framer = format!("/framer?port={}", other.port());
+    let paths = [
+        "/script-address",
+        "/script-address-stored",
+        "/script-address-fixed",
+        "/outer",
+        "/outer-blank",
+        &framer,
+    ];
+    let mut found = Vec::new();
+    let config = BrowserCrawlConfig::default();
+    crawl_seeds_with(&browser, addr, &paths, config, |event| {
+        if let BrowserCrawlEvent::DomHit { finding } = event {
+            found.push((finding.title, finding.cwe, finding.url));
+        }
+    })
+    .await?;
+    browser.close().await;
+    found.sort();
+    let expect = |source: &str, page: &str| {
+        (
+            format!("DOM XSS: {source} reaches javascript: URL"),
+            "CWE-79".to_string(),
+            format!("http://{addr}{page}"),
+        )
+    };
+    assert_eq!(
+        found,
+        [
+            expect("URL fragment", "/inner"),
+            expect("URL fragment", "/outer-blank"),
+            expect("URL fragment", "/script-address"),
+            expect("localStorage", "/script-address-stored"),
+        ]
+    );
+    // The frame of the other origin had its turn.
+    let asked = asked.lock().map_err(|_| "poisoned")?;
+    assert!(
+        asked.iter().any(|(uri, _)| uri == "/framer-told"),
+        "{asked:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_that_carry_the_marker_on_a_second_visit_are_listed() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    // No links are followed: each address is visited as itself.
+    let config = BrowserCrawlConfig {
+        max_depth: 0,
+        page_timeout_ms: 5_000,
+        ..BrowserCrawlConfig::default()
+    };
+    let saves = crawl_seeds(&browser, addr, &["/saves"], config).await?;
+    let hangs = crawl_seeds(&browser, addr, &["/saves-and-hangs"], config).await?;
+    let moved = crawl_seeds(&browser, addr, &["/moved?x=1"], config).await?;
+    let many = crawl_seeds(&browser, addr, &["/saves-much"], config).await?;
+    browser.close().await;
+
+    let listed = |report: &proxy::browser::BrowserCrawlReport| {
+        let mut listed: Vec<(String, String, bool)> = report
+            .marked_requests
+            .iter()
+            .map(|r| {
+                let path = r.url.replace(&format!("http://{addr}"), "");
+                (r.method.clone(), path, r.body_unread)
+            })
+            .collect();
+        listed.sort();
+        listed
+    };
+    let sent = |method: &str, path: &str| (method.to_string(), path.to_string(), false);
+    assert_eq!(
+        listed(&saves),
+        [
+            sent("GET", "/app?action=…&v=…"),
+            sent("GET", "/app?note=…"),
+            sent("GET", "/header"),
+            sent("GET", "/name-pixel?…"),
+            sent("GET", "/path/…/end"),
+            sent("GET", "/pixel?v=…"),
+            sent("POST", "/again"),
+            sent("POST", "/beacon"),
+            sent("POST", "/blob"),
+            sent("POST", "/form"),
+            sent("POST", "/json"),
+            sent("PUT", "/put"),
+            sent("…", "/method"),
+        ]
+    );
+    assert_eq!(saves.marked_requests_unlisted, 0);
+    assert_eq!(saves.second_visits, 1);
+    // They are no targets of a scan; the call of the first visit still is.
+    let calls: Vec<&str> = saves
+        .script_requests
+        .iter()
+        .map(|r| r.url.as_str())
+        .collect();
+    assert_eq!(calls, [format!("http://{addr}/again")]);
+    assert_eq!(
+        listed(&hangs),
+        [("POST".to_string(), "/unread".to_string(), true)]
+    );
+    // Where the server sends the crawl's own request is asked for on a first visit too.
+    assert_eq!(listed(&moved), [sent("POST", "/landed-saves")]);
+    // Two addresses alike as far as they are shown are still two.
+    assert_eq!(
+        (many.marked_requests.len(), many.marked_requests_unlisted),
+        (50, 10)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dialog_on_a_second_visit_holds_up_neither_the_crawl_nor_what_follows_it() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, _) = source_app().await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let config = BrowserCrawlConfig::default();
+    let started = std::time::Instant::now();
+    let paths = ["/saves-and-says-so", "/says-much", "/landing"];
+    let report = crawl_seeds(&browser, addr, &paths, config).await?;
+    let took = started.elapsed();
+    browser.close().await;
+    let mut marked: Vec<(&str, bool)> = report
+        .marked_requests
+        .iter()
+        .map(|r| (r.url.rsplit('/').next().unwrap_or_default(), r.body_unread))
+        .collect();
+    marked.sort_unstable();
+    assert_eq!(marked, [("after", false), ("before", false)]);
+    assert_eq!(report.pages.len(), 3, "{:?}", report.pages);
+    // A call the dialog holds back ends after 30 seconds.
+    assert!(took < Duration::from_secs(25), "{took:?}");
     Ok(())
 }
 
