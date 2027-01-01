@@ -166,10 +166,13 @@ pub struct BlobGcReport {
 /// blob store takes that much, so an accepted body can be stored.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// What a compressed body's file starts with; the body's own length (little endian) and its
-/// deflate stream follow.
-const PACKED_MARK: [u8; 8] = *b"\0pentaz\x01";
-const PACKED_HEADER: usize = PACKED_MARK.len() + size_of::<u64>();
+/// What a packed body's file starts with; its kind, the body's own length (little endian) and
+/// what holds the body follow.
+const PACKED_MARK: [u8; 7] = *b"\0pentaz";
+const PACKED_HEADER: usize = PACKED_MARK.len() + 1 + size_of::<u64>();
+/// The kinds: the body as it is, and its deflate stream.
+const AS_IT_IS: u8 = 0;
+const DEFLATED: u8 = 1;
 
 /// A smaller body takes one disk block either way.
 const PACK_FROM_BYTES: usize = 4096;
@@ -178,19 +181,37 @@ const PACK_FROM_BYTES: usize = 4096;
 /// is stored on the thread that answers a request, and stops here.
 const PACK_TRIAL_BYTES: usize = 64 * 1024;
 
-/// The file for `data` when it is kept compressed: it is long enough, and its start and the
-/// whole of it each shrink by a tenth or more. A body that starts with the mark itself always is, so that a file starting with the
-/// mark says its body's length.
+fn packed_header(kind: u8, body: usize, room: usize) -> Option<Vec<u8>> {
+    let mut file = Vec::with_capacity(PACKED_HEADER + room);
+    file.extend_from_slice(&PACKED_MARK);
+    file.push(kind);
+    file.extend_from_slice(&u64::try_from(body).ok()?.to_le_bytes());
+    Some(file)
+}
+
+/// The file for `data` when it is not the body itself: smaller, or, for a body that starts with
+/// the mark and does not shrink, just a header longer. So a file that starts with the mark says
+/// its body's length, and no file is longer than a body may be and a header.
 fn pack(data: &[u8]) -> Option<Vec<u8>> {
-    let marked = data.starts_with(&PACKED_MARK);
-    if data.len() < PACK_FROM_BYTES && !marked {
+    deflated(data).or_else(|| {
+        if !data.starts_with(&PACKED_MARK) {
+            return None;
+        }
+        let mut file = packed_header(AS_IT_IS, data.len(), data.len())?;
+        file.extend_from_slice(data);
+        Some(file)
+    })
+}
+
+/// The compressed file for `data` when it is long enough, and its start and the whole of it each
+/// shrink by a tenth or more.
+fn deflated(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < PACK_FROM_BYTES {
         return None;
     }
-    let mut file = Vec::with_capacity(PACKED_HEADER + data.len() / 4);
-    file.extend_from_slice(&PACKED_MARK);
-    file.extend_from_slice(&u64::try_from(data.len()).ok()?.to_le_bytes());
+    let shrinks = |file: &[u8], of: usize| file.len() <= of - of / 10;
+    let file = packed_header(DEFLATED, data.len(), data.len() / 4)?;
     let mut encoder = DeflateEncoder::new(file, Compression::fast());
-    let shrinks = |file: &[u8], of: usize| marked || file.len() <= of - of / 10;
     let (start, rest) = data.split_at(data.len().min(PACK_TRIAL_BYTES));
     encoder.write_all(start).ok()?;
     if !rest.is_empty() {
@@ -204,11 +225,12 @@ fn pack(data: &[u8]) -> Option<Vec<u8>> {
     shrinks(&file, data.len()).then_some(file)
 }
 
-/// How long the body is that a compressed file holds, from the start of the file; `None` for
-/// a file that is the body itself.
-fn packed_len(file: &[u8]) -> Option<u64> {
-    let len = file.strip_prefix(&PACKED_MARK)?.first_chunk()?;
-    Some(u64::from_le_bytes(*len))
+/// The kind of a packed file and how long its body is, from the start of the file; `None` for a
+/// file that is the body itself.
+fn packed(file: &[u8]) -> Option<(u8, u64)> {
+    let (kind, rest) = file.strip_prefix(&PACKED_MARK)?.split_first()?;
+    let len = rest.first_chunk()?;
+    matches!(*kind, AS_IT_IS | DEFLATED).then(|| (*kind, u64::from_le_bytes(*len)))
 }
 
 /// How long the body in the regular file at `path`, which takes `on_disk` bytes, is.
@@ -217,7 +239,7 @@ fn body_len(path: &Path, on_disk: u64) -> io::Result<u64> {
     fs::File::open(path)?
         .take(PACKED_HEADER as u64)
         .read_to_end(&mut start)?;
-    Ok(packed_len(&start).unwrap_or(on_disk))
+    Ok(packed(&start).map_or(on_disk, |(_, len)| len))
 }
 
 /// What the bodies of a store take and hold.
@@ -453,8 +475,8 @@ impl BlobStore {
             )));
         }
         let file = fs::File::open(&target)?;
-        // A body kept compressed though it does not shrink takes a little more than its length.
-        let read_limit = self.max_bytes.saturating_add(self.max_bytes / 1024 + 128);
+        // One more than the longest file `pack` makes, so that a longer one is not taken for it.
+        let read_limit = self.max_bytes.saturating_add(PACKED_HEADER + 1);
         let mut bytes = Vec::new();
         file.take(u64::try_from(read_limit).unwrap_or(u64::MAX))
             .read_to_end(&mut bytes)?;
@@ -466,7 +488,7 @@ impl BlobStore {
             hash: hash.to_string(),
         };
         let is_body = |bytes: &[u8]| blake3::hash(bytes).to_hex().as_str() == hash;
-        let Some(len) = packed_len(&bytes) else {
+        let Some((kind, len)) = packed(&bytes) else {
             return if bytes.len() > self.max_bytes {
                 Err(too_large(bytes.len()))
             } else if is_body(&bytes) {
@@ -483,12 +505,17 @@ impl BlobStore {
         if size > self.max_bytes {
             return Err(too_large(size));
         }
-        // Never more than the length it says, which is within the limit.
-        let mut body = Vec::with_capacity(size);
-        DeflateDecoder::new(&bytes[PACKED_HEADER..])
-            .take(len.saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|_| damaged())?;
+        let body = if kind == AS_IT_IS {
+            bytes.split_off(PACKED_HEADER)
+        } else {
+            // Never more than the length it says, which is within the limit.
+            let mut body = Vec::with_capacity(size);
+            DeflateDecoder::new(&bytes[PACKED_HEADER..])
+                .take(len.saturating_add(1))
+                .read_to_end(&mut body)
+                .map_err(|_| damaged())?;
+            body
+        };
         if body.len() != size || !is_body(&body) {
             return Err(damaged());
         }
