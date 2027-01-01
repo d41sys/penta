@@ -418,12 +418,13 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
                     cx.text("tools.registry.no_key_why"),
                 ),
             };
-            role::label(t, words)
-                .key("tools-registry-signature")
-                .color(t.colors.text_muted)
-                .max_lines(1)
-                .tooltip(why)
-                .pad_xy(tk.inset, tk.gap)
+            row().pad_xy(tk.inset, tk.gap).child(
+                role::label(t, words)
+                    .key("tools-registry-signature")
+                    .color(t.colors.text_muted)
+                    .max_lines(1)
+                    .tooltip(why),
+            )
         }))
 }
 

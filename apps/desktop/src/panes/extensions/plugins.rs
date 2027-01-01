@@ -2380,13 +2380,12 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "",
                     value(cx.text(tier_key(p.manifest.runtime.tier)).to_string()),
                 ),
-                form::row(
+                form::stacked(
                     cx,
                     "extensions-approve-sandbox",
-                    size,
                     cx.text("extensions.approve.sandbox"),
                     "",
-                    value(p.sandbox.clone()),
+                    role::body(t, p.sandbox.clone()).w_full(),
                 ),
                 form::row(
                     cx,
@@ -3054,13 +3053,12 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         ));
     }
     if let Some(RunResult::Failed(e)) = &job.result {
-        facts.push(form::row(
+        facts.push(form::stacked(
             cx,
             "extensions-run-parser",
-            size,
             cx.text("extensions.job.result"),
             cx.text("extensions.job.result_failed"),
-            role::body(t, e.clone()).color(t.colors.warning),
+            role::body(t, e.clone()).color(t.colors.warning).w_full(),
         ));
     }
     for (i, e) in job.ingest.errors.iter().chain(&job.skipped).enumerate() {
@@ -3146,11 +3144,10 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     });
     let shown = match result {
         Some(RunResult::View(view)) if !job.show_log => col()
-            .key("extensions-run-result")
             .w_full()
             .h_full()
             .child(ui::plugin_view::render_ui_node(view, cx))
-            .fade_scroll_y(cx, "extensions-run-result-scroll", ui::Surface::Island),
+            .fade_scroll_y(cx, "extensions-run-result", ui::Surface::Island),
         Some(RunResult::Text(text)) if !job.show_log => {
             ui::code_view("extensions-run-result", Arc::clone(text), 0).build(cx)
         }

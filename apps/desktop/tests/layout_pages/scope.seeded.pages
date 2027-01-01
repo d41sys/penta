@@ -17,8 +17,6 @@ expect-missing scope-signed-why-0
 focus scope-allow:input
 type extra.example
 key Enter
-tick 100
-press scope-save
 tick 1500
 settle
 expect scope-signed-why-0 w > 0
