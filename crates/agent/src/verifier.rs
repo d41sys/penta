@@ -480,17 +480,19 @@ impl PocRequest {
     }
 
     /// Take off what [`Self::put_role`] added: a role's own handles, and the values of `role`
-    /// as saved now, which are handles of another kind when the role names a Vault secret.
+    /// as saved now, which are handles of another kind when the role names a Vault secret. A
+    /// header that was empty to begin with is part of the test and stays.
     pub(crate) fn drop_role(&mut self, role: &[(String, String)]) {
         let added = |part: &str| is_role_handle(part) || role.iter().any(|(_, held)| held == part);
         self.headers.retain(|_, value| {
-            if value.split("; ").any(added) {
-                *value = value
-                    .split("; ")
-                    .filter(|part| !added(part))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+            if !value.split("; ").any(added) {
+                return true;
             }
+            *value = value
+                .split("; ")
+                .filter(|part| !added(part))
+                .collect::<Vec<_>>()
+                .join("; ");
             !value.is_empty()
         });
     }
