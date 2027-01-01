@@ -52,8 +52,8 @@ pub use backup::{
     restore_backup, salvage_workspace, workspace_database,
 };
 pub use trust::{
-    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
-    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, TrustStamp, adopt_used_workspaces,
+    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem, trust_stamp,
 };
 mod elsewhere;
 mod organizer;
@@ -738,6 +738,13 @@ WHERE poe_level = 'L2' AND triage_status = 'pending'
 const MIGRATION_0040_NAME: &str = "0040_finding_identity";
 const MIGRATION_0040_SQL: &str = "-- keys rewritten by store::identity\n";
 
+/// The account whose testing browser sent the exchange; empty for every other exchange.
+const MIGRATION_0041_NAME: &str = "0041_traffic_account";
+const MIGRATION_0041_SQL: &str = r#"
+ALTER TABLE traffic_exchanges ADD COLUMN account TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_traffic_account ON traffic_exchanges(account) WHERE account <> '';
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -817,6 +824,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
+    (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1485,6 +1493,8 @@ pub struct WorkspaceStore {
     secrets: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Tells [`Self::watch_assets`] of each asset written; shared by every clone.
     new_assets: tokio::sync::broadcast::Sender<AssetNode>,
+    /// The account this handle's exchanges are recorded under ([`Self::recording_as`]).
+    account: Option<Arc<str>>,
 }
 
 /// How many written assets a watcher may be behind before the oldest are dropped.
@@ -1515,6 +1525,15 @@ impl WorkspaceStore {
         self.body_reader = Some(reader);
         self.body_verdicts = BodyVerdicts::default();
         self
+    }
+
+    /// A handle that records every exchange it writes as sent by the account `name`.
+    #[must_use]
+    pub fn recording_as(&self, name: &str) -> Self {
+        Self {
+            account: Some(Arc::from(name)),
+            ..self.clone()
+        }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -1602,6 +1621,7 @@ impl WorkspaceStore {
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
         })
     }
 
@@ -1628,6 +1648,7 @@ impl WorkspaceStore {
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
         })
     }
 
@@ -1715,6 +1736,7 @@ impl WorkspaceStore {
             damage: Arc::default(),
             secrets: Arc::default(),
             new_assets: asset_feed(),
+            account: None,
         })
     }
 
@@ -1992,7 +2014,14 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, duration_ms)?;
+        let id = insert_exchange(
+            &tx,
+            record,
+            req_body_text,
+            resp_body_text,
+            duration_ms,
+            self.account.as_deref(),
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -3083,6 +3112,28 @@ impl WorkspaceStore {
         std::path::Path::new(path)
             .parent()
             .map(std::path::Path::to_path_buf)
+    }
+
+    /// A random id of this workspace, written into it the first time it is asked for. A copy of
+    /// the workspace has the same one; another workspace in its place does not.
+    ///
+    /// # Errors
+    /// When the settings cannot be read or written.
+    pub fn workspace_id(&self) -> Result<String, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR IGNORE INTO workspace_kv (key, value, updated_at_ms)
+             VALUES ('workspace_id', lower(hex(randomblob(16))), 0)",
+            [],
+        )?;
+        Ok(conn.query_row(
+            "SELECT value FROM workspace_kv WHERE key = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
@@ -7028,6 +7079,7 @@ fn insert_exchange(
     req_body_text: &str,
     resp_body_text: &str,
     duration_ms: Option<u64>,
+    account: Option<&str>,
 ) -> Result<i64, StoreError> {
     let request_headers = normalized_headers_json(&record.request_headers_json);
     let response_headers = normalized_headers_json(&record.response_headers_json);
@@ -7042,8 +7094,8 @@ fn insert_exchange(
             (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
              request_headers_json, response_headers_json, scheme, tool,
              response_length, mime_type, page_title, duration_ms, extension,
-             http_version, state, state_reason, param_count, request_body_missing)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             http_version, state, state_reason, param_count, request_body_missing, account)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             record.timestamp_ms,
             record.method,
@@ -7066,6 +7118,7 @@ fn insert_exchange(
             record.state_reason,
             traffic_query::param_count(&record.path, &request_headers, req_body_text),
             record.request_body_missing,
+            account.unwrap_or_default(),
         ],
     )?;
     let id = tx.last_insert_rowid();

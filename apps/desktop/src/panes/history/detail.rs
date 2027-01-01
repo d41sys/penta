@@ -162,7 +162,7 @@ pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
         .hide(move |s, a| hide(s, a, log))
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
 }
 
 /// The shown request or response as find reads it, built when called; `None` while there is
@@ -170,10 +170,10 @@ pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
 pub(crate) fn find_text(app: &App, log: Log, request: bool) -> Option<impl Fn() -> String + '_> {
     let h = log.of(app);
     let d = h.detail.as_ref().filter(|_| h.selected().is_some())?;
-    let (side, mode) = if request {
-        (&d.view.request, h.pair.request)
+    let (which, side) = if request {
+        (Which::Request, &d.view.request)
     } else {
-        (&d.view.response, h.pair.response)
+        (Which::Response, &d.view.response)
     };
-    (!side.empty).then_some(move || side.find_text(mode))
+    (!side.empty).then_some(move || h.pair.find_text(which, &d.view))
 }

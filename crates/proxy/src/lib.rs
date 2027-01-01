@@ -78,6 +78,7 @@ mod tls_refusals;
 pub mod traffic_schema;
 pub mod upstream;
 mod upstream_tls;
+pub mod viewers;
 pub mod websocket;
 pub mod wordlists;
 mod ws_deflate;
@@ -517,17 +518,30 @@ pub struct RunningProxy {
     _announced: Option<policy::ListenerNote>,
 }
 
-/// A loopback port of a running proxy for Penta's own browser crawl: what arrives there is
-/// recorded as crawler traffic and never held at Intercept. The port tells the crawler apart, so
-/// the proxy needs no mark on its requests, which a server could see. It closes when this is
-/// dropped.
+/// A further loopback port of a running proxy, for one client whose traffic has to be told
+/// apart. The port tells it, so the proxy needs no mark on its requests, which a server could
+/// see and a page could set. It closes when this is dropped or the proxy stops.
 #[derive(Debug)]
-pub struct CrawlerListener {
+pub struct LoopbackListener {
     pub addr: SocketAddr,
     accepting: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for CrawlerListener {
+impl LoopbackListener {
+    /// Whether it has stopped listening, as when its proxy stopped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.accepting.is_finished()
+    }
+
+    /// Stop listening and wait until the port is free to be bound again.
+    pub async fn close(mut self) {
+        self.accepting.abort();
+        let _ = (&mut self.accepting).await;
+    }
+}
+
+impl Drop for LoopbackListener {
     fn drop(&mut self) {
         self.accepting.abort();
     }
@@ -600,27 +614,58 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
-    /// Open a port for one browser crawl. It also closes when this proxy stops.
+    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
+    /// never held at Intercept. It also closes when this proxy stops.
     ///
     /// # Errors
     /// No loopback port could be opened.
-    pub async fn crawler_listener(&self) -> std::io::Result<CrawlerListener> {
+    pub async fn crawler_listener(&self) -> std::io::Result<LoopbackListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
-        let port = dial::OwnPort::crawl(addr);
-        let state = Arc::new(ProxyState {
+        let state = ProxyState {
             from_crawler: true,
             ..(*self.state).clone()
-        });
+        };
+        Ok(self.serve_beside(listener, addr, dial::OwnPort::crawl(addr), state))
+    }
+
+    /// Open a port for the testing browser of the account `name`, on `port` or, for 0, on any
+    /// free one. It is the main listener in all but two things: what arrives there is recorded
+    /// as `name`'s, and with this port. It also closes when this proxy stops.
+    ///
+    /// # Errors
+    /// The loopback port could not be opened.
+    pub async fn account_listener(
+        &self,
+        name: &str,
+        port: u16,
+    ) -> std::io::Result<LoopbackListener> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let addr = listener.local_addr()?;
+        let state = ProxyState {
+            store: self.state.store.recording_as(name),
+            listen_port: addr.port(),
+            ..(*self.state).clone()
+        };
+        Ok(self.serve_beside(listener, addr, dial::OwnPort::proxy(addr), state))
+    }
+
+    fn serve_beside(
+        &self,
+        listener: TcpListener,
+        addr: SocketAddr,
+        port: dial::OwnPort,
+        state: ProxyState,
+    ) -> LoopbackListener {
         let running = self.running.subscribe();
-        Ok(CrawlerListener {
+        LoopbackListener {
             addr,
             accepting: tokio::spawn(async move {
                 // Held until the listener has closed.
                 let _port = port;
-                accept_connections(listener, state, running).await;
+                accept_connections(listener, Arc::new(state), running).await;
             }),
-        })
+        }
     }
 
     /// Stop listening and wait until the socket is closed, so its port can be bound again.

@@ -65,7 +65,7 @@ const fn c(
     }
 }
 
-pub const COLS: [Col; 21] = [
+pub const COLS: [Col; 22] = [
     c(
         "id",
         "history.col.id",
@@ -81,6 +81,14 @@ pub const COLS: [Col; 21] = [
         TrafficSortColumn::Tool,
         true,
         7,
+    ),
+    c(
+        "account",
+        "history.col.account",
+        112.0,
+        TrafficSortColumn::Account,
+        true,
+        6,
     ),
     c("host", "ui.host", 168.0, TrafficSortColumn::Host, true, 8),
     c(
@@ -229,8 +237,10 @@ pub fn set_cookie_names(response_headers_json: &str) -> String {
         .join(", ")
 }
 
-pub const NOTE: usize = 16;
-const URL: usize = 4;
+pub const NOTE: usize = 17;
+const URL: usize = 5;
+/// The column of the account whose browser sent the exchange; only drawn once one has.
+pub const ACCOUNT: usize = 2;
 /// The narrowest the URL column gets before a column leaves.
 const URL_MIN: f32 = 160.0;
 
@@ -396,6 +406,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize, words: &CellWords) -> C
     match COLS.get(col).map(|c| c.id).unwrap_or_default() {
         "id" => Content::Figure(format!("#{}", r.id), muted),
         "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
+        "account" => plain(row.account.clone()),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
         "url" => plain(record_url(r)),
@@ -871,7 +882,9 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let ids: Rc<[i64]> = h.rows.iter().map(|r| r.data.record.id).collect();
     let count = ids.len();
     let keep = h.note_edit.as_ref().map(|_| NOTE);
-    let fit = Rc::new(fit(&h.shown, app.pane_width(cx, log.pane()), keep));
+    let mut shown = h.shown;
+    shown[ACCOUNT] &= !h.accounts.is_empty();
+    let fit = Rc::new(fit(&shown, app.pane_width(cx, log.pane()), keep));
     let ncols = fit.cols.len();
     let row_h = Ink::of(t).row_h;
     let gk = log.key("grid");
@@ -986,11 +999,16 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
     )
 }
 
+/// What a saved column list says to turn the account column off: a list saved before that
+/// column existed names nothing about it, and shows it.
+const NO_ACCOUNT: &str = "-account";
+
 /// Show the columns in `ids`, in catalog order.
 pub fn apply_columns(shown: &mut Shown, ids: &[String]) {
     for (on, k) in shown.iter_mut().zip(&COLS) {
         *on = ids.iter().any(|id| id == k.id);
     }
+    shown[ACCOUNT] = !ids.iter().any(|id| id == NO_ACCOUNT);
 }
 
 /// The ids of the columns shown, in catalog order.
@@ -998,7 +1016,9 @@ pub fn shown_columns(shown: &Shown) -> Vec<String> {
     COLS.iter()
         .zip(shown)
         .filter(|(_, on)| **on)
-        .map(|(k, _)| k.id.to_string())
+        .map(|(k, _)| k.id)
+        .chain((!shown[ACCOUNT]).then_some(NO_ACCOUNT))
+        .map(str::to_string)
         .collect()
 }
 

@@ -117,6 +117,60 @@ pub fn decode_http_body(
     })
 }
 
+/// The first `max` bytes of what `raw` unpacks to under `content_encoding`, and whether there
+/// was more. Nothing past `max` is held, so a bomb costs what the prefix costs.
+///
+/// # Errors
+/// The coding is not one of ours (with 0), or the data is broken (with the bytes unpacked
+/// before it was seen to be).
+pub fn decode_prefix(
+    content_encoding: &str,
+    raw: &[u8],
+    max: usize,
+) -> Result<(Vec<u8>, bool), (EncodingError, usize)> {
+    fn read(reader: impl Read, max: usize) -> (Vec<u8>, std::io::Result<usize>) {
+        let mut out = Vec::new();
+        // One byte over tells a longer stream from one that ends here.
+        let result = reader.take(max as u64 + 1).read_to_end(&mut out);
+        (out, result)
+    }
+    let codings: Vec<String> = content_encoding
+        .split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty() && part != "identity")
+        .collect();
+    if codings.len() > MAX_CODINGS {
+        let why = "excessive content-encoding chain".to_string();
+        return Err((EncodingError::UnsupportedEncoding(why), 0));
+    }
+    let mut current = std::borrow::Cow::Borrowed(raw);
+    let mut cut = false;
+    for coding in codings.iter().rev() {
+        let (mut out, mut result) = match coding.as_str() {
+            "gzip" | "x-gzip" => read(MultiGzDecoder::new(&*current), max),
+            "br" | "brotli" => read(BrotliDecoder::new(&*current, 4096), max),
+            "deflate" => read(ZlibDecoder::new(&*current), max),
+            other => {
+                return Err((EncodingError::UnsupportedEncoding(other.to_string()), 0));
+            }
+        };
+        if coding == "deflate" && result.is_err() && out.is_empty() {
+            (out, result) = read(DeflateDecoder::new(&*current), max);
+        }
+        // A stage fed a cut prefix ends early, which says nothing about the data.
+        if let Err(e) = result
+            && !cut
+            && out.len() <= max
+        {
+            return Err((e.into(), out.len()));
+        }
+        cut |= out.len() > max;
+        out.truncate(max);
+        current = out.into();
+    }
+    Ok((current.into_owned(), cut))
+}
+
 /// Unpack a compressed message body in place: decodes per `Content-Encoding`, removes that
 /// header and sets `Content-Length` to the new length. Returns whether it unpacked; when the
 /// encoding is absent, unknown, or fails to decode within `max_decoded_bytes`, bytes and

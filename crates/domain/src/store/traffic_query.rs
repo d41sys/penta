@@ -86,7 +86,7 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
     t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]'),
-    t.edited, t.remote_ip, t.listener_port, t.param_count, t.request_body_missing";
+    t.edited, t.remote_ip, t.listener_port, t.param_count, t.request_body_missing, t.account";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -217,6 +217,8 @@ pub struct TrafficQueryFilter {
     pub hide_extensions: Vec<String>,
     pub search: Option<TrafficSearch>,
     pub tools: Vec<TrafficTool>,
+    /// Keep only what these accounts' testing browsers sent.
+    pub accounts: Vec<String>,
     /// HTTP methods to keep, case-insensitive.
     pub methods: Vec<String>,
     /// Annotation colors to keep.
@@ -251,6 +253,7 @@ pub enum TrafficSortColumn {
     RemoteIp,
     ListenerPort,
     ParamCount,
+    Account,
     /// The response's `Set-Cookie` values, so by the cookies' names.
     Cookies,
     /// The query string of the path.
@@ -281,6 +284,7 @@ impl TrafficSortColumn {
             Self::RemoteIp => "t.remote_ip",
             Self::ListenerPort => "COALESCE(t.listener_port, -1)",
             Self::ParamCount => "COALESCE(t.param_count, -1)",
+            Self::Account => "t.account",
             Self::Cookies => {
                 "COALESCE((SELECT group_concat(json_extract(h.value, '$[1]'), ', ') \
                  FROM json_each(CASE WHEN json_valid(t.response_headers_json) \
@@ -349,6 +353,8 @@ pub struct TrafficQueryRow {
     pub listener_port: Option<u16>,
     /// Parameters of the request (URL query, form body, cookies); `None` when not recorded.
     pub param_count: Option<u32>,
+    /// The account whose testing browser sent it; empty for every other exchange.
+    pub account: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +408,19 @@ impl WorkspaceStore {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The accounts History holds exchanges of, in name order.
+    pub fn list_traffic_accounts(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT account FROM traffic_exchanges WHERE account <> '' ORDER BY account",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
     }
 
     /// Distinct `host[:port]` values present in traffic, for scope evaluation by callers.
@@ -969,6 +988,7 @@ fn map_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficQueryRow> {
         param_count: row
             .get::<_, Option<i64>>(28)?
             .and_then(|n| u32::try_from(n).ok()),
+        account: row.get(30)?,
     })
 }
 
@@ -1070,6 +1090,9 @@ fn filter_sql(filter: &TrafficQueryFilter) -> (String, Vec<Value>) {
             .map(|t| Value::Text(t.as_db_str().to_string()))
             .collect();
         push_in("t.tool", false, tools);
+    }
+    if !filter.accounts.is_empty() {
+        push_in("t.account", false, texts(&filter.accounts));
     }
     if !filter.colors.is_empty() {
         push_in("a.color", false, texts(&filter.colors));
@@ -1351,6 +1374,77 @@ mod tests {
             seed.body,
             seed.duration_ms,
         )
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_account_it_was_recorded_as_and_an_old_workspace_opens()
+    -> Result<(), StoreError> {
+        let seed = |path| Seed {
+            host: "app.test",
+            path,
+            status: 200,
+            tool: TrafficTool::Proxy,
+            content_type: "text/plain",
+            body: "",
+            duration_ms: None,
+            ts: 1,
+        };
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("workspace.sqlite");
+        {
+            // A workspace from before accounts were recorded, with an exchange in it.
+            let mut conn = Connection::open(&file)?;
+            conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+            for &(name, sql) in MIGRATIONS
+                .iter()
+                .take_while(|(name, _)| *name != "0041_traffic_account")
+            {
+                apply_migration(&mut conn, name, sql)?;
+            }
+            conn.execute(
+                "INSERT INTO traffic_exchanges (timestamp_ms, method, host, path, status_code)
+                 VALUES (1, 'GET', 'old.test', '/old', 200)",
+                [],
+            )?;
+        }
+        {
+            let store = WorkspaceStore::open(&file)?;
+            record(&store, &seed("/mine"))?;
+            record(&store.recording_as("alice"), &seed("/alice"))?;
+            record(&store.recording_as("Alice"), &seed("/other"))?;
+        }
+        let store = WorkspaceStore::open(&file)?;
+        assert_eq!(store.list_traffic_accounts()?, ["Alice", "alice"]);
+        let page = TrafficPage {
+            offset: 0,
+            limit: 10,
+        };
+        let paths = |accounts: &[&str]| -> Result<Vec<(String, String)>, StoreError> {
+            let filter = TrafficQueryFilter {
+                accounts: accounts.iter().map(|a| (*a).to_string()).collect(),
+                ..TrafficQueryFilter::default()
+            };
+            let sort = TrafficSort {
+                column: TrafficSortColumn::Account,
+                descending: false,
+            };
+            Ok(store
+                .query_traffic(&filter, sort, page)?
+                .rows
+                .into_iter()
+                .map(|row| (row.record.path, row.account))
+                .collect())
+        };
+        let pair = |path: &str, account: &str| (path.to_string(), account.to_string());
+        assert_eq!(paths(&["alice"])?, [pair("/alice", "alice")]);
+        assert_eq!(
+            paths(&["alice", "Alice"])?,
+            [pair("/other", "Alice"), pair("/alice", "alice")]
+        );
+        let all = paths(&[])?;
+        assert_eq!(all.len(), 4);
+        assert!(all.contains(&pair("/old", "")) && all.contains(&pair("/mine", "")));
+        Ok(())
     }
 
     /// Mixed history: ids 1..=6 in this order.
