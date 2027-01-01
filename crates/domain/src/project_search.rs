@@ -70,6 +70,9 @@ pub struct ProjectSearchResult {
     pub files_scanned: usize,
     pub truncated: bool,
     pub matches: Vec<ProjectSearchMatch>,
+    /// A workspace's recorded bodies were there and were not searched.
+    #[serde(default)]
+    pub bodies_left_out: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,16 +174,18 @@ fn holds_recorded_bodies(dir: &Dir, name: &str) -> bool {
             .any(|database| dir.is_file(database))
 }
 
+/// Adds the files to search to `out_files`; whether recorded bodies were left out.
 fn walk_confined(
     dir: &Dir,
     prefix: &str,
     depth: usize,
     opts: &ProjectSearchOptions,
     out_files: &mut Vec<String>,
-) -> Result<(), ProjectSearchError> {
+) -> Result<bool, ProjectSearchError> {
     if depth > MAX_SEARCH_DEPTH || out_files.len() >= MAX_SEARCH_FILES {
-        return Ok(());
+        return Ok(false);
     }
+    let mut left_out = false;
     for entry in dir.entries()? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -198,6 +203,7 @@ fn walk_confined(
         }
         if meta.is_dir() {
             if holds_recorded_bodies(dir, &name) {
+                left_out = true;
                 continue;
             }
             if opts
@@ -209,7 +215,7 @@ fn walk_confined(
                 continue;
             }
             if let Ok(sub) = dir.open_dir(&name) {
-                walk_confined(&sub, &rel, depth + 1, opts, out_files)?;
+                left_out |= walk_confined(&sub, &rel, depth + 1, opts, out_files)?;
             }
         } else if meta.is_file()
             && meta.len() <= MAX_SEARCH_FILE_BYTES
@@ -218,7 +224,7 @@ fn walk_confined(
             out_files.push(rel);
         }
     }
-    Ok(())
+    Ok(left_out)
 }
 
 fn read_utf8_confined(root: &Dir, rel: &str) -> Option<String> {
@@ -242,11 +248,14 @@ pub fn search_project(
     let re = build_matcher(opts)?;
     let root = Dir::open_ambient_dir(workspace_root, ambient_authority())?;
     let mut files = Vec::new();
-    walk_confined(&root, "", 0, opts, &mut files)?;
+    let bodies_left_out = walk_confined(&root, "", 0, opts, &mut files)?;
     files.sort();
 
     let cap = opts.max_matches.clamp(1, MAX_SEARCH_MATCHES);
-    let mut result = ProjectSearchResult::default();
+    let mut result = ProjectSearchResult {
+        bodies_left_out,
+        ..ProjectSearchResult::default()
+    };
     for rel in files {
         let Some(text) = read_utf8_confined(&root, &rel) else {
             continue;
@@ -396,7 +405,9 @@ mod tests {
         let done = replace_in_project(root.path(), &opts, "new_api", false).unwrap();
         assert_eq!(done.paths, ["app/blobs/ab/abc"]);
         let found = search_project(&root.path().join("work"), &opts).unwrap();
-        assert!(found.matches.is_empty());
+        assert!(found.matches.is_empty() && found.bodies_left_out);
+        let found = search_project(&root.path().join("app"), &opts).unwrap();
+        assert!(!found.bodies_left_out);
         let kept = std::fs::read_to_string(root.path().join("work/blobs/ab/abc")).unwrap();
         assert_eq!(kept, "old_api");
     }
