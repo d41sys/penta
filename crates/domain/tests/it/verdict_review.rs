@@ -47,7 +47,7 @@ fn prove(
     store
         .record_proven_finding(&ProvenFinding {
             finding,
-            cvss4_vector: VECTOR,
+            cvss4_vector: Some(VECTOR),
             lane,
             triage: &FindingTriageRecord {
                 finding_id: finding.id.clone(),

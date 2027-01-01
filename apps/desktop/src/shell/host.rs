@@ -305,13 +305,7 @@ impl Host {
                 }
             };
             let (addr, spki) = running_proxy(&proxy, start, &words).await?;
-            // A proxy on every interface is reached through loopback from this machine.
-            let client = if addr.ip().is_unspecified() {
-                std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port())
-            } else {
-                addr
-            };
-            let proxy_addr = client.to_string();
+            let proxy_addr = addr.to_string();
             std::fs::create_dir_all(&user_data_dir).map_err(|e| e.to_string())?;
             // The operator's own browser is left to them when Penta stops.
             let own = profile_directory.is_none();

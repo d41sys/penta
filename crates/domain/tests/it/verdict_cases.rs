@@ -203,7 +203,7 @@ fn prove(store: &WorkspaceStore, id: &str, proof: Proof) -> TestResult {
     record.updated_at_ms = 3_000;
     store.record_proven_finding(&ProvenFinding {
         finding: &louder(id, status),
-        cvss4_vector: OTHER_VECTOR,
+        cvss4_vector: Some(OTHER_VECTOR),
         lane,
         triage: &record,
         evidence: if proof == Proof::Dismissed {

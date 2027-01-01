@@ -243,7 +243,7 @@ fn a_proof_stored_apart_leaves_the_key_of_the_finding_it_met() {
                 status: "verified".into(),
                 ..finding("F-proof", "proven", None)
             },
-            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            cvss4_vector: Some("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"),
             lane: domain::FindingLane::Candidate,
             triage: &FindingTriageRecord {
                 finding_id: "F-proof".into(),
@@ -566,7 +566,7 @@ fn proof(store: &WorkspaceStore, id: &str, status: &str, lane: FindingLane, key:
                 created_at_ms: 2,
                 ..finding(id, "proof", Some(exchange(store, "h.lab:8080")))
             },
-            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            cvss4_vector: Some("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"),
             lane,
             triage: &FindingTriageRecord {
                 finding_id: id.into(),

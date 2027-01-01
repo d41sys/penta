@@ -67,6 +67,10 @@ impl fmt::Debug for AccountLogin {
 }
 
 impl AccountLogin {
+    pub(super) fn login(&self) -> &Login {
+        &self.login
+    }
+
     /// The account's name, as its login writes it.
     #[must_use]
     pub fn name(&self) -> &str {

@@ -61,8 +61,9 @@ pub struct FindingCvss4Record {
 #[derive(Debug)]
 pub struct ProvenFinding<'a> {
     pub finding: &'a FindingRecord,
-    /// The CVSS v4.0 vector the finding's severity was computed from.
-    pub cvss4_vector: &'a str,
+    /// The CVSS v4.0 vector the finding's severity was computed from; `None` when a person
+    /// set the severity, and for a finding that keeps what it has.
+    pub cvss4_vector: Option<&'a str>,
     pub lane: FindingLane,
     pub triage: &'a FindingTriageRecord,
     pub evidence: &'a [FindingEvidenceRecord],
@@ -120,6 +121,21 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Take away the stored CVSS vector of a finding.
+    ///
+    /// # Errors
+    /// When the write fails.
+    pub fn clear_finding_cvss4_vector(&self, finding_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .execute(
+                "DELETE FROM finding_cvss4 WHERE finding_id = ?1",
+                params![finding_id],
+            )?;
+        Ok(())
+    }
+
     /// Write a gated finding and everything that belongs to it in one transaction: the finding,
     /// its CVSS vector, lane, triage row, evidence bindings and the PoC replay row. Either all of
     /// it is stored or none of it is.
@@ -148,7 +164,10 @@ impl WorkspaceStore {
     }
 
     fn write_proof(&self, p: &ProvenFinding<'_>, gated: bool) -> Result<ProvenWrite, StoreError> {
-        let assessed = validate_cvss4_vector(p.cvss4_vector)
+        let assessed = p
+            .cvss4_vector
+            .map(validate_cvss4_vector)
+            .transpose()
             .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         let f = p.finding;
         let t = p.triage;
@@ -232,12 +251,14 @@ impl WorkspaceStore {
                 "UPDATE findings SET lane = ?2 WHERE id = ?1",
                 params![f.id, p.lane.as_str()],
             )?;
-            tx.execute(
-                "INSERT INTO finding_cvss4 (finding_id, vector, updated_at_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(finding_id) DO UPDATE SET
-                    vector = excluded.vector, updated_at_ms = excluded.updated_at_ms",
-                params![f.id, assessed.vector, t.updated_at_ms],
-            )?;
+            if let Some(assessed) = &assessed {
+                tx.execute(
+                    "INSERT INTO finding_cvss4 (finding_id, vector, updated_at_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(finding_id) DO UPDATE SET
+                        vector = excluded.vector, updated_at_ms = excluded.updated_at_ms",
+                    params![f.id, assessed.vector, t.updated_at_ms],
+                )?;
+            }
             write_triage(&tx, t)?;
         }
         // What names the finding given follows it to the judged one.

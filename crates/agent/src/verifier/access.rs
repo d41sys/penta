@@ -28,9 +28,9 @@ use url::{Position, Url};
 use crate::proof_gate::normalize_cwe;
 
 use super::{
-    Acting, CompiledOracle, Observation, PocProof, PocRequest, REQUEST_TIMEOUT, SendVia, Sending,
-    VerifyError, Via, account_behind_proxy, no_acting, refuse_range, send_recorded, send_vaulted,
-    uncached,
+    Acting, CompiledOracle, Observation, PocProof, PocRequest, REQUEST_TIMEOUT, ReadAs, SendVia,
+    Sending, VerifyError, Via, account_behind_proxy, no_acting, refuse_range, send_recorded,
+    send_vaulted, uncached,
 };
 
 /// The weaknesses of access control, which are shown only by whose data came back.
@@ -44,7 +44,7 @@ pub(crate) fn is_access_control(cwe: &str) -> bool {
 
 /// Whether `request` only reads, so it may be sent again as others: its method, and nothing on
 /// it that makes a server treat it as a write.
-fn only_reads(request: &PocRequest) -> bool {
+pub(crate) fn only_reads(request: &PocRequest) -> bool {
     matches!(
         request.method.trim().to_ascii_uppercase().as_str(),
         "GET" | "HEAD" | "OPTIONS"
@@ -235,21 +235,21 @@ impl SavedAccounts {
 }
 
 // What a finding held by these rules says is missing.
-const ANYONE: &str = "Not verified: anyone gets this without a login. Whether it should be open \
+pub(crate) const ANYONE: &str = "Not verified: anyone gets this without a login. Whether it should be open \
     is for a person to say.";
 /// [`ANYONE`] when the visitor's request kept a field taken as the thing asked for.
-const CARRIED: &str = "Not verified: the request sent without a login still carried a parameter \
+pub(crate) const CARRIED: &str = "Not verified: the request sent without a login still carried a parameter \
     taken as the thing asked for, so it does not show that anyone gets this. If that parameter \
     is a login, list it under Session headers in Authorization. Else submit the proof with role \
     and victim_role, and match a value named for the victim's account.";
-const WHOSE: &str = "Not verified: whose data came back is not shown. Name the account it belongs \
+pub(crate) const WHOSE: &str = "Not verified: whose data came back is not shown. Name the account it belongs \
     to in victim_role, and match a value of that account: one a person named for it in \
     Authorization, or its e-mail address or owner field. A value the request itself sends does \
     not count.";
-const WHOSE_NAMED: &str = "Not verified: whose data came back is not shown. Only the values \
+pub(crate) const WHOSE_NAMED: &str = "Not verified: whose data came back is not shown. Only the values \
     named in Authorization tell these two accounts apart, so the match has to hold one named there \
     for the account in victim_role.";
-const CHANGES: &str = "Not verified: a request that changes data is not repeated as others. If \
+pub(crate) const CHANGES: &str = "Not verified: a request that changes data is not repeated as others. If \
     the change can be read back, submit that GET.";
 
 /// What the answers show.
@@ -326,6 +326,7 @@ impl Seen {
         let body = std::mem::take(&mut obs.body);
         let reading = Reading::replayed(obs.status, &headers, body, obs.status, &[])?;
         obs.body = reading.body.to_vec();
+        obs.read_as = ReadAs::AsSent;
         Some(Self { obs, reading })
     }
 

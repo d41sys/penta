@@ -2589,7 +2589,9 @@ mod tests {
                     poc_script: None,
                     created_at_ms: 1,
                 },
-                cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+                cvss4_vector: Some(
+                    "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+                ),
                 lane: FindingLane::Refuted,
                 triage: &FindingTriageRecord {
                     finding_id: id.to_string(),

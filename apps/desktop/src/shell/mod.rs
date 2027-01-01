@@ -26,6 +26,7 @@ pub mod layout_state;
 mod menubar;
 mod menus;
 mod palette;
+pub mod phone;
 pub(crate) mod profile;
 mod recording;
 pub mod rendering;

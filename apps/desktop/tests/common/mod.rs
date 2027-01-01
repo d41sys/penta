@@ -164,6 +164,8 @@ pub fn app(folder: &Path) -> Command {
     cmd.env("HOME", home);
     // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
     cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
+    // A made-up network on the phone page, and no port opened.
+    cmd.env("PENTA_PHONE_SAMPLE", "1");
     cmd
 }
 
