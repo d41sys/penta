@@ -119,7 +119,7 @@ pub enum DesyncEvent {
     Finding {
         finding: Box<EndpointFinding>,
     },
-    /// A probe could not run against an item (out of scope, unreachable, slow baseline).
+    /// A probe could not run against an item (out of scope, unreachable).
     Skipped {
         url: String,
         reason: String,
@@ -291,13 +291,20 @@ impl Prober<'_, '_> {
         })?;
         let baseline = self.baseline(&target).await?;
         let mut found = Vec::new();
+        // Answers this slow hide what a timing probe shows; CL.0 is told by what comes back.
+        let timed = baseline < self.timeout / 2;
+        if !timed && (options.probe_cl_te || options.probe_te_cl) {
+            self.missed = Some(UntestedReason::Untimed);
+        }
         if options.probe_cl_te
+            && timed
             && control.proceed().await
             && let Some(seen) = self.timing_probe(&target, DesyncKind::ClTe, baseline).await
         {
             found.push(seen);
         }
         if options.probe_te_cl
+            && timed
             && found.is_empty()
             && control.proceed().await
             && let Some(seen) = self.timing_probe(&target, DesyncKind::TeCl, baseline).await
@@ -313,15 +320,11 @@ impl Prober<'_, '_> {
         Ok(found)
     }
 
-    /// A well-formed POST must answer in under half the timeout, or timing probes mean nothing.
+    /// How long a well-formed POST takes.
     async fn baseline(&mut self, target: &RawTarget) -> Result<Duration, String> {
         let req = self.post_request(target, &[("Content-Length", "3")], b"x=1");
         match self.exchange(target, &req).await {
-            Probe::Answered(_, took) if took < self.timeout / 2 => Ok(took),
-            Probe::Answered(_, took) => Err(format!(
-                "baseline took {}ms, too slow for timing probes",
-                took.as_millis()
-            )),
+            Probe::Answered(_, took) => Ok(took),
             Probe::Hung(_) | Probe::Closed => {
                 self.missed = Some(UntestedReason::NoAnswer);
                 Err("baseline request got no response".into())
@@ -381,6 +384,9 @@ impl Prober<'_, '_> {
             self.missed = Some(UntestedReason::NoAnswer);
             return None;
         };
+        if self.turned_away(&normal_resp) || self.turned_away(&canary_resp) {
+            return None;
+        }
         if normal_resp.status == canary_resp.status {
             return None;
         }
@@ -408,11 +414,14 @@ impl Prober<'_, '_> {
             self.sent += 2;
             conn.write(&attack).await.ok()?;
             // The finding opens the request that carried the smuggled one.
-            let (_, id) = self
+            let (first, id) = self
                 .answer(target, &mut conn, &attack[..attack_end])
                 .await?;
             let (second, _) = self.answer(target, &mut conn, &normal).await?;
             traffic_id = id;
+            if self.turned_away(&first) || self.turned_away(&second) {
+                return None;
+            }
             if second.status != canary_resp.status || second.status == normal_resp.status {
                 return None;
             }
@@ -426,6 +435,15 @@ impl Prober<'_, '_> {
             ),
             traffic_id,
         })
+    }
+
+    /// A server this busy may answer any request like the canary, so CL.0 is not tested.
+    fn turned_away(&mut self, resp: &RawResponse) -> bool {
+        let busy = matches!(resp.status, 429 | 502 | 503 | 504);
+        if busy {
+            self.missed = Some(UntestedReason::Refused);
+        }
+        busy
     }
 
     /// The next answer on `conn`, recorded as that of `raw`, with its id in History.
@@ -447,6 +465,7 @@ impl Prober<'_, '_> {
             }
             Err(RawReadError::Timeout) => {
                 self.record_unanswered(target, raw);
+                self.missed = Some(UntestedReason::NoAnswer);
                 None
             }
             Err(RawReadError::Closed | RawReadError::Invalid(_)) => None,

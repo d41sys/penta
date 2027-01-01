@@ -75,6 +75,9 @@ pub enum UntestedReason {
     Unreadable,
     /// The answers change by themselves, or with any parameter, so nothing can be compared.
     Unstable,
+    /// The time of an answer says nothing: the request is slow by itself, or a sign-in came in
+    /// between.
+    Untimed,
     /// A History row chosen for the scan is no longer there.
     Gone,
     /// History could not give a chosen row, or the body it recorded.
@@ -82,7 +85,7 @@ pub enum UntestedReason {
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -98,6 +101,7 @@ impl UntestedReason {
         Self::RequestDestroys,
         Self::Unreadable,
         Self::Unstable,
+        Self::Untimed,
         Self::Gone,
         Self::NotRead,
     ];

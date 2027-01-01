@@ -4,7 +4,7 @@
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -219,6 +219,8 @@ pub struct ReplayOptions<'a> {
     /// Whether the send is signed in. The session rules' cookie and header actions apply only
     /// when it is not [`LoginUse::Off`].
     pub login: LoginUse<'a>,
+    /// Given the History row of the request when it went out and got no answer.
+    pub unanswered: Option<&'a AtomicI64>,
     /// The parts of the request under test, which neither a rule nor a session fills.
     pub tested: &'a [Slot],
     /// A person typed this request in the Repeater: a credential of theirs that the session
@@ -251,6 +253,7 @@ impl Default for ReplayOptions<'_> {
             foreign_host: ForeignHost::Refused,
             sessions: None,
             login: LoginUse::Off,
+            unanswered: None,
             tested: &[],
             keep_typed: false,
             dead_answer: None,
@@ -729,7 +732,7 @@ async fn exchange(
             let unresolved = err.is_unresolved();
             let err = ReplayError::from(err);
             if unresolved {
-                attempt.failed(&err);
+                let _ = attempt.failed(&err);
             }
             return Err(err);
         }
@@ -1046,11 +1049,16 @@ async fn exchange(
             }
         })
     };
+    let lost = |row: Option<i64>| {
+        if let (Some(unanswered), Some(row)) = (options.unanswered, row) {
+            unanswered.store(row, Ordering::Relaxed);
+        }
+    };
     let (mut status_code, mut resp_headers, mut resp_bytes, sse, http_version, connection_reused) =
         match network.await {
             Ok(answer) => answer,
             Err(err) => {
-                attempt.failed(&err);
+                lost(attempt.failed(&err));
                 return Err(err);
             }
         };
@@ -1135,7 +1143,7 @@ async fn exchange(
             Ok(answer) => answer,
             Err(e) => {
                 let err = ReplayError::Transport(format!("response hook error: {e}"));
-                attempt.failed(&err);
+                lost(attempt.failed(&err));
                 return Err(err);
             }
         };
@@ -1643,13 +1651,14 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    /// The send ended with `err`. A refusal before it left is not recorded.
-    pub(crate) fn failed(mut self, err: &ReplayError) {
+    /// The send ended with `err`: the row of it in History. A refusal before it left is not
+    /// recorded, and a row that cannot be written is counted by the store.
+    pub(crate) fn failed(mut self, err: &ReplayError) -> Option<i64> {
         self.armed = false;
         if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
-            // A row that cannot be written is counted by the store; the send's error stands.
-            let _ = self.record(&err.to_string());
+            return self.record(&err.to_string()).ok();
         }
+        None
     }
 
     /// Nothing answered: record the send as failed and give the row's id.
