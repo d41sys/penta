@@ -43,6 +43,19 @@ fn chip(
     form::chip(cx, key, label, swatch, on, move |s| set_filter(s, log, &f))
 }
 
+/// An account's name short enough for a chip in the narrowest panel. Its two ends are kept:
+/// names of one user at two places differ at the end.
+fn chip_name(name: &str) -> String {
+    const SIDE: usize = 10;
+    let count = name.chars().count();
+    if count <= 2 * SIDE {
+        return name.to_string();
+    }
+    let head: String = name.chars().take(SIDE).collect();
+    let tail: String = name.chars().skip(count - SIDE).collect();
+    format!("{head}…{tail}")
+}
+
 /// The Filter panel: what the quick chips set and the rest of the filter.
 pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     let t = cx.theme();
@@ -213,6 +226,38 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             .collect(),
     );
 
+    // Only the accounts there is something from, and any still filtered on.
+    let h = log.of(app);
+    let mut names: Vec<&String> = h.accounts.iter().chain(&f.accounts).collect();
+    names.sort_unstable();
+    names.dedup();
+    let accounts = (!names.is_empty()).then(|| {
+        chips(
+            cx,
+            form,
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(at, name)| {
+                    let label = chip_name(name);
+                    let name = name.clone();
+                    (
+                        chip(
+                            cx,
+                            log,
+                            log.key(&format!("f-account-{at}")),
+                            &label,
+                            None,
+                            f.accounts.contains(&name),
+                            move |f| toggle_in(&mut f.accounts, name.clone()),
+                        ),
+                        chip_w(cx, &label, false),
+                    )
+                })
+                .collect(),
+        )
+    });
+
     let colors = chips(
         cx,
         form,
@@ -358,43 +403,58 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                 cx.text("history.filter.show"),
                 show,
             )]))
-            .child(group(vec![
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-status"),
-                    cx.text("ui.status"),
-                    status,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-method"),
-                    cx.text("ui.method"),
-                    method,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-mime"),
-                    cx.text("history.filter.mime"),
-                    mime,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-tool"),
-                    cx.text("history.filter.tool"),
-                    tools,
-                ),
-                line(
-                    cx,
-                    form,
-                    &log.key("f-row-color"),
-                    cx.text("history.filter.highlight"),
-                    colors,
-                ),
-            ]))
+            .child(group({
+                let mut rows = vec![
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-status"),
+                        cx.text("ui.status"),
+                        status,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-method"),
+                        cx.text("ui.method"),
+                        method,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-mime"),
+                        cx.text("history.filter.mime"),
+                        mime,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-tool"),
+                        cx.text("history.filter.tool"),
+                        tools,
+                    ),
+                    line(
+                        cx,
+                        form,
+                        &log.key("f-row-color"),
+                        cx.text("history.filter.highlight"),
+                        colors,
+                    ),
+                ];
+                if let Some(accounts) = accounts {
+                    rows.insert(
+                        4,
+                        line(
+                            cx,
+                            form,
+                            &log.key("f-row-account"),
+                            cx.text("history.filter.account"),
+                            accounts,
+                        ),
+                    );
+                }
+                rows
+            }))
             .child(group(vec![
                 line(
                     cx,

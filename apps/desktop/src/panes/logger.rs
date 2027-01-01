@@ -106,6 +106,7 @@ mod tests {
         state: TrafficState,
     ) -> TrafficQueryRow {
         TrafficQueryRow {
+            account: String::new(),
             record: TrafficRecord {
                 request_body_missing: false,
                 id,

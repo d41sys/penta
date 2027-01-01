@@ -48,6 +48,9 @@ pub enum ReplayError {
     Dns(String),
     #[error("network/HTTP error: {0}")]
     Transport(String),
+    /// A race over HTTP/2 could not be set up; the same race over HTTP/1.1 may still run.
+    #[error("HTTP/2: {0}; nothing was released")]
+    Http2(String),
     #[error("workspace store error: {0}")]
     Store(String),
     /// The workspace's saved upstream settings cannot be applied; nothing is sent around them.
@@ -149,6 +152,16 @@ pub enum HttpVersion {
     Http2,
 }
 
+impl HttpVersion {
+    /// As History records it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Http11 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2",
+        }
+    }
+}
+
 /// Headers HTTP/2 forbids (RFC 9113 §8.2.2); `Host` travels as `:authority`.
 const H2_FORBIDDEN_HEADERS: &[&str] = &[
     "connection",
@@ -214,6 +227,9 @@ pub struct ReplayOptions<'a> {
     /// Set when the answer returned failed the login's check and was not cleared: nothing is
     /// to be judged clean from it.
     pub dead_answer: Option<&'a AtomicBool>,
+    /// A race keeps to last-byte synchronisation over HTTP/1.1, a connection each, even where
+    /// the server speaks HTTP/2 ([`crate::race::run_last_byte_race`]).
+    pub race_over_http1: bool,
     /// A limit on the whole of one send, under the client's own. `None`: that one only.
     pub timeout: Option<Duration>,
 }
@@ -238,6 +254,7 @@ impl Default for ReplayOptions<'_> {
             tested: &[],
             keep_typed: false,
             dead_answer: None,
+            race_over_http1: false,
             timeout: None,
         }
     }
@@ -1157,11 +1174,7 @@ async fn exchange(
         response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(&scheme),
         tool: options.tool_source.traffic_tool(),
-        http_version: match http_version {
-            HttpVersion::Http11 => "HTTP/1.1",
-            HttpVersion::Http2 => "HTTP/2",
-        }
-        .to_string(),
+        http_version: http_version.name().to_string(),
         state: domain::TrafficState::Complete,
         state_reason: withheld.clone().unwrap_or_default(),
     };

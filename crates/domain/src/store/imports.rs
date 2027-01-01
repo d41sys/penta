@@ -43,7 +43,7 @@ impl WorkspaceStore {
         if known.is_some() {
             return Ok(false);
         }
-        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, None)?;
+        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, None, None)?;
         tx.execute(
             "INSERT INTO import_identity (key, traffic_id) VALUES (?1, ?2)",
             params![key, id],

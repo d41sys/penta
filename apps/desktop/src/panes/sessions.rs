@@ -507,6 +507,7 @@ fn save_rules(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
                 let saved = read.rules;
                 app.sessions.logins = read.logins;
                 app.sessions.accounts = read.accounts;
+                crate::shell::refresh_accounts(app);
                 let count = saved.len();
                 let keep = app
                     .sessions

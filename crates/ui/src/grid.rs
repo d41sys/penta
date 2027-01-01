@@ -92,6 +92,9 @@ fn label_is_cut(ink: &Ink, column: usize, width: f32, label: &str) -> bool {
 /// A head cell: sans label, sentence case, muted; `numeric` heads align with their figures. A
 /// label the column cuts has its full words as a tooltip; one that fits has none.
 pub fn header_cell<S>(ink: &Ink, column: usize, width: f32, label: &str, numeric: bool) -> El<S> {
+    // A head may be a column of the person's own, whose title came with the workspace.
+    let label = super::text::sanitize_display(label);
+    let label = label.as_str();
     let head = text(label)
         .font_size(ink.size)
         .line_height(ink.line_h)
@@ -533,4 +536,30 @@ pub fn row_of<S: 'static>(
         );
     }
     line.children(cells)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod head_tests {
+    use weft::{Cx, El, col};
+
+    use super::*;
+    use crate::Parts;
+    use crate::testing::{Demo, window};
+
+    fn hostile(_: &Demo, cx: &Cx) -> El<Demo> {
+        let ink = Ink::of(cx.theme());
+        col().child(header_cell(&ink, 0, 40.0, "User\u{202e}gnp.exe\u{7}", false).key("cell"))
+    }
+
+    #[test]
+    fn a_head_title_is_cleaned_like_other_untrusted_text() {
+        let mut rt = window(hostile, (400.0, 200.0), true, Parts::Lines);
+        let tree = rt.tree().to_string();
+        assert!(tree.contains("User"), "{tree}");
+        assert!(
+            !tree.contains('\u{202e}') && !tree.contains("\\u0007"),
+            "{tree}"
+        );
+    }
 }
