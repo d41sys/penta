@@ -8,6 +8,7 @@ mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+mod identity_cmd;
 mod js_cmd;
 mod local_cmd;
 pub mod openapi_cmd;
@@ -82,7 +83,7 @@ use workflow::{
     PairedBootstrapConfig, PreRegisteredThresholds, PreRegisteredVerdict, WorkflowRunContext,
     WorkflowSpec, analyze_cbom_path, builtin_workflows, compare_eval_runs,
     evaluate_preregistered_verdict, find_builtin_workflow, import_inspect_eval_log_json,
-    load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
+    load_workflow_checkpoint, probe_tls_endpoint_cbom, run_workflow,
 };
 use zeroize::Zeroizing;
 
@@ -604,8 +605,9 @@ enum CtlCommands {
 
 #[derive(Debug, Subcommand)]
 enum BenchCommands {
-    /// Run the deterministic `penta-bench` agent & protection regression suite.
-    Run,
+    /// Run the deterministic `penta-bench` agent & protection regression suite, and compare it
+    /// with the workspace's baseline.
+    Run(bench_cmd::RegressionArgs),
     /// Run an agent over the white-box corpus and score the findings by file and line.
     Pentestbench(bench_cmd::PentestbenchArgs),
     /// Run a benchmark folder unattended, optionally starting each case's containers, and keep the results.
@@ -945,8 +947,10 @@ enum WorkflowCommands {
         #[arg(long)]
         resume: Option<String>,
     },
-    /// Run the deterministic `penta-bench` agent & protection regression suite.
-    Bench,
+    /// The same as `bench run`.
+    Bench(bench_cmd::RegressionArgs),
+    /// Find the shortest way from one identity to another in Kubernetes, AWS and `BloodHound` files.
+    IdentityPath(identity_cmd::IdentityPathArgs),
     /// Generate a CycloneDX 1.6 Post-Quantum Cryptography (FIPS 203/204) CBOM readiness report.
     Cbom {
         /// File or repository path to inspect for cryptographic algorithms.
@@ -3373,9 +3377,10 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
             WorkflowCommands::Run { workspace, .. } | WorkflowCommands::Race { workspace, .. } => {
                 Some(Existing(workspace))
             }
+            WorkflowCommands::Bench(args) => args.written().map(Existing),
             WorkflowCommands::List
             | WorkflowCommands::Inspect { .. }
-            | WorkflowCommands::Bench
+            | WorkflowCommands::IdentityPath(_)
             | WorkflowCommands::Cbom { .. }
             | WorkflowCommands::CbomTls { .. } => None,
         },
@@ -3396,8 +3401,8 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         Commands::Bench { action } => match action {
             BenchCommands::Pentestbench(args) => args.workspace.as_deref().map(Existing),
             BenchCommands::RunSuite(args) => Some(Existing(&args.workspace)),
-            BenchCommands::Run
-            | BenchCommands::Runs { .. }
+            BenchCommands::Run(args) => args.written().map(Existing),
+            BenchCommands::Runs { .. }
             | BenchCommands::CompareRuns { .. }
             | BenchCommands::Compare { .. } => None,
         },
@@ -4538,20 +4543,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 );
                 Ok(())
             }
-            WorkflowCommands::Bench => {
-                let report = run_regression_benchmark()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-                println!("{text}");
-                if !report.all_passed {
-                    return Err(format!(
-                        "penta-bench failed: {}/{} checks passed",
-                        report.passed_checks, report.total_checks
-                    ));
-                }
-                Ok(())
-            }
+            WorkflowCommands::Bench(args) => bench_cmd::regression(args).await,
+            WorkflowCommands::IdentityPath(args) => identity_cmd::run(&args),
             WorkflowCommands::Cbom { path } => {
                 let report = analyze_cbom_path(&path).map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -4698,20 +4691,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(code));
         }
         Commands::Bench { action } => match action {
-            BenchCommands::Run => {
-                let report = run_regression_benchmark()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-                println!("{text}");
-                if !report.all_passed {
-                    return Err(format!(
-                        "penta-bench failed {} of {} checks",
-                        report.failed_checks, report.total_checks
-                    ));
-                }
-                Ok(())
-            }
+            BenchCommands::Run(args) => bench_cmd::regression(args).await,
             BenchCommands::Pentestbench(args) => bench_cmd::pentestbench(args).await,
             BenchCommands::RunSuite(args) => bench_cmd::run_suite(args).await,
             BenchCommands::Runs { workspace } => bench_cmd::runs(&workspace),
