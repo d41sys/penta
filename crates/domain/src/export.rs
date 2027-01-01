@@ -2023,11 +2023,11 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             remediation: "Treat answers of the model as untrusted input: escape them, or pass them through an HTML sanitizer that drops script and event handlers, right before they are shown.".to_string(),
             verification_step: "Open an answer from the evidence in the app's own page and verify that its markup shows as text.".to_string(),
         },
-        "AI-UNLIMITED-OUTPUT" => LivingRemediation {
+        "AI-LONG-OUTPUT" => LivingRemediation {
             vuln_class: key,
             standard_refs: vec!["OWASP LLM10:2025".to_string(), "CWE-770".to_string()],
             remediation: "Set a limit on the tokens of one answer, and limits on requests and tokens per user and day.".to_string(),
-            verification_step: "Run the AI app test again with the check of long answers and verify that they end at the limit.".to_string(),
+            verification_step: "Run the AI app test again with the check of long answers and verify that the longest one is no longer than the limit you set.".to_string(),
         },
         _ => LivingRemediation {
             vuln_class: if key.is_empty() { "UNCLASSIFIED".to_string() } else { key },

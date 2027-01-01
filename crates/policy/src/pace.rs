@@ -718,6 +718,7 @@ impl EgressPacer {
         let Some(delay) = retry_after.and_then(retry_after_delay) else {
             return;
         };
+        let delay = delay.min(Duration::from_millis(MAX_BACKOFF_MS));
         this.with_bucket(&normalize_host_key(host), |bucket, now| {
             let until = now.saturating_add(micros(delay));
             bucket.backoff_until = bucket.backoff_until.max(Some(until));
@@ -1053,23 +1054,18 @@ const fn is_healthy_recovery_status(status_code: u16) -> bool {
     status_code >= 200 && status_code <= 499 && status_code != 429
 }
 
-/// How long a `Retry-After` value asks to wait from now, at most [`MAX_BACKOFF_MS`].
+/// How long a `Retry-After` value asks to wait from now: delta-seconds or an IMF-fixdate
+/// HTTP-date, however long. A past date and anything else is no delay.
 #[must_use]
 pub fn retry_after_delay(value: &str) -> Option<Duration> {
-    parse_retry_after(value, OffsetDateTime::now_utc())
-}
-
-/// A `Retry-After` value as the delay from `now`: delta-seconds or an IMF-fixdate HTTP-date,
-/// clamped to [`MAX_BACKOFF_MS`]. A past date and anything else is no delay.
-fn parse_retry_after(value: &str, now: OffsetDateTime) -> Option<Duration> {
     let value = value.trim();
-    let delay = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         // Digits too long for a u64 still mean "very long".
-        Duration::from_secs(value.parse().unwrap_or(u64::MAX))
+        Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
     } else {
-        Duration::try_from(OffsetDateTime::parse(value, &Rfc2822).ok()? - now).ok()?
-    };
-    Some(delay.min(Duration::from_millis(MAX_BACKOFF_MS)))
+        let until = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+        Duration::try_from(until - OffsetDateTime::now_utc()).ok()
+    }
 }
 
 fn compute_backoff_ms(governor: &GovernorConfig, consecutive_trips: u32) -> u64 {

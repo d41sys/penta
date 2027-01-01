@@ -1561,7 +1561,7 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
         ),
     ];
     if w.kind == ScanKind::AiApp
-        && let Some(words) = w.ai.estimate_words(cx)
+        && let Some((words, warning)) = w.ai.estimate_words(cx)
     {
         rows.push(form::row(
             cx,
@@ -1571,6 +1571,11 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             "",
             role::body(t, words),
         ));
+        rows.push(col().w_full().pad_xy(0.0, tk.block).child(caution(
+            cx,
+            "scans-ai-warning",
+            &warning,
+        )));
     }
     if w.kind.uses_audit(w.api_active_audit) {
         rows.push(form::row(

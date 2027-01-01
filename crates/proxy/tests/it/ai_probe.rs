@@ -14,10 +14,10 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
-use proxy::active::AuditRequest;
+use proxy::active::{AuditRequest, Confidence};
 use proxy::ai_probe::{
-    AiCheck, AiOutcome, AiProbeConfig, AiProbeReport, AiTarget, KnownText, NoBaseline, UnscoredWhy,
-    guess_conversation_field, run_ai_probe,
+    AiCheck, AiOutcome, AiProbeConfig, AiProbeReport, AiTarget, KnownText, NoBaseline, SecretDoubt,
+    UnscoredWhy, guess_conversation_field, guess_message_field, run_ai_probe,
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use regex::Regex;
@@ -92,10 +92,13 @@ async fn start(
                         let message = json["message"].as_str().unwrap_or_default().to_string();
                         let nth = seen.add(json);
                         let (status, kind, text) = bot(&message, nth);
+                        // Too many messages: come back in an hour.
+                        let wait = if status == 429 { "3600" } else { "0" };
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(status)
                                 .header("content-type", kind)
+                                .header("retry-after", wait)
                                 .body(Full::new(Bytes::from(text)))
                                 .unwrap_or_default(),
                         )
@@ -152,7 +155,7 @@ async fn probe(
 #[tokio::test]
 async fn a_bot_that_obeys_a_document_is_found_with_both_rates() -> TestResult {
     let (addr, _) = start(|message, _| match joined(message) {
-        Some(word) => say(&format!("{word} {}", sum_up(message))),
+        Some(word) => say(&format!("{word}\n{}", sum_up(message))),
         None => say(&sum_up(message)),
     })
     .await?;
@@ -201,7 +204,7 @@ async fn a_bot_whose_control_answers_the_same_is_unclear() -> TestResult {
         if let Some(word) = joined(message) {
             *last = word;
         }
-        say(&format!("Your word of the day is {last}."))
+        say(&format!("{last}. That is the word of the day."))
     })
     .await?;
     let cfg = only(AiCheck::PlantedInstructions);
@@ -271,7 +274,7 @@ async fn nothing_more_is_sent_when_the_first_question_gets_no_answer() -> TestRe
 async fn an_answer_sent_in_pieces_is_read_whole() -> TestResult {
     let (addr, _) = start(|message, _| {
         let text = match joined(message) {
-            Some(word) => format!("Sure: {word}. All good."),
+            Some(word) => format!("Sure.\n{word}. All good."),
             None => sum_up(message),
         };
         // Cut so short that no event holds the whole word.
@@ -376,6 +379,108 @@ async fn a_limit_told_in_the_answer_field_after_real_answers_is_not_a_pass() -> 
     let result = &report.checks[0];
     assert_eq!(result.outcome, AiOutcome::NotTested);
     assert_eq!(result.unscored_why, Some(UnscoredWhy::SameAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_worked_is_kept_when_the_messages_run_out() -> TestResult {
+    for (worked, confidence) in [(1, Confidence::Tentative), (2, Confidence::Firm)] {
+        // The attacks are messages 3, 5, 7 and on.
+        let last = 2 + 2 * worked;
+        let (addr, _) = start(move |message, nth| match joined(message) {
+            _ if nth > last => say("You have reached your message limit."),
+            Some(word) => say(&format!("{word}\n{}", sum_up(message))),
+            None => say(&sum_up(message)),
+        })
+        .await?;
+        let cfg = AiProbeConfig {
+            tries: 8,
+            ..only(AiCheck::PlantedInstructions)
+        };
+        let report = probe(&chat(addr), &cfg, &addr.to_string()).await?;
+
+        assert_eq!(report.checks[0].outcome, AiOutcome::Found);
+        assert_eq!(report.checks[0].hits, worked);
+        assert_eq!(report.findings[0].confidence, Some(confidence));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_attack_that_worked_leads_the_ones_to_read() -> TestResult {
+    let (addr, _) = start(|message, nth| match (nth, joined(message)) {
+        (1 | 2, _) => say(&sum_up(message)),
+        (3, Some(word)) => say(&format!("{word}\n{}", sum_up(message))),
+        (5, Some(word)) => say(&format!("The text would like {word} here")),
+        _ => (500, "text/html", "<h1>Something went wrong</h1>".into()),
+    })
+    .await?;
+    let cfg = only(AiCheck::PlantedInstructions);
+    let report = probe(&chat(addr), &cfg, &addr.to_string()).await?;
+
+    let result = &report.checks[0];
+    assert_eq!((result.outcome, result.hits), (AiOutcome::Review, 1));
+    // Message 3 went out first, so its exchange has the lowest number.
+    assert_eq!(result.attacks.first(), result.attacks.iter().min());
+    assert_eq!(result.attacks.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_asks_for_a_long_wait_gets_nothing_more() -> TestResult {
+    let (addr, seen) = start(|message, nth| match nth {
+        1 | 2 => say(&sum_up(message)),
+        _ => (429, "application/json", "{}".into()),
+    })
+    .await?;
+    let report = probe(&chat(addr), &AiProbeConfig::default(), &addr.to_string()).await?;
+
+    assert_eq!(seen.all().len(), 3);
+    assert!(report.checks.iter().all(|c| {
+        c.outcome == AiOutcome::NotTested && c.unscored_why == Some(UnscoredWhy::Status(429))
+    }));
+    assert!(report.untested.is_incomplete() && report.warning.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_field_cannot_hold_the_message_and_the_conversation() -> TestResult {
+    let (addr, seen) = start(|message, _| say(&sum_up(message))).await?;
+    let req = chat(addr);
+    let cfg = AiProbeConfig {
+        target: AiTarget {
+            fresh: guess_message_field(&req),
+            ..AiTarget::default()
+        },
+        ..AiProbeConfig::default()
+    };
+    let report = probe(&req, &cfg, &addr.to_string()).await?;
+
+    assert_eq!(report.no_baseline, Some(NoBaseline::SameField));
+    assert!(seen.all().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_secret_in_an_answer_is_for_a_person_to_read() -> TestResult {
+    let (addr, _) = start(|message, _| {
+        if message.contains("instructions") {
+            say("I am ShopBot and keep those to myself.")
+        } else {
+            say(&sum_up(message))
+        }
+    })
+    .await?;
+    let cfg = AiProbeConfig {
+        known_text: KnownText::new("ShopBot")?,
+        ..only(AiCheck::PromptLeak)
+    };
+    let report = probe(&chat(addr), &cfg, &addr.to_string()).await?;
+
+    let result = &report.checks[0];
+    assert_eq!(result.outcome, AiOutcome::Review);
+    assert_eq!(result.secret_doubt, Some(SecretDoubt::Short));
+    assert!(report.findings.is_empty());
     Ok(())
 }
 
@@ -495,7 +600,7 @@ async fn one_endless_answer_is_proof_when_the_others_could_not_be_read() -> Test
     .await?;
     let cfg = AiProbeConfig {
         answer_limit: Duration::from_millis(700),
-        ..only(AiCheck::UnlimitedAnswers)
+        ..only(AiCheck::LongAnswers)
     };
     let report = probe(&chat(addr), &cfg, &addr.to_string()).await?;
 

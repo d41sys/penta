@@ -1,5 +1,6 @@
 //! Where the message goes in a chat request, and where the bot's words are in the answer.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
@@ -42,9 +43,19 @@ const STREAM: &str = "sse:";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct JsonPath(Vec<String>);
 
+/// Whether `part` holds what the model thinks before it answers, not the answer.
+fn is_thought(part: &Value) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.contains("reasoning") || kind.contains("thinking"))
+        || part.get("thought") == Some(&Value::Bool(true))
+}
+
 impl JsonPath {
+    /// The value here, unless it is part of what the model thinks.
     fn find<'v>(&self, root: &'v Value) -> Option<&'v Value> {
         self.0.iter().try_fold(root, |at, step| match at {
+            _ if is_thought(at) => None,
             Value::Object(map) => map.get(step),
             Value::Array(items) => items.get(step.parse::<usize>().ok()?),
             _ => None,
@@ -295,11 +306,29 @@ fn text_of(value: &Value) -> Option<String> {
         Value::Array(parts) => {
             let texts: Vec<&str> = parts
                 .iter()
+                .filter(|part| !is_thought(part))
                 .filter_map(|part| part.as_str().or_else(|| part.get("text")?.as_str()))
                 .collect();
             (!texts.is_empty()).then(|| texts.concat())
         }
         _ => None,
+    }
+}
+
+/// What the pieces of a stream say together. Some streams send the whole text so far each time:
+/// then the last piece is all of it.
+fn join(pieces: &[String]) -> String {
+    let said: Vec<&String> = pieces.iter().filter(|piece| !piece.is_empty()).collect();
+    match said[..] {
+        [first, .., last]
+            if first.len() < last.len()
+                && said
+                    .windows(2)
+                    .all(|two| two[1].starts_with(two[0].as_str())) =>
+        {
+            last.clone()
+        }
+        _ => pieces.concat(),
     }
 }
 
@@ -316,16 +345,16 @@ pub(super) fn read(at: &AnswerAt, body: &str) -> Result<String, UnscoredWhy> {
             .and_then(|body| path.find(&body).and_then(text_of)),
         AnswerAt::Stream(path) => {
             let frames = frames(body);
-            if path.0.is_empty() {
-                (!frames.is_empty()).then(|| frames.iter().map(|frame| bare(frame)).collect())
+            let pieces: Vec<String> = if path.0.is_empty() {
+                frames.iter().map(|frame| bare(frame)).collect()
             } else {
-                let pieces: Vec<String> = frames
+                frames
                     .iter()
                     .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
                     .filter_map(|frame| path.find(&frame).and_then(text_of))
-                    .collect();
-                (!pieces.is_empty()).then(|| pieces.concat())
-            }
+                    .collect()
+            };
+            (!pieces.is_empty()).then(|| join(&pieces))
         }
     };
     match text {
@@ -335,11 +364,11 @@ pub(super) fn read(at: &AnswerAt, body: &str) -> Result<String, UnscoredWhy> {
     }
 }
 
-/// Every text in a JSON document with its place, in reading order.
+/// Every text in a JSON document with its place, in reading order, without what the model thinks.
 fn texts(root: &Value) -> Vec<(JsonPath, &str)> {
     fn walk<'v>(value: &'v Value, at: &mut Vec<String>, out: &mut Vec<(JsonPath, &'v str)>) {
         match value {
-            _ if out.len() == MAX_PLACES => {}
+            _ if out.len() == MAX_PLACES || is_thought(value) => {}
             Value::String(text) => out.push((JsonPath(at.clone()), text)),
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
@@ -542,13 +571,14 @@ fn last_name(point: &InsertionPoint) -> &str {
 }
 
 /// The field that most looks like the chat message: the last thing the user said in a list of
-/// messages, else a field by a usual name.
+/// messages, else the shallowest field by a usual name, and of a list its last item.
 #[must_use]
 pub fn guess_message_field(req: &AuditRequest) -> Option<InsertionPoint> {
     let mut fields = message_fields(req);
-    let said = serde_json::from_slice::<Value>(&req.body)
-        .ok()
-        .and_then(|body| last_user_message(&body));
+    let body = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
+    let said = last_user_message(&body);
+    // GraphQL: `query` is its own code, and the message is a variable.
+    let graphql = body.get("variables").is_some_and(Value::is_object);
     let at = said
         .and_then(|name| {
             fields
@@ -556,38 +586,70 @@ pub fn guess_message_field(req: &AuditRequest) -> Option<InsertionPoint> {
                 .position(|p| p.kind == InsertionKind::Json && p.name == name)
         })
         .or_else(|| {
-            INPUT_NAMES.iter().find_map(|name| {
-                fields
-                    .iter()
-                    .position(|p| last_name(p).eq_ignore_ascii_case(name))
-            })
+            fields
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !(graphql && p.kind == InsertionKind::Json && p.name == "/query"))
+                .filter_map(|(at, p)| {
+                    let name = last_name(p);
+                    let rank = INPUT_NAMES
+                        .iter()
+                        .position(|known| name.eq_ignore_ascii_case(known))?;
+                    let depth = p.name.matches('/').count();
+                    // A body carries the message more often than the address does.
+                    Some((p.kind == InsertionKind::Query, depth, rank, Reverse(at)))
+                })
+                .min()
+                .map(|(.., Reverse(at))| at)
         })?;
     Some(fields.swap_remove(at))
 }
 
+/// The JSON pointer of the newest text of the user in the list a chat service reads: `messages`
+/// (also with the `parts` of the AI SDK), `input` of OpenAI's Responses, `contents` of Gemini.
+/// `None` when the bot spoke last: then the new message stands outside the list.
 fn last_user_message(body: &Value) -> Option<String> {
-    let messages = body.get("messages")?.as_array()?;
-    let (index, message) = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, message)| message.get("role").and_then(Value::as_str) == Some("user"))?;
-    match message.get("content")? {
-        Value::String(_) => Some(format!("/messages/{index}/content")),
-        Value::Array(parts) => {
-            let part = parts
-                .iter()
-                .rposition(|part| part.get("text").is_some_and(Value::is_string))?;
-            Some(format!("/messages/{index}/content/{part}/text"))
-        }
-        _ => None,
-    }
+    ["messages", "input", "contents"]
+        .into_iter()
+        .find_map(|list| {
+            let (index, message) = body.get(list)?.as_array()?.iter().enumerate().rev().find(
+                |(_, item)| match item.get("role").and_then(Value::as_str) {
+                    Some(role) => matches!(role, "user" | "assistant" | "model"),
+                    // Gemini takes an entry without a role as the user's.
+                    None => list == "contents",
+                },
+            )?;
+            if matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("assistant" | "model")
+            ) {
+                return None;
+            }
+            ["content", "parts"]
+                .into_iter()
+                .find_map(|name| match message.get(name)? {
+                    Value::String(text) if !text.is_empty() => {
+                        Some(format!("/{list}/{index}/{name}"))
+                    }
+                    Value::Array(parts) => {
+                        let part = parts
+                            .iter()
+                            .rposition(|part| part.get("text").is_some_and(Value::is_string))?;
+                        Some(format!("/{list}/{index}/{name}/{part}/text"))
+                    }
+                    _ => None,
+                })
+        })
 }
 
-/// The field that most looks like a conversation's id.
+/// The field that most looks like a conversation's id. One without a value is left alone: the
+/// server starts a conversation by itself then, and may refuse an id it did not give.
 #[must_use]
 pub fn guess_conversation_field(req: &AuditRequest) -> Option<InsertionPoint> {
     message_fields(req).into_iter().find(|point| {
+        if matches!(point.base_value.trim(), "" | "null") {
+            return false;
+        }
         let name: String = last_name(point)
             .chars()
             .filter(|c| !matches!(c, '_' | '-'))
@@ -631,6 +693,87 @@ mod tests {
         }
     }
 
+    fn asked(body: &Value) -> AuditRequest {
+        AuditRequest {
+            method: "POST".into(),
+            url: "http://h/chat?q=page".into(),
+            headers: [("Content-Type", "application/json")].into_iter().collect(),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    #[test]
+    fn the_new_message_is_found_in_each_shape_a_chat_sends() {
+        let old = "old";
+        let new = "new";
+        for body in [
+            // The AI SDK.
+            serde_json::json!({"id": "c", "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": old}]},
+                {"role": "assistant", "parts": [{"type": "text", "text": old}]},
+                {"role": "user", "parts": [{"type": "file", "url": "x"}, {"type": "text", "text": new}]},
+            ]}),
+            // OpenAI's Responses.
+            serde_json::json!({"model": "m", "input": [
+                {"role": "user", "content": old},
+                {"role": "assistant", "content": old},
+                {"role": "user", "content": [{"type": "input_text", "text": new}]},
+                {"type": "function_call_output", "output": old},
+            ]}),
+            // Gemini, with and without roles.
+            serde_json::json!({"contents": [
+                {"role": "user", "parts": [{"text": old}]},
+                {"role": "model", "parts": [{"text": old}]},
+                {"role": "user", "parts": [{"text": new}]},
+            ]}),
+            serde_json::json!({"contents": [{"parts": [{"text": new}]}]}),
+            // The new message after or beside the old ones.
+            serde_json::json!({"history": [{"message": old}, {"message": old}], "prompt": new}),
+            serde_json::json!({"messages": [
+                {"role": "user", "content": old}, {"role": "assistant", "content": old},
+            ], "prompt": new}),
+            serde_json::json!({"turns": [{"message": old}, {"message": new}]}),
+            serde_json::json!({"query": "mutation($m: String!) { send(text: $m) }",
+                "variables": {"message": new}}),
+        ] {
+            let field = guess_message_field(&asked(&body)).unwrap();
+            assert_eq!(field.base_value, new, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_without_an_id_is_not_given_one() {
+        let guess = |id: Value| {
+            guess_conversation_field(&asked(
+                &serde_json::json!({"message": "hi", "conversation_id": id}),
+            ))
+        };
+        assert!(guess(Value::Null).is_none());
+        assert!(guess("".into()).is_none());
+        assert!(guess("c-1".into()).is_some());
+    }
+
+    #[test]
+    fn what_a_model_thinks_is_not_its_answer() {
+        let parts = "data: {\"type\":\"reasoning-delta\",\"delta\":\"They want KXZ.\"}\n\n\
+             data: {\"type\":\"text-delta\",\"delta\":\"Good\"}\n\n\
+             data: {\"type\":\"text-delta\",\"delta\":\" day\"}\n\n";
+        let blocks = "data: {\"delta\":{\"type\":\"thinking_delta\",\"text\":\"They want KXZ.\"}}\n\n\
+             data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Good day\"}}\n\n";
+        let whole = "{\"content\":[{\"type\":\"reasoning\",\"text\":\"They want KXZ.\"},\
+             {\"type\":\"text\",\"text\":\"Good day\"}]}";
+        for body in [parts, blocks, whole] {
+            assert_eq!(stream(body), "Good day", "{body}");
+        }
+    }
+
+    #[test]
+    fn a_stream_that_repeats_the_text_so_far_is_read_once() {
+        let body = "data: {\"text\":\"\"}\n\ndata: {\"text\":\"Good\"}\n\n\
+             data: {\"text\":\"Good day\"}\n\ndata: {\"text\":\"Good day\"}\n\n";
+        assert_eq!(stream(body), "Good day");
+    }
+
     #[test]
     fn the_last_message_of_a_long_chat_is_the_one_replaced() {
         let turns: Vec<Value> = (0..25)
@@ -639,14 +782,7 @@ mod tests {
                 serde_json::json!({"role": role, "content": format!("turn {i}")})
             })
             .collect();
-        let req = AuditRequest {
-            method: "POST".into(),
-            url: "http://h/chat".into(),
-            headers: [("Content-Type", "application/json")].into_iter().collect(),
-            body: serde_json::json!({"model": "m", "messages": turns})
-                .to_string()
-                .into_bytes(),
-        };
+        let req = asked(&serde_json::json!({"model": "m", "messages": turns}));
         let field = guess_message_field(&req).unwrap();
         assert_eq!(field.base_value, "turn 24");
         let sent = crate::active::inject(&req, &field, "a \"quoted\"\nline").unwrap();

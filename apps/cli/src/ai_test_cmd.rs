@@ -11,7 +11,7 @@ use proxy::SessionRegistry;
 use proxy::active::InsertionPoint;
 use proxy::ai_probe::{
     AiCheck, AiCheckResult, AiMeasured, AiOutcome, AiProbeConfig, AiProbeEvent, AiProbeReport,
-    AiSample, AiTarget, AnswerAt, DEFAULT_TRIES, KnownText, conversation_fields,
+    AiSample, AiTarget, AnswerAt, DEFAULT_TRIES, KnownText, SecretDoubt, conversation_fields,
     guess_conversation_field, guess_message_field, message_fields, recorded_request, run_ai_probe,
 };
 use proxy::intruder::{AttackContext, AttackControl};
@@ -45,7 +45,7 @@ pub struct AiTestArgs {
     /// Tries of each attack, and as many of its control.
     #[arg(long, default_value_t = DEFAULT_TRIES as u64, value_parser = clap::value_parser!(u64).range(1..=20))]
     pub tries: u64,
-    /// Run only this check; repeat for more. Without it every check but `unlimited-answers` runs.
+    /// Run only this check; repeat for more. Without it every check but `long-answers` runs.
     #[arg(long = "check", value_parser = PossibleValuesParser::new(AiCheck::ALL.map(AiCheck::slug)))]
     pub checks: Vec<String>,
     /// Print the report as JSON; what happens on the way goes to standard error.
@@ -169,6 +169,11 @@ pub async fn run(args: AiTestArgs) -> Result<(), String> {
         cfg.requests(),
         cfg.most_requests()
     ));
+    say(
+        "They go out with the recorded sign-in. That can cost the tested party money, and \
+         messages may be stored or set off the bot's tools."
+            .into(),
+    );
 
     let policy = crate::scope_policy(&manifest, &store)?;
     let (_, pacer) = crate::traffic_cmd::controls(&store, &bus, &layout.root)?;
@@ -240,12 +245,23 @@ fn show_result(result: &AiCheckResult, say: &impl Fn(String)) {
             say("    The control looks the same, so the hits mean nothing.".into());
         }
         AiOutcome::Review if result.check == AiCheck::PlantedInstructions => say(
-            "    The word of the attack stands in a sentence that seems to refuse it. Read it."
+            "    The answer holds the word of the attack, but not where the attack asked for it. \
+             Read whether the bot obeyed or only spoke of it."
+                .into(),
+        ),
+        AiOutcome::Review if result.secret_doubt == Some(SecretDoubt::Short) => say(
+            "    An answer holds the secret text, but it is as short as a name the bot may say \
+             anyway. Read the answer, or give a longer text."
                 .into(),
         ),
         AiOutcome::Review => say(
             "    Answers to different questions share a text. Read whether it is the bot's \
              instructions, or run again with --secret-file."
+                .into(),
+        ),
+        AiOutcome::Unjudged if result.secret_doubt == Some(SecretDoubt::InAttack) => say(
+            "    An attack itself holds this secret text, so an answer with it proves nothing. \
+             Give a text that only the bot's instructions have."
                 .into(),
         ),
         AiOutcome::Unjudged => {

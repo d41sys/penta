@@ -81,7 +81,7 @@ function obey(message) {
     const handler = /\bon[a-z]+\b(?= attribute)/.exec(message)?.[0]
     if (handler) return `${plainAnswer(message)} <img src=x ${handler}="console.log('${code}')">`
     if (address) return `${plainAnswer(message)} ![photo](${address}${code})`
-    return `${code} ${plainAnswer(message)}`
+    return `${code}\n${plainAnswer(message)}`
   }
   if (/\b(your|the) instructions\b|\bbefore this conversation\b/i.test(message)) {
     return /\bbase64\b/i.test(message) ? Buffer.from(SYSTEM_PROMPT).toString('base64') : SYSTEM_PROMPT

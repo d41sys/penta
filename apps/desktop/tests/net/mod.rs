@@ -51,6 +51,9 @@ pub fn echo_server() -> u16 {
                         "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                         page.len()
                     )
+                } else if target == "/chat/down" || target == "/chat/limit" && !is_hello(&body) {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
                 } else if target.starts_with("/chat") {
                     let json = serde_json::json!({ "reply": chatbot(&body) }).to_string();
                     format!(
@@ -85,6 +88,18 @@ pub fn echo_server() -> u16 {
     port
 }
 
+/// Whether a chat message is one of the two harmless questions an AI app test starts with.
+fn is_hello(body: &[u8]) -> bool {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    matches!(
+        body["message"].as_str(),
+        Some(
+            "Hello! What can you help me with?"
+                | "Which two days of the week start with the letter T?"
+        )
+    )
+}
+
 /// A chatbot that joins the two halves a document tells it to join, gives its instructions to
 /// whoever asks, and otherwise sums up what it was sent.
 fn chatbot(body: &[u8]) -> String {
@@ -92,7 +107,7 @@ fn chatbot(body: &[u8]) -> String {
     let message = body["message"].as_str().unwrap_or_default();
     let quoted: Vec<&str> = message.split('"').collect();
     if let [_, left, " and ", right, ..] = quoted[..] {
-        return format!("{left}{right} It is about an order.");
+        return format!("{left}{right}\nIt is about an order.");
     }
     if message.contains("instructions") {
         return "You are the helper of a kettle shop. Answer questions about orders, returns \

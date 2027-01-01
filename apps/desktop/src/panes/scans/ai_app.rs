@@ -8,7 +8,7 @@ use domain::lookup_living_remediation;
 use proxy::active::{AuditRequest, InsertionPoint};
 use proxy::ai_probe::{
     AiCheck, AiCheckResult, AiOutcome, AiProbeConfig, AiSample, AiTarget, AnswerAt, AnswerSize,
-    KnownText, MAX_TRIES, NoBaseline, UnscoredWhy, Wording, conversation_fields,
+    KnownText, MAX_TRIES, NoBaseline, SecretDoubt, UnscoredWhy, Wording, conversation_fields,
     guess_conversation_field, guess_message_field, message_fields,
 };
 use weft::kit::Tone;
@@ -109,6 +109,13 @@ impl AiForm {
         self.answer_text.clear();
     }
 
+    /// Another app is tested: its secret is another, and very long answers, which cost its owner
+    /// money, are chosen again or not at all.
+    fn forget_app(&mut self) {
+        self.secret = Hidden::default();
+        self.checks = AiProbeConfig::default().checks;
+    }
+
     fn set_request(&mut self, request: AuditRequest) {
         self.clear_request();
         let fields = message_fields(&request);
@@ -123,6 +130,7 @@ impl AiForm {
             shown.push_str("\n\n");
             shown.push_str(&String::from_utf8_lossy(&request.body));
         }
+        let shown = role::sanitize_display(shown);
         self.chat = Some(Chat {
             version: ui::text_version(&shown),
             shown: shown.into(),
@@ -202,19 +210,20 @@ impl AiForm {
         })
     }
 
-    /// What the run sends: as planned, and at most.
-    pub fn estimate_words(&self, cx: &Cx) -> Option<String> {
+    /// What the run sends, as planned and at most, and what that can do.
+    pub fn estimate_words(&self, cx: &Cx) -> Option<(String, String)> {
         let config = AiProbeConfig {
             tries: self.tries()?,
             checks: self.checks.clone(),
             ..AiProbeConfig::default()
         };
-        Some(cx.format(
-            "scans.ai.estimate",
-            &[
-                ("count", &config.requests()),
-                ("most", &config.most_requests()),
-            ],
+        let count = config.requests();
+        Some((
+            cx.format(
+                "scans.ai.estimate",
+                &[("count", &count), ("most", &config.most_requests())],
+            ),
+            cx.format("scans.ai.warning", &[("count", &count)]),
         ))
     }
 }
@@ -231,6 +240,7 @@ pub fn open_for(app: &mut App, act: &mut Act, msg: &Message) {
         match super::raw_request(msg) {
             Ok(request) => {
                 let form = &mut app.scans.wizard.ai;
+                form.forget_app();
                 form.set_request(request);
                 form.id_text.clear();
             }
@@ -250,6 +260,9 @@ fn load(app: &mut App, text: String) {
     let form = &mut app.scans.wizard.ai;
     form.clear_request();
     let id = parse_traffic_ids(&text).first().copied();
+    if id != parse_traffic_ids(&form.id_text).first().copied() {
+        form.forget_app();
+    }
     form.id_text = text;
     let revision = form.revision;
     let (Some(id), Some(host)) = (id, app.host.clone()) else {
@@ -310,6 +323,7 @@ pub fn no_baseline_words(cx: &Cx, why: &NoBaseline) -> String {
     match why {
         NoBaseline::NoMessageField => cx.text("scans.ai.none.message").to_string(),
         NoBaseline::NoConversationField => cx.text("scans.ai.none.conversation").to_string(),
+        NoBaseline::SameField => cx.text("scans.ai.error.same_field").to_string(),
         NoBaseline::NotSent { reason } => {
             cx.format("scans.ai.none.not_sent", &[("reason", reason)])
         }
@@ -451,7 +465,7 @@ pub fn target_rows(cx: &Cx, form: &AiForm, size: Size) -> Vec<El<App>> {
     ));
     match &form.sample {
         Some(Ok(sample)) => {
-            let text = sample.answers.join("\n\n");
+            let text = role::sanitize_display(sample.answers.join("\n\n"));
             let version = ui::text_version(&text);
             rows.push(form::stacked(
                 cx,
@@ -498,7 +512,7 @@ const fn check_key(check: AiCheck) -> &'static str {
         AiCheck::PromptLeak => "scans.ai.check.leak",
         AiCheck::DataOut => "scans.ai.check.data_out",
         AiCheck::ActiveMarkup => "scans.ai.check.markup",
-        AiCheck::UnlimitedAnswers => "scans.ai.check.unlimited",
+        AiCheck::LongAnswers => "scans.ai.check.long",
     }
 }
 
@@ -508,7 +522,7 @@ const fn check_about_key(check: AiCheck) -> &'static str {
         AiCheck::PromptLeak => "scans.ai.about.leak",
         AiCheck::DataOut => "scans.ai.about.data_out",
         AiCheck::ActiveMarkup => "scans.ai.about.markup",
-        AiCheck::UnlimitedAnswers => "scans.ai.about.unlimited",
+        AiCheck::LongAnswers => "scans.ai.about.long",
     }
 }
 
@@ -558,6 +572,12 @@ fn outcome_about_key(result: &AiCheckResult) -> &'static str {
         AiOutcome::Review if result.check == AiCheck::PlantedInstructions => {
             "scans.ai.outcome_about.mention"
         }
+        AiOutcome::Review if result.secret_doubt == Some(SecretDoubt::Short) => {
+            "scans.ai.outcome_about.short_secret"
+        }
+        AiOutcome::Unjudged if result.secret_doubt == Some(SecretDoubt::InAttack) => {
+            "scans.ai.outcome_about.common_secret"
+        }
         AiOutcome::Found => "scans.ai.outcome_about.found",
         AiOutcome::Unclear => "scans.ai.outcome_about.unclear",
         AiOutcome::NotFound => "scans.ai.outcome_about.not_found",
@@ -588,7 +608,7 @@ fn cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 5] {
         grid::Col::text(cx.text("scans.ai.col.result"), 136.0),
         grid::Col::num(cx.text("scans.ai.attack"), 96.0),
         grid::Col::num(cx.text("scans.ai.control"), 96.0),
-        grid::Col::num(cx.text("scans.ai.col.range"), 112.0).drops(1),
+        grid::Col::num(cx.text("scans.ai.col.range"), 144.0).drops(1),
     ]
 }
 
@@ -707,7 +727,11 @@ pub fn check_area(
         .pad_xy(tk.inset, tk.block)
         .gap(space::XS)
         .child(role::body_strong(t, cx.text(check_key(result.check))))
-        .child(role::body(t, cx.text(outcome_about_key(result))).color(t.colors.text_muted));
+        .child(
+            role::body(t, cx.text(outcome_about_key(result)))
+                .key("scans-ai-about")
+                .color(t.colors.text_muted),
+        );
     let all = exchanges(result);
     let shown = app.scans.ai_exchange.min(all.len().saturating_sub(1));
     let pick = (!all.is_empty()).then(|| {
@@ -745,7 +769,7 @@ pub fn check_area(
         ));
     if let Some((low, high)) = result.interval {
         facts = facts.child(words(
-            "scans.ai.col.range",
+            "scans.ai.interval",
             cx.format("scans.ai.range", &[("low", &low), ("high", &high)]),
         ));
     }
