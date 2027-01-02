@@ -1345,6 +1345,12 @@ fn build_command_on(
                 let dir = escape_seatbelt_string(dir);
                 sb.push_str(&format!("(deny file-read* (subpath \"{dir}\"))\n"));
             }
+            // In a store that is the working folder nothing is written: a key moved deeper would be
+            // readable to a run that works there.
+            if denied.contains(&canonical_wd) {
+                let dir = escape_seatbelt_string(&canonical_wd);
+                sb.push_str(&format!("(deny file-write* (subpath \"{dir}\"))\n"));
+            }
             denied.extend(with_real_names(&deny_read));
             denied.extend(tags);
             sb.push_str(&seatbelt_keep_rules(&denied, &canonical_wd));
@@ -2163,13 +2169,14 @@ mod tests {
             let keys = home.join("dotfiles/ssh");
             let inside = keys.join("work");
             std::fs::create_dir_all(inside.join("data"))?;
-            for file in [keys.join("id"), inside.join("data/store"), inside.join("a")] {
+            for file in [inside.join("data/store"), inside.join("a")] {
                 std::fs::write(file, "x")?;
             }
             std::os::unix::fs::symlink(&keys, home.join(".ssh"))?;
             for (folder, script, works) in [
                 (&keys, "cat id", false),
-                (&keys, "mv id work/id; cat work/id", false),
+                (&keys, "mv id work/id", false),
+                (&keys, "echo x >config", false),
                 (&inside, "cat ../id", false),
                 (&inside, "cat data/store", false),
                 (
@@ -2180,6 +2187,8 @@ mod tests {
                 (&home, "cat dotfiles/ssh/id", false),
                 (&home, "echo x >f && cat f", true),
             ] {
+                // There for each case, so that one is refused and not just without a file.
+                std::fs::write(keys.join("id"), "x")?;
                 let mut prof = profile(folder, 20, 4096);
                 prof.use_os_sandbox = true;
                 prof.deny_read = vec![inside.join("data")];
