@@ -862,7 +862,7 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
         MenuOption::new(app.text("message.show_page"))
             .disabled(!page::may_show(msg))
             .on_press(move |s: &mut App, act| {
-                with_read(s, act, &for_page, |s, _, m| page::open(s, m));
+                with_read(s, act, &for_page, Part::Response, |s, _, m| page::open(s, m));
             }),
         MenuOption::new(app.text("message.answer_with"))
             .disabled(!has_response)
