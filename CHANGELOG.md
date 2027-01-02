@@ -45,6 +45,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
