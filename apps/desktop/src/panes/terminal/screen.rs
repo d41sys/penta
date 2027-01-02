@@ -99,14 +99,23 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    /// The text of rows `range` with the rows the terminal wrapped put together again, so that
-    /// what was printed as one line is one line. A line that is not whole is left out: half a
-    /// secret would not be known for one.
+    /// The text of the lines that have a row in `range`, each with the rows the terminal
+    /// wrapped put together again, so that what was printed as one line is one line. A line that
+    /// is not whole is left out: half a secret would not be known for one.
     pub fn text(&self, range: Range<u64>) -> String {
         let mut out = String::new();
         let mut line_start = 0;
         let at = |abs: u64| (abs.saturating_sub(self.first) as usize).min(self.rows.len());
-        let (from, to) = (at(range.start), at(range.end));
+        let (mut from, mut to) = (at(range.start), at(range.end));
+        if from >= to {
+            return out;
+        }
+        while from > 0 && self.rows[from - 1].wrapped {
+            from -= 1;
+        }
+        while to < self.rows.len() && self.rows[to - 1].wrapped {
+            to += 1;
+        }
         for (i, row) in self.rows.iter().enumerate().take(to).skip(from) {
             let abs = self.first + i as u64;
             if self.torn.iter().any(|t| t.contains(&abs)) {
@@ -127,7 +136,7 @@ impl Rows {
         out
     }
 
-    /// Whether lines are left out because the width changed over them under a full-screen
+    /// Whether lines are left out because the grid was resized over them under a full-screen
     /// program.
     pub fn resized(&self) -> bool {
         self.resized
@@ -236,12 +245,16 @@ pub(super) struct Screen {
     /// The last row that left was (or may have been) wrapped: the oldest row kept is the rest of
     /// a line whose start is gone.
     cut: bool,
-    /// Rows of the main screen whose width changed while a full-screen program was up: the
-    /// emulator cut or padded them and forgot which of them it had wrapped, so where a line
-    /// ends is not known there.
+    /// Rows the emulator may have cut, or whose wrap mark it may have dropped, as it resized
+    /// them under a full-screen program: where a line ends is not known there.
     torn: Vec<Range<u64>>,
     /// The first of such rows while the full-screen program is still up.
     tearing: Option<u64>,
+    /// Rows of the emulator's main grid or scrollback may be of another width than the grid.
+    /// It drops a row's wrap mark when it gives the row another width, and it does that to
+    /// every row it holds on, or takes back to, a grid that is resized. So while this is false
+    /// a change of height alone is harmless, and while it is true no resize is.
+    uneven: bool,
     /// How many rows taller grids may have taken back from the scrollback in that time.
     pulled: u64,
     /// The emulator's main scrollback length when `history` was last brought in line with it.
@@ -296,6 +309,7 @@ impl Screen {
             cut: false,
             torn: Vec::new(),
             tearing: None,
+            uneven: false,
             pulled: 0,
             main_len: 0,
             held: Vec::new(),
@@ -427,35 +441,51 @@ impl Screen {
         }
     }
 
-    /// The grid is now `cols` x `rows`, as the PTY's is. Rows are cut or padded, not reflowed:
-    /// a narrower grid drops the screen cells past its edge (a long line does not wrap onto the
-    /// next row, and the cells do not come back when it widens again; scrollback rows keep
-    /// theirs and are drawn cut at the edge), and the program redraws what it
-    /// owns (the shell its prompt, a full-screen program its screen) when the PTY tells it of
-    /// the new size. A shorter grid pushes the top rows into the scrollback; a taller one takes
-    /// them back. The cursor stays inside the grid.
+    /// The grid is now `cols` x `rows`, as the PTY's is. The main screen is reflowed where its
+    /// lines would not stay whole otherwise. Under a full-screen program the emulator cuts or
+    /// pads the rows of both screens, and the program redraws its own when the PTY tells it of
+    /// the new size; the main screen's are kept as [torn](Screen::torn). A shorter grid pushes
+    /// the top rows into the scrollback; a taller one takes them back. The cursor stays inside
+    /// the grid.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (old_cols, old_rows) = self.size();
-        if cols != old_cols && !self.alternate() {
-            self.reflow(cols, rows);
-        } else {
-            if self.alternate() {
-                self.pulled += u64::from(rows.saturating_sub(old_rows));
-                if cols != old_cols {
-                    // `history` stands still meanwhile: its end is where the main screen began.
-                    let first = self.gone + self.history.len() as u64;
-                    self.tearing = Some(first.saturating_sub(self.pulled).max(self.gone));
-                }
-            }
-            self.parser.set_size(dim(rows), dim(cols));
-            self.sync();
+        if (cols, rows) == (old_cols, old_rows) {
+            return;
         }
+        let taller = u64::from(rows.saturating_sub(old_rows));
+        // Once rows were let go of, a grid that grows by more rows than are kept gets blank ones
+        // above them, and every row's number is another.
+        let let_go = self.gone > 0 || self.parser.callbacks().dropped > 0;
+        let shifts = |pulled: u64| let_go && pulled > self.history.len() as u64;
+        if self.alternate() {
+            self.pulled += taller;
+            self.uneven |= cols != old_cols;
+            // A shorter grid may also drop the rows below the main screen's cursor.
+            if self.uneven || rows < old_rows || shifts(self.pulled) {
+                // `history` stands still meanwhile: its end is where the main screen began.
+                let first = self.gone + self.history.len() as u64;
+                self.tearing = Some(first.saturating_sub(self.pulled).max(self.gone));
+            }
+        } else {
+            let drops_text = rows < old_rows && self.filled_rows() > self.cursor_position().0 + 1;
+            if cols != old_cols
+                || self.uneven
+                || !self.torn.is_empty()
+                || drops_text
+                || shifts(taller)
+            {
+                self.reflow(cols, rows);
+                return;
+            }
+        }
+        self.parser.set_size(dim(rows), dim(cols));
+        self.sync();
     }
 
-    /// A new grid of another width: every logical line (rows the terminal wrapped, joined) is
-    /// put out again at the new width, so wrapped text flows to the new edge and nothing
-    /// above the prompt is cut. The marks follow their rows. The cursor keeps its place in its
-    /// line. What a program turned on (cursor keys, paste and mouse modes) is kept.
+    /// A new grid: every logical line (rows the terminal wrapped, joined) is put out again at
+    /// its width, so wrapped text flows to the new edge and nothing is cut. The marks follow
+    /// their rows. The cursor keeps its place in its line. What a program turned on (cursor
+    /// keys, paste and mouse modes) is kept.
     fn reflow(&mut self, cols: u16, rows: u16) {
         let (old_cols, old_rows) = self.size();
         let (cur_row, cur_col) = cursor_on_grid(self.parser.screen());
@@ -547,6 +577,7 @@ impl Screen {
             parser.process(b"\x1b[?25l");
         }
         self.parser = parser;
+        self.uneven = false;
         self.history.clear();
         self.main_len = 0;
         self.sync();
@@ -938,36 +969,95 @@ mod tests {
         assert_eq!(s.cursor_position(), (1, 4));
     }
 
+    /// What a person can do to the window in one step, with or without a full-screen program.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Cols(u16),
+        Rows(u16),
+        /// A full-screen program starts, or ends if one is up.
+        Program,
+    }
+
     #[test]
-    fn a_line_torn_by_a_resize_under_a_full_screen_program_is_left_out() {
+    fn no_sequence_of_resizes_leaves_a_piece_of_a_line_in_the_text() {
+        use Step::{Cols, Program, Rows as Height};
+        const STEPS: [Step; 7] = [
+            Program,
+            Cols(12),
+            Cols(20),
+            Cols(30),
+            Height(3),
+            Height(6),
+            Height(9),
+        ];
+        const LENGTH: u32 = 4;
         let secret = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-        // Wider, narrower, and taller, which takes rows back from the scrollback first.
-        for (cols, rows) in [(30, 6), (12, 6), (30, 9), (12, 3)] {
-            for then in [None, Some(25)] {
-                let mut s = Screen::new(20, 6, 100);
+        let pieces: Vec<&str> = (0..=secret.len() - 6).map(|i| &secret[i..i + 6]).collect();
+        // A scrollback that keeps everything, and one that the lines run out of. The cursor
+        // under the text, and moved up into it.
+        for (kept, up) in [(100, ""), (4, ""), (100, "\x1b[4A")] {
+            for n in 0..STEPS.len().pow(LENGTH) {
+                let steps: Vec<Step> = (0..LENGTH)
+                    .map(|i| STEPS[n / STEPS.len().pow(i) % STEPS.len()])
+                    .collect();
+                let mut s = Screen::new(20, 6, kept);
                 s.feed(b"early\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
                 // The line starts in the scrollback and ends on the screen.
-                s.feed(format!("key {secret}{secret}\r\n\r\n\r\n\r\n").as_bytes());
-                s.feed(b"\x1b[?1049h\x1b[Hfull screen");
-                s.resize(cols, rows);
-                s.feed(b"\x1b[?1049l");
-                s.feed(b"\r\nafter\r\n");
-                if let Some(cols) = then {
-                    s.resize(cols, 6);
+                let line = format!("key {secret}\r\n\r\n\r\n{up}");
+                let output = vec![
+                    (0, Mark::PromptStart),
+                    (0, Mark::CommandStart { line: "x".into() }),
+                    (0, Mark::OutputStart),
+                ];
+                s.feed_marked(line.as_bytes(), output);
+                let mut resized_under_a_program = false;
+                for step in &steps {
+                    let (cols, rows) = s.size();
+                    match *step {
+                        Program if s.alternate() => drop(s.feed(b"\x1b[?1049l")),
+                        Program => drop(s.feed(b"\x1b[?1049h\x1b[Hfull screen")),
+                        Cols(cols) => s.resize(cols, rows),
+                        Height(rows) => s.resize(cols, rows),
+                    }
+                    resized_under_a_program |= s.alternate() && s.size() != (cols, rows);
+                }
+                if s.alternate() {
+                    s.feed(b"\x1b[?1049l");
                 }
                 let held = s.rows();
-                let text = held.text(0..u64::MAX);
-                for at in 0..secret.len() - 8 {
-                    assert!(
-                        !text.contains(&secret[at..at + 8]),
-                        "{cols}x{rows} {then:?}: {text}"
-                    );
+                let blocks = s.blocks().list();
+                let output = blocks.iter().filter_map(|b| b.out_start);
+                for from in output.chain([0]) {
+                    // What a mask that knows the whole secret leaves.
+                    let text = held.text(from..u64::MAX).replace(secret, "");
+                    for piece in &pieces {
+                        assert!(
+                            !text.contains(piece),
+                            "{kept} {up:?} {steps:?}, from {from}: {text}"
+                        );
+                    }
                 }
-                assert!(text.starts_with("early\n"), "{cols}x{rows}: {text}");
-                assert!(text.ends_with("after\n"), "{cols}x{rows}: {text}");
-                assert!(held.resized());
+                if kept == 100 && !resized_under_a_program {
+                    let text = held.text(0..u64::MAX);
+                    assert!(text.contains(secret), "{up:?} {steps:?}: {text}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn what_is_above_and_below_torn_lines_stays_in_the_text() {
+        let mut s = Screen::new(20, 6, 100);
+        s.feed(b"early\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+        s.feed(b"torn\r\n\r\n\r\n\x1b[?1049h");
+        s.resize(30, 6);
+        s.feed(b"\x1b[?1049l");
+        s.feed(b"\r\nafter\r\n");
+        let held = s.rows();
+        assert!(held.resized());
+        let text = held.text(0..u64::MAX);
+        assert!(text.starts_with("early\n") && text.ends_with("after\n"));
+        assert!(!text.contains("torn"), "{text}");
     }
 
     #[test]

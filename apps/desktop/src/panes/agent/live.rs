@@ -1251,6 +1251,23 @@ fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
     assert!(seen.lock().unwrap().is_empty(), "it was sent unasked");
     let named = super::side::outside_model(rt.state());
     assert_eq!(named.as_deref(), Some("model-b (Fake p-b)"));
+
+    // Nor does it go out while it is not known yet which model answers.
+    let read = rt.state().agent.linked.clone();
+    rt.update(|app, _| {
+        let attachment = app.agent.side.attached.take().map(|a| a.attachment);
+        app.agent.linked = Default::default();
+        assert!(super::side::open_and_ask(app, "Why?".into(), attachment));
+    });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unknown model");
+    rt.update(move |app, _| app.agent.linked = read.clone());
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
 }
 
 #[test]

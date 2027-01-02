@@ -136,9 +136,15 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
 /// The model that gets the attachment, when it is not the chat's own: the model of the small
 /// jobs, or else, beside an external agent's chat, the default linked one, as [`resolve_for`]
 /// picks it, and the fallbacks when it fails.
+///
+/// While the models are not read yet it is not known which one answers, so none counts as the
+/// chat's own.
 pub(super) fn outside_model(app: &App) -> Option<String> {
     let attached = app.agent.side.attached.as_ref()?;
     let linked = &app.agent.linked;
+    if !linked.loaded {
+        return Some(app.text("agent.models.loading"));
+    }
     let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
     let small = linked.role_provider(ModelRole::Small);
     let backend = attached.backend.as_ref();
@@ -147,11 +153,7 @@ pub(super) fn outside_model(app: &App) -> Option<String> {
         small.filter(|p| Some(&p.id) != own)?;
     }
     let Some(first) = small.or_else(|| linked.provider_for(None)) else {
-        return Some(if linked.loaded {
-            format!("{FALLBACK_MODEL} (Ollama)")
-        } else {
-            app.text("agent.models.loading")
-        });
+        return Some(format!("{FALLBACK_MODEL} (Ollama)"));
     };
     let others = linked.providers.iter();
     let others = others.filter(|p| p.fallback && p.id != first.id).map(named);
@@ -182,6 +184,10 @@ pub fn follow_chat(app: &mut App) {
 }
 
 fn ask_typed(app: &mut App) {
+    if app.agent.side.attached.is_some() && !app.agent.linked.loaded {
+        app.toast(Tone::Neutral, app.text("agent.side.loading"));
+        return;
+    }
     let question = std::mem::take(&mut app.agent.side.input);
     if !question.trim().is_empty() && !ask(app, question.clone(), false) {
         app.agent.side.input = question;
@@ -449,6 +455,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let outside = outside_model(app);
     let attached = side.attached.as_ref().map(|a| {
         let goes = match &outside {
+            Some(_) if !app.agent.linked.loaded => cx.text("agent.side.loading").to_string(),
             Some(model) => {
                 let key = if a.backend.as_ref().is_some_and(Backend::is_acp) {
                     "agent.side.outside"

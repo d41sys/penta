@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn a_long_message_is_shortened_and_does_not_push_out_the_earlier_ones() {
-        let token = ["gh", "p_", "1234567890abcdefABCDEF1234567890"].concat();
+        let token = ["gh", "p_", "1234567890abcdefABCDEF1234567890wxyz"].concat();
         let history = [
             AgentMessage::User {
                 content: "find the admin page".into(),

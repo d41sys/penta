@@ -31,7 +31,7 @@ pub(super) struct Transcript {
     saved_at_ms: i64,
     /// The oldest lines are not here: the scrollback did not keep them.
     older_lines_gone: bool,
-    /// Lines are missing: the window's width changed over them under a full-screen program.
+    /// Lines are missing: the window was resized over them under a full-screen program.
     lines_left_out: bool,
     /// The commands the shell's hooks reported; empty for a shell without them.
     commands: Vec<Command>,
