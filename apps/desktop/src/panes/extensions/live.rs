@@ -530,3 +530,92 @@ fn no_run_starts_for_a_plugin_whose_install_update_or_removal_is_going() {
         "without the busy flag the run is planned"
     );
 }
+
+/// A plugin that prints three lines, with `parser` to read them, installed as `id`.
+fn place_parsed(folder: &Path, id: &str, parser: &str) {
+    let dir = plugin_dir(folder, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = include_str!("../../../tests/fixtures/port-report/plugin.yaml")
+        .replace("id: port-report", &format!("id: {id}"));
+    std::fs::write(dir.join("plugin.yaml"), manifest).unwrap();
+    std::fs::write(dir.join("GUIDE.md"), "# Guide\n").unwrap();
+    std::fs::write(dir.join("parser.luau"), parser).unwrap();
+}
+
+/// Run the one action of the installed plugin `id` through its buttons and wait for its end.
+fn run_report(rt: &mut Runtime<App>, shots: &Path, id: &str) {
+    step(
+        rt,
+        shots,
+        &format!(
+            "press extensions-subtab:0\ntick 100\nsettle\n\
+             press extensions-installed-row-plugin-{id}\ntick 100\nsettle\n\
+             press extensions-plugin-run\ntick 100\nsettle"
+        ),
+    );
+    until(rt, "the question", |a| a.extensions.plugins.has_dialog());
+    step(
+        rt,
+        shots,
+        "settle\npress extensions-approve-primary\ntick 100\nsettle",
+    );
+    until(rt, "the run", |a| {
+        let jobs = &a.extensions.plugins.jobs;
+        jobs.first()
+            .is_some_and(|j| j.plugin_id == id && j.ended_ms.is_some())
+    });
+}
+
+#[test]
+fn a_run_shows_what_the_plugins_parser_returned_and_a_parser_that_never_ends_is_stopped() {
+    use super::plugins::{JobStatus, RunResult};
+
+    let folder = workspace();
+    place_parsed(
+        &folder,
+        "ports",
+        include_str!("../../../tests/fixtures/port-report/parser.luau"),
+    );
+    place_parsed(
+        &folder,
+        "endless",
+        "function parse(output) while true do end end",
+    );
+    let (mut rt, shots) = open(&folder);
+
+    run_report(&mut rt, &shots, "ports");
+    let job = &rt.state().extensions.plugins.jobs[0];
+    assert_eq!(job.status, JobStatus::Exited(0));
+    let Some(RunResult::View(view)) = &job.result else {
+        panic!("no view: {:?}", job.result);
+    };
+    assert_eq!(
+        view.props["rows"],
+        serde_json::json!([
+            ["80", "open", "http"],
+            ["443", "open", "https"],
+            ["8443", "closed", "https-alt"]
+        ])
+    );
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect extensions-run-result w > 0\nexpect-missing extensions-run-log\n\
+         press extensions-run-shown:1\ntick 100\nsettle\nexpect extensions-run-log w > 0",
+    );
+
+    // The run itself counts; only its result is missing, and the output is there to read.
+    run_report(&mut rt, &shots, "endless");
+    let job = &rt.state().extensions.plugins.jobs[0];
+    assert_eq!(job.status, JobStatus::Exited(0));
+    assert!(
+        matches!(&job.result, Some(RunResult::Failed(why)) if why.contains("budget")),
+        "{:?}",
+        job.result
+    );
+    step(
+        &mut rt,
+        &shots,
+        "settle\nexpect extensions-run-parser w > 0\nexpect extensions-run-log w > 0",
+    );
+}

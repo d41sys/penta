@@ -113,6 +113,7 @@ const NOT_GRANTING: &[&str] = &[
     "reverse_recent_files",
     "secrets_place",
     "session_lifecycle_prefs_v1",
+    "signed_scope",
     "skill_package_records_v1",
     "weft_appearance",
     "workspace_id",

@@ -193,7 +193,7 @@ fn open(workspace: &Path) -> Result<(WorkspaceStore, ScopePolicy), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     let store = open_guest_store(&layout.db_file)?;
-    let scope = scope_policy(&manifest, &store)?;
+    let scope = scope_policy(&layout, &manifest, &store)?;
     Ok((store, scope))
 }
 
@@ -266,7 +266,7 @@ fn list(workspace: &Path, json: bool) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = open_reader(&layout)?;
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-    let passive_only = scope_policy(&manifest, &store)?.passive_only_lock();
+    let passive_only = scope_policy(&layout, &manifest, &store)?.passive_only_lock();
     let channels = alerts::alert_channels(&store)?;
     let deliveries = store
         .list_alert_deliveries(DELIVERIES_SHOWN)
@@ -409,7 +409,7 @@ async fn send_waiting(layout: &WorkspaceLayout, store: &WorkspaceStore) -> Resul
         return Ok(());
     }
     let manifest = load_manifest(layout).map_err(|e| e.to_string())?;
-    let scope = scope_policy(&manifest, store)?;
+    let scope = scope_policy(layout, &manifest, store)?;
     let retry = AlertRetryPolicy::default();
     for record in alerts::deliver_new_findings(store, &scope, &retry).await? {
         if record.status != AlertOutcome::Sent {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use policy::stop::{STOP_WAIT, StopReport, stop_all};
+use policy::stop::{STOP_WAIT, StopReport, stop_all, stop_sending};
 use protocol::{HostCommand, HostEvent, PROTOCOL_API_VERSION, StoppedProcess};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -56,7 +56,15 @@ fn registrations(runtime_dir: &Path) -> PathBuf {
 
 /// Stop everything this process is doing and say what happened.
 pub async fn stop_here(program: &str) -> StoppedProcess {
-    let report = stop_all(STOP_WAIT).await;
+    said(program, stop_all(STOP_WAIT).await)
+}
+
+/// [`stop_here`] for the work that can reach a target only.
+pub async fn stop_sending_here(program: &str) -> StoppedProcess {
+    said(program, stop_sending(STOP_WAIT).await)
+}
+
+fn said(program: &str, report: StopReport) -> StoppedProcess {
     StoppedProcess {
         program: program.to_string(),
         pid: std::process::id(),

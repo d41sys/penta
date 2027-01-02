@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use plugins::{
-    ActionParam, DomainSuiteMeta, PluginAction, PluginManifest, PluginRegistry, quote_command,
+    ActionParam, DomainSuiteMeta, PluginAction, PluginManifest, PluginRegistry, RegistrySignature,
+    quote_command,
 };
 use policy::ActionRisk;
 use weft::Strings;
@@ -405,22 +406,28 @@ pub fn load_registry_plugins(
 pub(super) struct Loaded {
     pub suites: Vec<DomainSuiteMeta>,
     pub tools: Vec<Tool>,
+    /// Who signed the registry; `None` when none was read.
+    pub signature: Option<RegistrySignature>,
     pub notes: Vec<String>,
 }
 
 /// `words` word what is left out and why a guide is missing.
 pub(super) fn load_tools(registry_path: Option<&Path>, words: &Strings) -> Loaded {
-    let (reg, root) = match registry_path.and_then(|p| {
-        PluginRegistry::load(p)
-            .ok()
-            .map(|r| (r, p.parent().and_then(Path::parent).map(Path::to_path_buf)))
-    }) {
-        Some((r, root)) => (r, root.unwrap_or_else(|| PathBuf::from("."))),
-        None => (build_fallback_registry(), PathBuf::from(".")),
+    let mut notes = Vec::new();
+    let (reg, signature) = match registry_path.map(PluginRegistry::load) {
+        Some(Ok((reg, signature))) => (reg, Some(signature)),
+        Some(Err(e)) => {
+            notes.push(words.format("tools.note.registry", &[("error", &e)]));
+            (build_fallback_registry(), None)
+        }
+        None => (build_fallback_registry(), None),
     };
+    let root = registry_path
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
 
     let mut tools = Vec::with_capacity(reg.plugins.len());
-    let mut notes = Vec::new();
     for entry in reg.plugins {
         if let Err(why) = check_entry(words, &entry.id, &entry.name, &entry.version) {
             let shown: String = entry.id.chars().take(40).collect();
@@ -432,6 +439,14 @@ pub(super) fn load_tools(registry_path: Option<&Path>, words: &Strings) -> Loade
         }
         let manifest_path = root.join(&entry.manifest_path);
         let bundle_dir = manifest_path.parent().map(Path::to_path_buf);
+        // The registry vouches for the plugin's files as they were when it was written.
+        if let Some(dir) = &bundle_dir
+            && dir.is_dir()
+            && plugins::bundle_sha256(dir) != entry.bundle_sha256
+        {
+            notes.push(words.format("tools.note.changed", &[("id", &entry.id)]));
+            continue;
+        }
         let (manifest, guide, problem) = match bundle_dir.as_deref() {
             Some(dir) => match PluginManifest::load_from_dir(dir) {
                 Ok((m, g)) => (Some(m), Some(g), None),
@@ -500,6 +515,7 @@ pub(super) fn load_tools(registry_path: Option<&Path>, words: &Strings) -> Loade
     Loaded {
         suites: reg.suites,
         tools,
+        signature,
         notes,
     }
 }
@@ -547,6 +563,11 @@ mod tests {
                 p.id
             );
         }
+
+        // A registry that cannot be read says so and leaves the built-in suites.
+        let loaded = load_tools(Some(Path::new("/nowhere/registry/registry.json")), &en());
+        assert!(loaded.tools.is_empty() && !loaded.suites.is_empty());
+        assert_eq!((loaded.notes.len(), loaded.signature), (1, None));
 
         // Fallback registry works when path is None.
         let (fb_suites, fb_plugins) = load_registry_plugins(None);
@@ -657,7 +678,7 @@ mod tests {
             .lines()
             .find(|l| l.trim_start().starts_with("image:"))
             .unwrap();
-        let run = |image: &str| {
+        let mut run = |image: &str| {
             let dir = tempfile::tempdir().unwrap();
             let bundle = dir.path().join("examples/plugins/nmap");
             std::fs::create_dir_all(&bundle).unwrap();
@@ -674,6 +695,13 @@ mod tests {
             )
             .unwrap();
             let file = dir.path().join("registry/registry.json");
+            // Not the bundle the registry was written for.
+            std::fs::write(&file, registry.to_string()).unwrap();
+            let changed = load_tools(Some(&file), &en());
+            assert!(changed.tools.is_empty());
+            assert!(changed.notes[0].contains("nmap"), "{:?}", changed.notes);
+            registry["plugins"][0]["bundle_sha256"] =
+                plugins::bundle_sha256(&bundle).unwrap().into();
             std::fs::write(&file, registry.to_string()).unwrap();
             load_tools(Some(&file), &en())
         };
