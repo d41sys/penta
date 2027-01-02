@@ -12,9 +12,10 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_for, slash};
-use super::backend::{Endpoint, ProviderView, provider_error_words};
+use super::backend::provider_error_words;
 use super::model::{Backend, ChatId};
 use super::said::said;
+use super::settings::Endpoint;
 use super::{chat, composer, settings};
 use crate::App;
 use ui::{self, Kind, SplitState, Tokens, space};
@@ -152,7 +153,6 @@ pub(super) fn outside_model(app: &App) -> Option<String> {
     if let Some(why) = model_unknown(app) {
         return Some(app.text(why));
     }
-    let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
     let small = linked.role_provider(ModelRole::Small);
     let backend = attached.backend.as_ref();
     if !backend.is_some_and(Backend::is_acp) {
@@ -162,17 +162,7 @@ pub(super) fn outside_model(app: &App) -> Option<String> {
     let Some(first) = small.or_else(|| linked.provider_for(None)) else {
         return Some(format!("{FALLBACK_MODEL} (Ollama)"));
     };
-    let others = linked.providers.iter();
-    let others = others.filter(|p| p.fallback && p.id != first.id).map(named);
-    let others = others.collect::<Vec<_>>().join(", ");
-    Some(if others.is_empty() {
-        named(first)
-    } else {
-        app.format(
-            "agent.side.outside_or",
-            &[("model", &named(first)), ("others", &others)],
-        )
-    })
+    Some(linked.who(&crate::i18n::words(), "agent.side.outside_or", first))
 }
 
 /// Takes the attachment off when the chat or the model it was made for is not the one now.
@@ -198,21 +188,6 @@ fn model_unknown(app: &App) -> Option<&'static str> {
     } else {
         (!linked.loaded).then_some("agent.side.loading")
     }
-}
-
-/// The models a question beside a chat on `backend` can reach as the window knows them: the one
-/// that answers, then the fallbacks. `None` while that is not known.
-fn named_models(app: &App, backend: Option<&Backend>) -> Option<Vec<Endpoint>> {
-    let linked = &app.agent.linked;
-    let own = backend.filter(|b| !b.is_acp());
-    let first = linked
-        .role_provider(ModelRole::Small)
-        .or_else(|| linked.provider_for(own));
-    let first = linked.endpoint(first)?;
-    let others = linked.providers.iter().filter(|p| p.fallback);
-    let others = others.filter_map(|p| linked.endpoint(Some(p)));
-    let others: Vec<Endpoint> = others.filter(|other| *other != first).collect();
-    Some(std::iter::once(first).chain(others).collect())
 }
 
 fn ask_typed(app: &mut App) {
@@ -256,7 +231,10 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
         })
         .collect();
     let backend = app.agent.autonomous.setup().backend.clone();
-    let named = named_models(app, backend.as_ref());
+    let linked = &app.agent.linked;
+    let small = linked.role_provider(ModelRole::Small);
+    let own = backend.as_ref().filter(|b| !b.is_acp());
+    let named = linked.endpoints(small.or_else(|| linked.provider_for(own)));
     let attached = app.agent.side.attached.clone();
     app.agent.side.busy = true;
     let asked = question.clone();
@@ -284,10 +262,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let models = entries.iter();
-            let models: Vec<Endpoint> = models
-                .map(|e| (e.base_url.clone(), e.model.clone()))
-                .collect();
+            let models = settings::endpoints(&entries);
             // Another Penta may have changed the settings since this one read them: a request
             // goes to no model the person was not told of.
             if attached.is_some() && named.as_ref() != Some(&models) {

@@ -21,11 +21,11 @@ use tokio::sync::oneshot;
 use weft::Proxy;
 use weft::kit::Tone;
 
-use super::backend::{Endpoint, provider_error_words};
+use super::backend::provider_error_words;
 use super::chats::{ChatRow, ChatView, PendingCall, TaskRegistry};
 use super::limits::RunLimits;
 use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus};
-use super::settings::{self, LlmKind};
+use super::settings::{self, Endpoint, LlmKind};
 use super::{acp, chat, composer, grants, list, mentor, meter, side};
 use crate::App;
 use crate::backend::approval_gate::gate_tool_call;
@@ -775,7 +775,10 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
 
     let ui = app.ui.clone();
     let linked = &app.agent.linked;
-    let named = linked.endpoint(linked.answering(&plan.setup));
+    let mut named = linked.endpoints(linked.answering(&plan.setup));
+    if let (Some(named), Some(small)) = (&mut named, linked.role_provider(ModelRole::Small)) {
+        named.extend(linked.endpoints(Some(small)).unwrap_or_default());
+    }
     host.runtime().spawn(run_autonomous_task(RunRequest {
         host: Arc::clone(&host),
         registry,
@@ -847,8 +850,9 @@ struct RunRequest {
     ui: Option<Proxy<App>>,
     chat_id: ChatId,
     plan: RunPlan,
-    /// The model the composer named, when it knew one.
-    named: Option<Endpoint>,
+    /// The models the composer named, when it knew them: who answers, then who does the small
+    /// jobs when that is another.
+    named: Option<Vec<Endpoint>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1134,7 +1138,12 @@ async fn run_autonomous_task(req: RunRequest) {
         }
     };
     let Resolved { entry, name, kind } = resolved;
-    if named.is_some_and(|(url, model)| url != entry.base_url || model != entry.model) {
+    let base_url = entry.base_url.clone();
+    let entries = settings::llm_pool_entries(&host, entry);
+    let small = small.map(|small| settings::llm_pool_entries(&host, small.entry));
+    let mut reached = settings::endpoints(&entries);
+    reached.extend(small.iter().flat_map(|small| settings::endpoints(small)));
+    if named.is_some_and(|named| named != reached) {
         if let Some(proxy) = &ui {
             proxy.send(|app: &mut App, _| super::load_agent_settings(app));
         }
@@ -1142,12 +1151,9 @@ async fn run_autonomous_task(req: RunRequest) {
         persist_now(&host, &registry, chat_id).await;
         return;
     }
-    let base_url = entry.base_url.clone();
-    let entries = settings::llm_pool_entries(&host, entry);
     let session = format!("agent-task-{chat_id}-{}", now_ms());
     let gate = ModelGate::for_workspace(&host.store, "agent", session.clone());
-    let small_backend = small.map(|small| {
-        let entries = settings::llm_pool_entries(&host, small.entry);
+    let small_backend = small.map(|entries| {
         Arc::new(LlmPool::new(
             entries,
             host.llm_breakers.clone(),

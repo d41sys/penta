@@ -4,12 +4,13 @@
 
 use std::rc::Rc;
 
+use ::agent::ModelRole;
 use weft::kit::{Button, ButtonVariant, MenuOption};
 use weft::{Act, Align, Builtin, Color, Cross, Cx, El, Shadow, Side, col, el, row, wrap_row};
 
 use super::attach::{self, Item, Load};
 use super::autonomous::{send_prompt, set_backend, update_setup};
-use super::backend::Linked;
+use super::backend::{Linked, ProviderView};
 use super::model::{ApprovalMode, Backend, ChatMode, DocKind, Effort};
 use super::settings::LlmKind;
 use super::{acp, chat};
@@ -448,21 +449,55 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     let model_max = if short { 14 } else { MODEL_LABEL_MAX };
+    // Everyone a message can go to is named: also who answers when the model fails, and who
+    // shortens a long chat.
+    let small = linked.role_provider(ModelRole::Small).map(|p| {
+        let small = linked.who(cx.strings(), "agent.models.or", p);
+        cx.format("agent.models.small", &[("model", &small)])
+    });
+    let with_small = |tip: String| match &small {
+        Some(small) => format!("{tip}\n{small}"),
+        None => tip,
+    };
+    let others = |p: &ProviderView| {
+        let count = linked.endpoints(Some(p)).map_or(0, |all| all.len() - 1);
+        if count == 0 {
+            String::new()
+        } else {
+            format!(" +{count}")
+        }
+    };
     bar = if let Some(p) = linked.mode_provider(setup) {
         // Settings say who answers in this mode: a pick made here would change nothing.
         bar.child(unavailable(
             cx,
             "agent-model",
-            &shorten(&p.model, model_max),
-            &cx.format("agent.models.plan_role", &[("model", &p.model)]),
+            &format!("{}{}", shorten(&p.model, model_max), others(p)),
+            &with_small(cx.format(
+                "agent.models.plan_role",
+                &[(
+                    "model",
+                    &linked.who(cx.strings(), "agent.side.outside_or", p),
+                )],
+            )),
         ))
     } else {
         let model = linked.label(cx.strings(), setup.backend.as_ref());
+        let first = linked.provider_for(setup.backend.as_ref());
+        let who = first.map_or_else(
+            || model.clone(),
+            |p| linked.who(cx.strings(), "agent.models.or", p),
+        );
+        let tip = cx.format("agent.models.tip", &[("model", &who)]);
         bar.child(picker(
             cx,
             ("agent-model", cx.text("agent.models.label")),
-            &shorten(&model, model_max),
-            &cx.format("agent.models.tip", &[("model", &model)]),
+            &format!(
+                "{}{}",
+                shorten(&model, model_max),
+                first.map_or_else(String::new, others)
+            ),
+            &if acp_chat { tip } else { with_small(tip) },
             Picker::Model,
             c.open == Some(Picker::Model),
             model_items(
