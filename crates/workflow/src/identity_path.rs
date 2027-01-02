@@ -34,6 +34,9 @@ const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 /// The most identities, and links between them, that one graph holds.
 const MAX_IDENTITY_NODES: usize = 20_000;
 const MAX_IDENTITY_EDGES: usize = 60_000;
+/// The most comparing that joining the files may take. It is counted before it is done: a small
+/// file can name many identities and many rights, and each is held against each.
+const MAX_WORK: usize = 100_000_000;
 /// The most characters of a name that are kept.
 const MAX_NAME_CHARS: usize = 512;
 
@@ -58,8 +61,8 @@ pub enum IdentityFileError {
     #[error("the file names no identity and no right that leads from one to another")]
     NoIdentities,
     #[error(
-        "the identity files together give more than {MAX_IDENTITY_NODES} identities or \
-         {MAX_IDENTITY_EDGES} links"
+        "the identity files together are too large: they give more than {MAX_IDENTITY_NODES} \
+         identities or {MAX_IDENTITY_EDGES} links, or too many rights to compare"
     )]
     TooMany,
     #[error(
@@ -340,12 +343,13 @@ impl IdentityFiles {
             .flat_map(|f| kubernetes::aws_roles(f));
         let aws = aws::World::new(&aws_files, annotated);
         let mut links = Links::default();
+        let mut work = Work::default();
         let mut missing_roles = 0;
         for (name, files) in &clusters {
-            missing_roles += kubernetes::join(name, files, &aws, &mut links);
+            missing_roles += kubernetes::join(name, files, &aws, &mut links, &mut work)?;
         }
-        aws.join(&mut links)?;
-        active_directory::join(&directories, &mut links);
+        aws.join(&mut links, &mut work)?;
+        active_directory::join(&directories, &mut links, &mut work)?;
         if links.full() {
             return Err(IdentityFileError::TooMany);
         }
@@ -503,6 +507,21 @@ impl End {
     fn at(mut self, what: &'static str, name: &str) -> Self {
         self.home = Some((what, name.to_string()));
         self
+    }
+}
+
+/// How much comparing the files have asked for.
+#[derive(Default)]
+struct Work(usize);
+
+impl Work {
+    /// Counts `steps` more, before they are taken.
+    fn spend(&mut self, steps: usize) -> Result<(), IdentityFileError> {
+        self.0 = self.0.saturating_add(steps);
+        if self.0 > MAX_WORK {
+            return Err(IdentityFileError::TooMany);
+        }
+        Ok(())
     }
 }
 
@@ -1196,5 +1215,62 @@ items:
         );
         let crowd = IdentityFiles(vec![read(k8s, &crowd)]);
         assert_eq!(crowd.graph(), Err(IdentityFileError::TooMany));
+    }
+
+    #[test]
+    fn files_that_would_take_too_long_to_join_are_refused_though_they_give_few_links() {
+        let many = |n: usize, one: &dyn Fn(usize) -> Value| (0..n).map(one).collect::<Vec<_>>();
+        let accounts = many(
+            10_000,
+            &|i| json!({ "kind": "ServiceAccount", "metadata": { "name": format!("a{i}") } }),
+        );
+        let names = many(10_000, &|i| json!(format!("b{i}")));
+        let role = json!({
+            "kind": "ClusterRole", "metadata": { "name": "r" },
+            "rules": [{
+                "apiGroups": [""], "resources": ["serviceaccounts"],
+                "verbs": ["impersonate"], "resourceNames": names
+            }]
+        });
+        let items = [accounts, vec![role]].concat();
+        let cluster = json!({ "items": items });
+
+        let users = many(
+            10_000,
+            &|i| json!({ "Arn": format!("arn:aws:iam::123456789012:user/u{i}") }),
+        );
+        let roots = many(20_000, &|i| json!(format!("arn:aws:iam::{i:012}:root")));
+        let trust = json!({ "Statement": {
+            "Effect": "Allow", "Action": "sts:AssumeRole", "Principal": { "AWS": roots }
+        } });
+        let account = json!({
+            "UserDetailList": users,
+            "RoleDetailList": [{ "Arn": ROLE, "AssumeRolePolicyDocument": trust }]
+        });
+
+        let domains = many(40_000, &|i| {
+            json!({
+                "ObjectIdentifier": format!("o{i}"),
+                "Properties": { "domain": format!("D{i}"), "domainsid": format!("s{i}") }
+            })
+        });
+        let edges = many(
+            3_000,
+            &|i| json!({ "source": "x", "target": format!("E{i}-S-1-5-11"), "edge": "MemberOf" }),
+        );
+        let forest = json!({ "data": domains, "edges": edges });
+
+        for (format, file) in [
+            (IdentityFormat::Kubernetes, cluster),
+            (IdentityFormat::AwsIam, account),
+            (IdentityFormat::BloodHound, forest),
+        ] {
+            let files = IdentityFiles(vec![read(format, &file.to_string())]);
+            assert_eq!(
+                files.graph().err(),
+                Some(IdentityFileError::TooMany),
+                "{format:?}"
+            );
+        }
     }
 }

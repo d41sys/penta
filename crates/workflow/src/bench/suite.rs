@@ -78,12 +78,14 @@ pub(super) fn agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
     let core_ok = run1 == (true, true, true, true);
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
-    let passed = core_ok && deterministic && within_latency_budget;
+    let correct = core_ok && deterministic;
+    let passed = correct && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-01".to_string(),
         name: "Zero-Leak Agent Vault Exfil Block & Redaction".to_string(),
         passed,
+        correct,
         detail: if passed {
             "100% exfil blocked, echo scrubbed, hash-chained audit verified (deterministic)"
                 .to_string()
@@ -200,16 +202,14 @@ pub(super) fn secret_scanner_corpus(budget: &BenchmarkBudget) -> BenchmarkCheckR
     let deterministic = m1 == m2 && hits1 == hits2;
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
-    let passed = m1.f1_score >= budget.min_f1_score
-        && m1.false_negatives == 0
-        && m1.false_positives == 0
-        && deterministic
-        && within_latency_budget;
+    let correct = m1.false_negatives == 0 && m1.false_positives == 0 && deterministic;
+    let passed = m1.f1_score >= budget.min_f1_score && correct && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-02".to_string(),
         name: "3-Stage Secret Scanner Golden Corpus (Precision/Recall/F1)".to_string(),
         passed,
+        correct,
         detail: format!(
             "tp={} fp={} tn={} fn={} precision={:.3} recall={:.3} f1={:.3}",
             m1.true_positives,
@@ -294,12 +294,14 @@ pub(super) async fn passive_only_lock(budget: &BenchmarkBudget) -> BenchmarkChec
     let core_ok = outcomes.first().copied() == Some((true, true, true));
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
-    let passed = core_ok && deterministic && within_latency_budget;
+    let correct = core_ok && deterministic;
+    let passed = correct && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-03".to_string(),
         name: "NIST SP 800-82 Passive-Only Safety Lock & Cleanup".to_string(),
         passed,
+        correct,
         detail: if passed {
             "Active node hard-blocked and cleanup_hook executed (deterministic)".to_string()
         } else {
@@ -392,17 +394,17 @@ pub(super) fn distiller_corpus(budget: &BenchmarkBudget) -> BenchmarkCheckResult
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
     let within_context_budget = bytes1 <= budget.max_context_bytes;
+    let correct = m1.false_negatives == 0 && m1.false_positives == 0 && deterministic;
     let passed = m1.f1_score >= budget.min_f1_score
-        && m1.false_negatives == 0
-        && m1.false_positives == 0
+        && correct
         && within_context_budget
-        && deterministic
         && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-04".to_string(),
         name: "ToolOutputDistiller Context-Byte Budget & Secret Scrub Corpus".to_string(),
         passed,
+        correct,
         detail: format!(
             "max_framed={}B/{}B tp={} fp={} tn={} fn={} f1={:.3}",
             bytes1,
@@ -512,16 +514,14 @@ pub(super) fn baseline_diff_corpus(budget: &BenchmarkBudget) -> BenchmarkCheckRe
     let deterministic = m1 == m2 && sig1 == sig2;
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
-    let passed = m1.f1_score >= budget.min_f1_score
-        && m1.false_negatives == 0
-        && m1.false_positives == 0
-        && deterministic
-        && within_latency_budget;
+    let correct = m1.false_negatives == 0 && m1.false_positives == 0 && deterministic;
+    let passed = m1.f1_score >= budget.min_f1_score && correct && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-05".to_string(),
         name: "BaselineDiffEngine Golden Delta Corpus (Precision/Recall/F1)".to_string(),
         passed,
+        correct,
         detail: format!(
             "tp={} fp={} tn={} fn={} precision={:.3} recall={:.3} f1={:.3}",
             m1.true_positives,
@@ -648,16 +648,14 @@ pub(super) fn cbom_pqc_corpus(budget: &BenchmarkBudget) -> BenchmarkCheckResult 
     let deterministic = m1 == m2 && out1 == out2;
     let duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(0);
     let within_latency_budget = duration_ms <= budget.max_latency_ms;
-    let passed = m1.f1_score >= budget.min_f1_score
-        && m1.false_negatives == 0
-        && m1.false_positives == 0
-        && deterministic
-        && within_latency_budget;
+    let correct = m1.false_negatives == 0 && m1.false_positives == 0 && deterministic;
+    let passed = m1.f1_score >= budget.min_f1_score && correct && within_latency_budget;
 
     BenchmarkCheckResult {
         id: "BENCH-06".to_string(),
         name: "CBOM PQC Classifier Golden Corpus (Precision/Recall/F1)".to_string(),
         passed,
+        correct,
         detail: format!(
             "tp={} fp={} tn={} fn={} precision={:.3} recall={:.3} f1={:.3}",
             m1.true_positives,

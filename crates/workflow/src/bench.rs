@@ -94,6 +94,10 @@ pub struct BenchmarkCheckResult {
     pub id: String,
     pub name: String,
     pub passed: bool,
+    /// Its answers were right, whatever its limits say. A run saved before this was kept does
+    /// not show it.
+    #[serde(default)]
+    pub correct: bool,
     pub detail: String,
     pub duration_ms: u64,
     #[serde(default = "default_true")]

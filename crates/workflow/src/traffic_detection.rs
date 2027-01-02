@@ -61,6 +61,8 @@ pub struct RuleInfo {
     pub level: Option<String>,
     /// The ATT&CK techniques its tags name.
     pub techniques: Vec<String>,
+    /// The hash of its text, which tells whether it was changed.
+    pub text: String,
 }
 
 /// A document that did not load.
@@ -193,6 +195,11 @@ pub(crate) fn uses_anchor(doc: &str) -> bool {
     false
 }
 
+/// The hash of a rule's text, whatever blank lines are round it.
+pub(crate) fn text_hash(rule: &str) -> String {
+    blake3::hash(rule.trim().as_bytes()).to_hex().to_string()
+}
+
 impl RuleSet {
     /// Parses every document of `text` as a Sigma rule.
     pub fn load(text: &str) -> Result<Self, LoadError> {
@@ -233,6 +240,7 @@ impl RuleSet {
                         techniques: domain::attack_techniques_in(
                             &rule.tags.as_deref().unwrap_or_default().join(" "),
                         ),
+                        text: text_hash(doc),
                     };
                     rules.push((info, rule));
                 }
@@ -493,6 +501,8 @@ pub struct Case {
 pub struct MatchRow {
     pub traffic_id: i64,
     pub rule: String,
+    /// Which of [`Run::rules`] it is: two can have one title.
+    pub rule_at: usize,
     pub method: String,
     pub host: String,
     pub path: String,
@@ -517,7 +527,8 @@ pub struct Run {
 }
 
 /// Parses the rules in `text`, scans the newest `max_exchanges` exchanges of the workspace and
-/// runs `cases`. Blocking: call it off the UI thread. Bodies are read only when the rule text
+/// runs `cases`. An exchange Penta answered itself is left out: no server saw it, so it is no
+/// record of anything. Blocking: call it off the UI thread. Bodies are read only when the rule text
 /// names one, since reading them is most of a scan's cost.
 pub fn run_sigma(
     store: &WorkspaceStore,
@@ -534,7 +545,8 @@ pub fn run_sigma(
         .list_traffic(max_exchanges)
         .map_err(|e| e.to_string())?;
     let mut meta: HashMap<i64, (String, String, String, u16)> = HashMap::new();
-    let events = records.into_iter().map(|record| {
+    let sent = records.into_iter().filter(|r| !r.answered_by_penta());
+    let events = sent.map(|record| {
         let ex = read_exchange(blobs, record, with_bodies);
         meta.insert(
             ex.record.id,
@@ -559,6 +571,7 @@ pub fn run_sigma(
             Some(MatchRow {
                 traffic_id: m.traffic_id,
                 rule: rules.get(m.rule)?.title.clone(),
+                rule_at: m.rule,
                 method,
                 host,
                 path,
@@ -589,16 +602,27 @@ fn run_case(
     blobs: &BlobStore,
     case: &Case,
 ) -> CaseOutcome {
-    let rule = rules
-        .iter()
-        .position(|r| r.title == case.rule)
+    let mut titled = (0..rules.len()).filter(|i| rules[*i].title == case.rule);
+    let rule = titled
+        .next()
         .ok_or_else(|| format!("no rule is titled {}", case.rule))?;
+    if titled.next().is_some() {
+        return Err(format!(
+            "two rules are titled {}; give each its own title",
+            case.rule
+        ));
+    }
     let event = match (&case.exchange, &case.event) {
         (Some(id), _) => {
             let record = store
                 .get_traffic_by_id(*id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("exchange #{id} is not in the workspace"))?;
+            if record.answered_by_penta() {
+                return Err(format!(
+                    "Penta answered exchange #{id} itself, so no server saw it"
+                ));
+            }
             let ex = read_exchange(blobs, record, true);
             exchange_event(&ex.record, &ex.request_body, &ex.response_body)
         }
@@ -718,6 +742,45 @@ detection:
         let r = RuleSet::load(&big).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(r.len(), 0);
         assert!(r.errors[0].message.contains("over"));
+    }
+
+    #[test]
+    fn an_exchange_penta_answered_is_neither_scanned_nor_a_test_case() {
+        let store = WorkspaceStore::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let blobs = BlobStore::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        let record = |reason: &str| {
+            store
+                .record_traffic(&TrafficRecord {
+                    state_reason: reason.to_string(),
+                    ..exchange(0, "/admin", "sqlmap", 200)
+                })
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let sent = record("");
+        let answered = record(domain::ANSWERED_REASON);
+        let case = |id| Case {
+            rule: "Admin path probed with a scanner agent".to_string(),
+            label: String::new(),
+            expect_match: true,
+            exchange: Some(id),
+            event: None,
+        };
+        let run = |text: &str| {
+            let cases = [case(sent), case(answered)];
+            run_sigma(&store, &blobs, text, &cases, 10, Duration::from_secs(30))
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let once = run(RULE);
+        assert_eq!(once.scanned, 1);
+        let matched: Vec<i64> = once.matches.iter().map(|m| m.traffic_id).collect();
+        assert_eq!(matched, [sent]);
+        assert_eq!(once.cases[0].1, Ok(true));
+        assert!(once.cases[1].1.is_err());
+        // Of two rules with the case's title, nobody knows which it is about.
+        let twice = run(&format!("{RULE}---{RULE}"));
+        assert_eq!(twice.rules.len(), 2);
+        assert!(twice.cases[0].1.is_err());
     }
 
     #[test]

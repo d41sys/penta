@@ -301,8 +301,10 @@ fn why(cx: &Cx, row: &TechniqueCoverage) -> String {
             match result {
                 RuleResult::Caught => "blue_crypto.cov.why_caught",
                 RuleResult::Traffic => "blue_crypto.cov.why_traffic",
+                RuleResult::NoHarmlessCase => "blue_crypto.cov.why_no_harmless_case",
                 RuleResult::Missed => "blue_crypto.cov.why_missed",
                 RuleResult::FalseAlarm => "blue_crypto.cov.why_false_alarm",
+                RuleResult::CaseNotRun => "blue_crypto.cov.why_case_not_run",
                 RuleResult::Nothing => "blue_crypto.cov.why_nothing",
             },
             &[("at", &ui::utc_stamp(*at_ms))],

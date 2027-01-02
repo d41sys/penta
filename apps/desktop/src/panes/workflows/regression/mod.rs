@@ -160,6 +160,20 @@ fn check_budget(b: &BenchmarkBudget) -> Result<(), String> {
     Ok(())
 }
 
+/// How the chosen run stands against the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Against {
+    /// It is the run the baseline was made from.
+    Itself,
+    OtherSuite,
+    Worse(usize),
+    /// Only this many of the baseline's checks ran, and none of them is worse.
+    PartNotWorse(usize),
+    /// Not worse, and held to other limits than the baseline.
+    OtherLimits,
+    NotWorse,
+}
+
 #[derive(Default)]
 pub struct State {
     /// Oldest first.
@@ -224,6 +238,29 @@ impl State {
     pub(super) fn can_be_baseline(&self) -> bool {
         self.chosen()
             .is_some_and(|r| !self.is_baseline(r) && r.baseline().is_some())
+    }
+
+    /// How `run`, the chosen one, stands against the baseline; none when there is none.
+    pub(super) fn against(&self, run: &Run) -> Option<Against> {
+        let baseline = self.baseline.as_ref()?;
+        let ran = baseline
+            .checks
+            .keys()
+            .filter(|id| run.cases.iter().any(|c| c.id == **id))
+            .count();
+        Some(if self.is_baseline(run) {
+            Against::Itself
+        } else if !baseline.same_suite() {
+            Against::OtherSuite
+        } else if !self.regressions.is_empty() {
+            Against::Worse(self.regressions.len())
+        } else if ran < baseline.checks.len() {
+            Against::PartNotWorse(ran)
+        } else if baseline.budget != run.budget {
+            Against::OtherLimits
+        } else {
+            Against::NotWorse
+        })
     }
 
     /// Holds the chosen run against the baseline.
@@ -762,10 +799,12 @@ fn finish(app: &mut App, kind: RunKind, budget: BenchmarkBudget, result: Result<
             }
             st.choose_run(id);
             let worse = st.regressions.len();
-            let tone = if passed == total && worse == 0 {
-                Tone::Success
-            } else {
+            let tone = if passed < total || worse > 0 {
                 Tone::Danger
+            } else if out.stopped {
+                Tone::Neutral
+            } else {
+                Tone::Success
             };
             let key = if out.stopped {
                 "workflows.bench.stopped_toast"
@@ -1090,7 +1129,7 @@ mod tests {
         // Still within its budget, so the case itself passes.
         let distiller = out.cases.iter_mut().find(|c| c.id == "BENCH-04").unwrap();
         distiller.context_bytes = distiller.context_bytes.map(|b| b * 2);
-        finish(&mut app, RunKind::All, budget, Ok(out));
+        finish(&mut app, RunKind::All, budget.clone(), Ok(out));
 
         let st = &app.workflows.regression;
         assert!(st.chosen().unwrap().failed() == 0 && st.can_be_baseline());
@@ -1099,6 +1138,18 @@ mod tests {
         let told = app.toasts.shown().iter().last().unwrap();
         assert_eq!(told.tone, Tone::Danger);
         assert!(told.text.contains("baseline"), "{}", told.text);
+
+        // A run stopped half way is no better than the checks that ran.
+        let mut part = run_with(&budget, &["BENCH-05", "BENCH-06"], false);
+        part.stopped = true;
+        finish(&mut app, RunKind::All, budget, Ok(part));
+        let st = &app.workflows.regression;
+        assert_eq!(
+            st.against(st.chosen().unwrap()),
+            Some(Against::PartNotWorse(2))
+        );
+        let told = app.toasts.shown().iter().last().unwrap();
+        assert_ne!(told.tone, Tone::Success);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::aws::World;
-use super::{Doubt, End, IdentityFileError, Links, broken, strings, text_at};
+use super::{Doubt, End, IdentityFileError, Links, Work, broken, strings, text_at};
 use crate::traffic_detection::uses_anchor;
 
 const RBAC_GROUP: &str = "rbac.authorization.k8s.io";
@@ -110,6 +110,20 @@ impl Rule {
     /// The same for everything of a kind, not only what it names.
     fn on_all(&self, group: &str, resources: &[&str], verbs: &[&str]) -> bool {
         self.names.is_empty() && self.on(group, resources, verbs)
+    }
+
+    /// What it costs to ask it, with `accounts` service accounts to hold its names against.
+    fn weight(&self, accounts: usize) -> usize {
+        let of_accounts = self.on(
+            "",
+            &["serviceaccounts", "serviceaccounts/token"],
+            &["impersonate", "create"],
+        );
+        let names = self.names.len();
+        1 + self.groups.len()
+            + self.resources.len()
+            + self.verbs.len()
+            + names.saturating_mul(if of_accounts { accounts } else { 1 })
     }
 
     fn is_admin(&self) -> bool {
@@ -384,7 +398,16 @@ impl Cluster<'_> {
 
 /// Joins what the files of one cluster say and returns how many roles its bindings name that
 /// none of them holds.
-pub(super) fn join(name: &str, files: &[&Facts], aws: &World<'_>, links: &mut Links) -> usize {
+///
+/// # Errors
+/// When it would take more comparing than [`Work`] allows.
+pub(super) fn join(
+    name: &str,
+    files: &[&Facts],
+    aws: &World<'_>,
+    links: &mut Links,
+    work: &mut Work,
+) -> Result<usize, IdentityFileError> {
     let cluster = Cluster { name };
     // The newest file comes last, so what it says of a role counts.
     let roles: BTreeMap<(bool, &str, &str), &[Rule]> = files
@@ -410,6 +433,7 @@ pub(super) fn join(name: &str, files: &[&Facts], aws: &World<'_>, links: &mut Li
                         "system:serviceaccount:{}:{}",
                         account.namespace, account.name
                     );
+                    work.spend(aws.web_identity_cost(who, &user))?;
                     let Some(doubt) = aws.web_identity(who, &user) else {
                         continue;
                     };
@@ -495,6 +519,24 @@ pub(super) fn join(name: &str, files: &[&Facts], aws: &World<'_>, links: &mut Li
         verbs: vec!["*".to_string()],
         names: Vec::new(),
     }];
+    // A role counts again in each namespace it is bound in.
+    let weights: BTreeMap<(bool, &str, &str), usize> = roles
+        .iter()
+        .map(|(key, rules)| {
+            let weight = rules
+                .iter()
+                .map(|r| r.weight(accounts.len()))
+                .fold(1, usize::saturating_add);
+            (*key, weight)
+        })
+        .collect();
+    for &(is_cluster, name, scope) in &scoped {
+        let home = if is_cluster { "" } else { scope };
+        work.spend(weights.get(&(is_cluster, home, name)).copied().unwrap_or(1))?;
+        if scope == WHOLE_CLUSTER {
+            work.spend(namespaces.len())?;
+        }
+    }
     for (is_cluster, name, scope) in scoped {
         let home = if is_cluster { "" } else { scope };
         // Every cluster has cluster-admin, and a file of bindings leaves it out.
@@ -511,7 +553,7 @@ pub(super) fn join(name: &str, files: &[&Facts], aws: &World<'_>, links: &mut Li
     }
     join_groups(&cluster, &accounts, links);
     join_scopes(&cluster, &accounts, &others, &namespaces, links);
-    missing.len()
+    Ok(missing.len())
 }
 
 /// What `rules` let `role` do in `scope` that leads on to something else.

@@ -5,7 +5,7 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, Strings, col, row, wrap_row};
 
 use super::{
-    BudgetDraft, Run, RunKind, SUITE_NAME, Summary, case_notes, choose_case, choose_run,
+    Against, BudgetDraft, Run, RunKind, SUITE_NAME, Summary, case_notes, choose_case, choose_run,
     expected_actual, missed_measures, open_budgets, save_baseline, save_budgets, start, stop,
     worse_words,
 };
@@ -336,60 +336,67 @@ fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
             "workflows.bench.no"
         })
     };
+    let ink = |good: bool| {
+        if good {
+            t.colors.text_body
+        } else {
+            t.colors.danger
+        }
+    };
     let mut figures = vec![
         (
             "det",
             cx.text("workflows.mode.deterministic"),
             yes_no(sum.deterministic).to_string(),
-            sum.deterministic,
+            ink(sum.deterministic),
         ),
         (
             "budget",
             cx.text("workflows.bench.within"),
             yes_no(sum.within_budget).to_string(),
-            sum.within_budget,
+            ink(sum.within_budget),
         ),
     ];
     if let Some(f1) = sum.macro_f1 {
-        figures.push(("f1", "Macro F1", format!("{f1:.3}"), true));
+        figures.push(("f1", "Macro F1", format!("{f1:.3}"), ink(true)));
     }
     figures.push((
         "time",
         cx.text("workflows.bench.total_time"),
         format!("{} ms", sum.duration_ms),
-        true,
+        ink(true),
     ));
-    let against;
-    if let Some(baseline) = &st.baseline {
-        let worse = st.regressions.len();
-        against = cx.format(
+    let baseline_at;
+    if let (Some(baseline), Some(against)) = (&st.baseline, st.against(run)) {
+        baseline_at = cx.format(
             "workflows.bench.against_baseline",
             &[("at", &ui::utc_stamp(baseline.run_ms))],
         );
-        let said = if st.is_baseline(run) {
-            cx.text("workflows.bench.this_run").to_string()
-        } else if !baseline.same_suite() {
-            cx.text("workflows.bench.other_suite").to_string()
-        } else if worse == 0 {
-            cx.text(if baseline.budget == run.budget {
-                "workflows.bench.not_worse"
-            } else {
-                "workflows.bench.not_worse_other_budget"
-            })
-            .to_string()
-        } else {
-            cx.plural(
+        let said = match against {
+            Against::Itself => cx.text("workflows.bench.this_run").to_string(),
+            Against::OtherSuite => cx.text("workflows.bench.other_suite").to_string(),
+            Against::NotWorse => cx.text("workflows.bench.not_worse").to_string(),
+            Against::OtherLimits => cx
+                .text("workflows.bench.not_worse_other_budget")
+                .to_string(),
+            Against::PartNotWorse(ran) => cx.plural(
+                "workflows.bench.not_worse_part",
+                ran as f64,
+                &[("count", &ran)],
+            ),
+            Against::Worse(worse) => cx.plural(
                 "workflows.bench.worse_count",
                 worse as f64,
                 &[("count", &worse)],
-            )
+            ),
         };
-        figures.push((
-            "baseline",
-            &against,
-            said,
-            worse == 0 && baseline.same_suite(),
-        ));
+        let ink = match against {
+            Against::OtherSuite | Against::Worse(_) => t.colors.danger,
+            Against::PartNotWorse(_) => t.colors.text_muted,
+            Against::OtherLimits if run.failed() > 0 => t.colors.text_muted,
+            Against::OtherLimits | Against::Itself | Against::NotWorse => t.colors.text_body,
+        };
+        figures.push(("baseline", &baseline_at, said, ink));
     }
     let mut line = wrap_row()
         .key("workflows-bench-summary")
@@ -397,12 +404,7 @@ fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
         .shrink(0.0)
         .pad_xy(tk.inset, tk.gap)
         .gap(tk.inset);
-    for (key, label, value, good) in figures {
-        let ink = if good {
-            t.colors.text_body
-        } else {
-            t.colors.danger
-        };
+    for (key, label, value, ink) in figures {
         line = line.child(
             row()
                 .gap(space::XS)

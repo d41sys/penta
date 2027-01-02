@@ -280,6 +280,25 @@ pub fn export_detection_rule_pack(
     }
 }
 
+/// The name of the one rule a test of `rule` tries, and the ATT&CK techniques that rule names.
+/// The text may hold other rules, and none of them is tried.
+pub(crate) fn tested_rule(
+    rule: &DetectionRuleInput,
+) -> Result<(String, Vec<String>), DetectionError> {
+    validate_rule_bounds(&rule.source)?;
+    let compiled = compile_rule(rule)?;
+    let labels = match &compiled {
+        CompiledRule::Yara(r) => &r.labels,
+        CompiledRule::Falco(r) => &r.labels,
+        // Only one document parses as a Sigma rule.
+        CompiledRule::Sigma(_) => &rule.source,
+    };
+    Ok((
+        compiled.name().to_string(),
+        domain::attack_techniques_in(labels),
+    ))
+}
+
 fn validate_rule_bounds(source: &str) -> Result<(), DetectionError> {
     if source.trim().is_empty() {
         return Err(DetectionError::EmptyRule);
@@ -402,6 +421,8 @@ enum YaraCondExpr {
 #[derive(Debug, Clone)]
 struct YaraRule {
     name: String,
+    /// Its name, tags and meta section, where it may name what it is for.
+    labels: String,
     description: Option<String>,
     strings: BTreeMap<String, YaraPattern>,
     condition: YaraCondExpr,
@@ -607,8 +628,10 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
 
     let condition = parse_yara_condition(&cond_str, &strings)?;
 
+    let labels = format!("{header_part}\n{}", meta_sec.as_deref().unwrap_or(""));
     Ok(YaraRule {
         name,
+        labels,
         description,
         strings,
         condition,
@@ -1911,6 +1934,8 @@ enum FalcoExpr {
 #[derive(Debug, Clone)]
 struct FalcoRule {
     name: String,
+    /// Its name, description and tags, where it may name what it is for.
+    labels: String,
     desc: Option<String>,
     priority: Option<String>,
     condition: FalcoExpr,
@@ -1981,8 +2006,21 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
         ));
     }
 
+    let tags: Vec<String> = rule_map
+        .get(YamlValue::String("tags".to_string()))
+        .and_then(YamlValue::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| yaml_scalar_to_string(tag).ok())
+        .collect();
+    let labels = format!(
+        "{name}\n{}\n{}",
+        desc.as_deref().unwrap_or(""),
+        tags.join("\n")
+    );
     Ok(FalcoRule {
         name,
+        labels,
         desc,
         priority,
         condition,

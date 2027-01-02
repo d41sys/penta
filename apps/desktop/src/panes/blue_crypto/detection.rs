@@ -192,35 +192,38 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let cases: Vec<DetectionTestCase> = if fixtures.trim().is_empty() {
-                    Vec::new()
+                let rule = DetectionRuleInput { kind, source };
+                let cases: Result<Vec<DetectionTestCase>, String> = if fixtures.trim().is_empty() {
+                    Ok(Vec::new())
                 } else {
                     serde_json::from_str(&fixtures)
-                        .map_err(|e| not_cases.replace("{error}", &e.to_string()))?
+                        .map_err(|e| not_cases.replace("{error}", &e.to_string()))
                 };
-                let rule = DetectionRuleInput { kind, source };
-                let report = run_detection_test_suite(&rule, &cases).map_err(|e| e.to_string())?;
-                let proof = RuleProof::of_report(&report, &rule.source, crate::host::now_ms());
-                Ok((report, proof))
+                let report = cases.and_then(|cases| {
+                    run_detection_test_suite(&rule, &cases).map_err(|e| e.to_string())
+                });
+                // Cases that cannot run take back what the rule showed before.
+                let proof = RuleProof::of_test(&rule, report.as_ref().ok(), crate::host::now_ms());
+                (report, proof)
             })
             .await
-            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|e| (Err(e.to_string()), None))
         },
-        move |app, _, result| {
+        move |app, _, (report, proof)| {
             let st = &mut app.blue_crypto.detection;
             if st.generation != generation {
                 return;
             }
             st.busy = false;
-            match result {
-                Ok((report, proof)) => {
-                    st.subset_report = Some(report);
-                    super::coverage::change(app, None, move |c| c.record(proof));
-                }
+            match report {
+                Ok(report) => st.subset_report = Some(report),
                 Err(e) => {
                     st.subset_report = None;
                     st.error = Some(e);
                 }
+            }
+            if let Some(proof) = proof {
+                super::coverage::change(app, None, move |c| c.record(proof));
             }
         },
     );

@@ -7,7 +7,7 @@ use domain::AssetKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{Doubt, End, IdentityFileError, Links, broken, clean, strings, text_at};
+use super::{Doubt, End, IdentityFileError, Links, Work, broken, clean, strings, text_at};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Facts {
@@ -398,7 +398,15 @@ fn certificate_escalations<'a>(
     ways
 }
 
-pub(super) fn join(files: &[&Facts], links: &mut Links) {
+/// Joins what the files of every domain say.
+///
+/// # Errors
+/// When it would take more comparing than [`Work`] allows.
+pub(super) fn join(
+    files: &[&Facts],
+    links: &mut Links,
+    work: &mut Work,
+) -> Result<(), IdentityFileError> {
     let named: BTreeMap<&str, &Object> = files
         .iter()
         .flat_map(|f| &f.objects)
@@ -450,11 +458,12 @@ pub(super) fn join(files: &[&Facts], links: &mut Links) {
         for name in names {
             inside.extend(links.of_prefix(&format!("ad:{name}-S-1-5-32-")));
         }
+        work.spend(inside.len())?;
         for one in &inside {
             links.add(&domain, one, "domain_includes", &[]);
         }
     }
-    join_signed_in(&domains, &end, links);
+    join_signed_in(&domains, &end, links, work)?;
 
     // The newest file that tells of an account is right.
     let enabled: BTreeMap<&String, bool> = files
@@ -467,6 +476,7 @@ pub(super) fn join(files: &[&Facts], links: &mut Links) {
         .filter(|(_, enabled)| !enabled)
         .map(|(id, _)| clean(&format!("ad:{id}")))
         .collect();
+    Ok(())
 }
 
 /// Puts every account of a domain in the groups that hold all of them, where a file gives
@@ -475,7 +485,8 @@ fn join_signed_in(
     domains: &BTreeMap<String, BTreeSet<&str>>,
     end: &impl Fn(&str) -> End,
     links: &mut Links,
-) {
+    work: &mut Work,
+) -> Result<(), IdentityFileError> {
     // The domain's name and a dash, or nothing where a file leaves it out.
     let places: BTreeSet<String> = links
         .of_prefix("ad:")
@@ -489,6 +500,7 @@ fn join_signed_in(
         })
         .collect();
     for place in &places {
+        work.spend(domains.len())?;
         let signed_in = end(&format!("{place}{SIGNED_IN}"));
         let everyone = end(&format!("{place}{EVERYONE}"));
         for wider in WIDER {
@@ -504,6 +516,7 @@ fn join_signed_in(
                 continue;
             }
             let accounts: Vec<End> = links.of_prefix(&format!("ad:{sid}-")).collect();
+            work.spend(accounts.len())?;
             for account in &accounts {
                 let guest = account
                     .id
@@ -517,4 +530,5 @@ fn join_signed_in(
             }
         }
     }
+    Ok(())
 }

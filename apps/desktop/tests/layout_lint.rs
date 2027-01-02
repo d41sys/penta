@@ -353,6 +353,7 @@ fn seed_baseline(store: &WorkspaceStore) {
         id: id.to_string(),
         name: id.to_string(),
         passed: true,
+        correct: true,
         detail: String::new(),
         duration_ms: 10,
         deterministic: true,

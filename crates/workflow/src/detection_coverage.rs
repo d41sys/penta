@@ -12,8 +12,10 @@ use domain::{FindingRecord, WorkspaceStore, attack_techniques_in};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::detection_runner::{DetectionRuleKind, DetectionTestReport};
-use crate::traffic_detection::Run;
+use crate::detection_runner::{
+    DetectionRuleInput, DetectionRuleKind, DetectionTestReport, tested_rule,
+};
+use crate::traffic_detection::{Run, text_hash};
 
 const COVERAGE_KV: &str = "blue_crypto.coverage.v1";
 /// The most the saved coverage may hold before it is parsed.
@@ -39,22 +41,62 @@ pub enum DetectionOutcome {
 pub enum RuleResult {
     /// It had nothing to fire on.
     Nothing,
+    /// A test case of it could not be run.
+    CaseNotRun,
     /// It fired on a test case it should stay quiet on.
     FalseAlarm,
     /// It stayed quiet on a test case it should fire on.
     Missed,
+    /// It fired on a test case it should fire on, and no harmless one shows it can stay quiet.
+    NoHarmlessCase,
     /// It matched captured traffic, and no test case says what that traffic was.
     Traffic,
-    /// It fired on a test case it should fire on, and got no other wrong.
+    /// It fired on a test case it should fire on, stayed quiet on a harmless one, and got no
+    /// other wrong.
     Caught,
 }
 
 impl RuleResult {
     fn outcome(self) -> DetectionOutcome {
         match self {
-            Self::Nothing | Self::FalseAlarm | Self::Missed => DetectionOutcome::BlindSpot,
+            Self::Nothing
+            | Self::CaseNotRun
+            | Self::FalseAlarm
+            | Self::Missed
+            | Self::NoHarmlessCase => DetectionOutcome::BlindSpot,
             Self::Traffic => DetectionOutcome::Logged,
             Self::Caught => DetectionOutcome::Detected,
+        }
+    }
+}
+
+/// How the test cases of one rule came out.
+#[derive(Default)]
+struct Tally {
+    caught: usize,
+    missed: usize,
+    quiet: usize,
+    false_alarms: usize,
+    not_run: usize,
+}
+
+impl Tally {
+    /// What they show. A case the rule got wrong counts over everything it got right.
+    fn result(&self, in_traffic: bool) -> RuleResult {
+        if self.missed > 0 {
+            RuleResult::Missed
+        } else if self.false_alarms > 0 {
+            RuleResult::FalseAlarm
+        } else if self.caught > 0 && self.quiet > 0 && self.not_run == 0 {
+            RuleResult::Caught
+        } else if in_traffic {
+            RuleResult::Traffic
+        } else if self.not_run > 0 {
+            RuleResult::CaseNotRun
+        } else if self.caught > 0 {
+            RuleResult::NoHarmlessCase
+        } else {
+            RuleResult::Nothing
         }
     }
 }
@@ -67,72 +109,80 @@ pub struct RuleProof {
     pub at_ms: i64,
     pub techniques: Vec<String>,
     pub result: RuleResult,
+    /// The hash of the rule's text: a result holds for the text that was run.
+    text: String,
 }
 
 impl RuleProof {
-    /// What a test run of the one rule in `source` showed.
+    /// What a test of `rule` showed; `report` is none when a case could not be run. None when
+    /// the rule cannot be read.
     #[must_use]
-    pub fn of_report(report: &DetectionTestReport, source: &str, at_ms: i64) -> Self {
-        Self {
-            language: report.kind,
-            rule: report.rule_name.clone(),
-            at_ms,
-            techniques: attack_techniques_in(source),
-            result: if report.fn_count > 0 {
-                RuleResult::Missed
-            } else if report.fp > 0 {
-                RuleResult::FalseAlarm
-            } else if report.tp > 0 {
-                RuleResult::Caught
-            } else {
-                RuleResult::Nothing
+    pub fn of_test(
+        rule: &DetectionRuleInput,
+        report: Option<&DetectionTestReport>,
+        at_ms: i64,
+    ) -> Option<Self> {
+        let (name, techniques) = tested_rule(rule).ok()?;
+        let tally = report.map_or(
+            Tally {
+                not_run: 1,
+                ..Tally::default()
             },
-        }
+            |r| Tally {
+                caught: r.tp,
+                missed: r.fn_count,
+                quiet: r.tn,
+                false_alarms: r.fp,
+                not_run: 0,
+            },
+        );
+        Some(Self {
+            language: rule.kind,
+            rule: name,
+            at_ms,
+            techniques,
+            result: tally.result(false),
+            text: text_hash(&rule.source),
+        })
     }
 
-    /// What a run of Sigma rules over captured traffic and its test cases showed of each rule. A
-    /// test case the rule got wrong counts over everything it got right.
+    /// What a run of Sigma rules over captured traffic and its test cases showed of each rule.
     #[must_use]
     pub fn of_run(run: &Run, at_ms: i64) -> RunProofs {
-        let in_traffic: HashSet<&str> = run.matches.iter().map(|m| m.rule.as_str()).collect();
-        let mut by_case: HashMap<&str, RuleResult> = HashMap::new();
+        let in_traffic: HashSet<usize> = run.matches.iter().map(|m| m.rule_at).collect();
+        // By title, as the cases name them: a case of a title two rules share is not run.
+        let mut tallies: HashMap<&str, Tally> = HashMap::new();
         for (case, outcome) in &run.cases {
-            let result = match (outcome, case.expect_match) {
-                (Ok(false), true) => RuleResult::Missed,
-                (Ok(true), false) => RuleResult::FalseAlarm,
-                (Ok(true), true) => RuleResult::Caught,
-                (Ok(false), false) | (Err(_), _) => continue,
-            };
-            let kept = by_case.entry(&case.rule).or_insert(result);
-            *kept = match (*kept, result) {
-                (RuleResult::Caught, new) => new,
-                (RuleResult::FalseAlarm, RuleResult::Missed) => RuleResult::Missed,
-                (old, _) => old,
-            };
+            let tally = tallies.entry(&case.rule).or_default();
+            match (outcome, case.expect_match) {
+                (Ok(true), true) => tally.caught += 1,
+                (Ok(false), true) => tally.missed += 1,
+                (Ok(false), false) => tally.quiet += 1,
+                (Ok(true), false) => tally.false_alarms += 1,
+                (Err(_), _) => tally.not_run += 1,
+            }
         }
-        let proofs =
-            run.rules
-                .iter()
-                .map(|rule| {
-                    let title = rule.title.as_str();
-                    Self {
-                        language: DetectionRuleKind::Sigma,
-                        rule: rule.title.clone(),
-                        at_ms,
-                        techniques: rule.techniques.clone(),
-                        result: by_case.get(title).copied().unwrap_or(
-                            if in_traffic.contains(title) {
-                                RuleResult::Traffic
-                            } else {
-                                RuleResult::Nothing
-                            },
-                        ),
-                    }
-                })
-                .collect();
+        let untested = Tally::default();
+        let proofs = run
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| Self {
+                language: DetectionRuleKind::Sigma,
+                rule: rule.title.clone(),
+                at_ms,
+                techniques: rule.techniques.clone(),
+                result: tallies
+                    .get(rule.title.as_str())
+                    .unwrap_or(&untested)
+                    .result(in_traffic.contains(&i)),
+                text: rule.text.clone(),
+            })
+            .collect();
         RunProofs {
             proofs,
-            whole: !(run.capped || run.timed_out || run.truncated),
+            all_traffic: !(run.capped || run.timed_out),
+            all_rules: !run.truncated,
         }
     }
 
@@ -146,7 +196,9 @@ impl RuleProof {
 pub struct RunProofs {
     proofs: Vec<RuleProof>,
     /// It read all the traffic there is.
-    whole: bool,
+    all_traffic: bool,
+    /// It read every rule there is.
+    all_rules: bool,
 }
 
 /// Why a technique has the outcome it has.
@@ -238,19 +290,28 @@ impl DetectionCoverage {
         self.keep([proof]);
     }
 
-    /// Takes in what a run of Sigma rules showed. A run that got to the end of the traffic is all
-    /// there is to say of them: a rule that is no longer among them is dropped. One that was
-    /// stopped says nothing of a rule it has no result for.
+    /// Takes in what a run of Sigma rules showed, in place of what they showed before. A rule
+    /// that is no longer among them is dropped. A run stopped before the end of the traffic says
+    /// nothing of a rule it has no result for: what that one showed stays, unless its text was
+    /// changed since.
     pub fn record_run(&mut self, run: RunProofs) {
-        let RunProofs { mut proofs, whole } = run;
-        if whole {
-            self.rules
-                .retain(|old| old.language != DetectionRuleKind::Sigma);
-        } else {
-            proofs.retain(|p| p.result != RuleResult::Nothing);
-            self.rules
-                .retain(|old| !proofs.iter().any(|new| new.same_rule(old)));
-        }
+        let RunProofs {
+            mut proofs,
+            all_traffic,
+            all_rules,
+        } = run;
+        let unknown = |p: &RuleProof| !all_traffic && p.result == RuleResult::Nothing;
+        self.rules.retain(|old| {
+            if old.language != DetectionRuleKind::Sigma {
+                return true;
+            }
+            let mut same = proofs.iter().filter(|new| new.same_rule(old)).peekable();
+            if same.peek().is_none() {
+                return !all_rules;
+            }
+            same.any(|new| new.text == old.text && unknown(new))
+        });
+        proofs.retain(|p| !unknown(p));
         self.keep(proofs);
     }
 
@@ -512,6 +573,7 @@ mod tests {
             at_ms: 5,
             techniques: vec![technique.to_string()],
             result,
+            text: String::new(),
         }
     }
 
@@ -569,44 +631,48 @@ mod tests {
         assert!(of(&coverage).contains(&row("T1059.004", BlindSpot)));
     }
 
-    #[test]
-    fn a_run_proves_only_what_its_test_cases_show() {
+    /// A Sigma rule for T1190, with `field` in its detection.
+    fn sigma(title: &str, field: &str) -> String {
+        format!(
+            "title: {title}\nlogsource: {{category: webserver}}\ntags: [attack.t1190]\n\
+             detection: {{selection: {{method: {field}}}, condition: selection}}\n"
+        )
+    }
+
+    /// A run of `rules`, of which those `in_traffic` matched, with a case of each rule, whether
+    /// it should match and how it came out.
+    fn run(
+        rules: &[String],
+        in_traffic: &[usize],
+        cases: &[(&str, bool, Result<bool, String>)],
+        capped: bool,
+    ) -> Run {
         use crate::traffic_detection::{Case, MatchRow};
-        let run = |rules: &[&str], in_traffic: &[&str], cases: &[(&str, bool, bool)], capped| Run {
-            rules: RuleSet::load(
-                &rules
-                    .iter()
-                    .map(|title| {
-                        format!(
-                            "title: {title}\nlogsource: {{category: webserver}}\n\
-                             tags: [attack.t1190]\n\
-                             detection: {{selection: {{method: GET}}, condition: selection}}\n"
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("---\n"),
-            )
+        let rules = RuleSet::load(&rules.join("---\n"))
             .map(|set| set.infos())
-            .unwrap_or_else(|e| panic!("{e}")),
-            errors: Vec::new(),
-            truncated: false,
-            scanned: 1,
+            .unwrap_or_else(|e| panic!("{e}"));
+        Run {
             matches: in_traffic
                 .iter()
-                .map(|rule| MatchRow {
+                .map(|at| MatchRow {
                     traffic_id: 1,
-                    rule: (*rule).to_string(),
+                    rule: rules[*at].title.clone(),
+                    rule_at: *at,
                     method: "GET".to_string(),
                     host: "a".to_string(),
                     path: "/".to_string(),
                     status: 200,
                 })
                 .collect(),
+            rules,
+            errors: Vec::new(),
+            truncated: false,
+            scanned: 1,
             capped,
             timed_out: false,
             cases: cases
                 .iter()
-                .map(|(rule, expect_match, matched)| {
+                .map(|(rule, expect_match, outcome)| {
                     let case = Case {
                         rule: (*rule).to_string(),
                         label: String::new(),
@@ -614,31 +680,127 @@ mod tests {
                         exchange: None,
                         event: None,
                     };
-                    (case, Ok(*matched))
+                    (case, outcome.clone())
                 })
                 .collect(),
-        };
-        let outcome = |c: &DetectionCoverage| c.techniques(&[]).first().map(|r| r.outcome);
+        }
+    }
+
+    #[test]
+    fn a_run_proves_only_what_its_test_cases_show() {
+        use DetectionOutcome::{BlindSpot, Detected, Logged};
+        let (a, b) = (sigma("a", "GET"), sigma("b", "GET"));
         let mut c = DetectionCoverage::default();
+        let mut after = |run: &Run| {
+            c.record_run(RuleProof::of_run(run, 1));
+            c.techniques(&[]).first().map(|r| r.outcome)
+        };
+        let of_a = [a.clone()];
+        let attack = ("a", true, Ok(true));
+        let harmless = ("a", false, Ok(false));
         // A match on ordinary traffic, and a rule that also fires on a harmless event.
-        c.record_run(RuleProof::of_run(&run(&["a"], &["a"], &[], false), 1));
-        assert_eq!(outcome(&c), Some(DetectionOutcome::Logged));
-        let everything = [("a", true, true), ("a", false, true)];
-        c.record_run(RuleProof::of_run(
-            &run(&["a"], &["a"], &everything, false),
-            2,
-        ));
-        assert_eq!(outcome(&c), Some(DetectionOutcome::BlindSpot));
-        c.record_run(RuleProof::of_run(
-            &run(&["a"], &[], &[("a", true, true)], false),
-            3,
-        ));
-        assert_eq!(outcome(&c), Some(DetectionOutcome::Detected));
+        assert_eq!(after(&run(&of_a, &[0], &[], false)), Some(Logged));
+        let noisy = [attack.clone(), ("a", false, Ok(true))];
+        assert_eq!(after(&run(&of_a, &[0], &noisy, false)), Some(BlindSpot));
+        // One that fires on everything catches its attack too.
+        let alone = [attack.clone()];
+        assert_eq!(after(&run(&of_a, &[], &alone, false)), Some(BlindSpot));
+        // Nobody knows how a case that could not run would have come out.
+        let broken = ("a", false, Err("no event".to_string()));
+        let unsure = [attack.clone(), harmless.clone(), broken];
+        assert_eq!(after(&run(&of_a, &[], &unsure, false)), Some(BlindSpot));
+        let good = [attack, harmless];
+        assert_eq!(after(&run(&of_a, &[], &good, false)), Some(Detected));
         // A scan that stopped early keeps the result; a full one without the rule drops it.
-        c.record_run(RuleProof::of_run(&run(&["a", "b"], &["b"], &[], true), 4));
-        assert_eq!(outcome(&c), Some(DetectionOutcome::Detected));
-        c.record_run(RuleProof::of_run(&run(&["b"], &[], &[], false), 5));
-        assert_eq!(outcome(&c), Some(DetectionOutcome::BlindSpot));
+        let both = [a, b.clone()];
+        assert_eq!(after(&run(&both, &[1], &[], true)), Some(Detected));
+        assert_eq!(after(&run(&[b], &[], &[], false)), Some(BlindSpot));
+    }
+
+    #[test]
+    fn a_result_holds_only_for_the_text_that_was_run() {
+        let good = [("a", true, Ok(true)), ("a", false, Ok(false))];
+        let outcome_after = |second: &Run| {
+            let mut c = DetectionCoverage::default();
+            let first = run(&[sigma("a", "GET")], &[], &good, false);
+            c.record_run(RuleProof::of_run(&first, 1));
+            c.record_run(RuleProof::of_run(second, 2));
+            c.techniques(&[]).first().map(|r| r.outcome)
+        };
+        let stopped = |rule| outcome_after(&run(&[rule], &[], &[], true));
+        assert_eq!(stopped(sigma("a", "GET")), Some(DetectionOutcome::Detected));
+        for changed in [sigma("a", "POST"), sigma("renamed", "GET")] {
+            assert_ne!(stopped(changed), Some(DetectionOutcome::Detected));
+        }
+    }
+
+    #[test]
+    fn of_two_rules_with_one_title_only_the_one_that_matched_is_logged() {
+        let other = sigma("a", "POST").replace("t1190", "t1059");
+        let twins = run(&[sigma("a", "GET"), other], &[0], &[], false);
+        let mut c = DetectionCoverage::default();
+        c.record_run(RuleProof::of_run(&twins, 1));
+        let rows: Vec<_> = c
+            .techniques(&[])
+            .into_iter()
+            .map(|r| (r.id, r.outcome))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("T1059".to_string(), DetectionOutcome::BlindSpot),
+                ("T1190".to_string(), DetectionOutcome::Logged)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_proves_only_the_rule_it_tried_and_only_with_both_kinds_of_case() {
+        use crate::detection_runner::{DetectionTestCase, run_detection_test_suite};
+        let case = |expected_match, payload: &str| DetectionTestCase {
+            id: payload.to_string(),
+            description: String::new(),
+            expected_match,
+            payload: payload.to_string(),
+            payload_hex: None,
+        };
+        let shown = |kind, source: &str, cases: &[DetectionTestCase]| {
+            let rule = DetectionRuleInput {
+                kind,
+                source: source.to_string(),
+            };
+            let report = run_detection_test_suite(&rule, cases).ok();
+            RuleProof::of_test(&rule, report.as_ref(), 1)
+                .map(|p| (p.techniques, p.result))
+                .unwrap_or_else(|| panic!("not read: {source}"))
+        };
+        let falco = "- rule: shell\n  desc: a shell\n  condition: proc.name = bash\n  \
+                     tags: [T1059]\n\
+                     - rule: dump\n  desc: a dump\n  condition: proc.name = dump\n  \
+                     tags: [T1003]\n";
+        let (attack, harmless) = (
+            case(true, r#"{"proc.name":"bash"}"#),
+            case(false, r#"{"proc.name":"ls"}"#),
+        );
+        let only = vec!["T1059".to_string()];
+        let of = |cases: &[DetectionTestCase]| shown(DetectionRuleKind::Falco, falco, cases);
+        assert_eq!(
+            of(&[attack.clone(), harmless.clone()]),
+            (only.clone(), RuleResult::Caught)
+        );
+        assert_eq!(
+            of(std::slice::from_ref(&attack)),
+            (only.clone(), RuleResult::NoHarmlessCase)
+        );
+        assert_eq!(
+            of(&[attack, harmless, case(false, "not json")]),
+            (only.clone(), RuleResult::CaseNotRun)
+        );
+        let yara = "// not T1003\nrule shell : T1059 { strings: $a = \"bash\" condition: $a }";
+        assert_eq!(
+            shown(DetectionRuleKind::Yara, yara, &[case(true, "bash")]),
+            (only, RuleResult::NoHarmlessCase)
+        );
     }
 
     #[test]

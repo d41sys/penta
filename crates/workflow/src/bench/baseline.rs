@@ -118,7 +118,8 @@ impl BenchmarkBaseline {
 
     /// Where a run of `checks` held to `budget` is worse than this baseline; none when they are
     /// not of the same suite. A baseline check that did not run counts only when the run was of
-    /// the `whole` suite, and one that failed only under the baseline's own budget.
+    /// the `whole` suite, and one that failed by its limits alone only
+    /// when the baseline was held to the same.
     #[must_use]
     pub fn regressions(
         &self,
@@ -143,7 +144,7 @@ impl BenchmarkBaseline {
                 }
                 continue;
             };
-            if !now.passed && *budget == self.budget {
+            if !now.passed && (!now.correct || *budget == self.budget) {
                 add(Regression::Failed);
             }
             if !now.deterministic {
@@ -304,6 +305,17 @@ mod tests {
         assert_eq!(
             baseline.regressions(&failed, &capped, true),
             Some(Vec::new())
+        );
+        // A broken answer is one under any budget, in a check that has no F1 too.
+        for c in failed.iter_mut().filter(|c| c.id == "BENCH-01") {
+            (c.passed, c.correct) = (false, false);
+        }
+        assert_eq!(
+            baseline.regressions(&failed, &capped, true),
+            Some(vec![BenchRegression {
+                check_id: "BENCH-01".to_string(),
+                what: Regression::Failed,
+            }])
         );
         let loose = BenchmarkBudget {
             min_f1_score: 0.5,
