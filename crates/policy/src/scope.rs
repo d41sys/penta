@@ -1,6 +1,7 @@
 //! Fail-closed target scope allowlist/denylist, advanced include/exclude URL rules, and an
 //! IPv4/IPv6 SSRF guard.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -8,6 +9,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::risk::{cidr, ip_in_cidr};
 use crate::signed_scope::{Held, SignedRefusal, SignedScope};
 
 /// Compiled-size cap for operator-written scope regexes.
@@ -439,12 +441,68 @@ pub enum ScopeRuleError {
     HostRegex(String),
     #[error("invalid path regex: {0}")]
     PathRegex(String),
+    #[error(transparent)]
+    Host(#[from] HostEntryError),
+    #[error("the host names port {host} and the port field {field}")]
+    TwoPorts { host: u16, field: u16 },
+}
+
+/// Why an entry of the host lists, or the host of a rule, names no host.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostEntryError {
+    #[error("'{0}' is a URL: write the host alone, such as shop.example")]
+    Url(String),
+    #[error("'{0}' is a range of addresses, which only a denied or excluded host can be")]
+    Range(String),
+    #[error(
+        "'{0}' is not a host: write shop.example, *.shop.example or an address, and :8443 after \
+         it for one port"
+    )]
+    NotAHost(String),
+}
+
+/// Check what is about to be saved as the allowed and denied hosts. Blank entries say nothing.
+///
+/// # Errors
+/// The first entry that names no host.
+pub fn check_host_entries(allow: &[String], deny: &[String]) -> Result<(), HostEntryError> {
+    let check = |hosts: &[String], denied: bool| {
+        hosts
+            .iter()
+            .filter(|host| !host.trim().is_empty())
+            .try_for_each(|host| host_entry(host, denied).map(drop))
+    };
+    check(allow, false)?;
+    check(deny, true)
+}
+
+/// Where a [`ScopePolicy`] holds an entry that does not work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryPlace {
+    Allow,
+    Deny,
+    /// The rule at this index.
+    Rule(usize),
+}
+
+/// A saved entry that names no host. An allowed one lets nothing through; a denied or excluded
+/// one blocks every host until it is corrected, since whom it was for cannot be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableEntry {
+    pub place: EntryPlace,
+    /// The entry as it is kept.
+    pub entry: String,
+    pub why: String,
+    pub blocks: bool,
 }
 
 #[derive(Debug, Clone)]
 enum HostMatcher {
     Exact(String),
     Pattern(Regex),
+    /// Saved before the host was checked, and names none: an include matches nothing, an
+    /// exclude every host.
+    Unreadable(ScopeRuleError),
 }
 
 impl std::fmt::Display for ScopeRuleSpec {
@@ -478,19 +536,24 @@ impl std::fmt::Display for ScopeRuleSpec {
     }
 }
 
-/// A validated [`ScopeRuleSpec`] with its regexes compiled. (De)serializes as the spec.
+/// A validated [`ScopeRuleSpec`] with its regexes compiled. (De)serializes as the spec; one
+/// saved with a host that names none is read too ([`ScopePolicy::unreadable_entries`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "ScopeRuleSpec", into = "ScopeRuleSpec")]
+#[serde(try_from = "SavedRule", into = "ScopeRuleSpec")]
 pub struct ScopeRule {
     spec: ScopeRuleSpec,
     host: HostMatcher,
     path: Option<Regex>,
 }
 
-impl TryFrom<ScopeRuleSpec> for ScopeRule {
+/// A rule as it was saved.
+#[derive(Deserialize)]
+struct SavedRule(ScopeRuleSpec);
+
+impl TryFrom<SavedRule> for ScopeRule {
     type Error = ScopeRuleError;
 
-    fn try_from(mut spec: ScopeRuleSpec) -> Result<Self, Self::Error> {
+    fn try_from(SavedRule(mut spec): SavedRule) -> Result<Self, Self::Error> {
         spec.host = spec.host.trim().to_string();
         spec.path = spec.path.trim().to_string();
         if spec.host.is_empty() {
@@ -505,7 +568,7 @@ impl TryFrom<ScopeRuleSpec> for ScopeRule {
                     .map_err(ScopeRuleError::HostRegex)?,
             )
         } else {
-            HostMatcher::Exact(strip_port(&normalize_host_rule(&spec.host)).to_string())
+            rule_host(&mut spec).map_or_else(HostMatcher::Unreadable, HostMatcher::Exact)
         };
         let path = if spec.path.is_empty() {
             None
@@ -519,6 +582,38 @@ impl TryFrom<ScopeRuleSpec> for ScopeRule {
     }
 }
 
+impl TryFrom<ScopeRuleSpec> for ScopeRule {
+    type Error = ScopeRuleError;
+
+    fn try_from(spec: ScopeRuleSpec) -> Result<Self, Self::Error> {
+        let rule = Self::try_from(SavedRule(spec))?;
+        match rule.host {
+            HostMatcher::Unreadable(why) => Err(why),
+            _ => Ok(rule),
+        }
+    }
+}
+
+/// The host of a rule without a regex, as it is compared. A port written after the host of an
+/// include is the rule's port; an exclude with one covers every port of the host.
+fn rule_host(spec: &mut ScopeRuleSpec) -> Result<String, ScopeRuleError> {
+    let exclude = spec.kind == ScopeRuleKind::Exclude;
+    let host = host_entry(&spec.host, exclude)?;
+    if !exclude && let Some(port) = port_of(&host) {
+        match spec.port {
+            Some(field) if field != port => {
+                return Err(ScopeRuleError::TwoPorts { host: port, field });
+            }
+            _ => spec.port = Some(port),
+        }
+        spec.host = host
+            .rsplit_once(':')
+            .map_or(host.as_str(), |(name, _)| name)
+            .to_string();
+    }
+    Ok(strip_port(&host).to_string())
+}
+
 impl From<ScopeRule> for ScopeRuleSpec {
     fn from(rule: ScopeRule) -> Self {
         rule.spec
@@ -529,6 +624,13 @@ impl ScopeRule {
     #[must_use]
     pub const fn spec(&self) -> &ScopeRuleSpec {
         &self.spec
+    }
+
+    /// Whether this is an exclude in use whose host cannot be read.
+    fn blocks_unread(&self) -> bool {
+        self.spec.enabled
+            && self.spec.kind == ScopeRuleKind::Exclude
+            && matches!(self.host, HostMatcher::Unreadable(_))
     }
 
     /// Whether the rule applies to `target`. Unknown URL parts (host-only checks such as a
@@ -545,7 +647,9 @@ impl ScopeRule {
         };
         let port_ok = self.spec.port.is_none_or(|want| target.port == Some(want));
         let host_ok = match &self.host {
-            HostMatcher::Exact(rule) => host_matches(target.host, rule),
+            HostMatcher::Exact(rule) if include => host_matches(target.host, rule),
+            HostMatcher::Exact(rule) => deny_matches(target.host, rule),
+            HostMatcher::Unreadable(_) => !include,
             // An exclude covers every spelling of the host: a name with its root dot, an IPv6
             // address in brackets.
             HostMatcher::Pattern(re) => {
@@ -708,6 +812,9 @@ impl SavedScope {
 pub struct ScopePolicy {
     allow_hosts: Vec<String>,
     deny_hosts: Vec<String>,
+    /// The denied hosts that name none. While there is one every target is denied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unreadable_deny: Vec<String>,
     allow_loopback_lab: bool,
     /// Hard NIST SP 800-82 Rev. 3 passive-only safety lock (denies all Active/Intrusive actions).
     ///
@@ -736,21 +843,34 @@ pub struct ScopePolicy {
 }
 
 impl ScopePolicy {
+    /// An entry that names no host is kept as it is ([`Self::unreadable_entries`]): an allowed
+    /// one matches nothing, and with a denied one every target is denied. Check new entries with
+    /// [`check_host_entries`] before they get here.
     #[must_use]
     pub fn new(
         allow_hosts: Vec<String>,
         deny_hosts: Vec<String>,
         allow_loopback_lab: bool,
     ) -> Self {
+        let mut unreadable_deny = Vec::new();
         Self {
             allow_hosts: allow_hosts
                 .into_iter()
-                .map(|h| normalize_host_rule(&h))
+                .map(|h| host_entry(&h, false).unwrap_or_else(|_| normalize_host_rule(&h)))
                 .collect(),
             deny_hosts: deny_hosts
                 .into_iter()
-                .map(|h| normalize_host_rule(&h))
+                .map(|h| {
+                    host_entry(&h, true).unwrap_or_else(|_| {
+                        let kept = h.trim().to_ascii_lowercase();
+                        if !kept.is_empty() {
+                            unreadable_deny.push(kept.clone());
+                        }
+                        kept
+                    })
+                })
                 .collect(),
+            unreadable_deny,
             allow_loopback_lab,
             passive_only_lock: false,
             allow_paths: Vec::new(),
@@ -769,6 +889,7 @@ impl ScopePolicy {
         Self {
             allow_hosts: hosts.allow_hosts,
             deny_hosts: hosts.deny_hosts,
+            unreadable_deny: hosts.unreadable_deny,
             allow_loopback_lab: hosts.allow_loopback_lab,
             ..self.clone()
         }
@@ -881,7 +1002,54 @@ impl ScopePolicy {
     }
 
     fn denylisted(&self, normalized: &str) -> bool {
-        self.deny_hosts.iter().any(|d| deny_matches(normalized, d))
+        !self.unreadable_deny.is_empty()
+            || self.deny_hosts.iter().any(|d| deny_matches(normalized, d))
+    }
+
+    /// Why [`Self::denies`] denies `host`.
+    pub(crate) fn denylisted_reason(&self, host: &str) -> String {
+        self.unreadable_deny.first().map_or_else(
+            || format!("target '{host}' matches workspace denylist"),
+            |entry| {
+                format!(
+                    "'{entry}' on the workspace denylist is not a host, so nothing is sent until \
+                     it is corrected (fail-closed)"
+                )
+            },
+        )
+    }
+
+    /// The saved entries that do not work, for telling the person: what each says and whether
+    /// it blocks every host.
+    #[must_use]
+    pub fn unreadable_entries(&self) -> Vec<UnreadableEntry> {
+        let hosts = |place, entries: &[String], denied: bool| {
+            entries
+                .iter()
+                .filter(|entry| !entry.is_empty())
+                .filter_map(|entry| {
+                    Some(UnreadableEntry {
+                        place,
+                        entry: entry.clone(),
+                        why: host_entry(entry, denied).err()?.to_string(),
+                        blocks: denied,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut found = hosts(EntryPlace::Allow, &self.allow_hosts, false);
+        found.extend(hosts(EntryPlace::Deny, &self.deny_hosts, true));
+        for (i, rule) in self.rules.iter().enumerate() {
+            if let HostMatcher::Unreadable(why) = &rule.host {
+                found.push(UnreadableEntry {
+                    place: EntryPlace::Rule(i),
+                    entry: rule.spec.host.clone(),
+                    why: why.to_string(),
+                    blocks: rule.blocks_unread(),
+                });
+            }
+        }
+        found
     }
 
     /// Whether `host` (optionally `host:port`) is inside the workspace scope, ignoring action risk.
@@ -1249,12 +1417,18 @@ impl ScopePolicy {
             );
         }
         match self.classify(&normalized, url) {
-            Membership::Denylisted => deny(
-                format!("target '{normalized}' matches workspace denylist"),
-                false,
-            ),
+            Membership::Denylisted => deny(self.denylisted_reason(&normalized), false),
             Membership::Excluded => deny(
-                format!("target '{normalized}' matches a scope exclude rule"),
+                self.rules.iter().find(|r| r.blocks_unread()).map_or_else(
+                    || format!("target '{normalized}' matches a scope exclude rule"),
+                    |rule| {
+                        format!(
+                            "the scope exclude rule for '{}' names no host, so it blocks every \
+                             host until it is corrected (fail-closed)",
+                            rule.spec.host
+                        )
+                    },
+                ),
                 false,
             ),
             Membership::Outside => deny(
@@ -1409,16 +1583,119 @@ fn canonicalize_rule_list(rules: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Lowercase a `host[:port]` and drop the DNS root dot, so `Example.com.:443` and
-/// `example.com:443` are the same target.
+/// An entry of the host lists as targets are compared with it: `shop.example`,
+/// `*.shop.example`, an address, each with an optional `:port`, or, where hosts are `denied`, a
+/// range of addresses. What a person means to block is read generously, since a wrong guess only
+/// blocks more: a URL stands for its host, and `.shop.example` for `*.shop.example`.
+fn host_entry(raw: &str, denied: bool) -> Result<String, HostEntryError> {
+    let entry = raw.trim().to_ascii_lowercase();
+    let not_a_host = || HostEntryError::NotAHost(entry.clone());
+    let (has_scheme, rest) = entry
+        .split_once("://")
+        .map_or((false, entry.as_str()), |(_, rest)| (true, rest));
+    if let Some(range) = cidr(rest) {
+        return if denied {
+            Ok(range)
+        } else {
+            Err(HostEntryError::Range(entry))
+        };
+    }
+    let (authority, path) = rest.split_at(rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len()));
+    if !denied && (has_scheme || !path.is_empty() || authority.contains('@')) {
+        return Err(HostEntryError::Url(entry));
+    }
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let (name, port) = if let Some(inside) = host.strip_prefix('[') {
+        let (address, after) = inside.split_once(']').ok_or_else(not_a_host)?;
+        if address.parse::<Ipv6Addr>().is_err() {
+            return Err(not_a_host());
+        }
+        let port = match after {
+            "" => None,
+            after => Some(after.strip_prefix(':').ok_or_else(not_a_host)?),
+        };
+        (&host[..address.len() + 2], port)
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        (host, None)
+    } else {
+        host.split_once(':')
+            .map_or((host, None), |(name, port)| (name, Some(port)))
+    };
+    let (name, is_address) = if name.contains(':') {
+        (name.to_string(), true)
+    } else {
+        named_host(name, denied).ok_or_else(not_a_host)?
+    };
+    // `10.0.0.0/33` and `10.0.0.0/255.0.0.0` are ranges gone wrong, not one address.
+    if is_address && path[path.len().min(1)..].starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(not_a_host());
+    }
+    match port {
+        None => Ok(name),
+        Some(port) => match port.parse::<u16>() {
+            Ok(port) if port > 0 => Ok(format!("{name}:{port}")),
+            _ => Err(not_a_host()),
+        },
+    }
+}
+
+/// The name or IPv4 address in an entry as URLs spell it, and whether it is an address.
+fn named_host(text: &str, denied: bool) -> Option<(String, bool)> {
+    let text = text.trim_end_matches('.');
+    let under = text
+        .strip_prefix("*.")
+        .or_else(|| text.strip_prefix('.').filter(|_| denied));
+    let name = under.unwrap_or(text);
+    let (spelled, is_address) = match url::Host::parse(name).ok()? {
+        url::Host::Domain(domain) => (domain.trim_end_matches('.').to_string(), false),
+        url::Host::Ipv4(ip) => {
+            let spelled = ip.to_string();
+            // `10.1` is an address to a URL, and the start of many to a person.
+            let whole = name.matches('.').count() == 3
+                || name.starts_with("0x")
+                || name.parse::<u32>().is_ok_and(|n| n > 0xff_ffff);
+            if spelled != name && (under.is_some() || !whole) {
+                return None;
+            }
+            (spelled, true)
+        }
+        url::Host::Ipv6(_) => return None,
+    };
+    let is_name = spelled
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && spelled.split('.').all(|label| !label.is_empty());
+    is_name.then(|| {
+        if under.is_some() {
+            (format!("*.{spelled}"), is_address)
+        } else {
+            (spelled, is_address)
+        }
+    })
+}
+
+/// A target's `host[:port]` as it is compared: lowercase, without the DNS root dot, so that
+/// `Example.com.:443` and `example.com:443` are the same, and spelled as URLs spell it.
 fn normalize_host_rule(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if rule_has_port(&lower)
         && let Some((host, port)) = lower.rsplit_once(':')
     {
-        return format!("{}:{port}", host.trim_end_matches('.'));
+        return format!("{}:{port}", url_spelling(host.trim_end_matches('.')));
     }
-    lower.trim_end_matches('.').to_string()
+    url_spelling(lower.trim_end_matches('.')).into_owned()
+}
+
+/// `xn--` for a name in another script, four numbers for an IPv4 address written otherwise.
+fn url_spelling(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+        return Cow::Borrowed(name);
+    }
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(domain)) => Cow::Owned(domain.trim_end_matches('.').to_string()),
+        Ok(url::Host::Ipv4(ip)) => Cow::Owned(ip.to_string()),
+        Ok(url::Host::Ipv6(_)) | Err(_) => Cow::Borrowed(name),
+    }
 }
 
 fn rule_has_port(rule: &str) -> bool {
@@ -1432,7 +1709,11 @@ fn rule_has_port(rule: &str) -> bool {
 fn host_matches(host: &str, rule: &str) -> bool {
     if let Some(suffix) = rule.strip_prefix("*.") {
         let host_no_port = strip_port(host);
-        host_no_port == suffix || host_no_port.ends_with(&format!(".{suffix}"))
+        let name = strip_port(suffix);
+        (!rule_has_port(suffix) || port_of(host) == port_of(suffix))
+            && host_no_port
+                .strip_suffix(name)
+                .is_some_and(|under| under.is_empty() || under.ends_with('.'))
     } else if rule_has_port(rule) {
         host == rule
     } else {
@@ -1440,10 +1721,16 @@ fn host_matches(host: &str, rule: &str) -> bool {
     }
 }
 
-/// [`host_matches`], and two IP literals naming the same destination however spelled.
+/// [`host_matches`], a range that holds the address, and two IP literals naming the same
+/// destination however spelled.
 fn deny_matches(host: &str, rule: &str) -> bool {
     if host_matches(host, rule) {
         return true;
+    }
+    if rule.contains('/') {
+        return strip_port(host)
+            .parse()
+            .is_ok_and(|ip| ip_in_cidr(ip, rule) || ip_in_cidr(unembed_ipv4(ip), rule));
     }
     let address = |text: &str| strip_port(text).parse().ok().map(unembed_ipv4);
     address(rule).is_some_and(|denied| address(host) == Some(denied))
@@ -1540,6 +1827,147 @@ mod tests {
             );
         }
         assert!(operator.url_in_scope("https://other.example./"));
+    }
+
+    #[test]
+    fn a_denied_host_blocks_however_it_was_written() {
+        for (entry, url) in [
+            ("bücher.example", "https://bücher.example/"),
+            ("xn--bcher-kva.example", "https://bücher.example/"),
+            ("*.bücher.example", "https://a.xn--bcher-kva.example/"),
+            ("*.example.com:8443", "https://a.example.com:8443/"),
+            ("https://prod.example.com/", "https://prod.example.com/x"),
+            ("prod.example.com/admin", "https://prod.example.com/"),
+            (
+                "http://u:p@prod.example.com:81/",
+                "http://prod.example.com:81/",
+            ),
+            (".example.com", "https://a.example.com/"),
+            ("10.0.0.0/8", "http://10.1.2.3/"),
+            ("10.0.0.0/8", "http://[::ffff:10.1.2.3]/"),
+            ("[fd00::]/8", "http://[fd00::1]:81/"),
+            ("0x7f.0.0.1", "http://127.0.0.1/"),
+        ] {
+            let allowed = Url::parse(url).unwrap().host_str().unwrap().to_string();
+            let deny = vec![entry.to_string()];
+            assert_eq!(check_host_entries(&[], &deny), Ok(()), "{entry}");
+            let policy = ScopePolicy::new(vec![allowed], deny, true);
+            assert!(!policy.url_in_scope(url), "{entry} let {url} through");
+            assert!(
+                matches!(
+                    policy.for_operator().evaluate_url(url, ActionRisk::Passive),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{entry} let the operator reach {url}"
+            );
+            assert!(policy.unreadable_entries().is_empty(), "{entry}");
+            // Policies are rebuilt from the hosts of another one.
+            let again = ScopePolicy::new(vec![], policy.deny_hosts().to_vec(), true).for_operator();
+            assert_eq!(again.deny_hosts(), policy.deny_hosts());
+        }
+        let others = ScopePolicy::new(
+            vec![],
+            vec!["*.example.com:8443".to_string(), "10.0.0.0/8".to_string()],
+            true,
+        )
+        .for_operator();
+        assert!(others.url_in_scope("https://a.example.com/"));
+        assert!(others.url_in_scope("http://11.0.0.1/"));
+    }
+
+    #[test]
+    fn an_entry_that_names_no_host_is_refused_and_a_saved_one_is_told_and_fails_closed() {
+        for entry in [
+            "shop example",
+            "*",
+            "a.*.example",
+            "shop.example:https",
+            "shop.example:0",
+            "192.168.1",
+            "10.0.0.0/33",
+            "[::1",
+            "https://",
+        ] {
+            let host = vec![entry.to_string()];
+            assert!(check_host_entries(&host, &[]).is_err(), "{entry} allowed");
+            assert!(check_host_entries(&[], &host).is_err(), "{entry} denied");
+
+            let denied = ScopePolicy::new(vec!["shop.example".to_string()], host.clone(), false);
+            let refused = denied.evaluate_url("https://shop.example/", ActionRisk::Passive);
+            assert!(
+                matches!(&refused, PolicyDecision::Deny { reason } if reason.contains(entry)),
+                "{entry}: {refused:?}"
+            );
+            assert!(denied.for_operator().denies("other.example:443"), "{entry}");
+            let told = denied.unreadable_entries();
+            assert!(
+                told.len() == 1 && told[0].blocks && told[0].place == EntryPlace::Deny,
+                "{entry}: {told:?}"
+            );
+        }
+        // An allowed one opens nothing, and the others go on working.
+        for entry in ["https://shop.example/", "10.0.0.0/8", "shop.example/a"] {
+            let host = vec![entry.to_string()];
+            assert!(check_host_entries(&host, &[]).is_err(), "{entry}");
+            let policy = ScopePolicy::new(
+                vec![entry.to_string(), "b.example".to_string()],
+                vec![],
+                true,
+            );
+            assert!(!policy.url_in_scope("https://shop.example/a"), "{entry}");
+            assert!(policy.url_in_scope("https://b.example/"), "{entry}");
+            let told = policy.unreadable_entries();
+            assert!(
+                told.len() == 1 && !told[0].blocks && told[0].place == EntryPlace::Allow,
+                "{entry}: {told:?}"
+            );
+        }
+        // Blank entries say nothing.
+        let blank = vec![String::new(), " ".to_string()];
+        assert_eq!(check_host_entries(&blank, &blank), Ok(()));
+        assert!(!ScopePolicy::new(vec![], blank, false).denies("shop.example"));
+    }
+
+    #[test]
+    fn a_rule_reads_the_port_in_its_host_and_an_unreadable_saved_rule_still_loads() {
+        let typed = |kind: &str, host: &str, port: Option<u16>| -> ScopeRuleSpec {
+            serde_json::from_value(serde_json::json!({"kind": kind, "host": host, "port": port}))
+                .unwrap()
+        };
+        let one_port = rules_only(vec![
+            ScopeRule::try_from(typed("include", "shop.example:8443", None)).unwrap(),
+        ]);
+        assert!(one_port.url_in_scope("https://shop.example:8443/"));
+        assert!(!one_port.url_in_scope("https://shop.example/"));
+        assert!(ScopeRule::try_from(typed("include", "shop.example:8443", Some(443))).is_err());
+
+        for (host, url) in [
+            ("https://shop.example/", "https://shop.example/"),
+            ("10.0.0.0/8", "http://10.1.2.3/"),
+            ("bücher.example", "https://bücher.example/"),
+        ] {
+            let exclude = ScopeRule::try_from(typed("exclude", host, None)).unwrap();
+            let policy = ScopePolicy::new(vec![], vec![], true)
+                .with_rules(vec![exclude])
+                .for_operator();
+            assert!(!policy.url_in_scope(url), "{host} let {url} through");
+            assert!(policy.url_in_scope("https://other.example/"), "{host}");
+        }
+
+        let saved = |kind: &str| -> ScopePolicy {
+            assert!(ScopeRule::try_from(typed(kind, "shop example", None)).is_err());
+            let raw = format!(r#"{{"rules":[{{"kind":"{kind}","host":"shop example"}}]}}"#);
+            let saved: SavedScope = serde_json::from_str(&raw).unwrap();
+            ScopePolicy::new(vec!["shop.example".to_string()], vec![], false)
+                .with_rules(saved.rules)
+        };
+        let excluded = saved("exclude");
+        assert!(!excluded.url_in_scope("https://shop.example/"));
+        assert!(excluded.unreadable_entries()[0].blocks);
+        let included = saved("include");
+        assert!(included.url_in_scope("https://shop.example/"));
+        assert_eq!(included.unreadable_entries()[0].place, EntryPlace::Rule(0));
+        assert!(!included.unreadable_entries()[0].blocks);
     }
 
     #[test]

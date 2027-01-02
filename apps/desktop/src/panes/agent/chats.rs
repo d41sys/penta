@@ -12,7 +12,7 @@ use policy::ApprovalScope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::model::{AgentEntry, AgentTaskState, Backend, ChatId, Setup, ToolStatus};
+use super::model::{AgentEntry, AgentTaskState, Backend, ChatId, FinishReason, Setup, ToolStatus};
 use crate::App;
 use crate::host::now_ms;
 
@@ -329,6 +329,8 @@ fn conversation(entries: &[AgentEntry]) -> Vec<AgentMessage> {
 pub struct TaskRegistry {
     tasks: StdMutex<BTreeMap<ChatId, TaskRecord>>,
     next_id: AtomicU64,
+    /// Saved chats this Penta cannot read: they stay in the index.
+    unreadable: StdMutex<Vec<ChatMeta>>,
 }
 
 impl Default for TaskRegistry {
@@ -336,6 +338,7 @@ impl Default for TaskRegistry {
         Self {
             tasks: StdMutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
+            unreadable: StdMutex::default(),
         }
     }
 }
@@ -347,13 +350,36 @@ impl TaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn cancel_all(&self) {
-        let mut guard = self.lock();
-        for task in guard.values_mut() {
+    /// Ends every running turn as cancelled and saves its chat: the workspace is being closed,
+    /// and no run may live to do it.
+    pub fn end_all(&self, store: &WorkspaceStore) -> Result<(), String> {
+        let mut ended = Vec::new();
+        for (id, task) in self.lock().iter_mut() {
             task.cancel.store(true, Ordering::SeqCst);
             task.release_pending();
-            task.running = false;
+            if !std::mem::replace(&mut task.running, false) {
+                continue;
+            }
+            cancel_open_tools(&mut task.entries);
+            if !task.setup.backend.as_ref().is_some_and(Backend::is_acp) {
+                let turn = task
+                    .entries
+                    .iter()
+                    .rposition(|e| matches!(e, AgentEntry::User { .. }))
+                    .unwrap_or(0);
+                task.history.extend(conversation(&task.entries[turn..]));
+            }
+            task.push(AgentEntry::Finished {
+                at_ms: now_ms(),
+                reason: FinishReason::Cancelled,
+                detail: String::new(),
+            });
+            ended.push(*id);
         }
+        ended
+            .into_iter()
+            .map(|id| self.save(store, id))
+            .fold(Ok(()), Result::and)
     }
 
     /// The chats for the list, pinned first and then the most recently active.
@@ -542,15 +568,24 @@ impl TaskRegistry {
 
     // ---- Saved with the workspace ---------------------------------------------------------
 
+    fn lock_unreadable(&self) -> MutexGuard<'_, Vec<ChatMeta>> {
+        self.unreadable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn index(&self) -> Index {
+        let mut chats = self.lock_unreadable().clone();
         let guard = self.lock();
-        Index {
-            next_id: self.next_id.load(Ordering::Relaxed),
-            chats: guard
+        chats.extend(
+            guard
                 .values()
                 .filter(|t| !t.entries.is_empty())
-                .map(|t| t.meta.clone())
-                .collect(),
+                .map(|t| t.meta.clone()),
+        );
+        Index {
+            next_id: self.next_id.load(Ordering::Relaxed),
+            chats,
         }
     }
 
@@ -606,6 +641,7 @@ impl TaskRegistry {
             _ => return Ok(0),
         };
         let mut loaded = Vec::new();
+        let mut unreadable = Vec::new();
         for meta in &index.chats {
             let Some(json) = store
                 .get_kv(&chat_key(meta.id))
@@ -616,10 +652,12 @@ impl TaskRegistry {
             if json.is_empty() {
                 continue;
             }
-            if let Ok(saved) = serde_json::from_str::<SavedChat>(&json) {
-                loaded.push(TaskRecord::restored(saved));
+            match serde_json::from_str::<SavedChat>(&json) {
+                Ok(saved) => loaded.push(TaskRecord::restored(saved)),
+                Err(_) => unreadable.push(meta.clone()),
             }
         }
+        *self.lock_unreadable() = unreadable;
         let mut guard = self.lock();
         let mut added = 0;
         for record in loaded {
@@ -698,6 +736,26 @@ mod tests {
         ));
         // A new chat does not take the id of one that was saved or deleted.
         assert!(fresh.create("Next", Setup::default()).unwrap() > empty);
+    }
+
+    #[test]
+    fn a_saved_chat_that_cannot_be_read_stays_in_the_index() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let meta =
+            json!({ "id": 7, "title": "Newer", "pinned": false, "created_ms": 1, "updated_ms": 1 });
+        store.set_kv(&chat_key(7), "{\"from\": 2}", 1).unwrap();
+        let index = json!({ "next_id": 8, "chats": [meta] }).to_string();
+        store.set_kv(INDEX_KEY, &index, 1).unwrap();
+
+        let registry = TaskRegistry::default();
+        assert_eq!(registry.load(&store).unwrap(), 0);
+        let id = registry.create("New", Setup::default()).unwrap();
+        registry.lock().get_mut(&id).unwrap().push(said("hello"));
+        registry.save(&store, id).unwrap();
+        let index: Index =
+            serde_json::from_str(&store.get_kv(INDEX_KEY).unwrap().unwrap()).unwrap();
+        let ids: Vec<ChatId> = index.chats.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [7, id]);
     }
 
     #[test]

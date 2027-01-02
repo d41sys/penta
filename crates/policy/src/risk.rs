@@ -246,19 +246,12 @@ impl AssetInterceptRule {
         };
         let pattern = pattern.trim();
         let address = |text: &str| text.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-        let as_is = |fits: bool| fits.then(|| pattern.to_string());
         let matched = match match_kind {
             // A URL or a wildcard would be saved, shown as on, and match nothing.
             AssetMatchKind::Host => host_pattern(pattern),
             AssetMatchKind::DomainSuffix => host_name(pattern),
-            AssetMatchKind::Ip => as_is(address(pattern).is_some()),
-            AssetMatchKind::Cidr => as_is(pattern.split_once('/').is_some_and(|(net, prefix)| {
-                address(net.trim()).is_some_and(|ip| {
-                    prefix
-                        .parse::<u32>()
-                        .is_ok_and(|p| p <= if ip.is_ipv4() { 32 } else { 128 })
-                })
-            })),
+            AssetMatchKind::Ip => address(pattern).map(|_| pattern.to_string()),
+            AssetMatchKind::Cidr => cidr(pattern),
         };
         let Some(matched) = matched.filter(|_| !pattern.contains(char::is_whitespace)) else {
             return Err(format!(
@@ -416,7 +409,16 @@ fn action_rank(a: AssetInterceptAction) -> u8 {
     }
 }
 
-fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+/// `text` as `network/prefix`, when it is a range of addresses. An IPv6 network may stand in
+/// brackets.
+pub(crate) fn cidr(text: &str) -> Option<String> {
+    let (net, prefix) = text.split_once('/')?;
+    let net: IpAddr = net.trim_matches(['[', ']']).parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= if net.is_ipv4() { 32 } else { 128 }).then(|| format!("{net}/{prefix}"))
+}
+
+pub(crate) fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
     let Some((net_str, prefix_str)) = cidr.split_once('/') else {
         return false;
     };
@@ -743,6 +745,15 @@ mod tests {
         assert_eq!(
             evaluate_asset_intercept_rules(&rules, "public.example.org", None),
             None
+        );
+    }
+
+    #[test]
+    fn a_range_written_in_brackets_blocks_what_it_holds() {
+        let rule = AssetInterceptRule::parse("r", "ULA", true, "cidr", "[fd00::]/8", "block");
+        assert_eq!(
+            evaluate_asset_intercept_rules(&[rule.unwrap()], "[fd00::1]:443", None),
+            Some((AssetInterceptAction::Block, "ULA".to_string()))
         );
     }
 

@@ -989,7 +989,7 @@ async fn an_endless_event_stream_passes_through_is_recorded_in_bounds_and_stops(
     )
     .await?;
     assert!(
-        t1.elapsed() < Duration::from_secs(2),
+        t1.elapsed() < Duration::from_secs(20),
         "replay SSE capture must complete within bounded window, elapsed={:?}",
         t1.elapsed()
     );

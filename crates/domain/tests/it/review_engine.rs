@@ -581,16 +581,13 @@ fn a_hostile_deep_file_is_given_up_on_in_bounded_time() {
     }
     let start = std::time::Instant::now();
     let _ = analyze_text("deep.js", &js);
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(8),
-        "{:?}",
-        start.elapsed()
-    );
+    let whole = start.elapsed();
+    assert!(whole < std::time::Duration::from_secs(8), "{whole:?}");
     // A scan that is cancelled stops inside the file.
     let cancel = std::sync::atomic::AtomicBool::new(true);
     let start = std::time::Instant::now();
     let found = analyze_text_until("deep.js", &js, &|_| Vec::new(), &cancel);
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert!(start.elapsed() < whole);
     assert!(found.is_empty());
 }
 

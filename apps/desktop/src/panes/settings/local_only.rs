@@ -312,15 +312,11 @@ pub(super) fn rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
             switch.allowed.outside_agents,
             |app: &mut App, _, on| set_entry(app, LetThroughEntry::OutsideAgents, on),
         ));
-        // The agent's servers, those of the Tools pane, and any named elsewhere.
-        let servers: BTreeSet<&str> = app
-            .scope
-            .agent_wb
-            .settings
-            .mcp_servers
+        // The servers of the Tools pane, and any named elsewhere.
+        let servers: BTreeSet<&str> = state
+            .tool_servers
             .iter()
-            .map(|server| server.name.as_str())
-            .chain(state.tool_servers.iter().map(String::as_str))
+            .map(String::as_str)
             .chain(switch.allowed.mcp_servers.iter().map(String::as_str))
             .collect();
         for (i, server) in servers.into_iter().enumerate() {

@@ -133,6 +133,43 @@ fn init_does_not_upgrade_a_workspace_a_guest_is_in() -> TestResult {
 }
 
 #[test]
+fn a_command_in_a_folder_that_is_no_workspace_fails_and_makes_nothing_there() -> TestResult {
+    let empty = tempfile::tempdir()?;
+    // As the desktop app keeps the workspace of a project.
+    let project = tempfile::tempdir()?;
+    let inside = project.path().join(".penta").join("workspace");
+    domain::init_workspace(&inside, "project", &[])?;
+    // What comes before `--workspace` and after it.
+    let commands: [(&[&str], &[&str]); 5] = [
+        (&["local-only"], &["on"]),
+        (&["local-only"], &["status"]),
+        (&["verify-integrity"], &[]),
+        (&["search", "--query", "x"], &[]),
+        (&["storage", "gc"], &[]),
+    ];
+    for (before, after) in commands {
+        for (dir, entries) in [(empty.path(), 0), (project.path(), 1)] {
+            let out = crate::cli()
+                .args(before)
+                .arg("--workspace")
+                .arg(dir)
+                .args(after)
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{before:?}");
+            assert!(
+                said.contains("is not a Penta workspace"),
+                "{before:?}: {said}"
+            );
+            let names_it = said.contains(&*inside.to_string_lossy());
+            assert_eq!(names_it, entries == 1, "{before:?}: {said}");
+            assert_eq!(std::fs::read_dir(dir)?.count(), entries, "{before:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_guest_command_leaves_a_folder_that_is_no_workspace_as_it_was() -> TestResult {
     let dir = tempfile::tempdir()?;
     let commands: [&[&str]; 3] = [

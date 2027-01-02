@@ -208,6 +208,93 @@ async fn init_passive_only_persists_manifest_and_blocks_active_race_and_mutating
 }
 
 #[test]
+fn init_again_turns_the_lock_on_and_a_run_it_blocks_fails() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let ws_dir = dir.path().join("ws");
+    let ws = path_str(&ws_dir);
+    let layout = WorkspaceLayout::from_root(&ws_dir);
+    let no_host = run_penta(&["init", &ws, "--scope", "https://a.test/"], &[])?;
+    assert!(!no_host.status.success());
+    assert!(
+        run_penta(&["init", &ws, "--scope", "a.test"], &[])?
+            .status
+            .success()
+    );
+    assert!(!load_manifest(&layout)?.scope.passive_only_lock);
+
+    let workflow = ws_dir.join("active.yaml");
+    fs::write(
+        &workflow,
+        r#"
+apiVersion: penta/workflow/v1
+id: cli-active
+name: Active
+suite: app-web
+mode: deterministic
+standards: []
+summary: One active step
+safety:
+  max_risk: active
+cleanup_hook: noop
+nodes:
+  - id: active
+    kind: verify_poc
+    title: Active
+    risk: active
+"#,
+    )?;
+    let workflow = path_str(&workflow);
+    let run = [
+        "workflow",
+        "run",
+        "--workspace",
+        &ws,
+        "--workflow",
+        &workflow,
+    ];
+    let unlocked = run_penta(&run, &[])?;
+    assert!(unlocked.status.success(), "{}", stderr_str(&unlocked));
+
+    let more = run_penta(&["init", &ws, "--scope", "b.test"], &[])?;
+    assert!(!more.status.success());
+    assert!(
+        stderr_str(&more).contains("b.test"),
+        "{}",
+        stderr_str(&more)
+    );
+
+    let again = run_penta(&["init", &ws, "--passive-only"], &[])?;
+    assert!(again.status.success(), "{}", stderr_str(&again));
+    assert!(stdout_str(&again).contains("passive_only_lock=true"));
+    let scope = load_manifest(&layout)?.scope;
+    assert!(scope.passive_only_lock);
+    assert_eq!(scope.allow, ["a.test"]);
+    // It stays on, and is said to be.
+    let plain = run_penta(&["init", &ws], &[])?;
+    assert!(stdout_str(&plain).contains("passive_only_lock=true"));
+
+    let locked = run_penta(&run, &[])?;
+    assert!(!locked.status.success());
+    assert!(
+        stderr_str(&locked).contains("passive_only_lock active"),
+        "{}",
+        stderr_str(&locked)
+    );
+
+    // A host a person wrote in penta.yaml that names none is told of.
+    let mut scope = load_manifest(&layout)?.scope;
+    scope.deny = vec!["ads.test:https".to_string()];
+    domain::set_manifest_scope(&layout, &scope)?;
+    let shown = stdout_str(&run_penta(&["scope", "show", "--workspace", &ws], &[])?);
+    assert!(shown.contains("Not working: 'ads.test:https'"), "{shown}");
+    let doctor = run_penta(&["doctor", "--workspace", &ws], &[])?;
+    assert!(!doctor.status.success());
+    assert!(stdout_str(&doctor).contains("ads.test:https"));
+    Ok(())
+}
+
+#[test]
 fn protect_vault_put_list_rotate_rollback_revoke_persists_with_zero_plaintext_echo()
 -> Result<(), Box<dyn std::error::Error>> {
     let ws_dir = unique_temp_dir("vault-cli");

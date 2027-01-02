@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use domain::{Actor, EventKind, WorkspaceEvent};
 use policy::{
-    BurpScope, MAX_BURP_SCOPE_BYTES, MAX_SIGNED_SCOPE_BYTES, ScopePolicy, ScopeProtocol, ScopeRule,
-    ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedRefusal, SignedScope,
-    parse_burp_scope, scope_time_text,
+    BurpScope, EntryPlace, MAX_BURP_SCOPE_BYTES, MAX_SIGNED_SCOPE_BYTES, ScopePolicy,
+    ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec, SignedEngagementScope, SignedRefusal,
+    SignedScope, UnreadableEntry, check_host_entries, parse_burp_scope, scope_time_text,
 };
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, Strings, col, row};
@@ -201,7 +201,8 @@ impl Host {
     }
 
     /// Replace the scope's hosts (when given) and rules with `edit` applied to the current
-    /// rules, under one lock: hand it to the running proxy, save it, and tell the bus.
+    /// rules, under one lock: hand it to the running proxy, save it, and tell the bus. Hosts
+    /// and rules that name no host are refused.
     pub fn scope_save(
         &self,
         hosts: Option<Hosts>,
@@ -213,6 +214,9 @@ impl Host {
         let proxy = Arc::clone(&self.proxy);
         let socks5 = Arc::clone(&self.active_socks5);
         async move {
+            if let Some(hosts) = &hosts {
+                check_host_entries(&hosts.allow, &hosts.deny).map_err(|e| e.to_string())?;
+            }
             {
                 let mut guard = scope.lock().await;
                 let current = guard.rules().iter().map(|r| r.spec().clone()).collect();
@@ -327,6 +331,8 @@ struct Saved {
 pub struct State {
     /// `None` until the first read.
     saved: Option<Saved>,
+    /// The saved hosts and rules that do not work.
+    broken: Vec<UnreadableEntry>,
     loading: bool,
     allow_text: String,
     deny_text: String,
@@ -495,6 +501,7 @@ fn reading(app: &App) -> impl FnOnce(&mut App, Loaded) + Send + 'static {
             refusal: policy.signed_refusal_why(),
         });
         s.held_problem = loaded.held_problem;
+        s.broken = policy.unreadable_entries();
         s.allow_text = saved.hosts.allow.join(", ");
         s.deny_text = saved.hosts.deny.join(", ");
         s.loopback = saved.hosts.allow_loopback_lab;
@@ -1255,6 +1262,42 @@ pub fn verdict(
 
 // ---- Controls shared with Settings -------------------------------------------------------
 
+/// Under a field or the rules: the saved entries that do not work, of those `here`, and what
+/// each does.
+fn broken_notes(
+    app: &App,
+    cx: &Cx,
+    key: &str,
+    here: impl Fn(&UnreadableEntry) -> bool,
+) -> Vec<El<App>> {
+    let t = cx.theme();
+    app.target_scope
+        .broken
+        .iter()
+        .filter(|entry| here(entry))
+        .enumerate()
+        .map(|(i, entry)| {
+            let words = match entry.place {
+                EntryPlace::Rule(at) => cx.format(
+                    "scope.bad_rule",
+                    &[("rule", &(at + 1)), ("error", &entry.why)],
+                ),
+                EntryPlace::Allow | EntryPlace::Deny => entry.why.clone(),
+            };
+            let does = if entry.blocks {
+                "scope.broken.blocks"
+            } else {
+                "scope.broken.ignored"
+            };
+            ui::text::caption(t, format!("{words}. {}", cx.text(does)))
+                .key(format!("{key}-broken-{i}"))
+                .color(t.colors.danger)
+                .w_full()
+                .max_lines(4)
+        })
+        .collect()
+}
+
 /// The allowed (or with `deny`, the denied) hosts field, keyed `key`.
 pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
     let s = &app.target_scope;
@@ -1267,7 +1310,7 @@ pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
     } else {
         (ALLOW_LABEL, &s.allow_text, "127.0.0.1:3000, *.target.local")
     };
-    ui::field(cx, key, cx.text(label), value.clone())
+    let field = ui::field(cx, key, cx.text(label), value.clone())
         .placeholder(placeholder)
         .on_change(move |s: &mut App, _, v| {
             if deny {
@@ -1278,7 +1321,19 @@ pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
         })
         .on_submit(|s: &mut App, _| save(s))
         .build(cx)
-        .w_full()
+        .w_full();
+    let place = if deny {
+        EntryPlace::Deny
+    } else {
+        EntryPlace::Allow
+    };
+    let notes = broken_notes(app, cx, key, |entry| {
+        entry.place == place && value.contains(&entry.entry)
+    });
+    if notes.is_empty() {
+        return field;
+    }
+    col().w_full().gap(space::SM).child(field).children(notes)
 }
 
 /// The allow-loopback switch, keyed `key`.
@@ -1781,6 +1836,10 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
             .w_full()
             .gap(tk.block)
             .child(rules_table(app, cx, width))
+            .children(broken_notes(app, cx, "scope-rules", |entry| {
+                matches!(entry.place, EntryPlace::Rule(at)
+                    if s.rules.get(at).is_some_and(|rule| rule.host == entry.entry))
+            }))
             .child(
                 row()
                     .w_full()
@@ -2038,6 +2097,52 @@ mod tests {
         assert_eq!(
             v("ftp://shop.example/").reason,
             "Not a full http, https, ws or wss URL."
+        );
+    }
+
+    #[test]
+    fn a_host_that_names_none_is_not_saved_and_a_saved_one_is_told_on_the_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        // As an older version saved it.
+        WorkspaceStore::open(&domain::WorkspaceLayout::from_root(&dir).db_file)
+            .unwrap()
+            .set_kv(
+                policy::SAVED_SCOPE_KEY,
+                r#"{"allow":["shop.example"],"deny":["ads.example:https"],"allow_loopback_lab":false}"#,
+                now_ms(),
+            )
+            .unwrap();
+
+        let app = App::new(&dir, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_pane(act, Pane::Scope));
+        let told = "scope-deny-broken-0";
+        for _ in 0..500 {
+            rt.frame();
+            rt.run_proxied();
+            if rt.state().target_scope.saved.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rt.frame();
+        assert!(rt.rect_of(told).is_some(), "the entry is told of");
+
+        let host = rt.state().host.clone().unwrap();
+        let wanted = hosts(&["shop.example"], &["ads.example:https"]);
+        let refused = host
+            .runtime()
+            .block_on(host.scope_save(Some(wanted), |rules| rules))
+            .unwrap_err();
+        assert!(refused.contains("ads.example:https"), "{refused}");
+        assert!(
+            host.runtime()
+                .block_on(host.update_scope(vec!["https://shop.example/".into()], vec![], false))
+                .is_err()
         );
     }
 

@@ -229,7 +229,7 @@ impl Host {
             .thread_name("penta-weft")
             .build()
             .map_err(|e| format!("Cannot start the async runtime: {e}"))?;
-        let scope = load_desktop_scope(&data_dir, &store);
+        let scope = load_desktop_scope(&data_dir, &store)?;
         let session_jar =
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
         let llm_breakers = BreakerRegistry::default();
@@ -551,7 +551,8 @@ impl Host {
     }
 
     /// Replace the scope's host lists (keeping its passive-only lock and rules), hand it to the
-    /// running proxy, save it, and tell the bus.
+    /// running proxy, save it, and tell the bus. An entry not there before that names no host is
+    /// refused.
     pub fn update_scope(
         &self,
         allow: Vec<String>,
@@ -566,6 +567,18 @@ impl Host {
         async move {
             {
                 let mut guard = scope.lock().await;
+                let new = |hosts: &[String], held: &[String]| -> Vec<String> {
+                    hosts
+                        .iter()
+                        .filter(|h| !held.contains(h))
+                        .cloned()
+                        .collect()
+                };
+                policy::check_host_entries(
+                    &new(&allow, guard.allow_hosts()),
+                    &new(&deny, guard.deny_hosts()),
+                )
+                .map_err(|e| e.to_string())?;
                 *guard = with_clean_hosts(&guard, allow, deny, allow_loopback_lab);
                 if let Some(running) = proxy.lock().await.as_ref() {
                     running.update_scope(proxy_scope(&store, &guard));
@@ -585,7 +598,8 @@ impl Host {
     }
 
     /// Change the workspace's signed scope with `change`, then hold the running app and its
-    /// proxy to what is stored, also when `change` failed half way.
+    /// proxy to what is stored, also when `change` failed half way. When the stored hosts cannot
+    /// be read the ones in use stay.
     fn change_signed_scope(
         &self,
         change: impl FnOnce(&WorkspaceLayout, &WorkspaceStore) -> Result<(), String> + Send + 'static,
@@ -598,10 +612,17 @@ impl Host {
         let workspace_dir = self.workspace_dir.clone();
         async move {
             let mut guard = scope.lock().await;
+            let current = guard.clone();
             let (stored, done) = tokio::task::spawn_blocking(move || {
                 let done = change(&WorkspaceLayout::from_root(&workspace_dir), &store);
-                let scope = load_desktop_scope(&workspace_dir, &store);
-                ((proxy_scope(&store, &scope), scope), done)
+                let (scope, read) = match load_desktop_scope(&workspace_dir, &store) {
+                    Ok(scope) => (scope, Ok(())),
+                    Err(e) => {
+                        let signed = store.get_kv(SIGNED_SCOPE_KEY);
+                        (current.with_signed_scope(&workspace_dir, signed), Err(e))
+                    }
+                };
+                ((proxy_scope(&store, &scope), scope), done.and(read))
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1035,51 +1056,37 @@ fn workspace_name(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
-    raw_yaml.lines().any(|line| {
-        let no_comment = line.split('#').next().unwrap_or("");
-        let Some((key, val)) = no_comment.split_once(':') else {
-            return false;
-        };
-        key.trim() == "passive_only_lock" && val.trim().eq_ignore_ascii_case("true")
-    })
-}
-
-fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
-    let layout = WorkspaceLayout::from_root(workspace_dir);
-    if !layout.config_file.is_file() {
-        return ScopePolicy::default();
-    }
-    let Ok(manifest) = load_manifest(&layout) else {
-        return ScopePolicy::default();
+fn load_startup_scope_policy(workspace_dir: &Path) -> Result<ScopePolicy, String> {
+    let scope = match load_manifest(&WorkspaceLayout::from_root(workspace_dir)) {
+        Ok(manifest) => manifest.scope,
+        // A workspace of the desktop app may have no penta.yaml.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(ScopePolicy::default()),
+        Err(err) => return Err(format!("penta.yaml cannot be read: {err}")),
     };
-    let passive_lock = std::fs::read_to_string(&layout.config_file)
-        .map(|raw| yaml_requests_passive_only_lock(&raw))
-        .unwrap_or(false);
-    ScopePolicy::new(
-        manifest.scope.allow,
-        manifest.scope.deny,
-        manifest.scope.allow_loopback_lab,
+    Ok(
+        ScopePolicy::new(scope.allow, scope.deny, scope.allow_loopback_lab)
+            .with_passive_only_lock(scope.passive_only_lock),
     )
-    .with_passive_only_lock(passive_lock)
 }
 
 /// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept. The
 /// workspace's signed scope, if any, holds over both.
-fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
-    let base = load_startup_scope_policy(workspace_dir);
-    let saved = store
-        .get_kv(SAVED_SCOPE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<SavedScope>(&raw).ok())
-        .unwrap_or_default();
+///
+/// # Errors
+/// Either cannot be read. What it denies or locks is not known then, so nothing stands in for it.
+fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> Result<ScopePolicy, String> {
+    let base = load_startup_scope_policy(workspace_dir)?;
+    let saved = match store.get_kv(SAVED_SCOPE_KEY).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str::<SavedScope>(&raw)
+            .map_err(|e| format!("the saved scope cannot be read: {e}"))?,
+        None => SavedScope::default(),
+    };
     let base = base.with_rules(saved.rules);
-    match saved.hosts {
+    Ok(match saved.hosts {
         Some(hosts) => with_clean_hosts(&base, hosts.allow, hosts.deny, hosts.allow_loopback_lab),
         None => base,
     }
-    .with_signed_scope(workspace_dir, store.get_kv(SIGNED_SCOPE_KEY))
+    .with_signed_scope(workspace_dir, store.get_kv(SIGNED_SCOPE_KEY)))
 }
 
 pub(crate) fn save_desktop_scope(
@@ -1488,9 +1495,31 @@ mod saved_scope_tests {
                 1,
             )
             .unwrap();
-        let scope = load_desktop_scope(temp.path(), &store);
+        let scope = load_desktop_scope(temp.path(), &store).unwrap();
         assert!(scope.url_in_scope("https://yaml.test/"));
         assert!(scope.url_in_scope("https://rule.test/"));
+    }
+
+    #[test]
+    fn the_lock_in_penta_yaml_holds_however_it_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = domain::init_workspace(temp.path(), "W", &["yaml.test".to_string()]).unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let written = std::fs::read_to_string(&layout.config_file).unwrap();
+        let (before, _) = written.split_once("scope:").unwrap();
+        for scope in [
+            "scope: {allow: [yaml.test], deny: [], passive_only_lock: true}\n",
+            "scope:\n  allow: [yaml.test]\n  deny: []\n  \"passive_only_lock\": true\n",
+            "scope:\n  allow: [yaml.test]\n  deny: []\n  passive_only_lock:\n    true\n",
+        ] {
+            std::fs::write(&layout.config_file, format!("{before}{scope}")).unwrap();
+            let loaded = load_desktop_scope(temp.path(), &store).unwrap();
+            assert!(loaded.passive_only_lock(), "{scope}");
+        }
+        // One that cannot be read is not an unlocked one.
+        std::fs::write(&layout.config_file, format!("{before}scope: [\n")).unwrap();
+        assert!(load_desktop_scope(temp.path(), &store).is_err());
+        assert!(Host::open(temp.path()).is_err());
     }
 }
 

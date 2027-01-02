@@ -13,7 +13,9 @@ use url::{Host, Url};
 
 use crate::llm::{LlmError, ModelProfile};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a model may send nothing: one that thinks, or is loaded first, is silent for
+/// minutes. A reply that keeps coming takes as long as it needs.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Where to change what a refusal refused.
 const WHERE: &str = "See Settings > Agent > Keep data local, or `penta-cli local-only <workspace>`";
@@ -50,11 +52,14 @@ impl std::fmt::Debug for ModelGate {
     }
 }
 
-fn client(hold: Option<(&str, &[SocketAddr])>) -> Result<reqwest::Client, LlmError> {
+fn client(
+    hold: Option<(&str, &[SocketAddr])>,
+    idle: Duration,
+) -> Result<reqwest::Client, LlmError> {
     #[allow(clippy::disallowed_methods)]
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(TIMEOUT);
+        .read_timeout(idle);
     if let Some((host, addresses)) = hold {
         // No proxy of the environment: it would carry the request wherever it likes.
         builder = builder.no_proxy().resolve_to_addrs(host, addresses);
@@ -273,7 +278,7 @@ impl ModelGate {
         if let Some(made) = open.as_ref() {
             return Ok(made.clone());
         }
-        let made = client(None)?;
+        let made = client(None, IDLE_TIMEOUT)?;
         *open = Some(made.clone());
         Ok(made)
     }
@@ -299,7 +304,7 @@ impl ModelGate {
         {
             return Ok(made.client.clone());
         }
-        let made = client(Some((&host, &addresses)))?;
+        let made = client(Some((&host, &addresses)), IDLE_TIMEOUT)?;
         *held = Some(Held {
             host,
             addresses,
@@ -423,8 +428,45 @@ fn addresses_text(addresses: &[SocketAddr]) -> String {
 #[cfg(test)]
 mod tests {
     use domain::LetThroughEntry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_reply_that_keeps_coming_is_not_cut_and_one_that_stalls_is()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const IDLE: Duration = Duration::from_secs(1);
+        const PARTS: usize = 15;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0_u8; 4096]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", PARTS + 1);
+                let _ = sock.write_all(head.as_bytes()).await;
+                for _ in 0..PARTS {
+                    tokio::time::sleep(IDLE / 10).await;
+                    let _ = sock.write_all(b"x").await;
+                }
+                // One byte short: the last one never comes.
+                let _ = sock.read(&mut [0_u8; 1]).await;
+            }
+        });
+        let mut reply = client(None, IDLE)?
+            .get(format!("http://{addr}/"))
+            .send()
+            .await?;
+        let mut came = 0;
+        let stalled = loop {
+            match reply.chunk().await {
+                Ok(Some(part)) => came += part.len(),
+                Ok(None) => break false,
+                Err(e) => break e.is_timeout(),
+            }
+        };
+        assert_eq!((came, stalled), (PARTS, true));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn an_mcp_server_is_handed_nothing_until_named_and_then_only_here()

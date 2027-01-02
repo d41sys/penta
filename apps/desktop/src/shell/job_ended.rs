@@ -338,6 +338,10 @@ mod tests {
             let id = app.scans.tasks[0].id;
             scans::rerun_task(app, id);
             assert!(app.shell.job_ended.asked());
+            // A script that started them reads scans that have ended.
+            let tasks = app.host.as_ref().unwrap().list_scan_tasks();
+            assert_eq!(tasks.len(), 2);
+            assert!(tasks.iter().all(|t| !t.state.is_running()));
         });
     }
 

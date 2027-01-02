@@ -35,7 +35,7 @@ mod reach;
 mod rendering;
 mod sessions;
 mod target;
-pub(crate) mod trust;
+mod trust;
 mod upstream;
 pub(crate) use upstream::keep_encrypted;
 mod workbench;
@@ -95,8 +95,6 @@ pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
         "Ask" => "settings.word.ask",
         "Allow" => "settings.word.allow",
         "Deny" => "settings.word.deny",
-        "Split" => "settings.word.split",
-        "Replace" => "settings.word.replace",
         "Local" => "settings.word.local",
         "Remote" => "settings.word.remote",
         "Disconnected" => "settings.word.disconnected",
@@ -151,6 +149,15 @@ pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
         _ => return english,
     };
     cx.text(key)
+}
+
+/// A workspace was opened: reads the settings the app works by while Settings is closed.
+pub(crate) fn opened(app: &mut App) {
+    logs::load(app);
+    agents::load_workbench(app);
+    sessions::load(app);
+    hosts::load(app);
+    trust::announce(app);
 }
 
 /// Whether structured app logs are also appended to the workspace log file.
@@ -1723,6 +1730,67 @@ mod tests {
     }
 
     #[test]
+    fn run_limits_are_changed_from_the_saved_ones_when_the_agent_settings_do_not_read() {
+        use crate::panes::agent::limits::RunLimits;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        let host = rt.state().host.clone().unwrap();
+        let saved = RunLimits {
+            turns: 50,
+            ..RunLimits::default()
+        };
+        saved.save(&host.store, 1).unwrap();
+        std::fs::write(host.workspace_dir.join("agent-settings.json"), "{").unwrap();
+        open_on(&mut rt, Section::Agents);
+        assert!(rt.press_key("settings-limit-turns-up"));
+        rt.run_proxied();
+        let now = RunLimits::load(&host.store).unwrap();
+        assert_eq!(now, RunLimits { turns: 51, ..saved });
+    }
+
+    #[test]
+    fn a_provider_that_is_not_saved_stays_in_its_form() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Agents);
+        assert!(rt.press_key("settings-prov-add"));
+        rt.frame();
+        for (field, words) in [("name", "Mine"), ("key", "sk-typed")] {
+            assert!(rt.focus(&format!("settings-prov-{field}:input")), "{field}");
+            assert!(rt.type_text(words), "{field}");
+        }
+        rt.update(|app, _| app.scope.agent_page.prov_base_url = "llm.test/v1".to_string());
+        assert!(rt.press_key("settings-prov-save"));
+        run_until(&mut rt, |app| app.scope.agent_page.saving == 0);
+        let page = &rt.state().scope.agent_page;
+        assert!(page.editing_provider);
+        assert_eq!(page.prov_name, "Mine");
+        assert_eq!(page.prov_api_key, "sk-typed");
+
+        rt.update(|app, _| app.scope.agent_page.prov_base_url.insert_str(0, "https://"));
+        assert!(rt.press_key("settings-prov-save"));
+        run_until(&mut rt, |app| !app.scope.agent_page.editing_provider);
+        let view = rt.state().scope.agent_page.view.as_ref().unwrap();
+        assert!(view.settings.providers.iter().any(|p| p.name == "Mine"));
+        assert!(view.secrets_set.contains(&"llm:mine".to_string()));
+    }
+
+    #[test]
+    fn another_kind_of_provider_does_not_keep_the_endpoint_of_the_first() {
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        open_on(&mut rt, Section::Agents);
+        assert!(rt.press_key("settings-prov-add"));
+        let choose = |rt: &mut Runtime<App>, option: usize| {
+            rt.update(|app, _| app.scope.agent_page.provider_kind_open = true);
+            rt.frame();
+            assert!(rt.press_key(&format!("settings-prov-kind:list:{option}")));
+            rt.state().scope.agent_page.prov_base_url.clone()
+        };
+        assert_eq!(choose(&mut rt, 1), "https://api.anthropic.com/v1/messages");
+        // An address the person typed stays.
+        rt.update(|app, _| app.scope.agent_page.prov_base_url = "https://llm.test/v1".to_string());
+        assert_eq!(choose(&mut rt, 0), "https://llm.test/v1");
+    }
+
+    #[test]
     fn reset_preferences_puts_the_preferences_back_and_keeps_the_rest() {
         use crate::panes::agent::limits::RunLimits;
         let (_dir, mut rt) = window((1280.0, 800.0));
@@ -1828,6 +1896,45 @@ mod tests {
         assert_eq!(app.shell.terminal_prefs.scrollback, 300);
         assert!(app.shell.terminal_prefs.copy_on_select);
         assert_eq!(app.shell.appearance.theme, ThemePref::Dark);
+    }
+
+    #[test]
+    fn the_language_put_back_to_the_systems_leaves_the_settings_file() {
+        use crate::shell::appearance::Language;
+        let (_dir, mut rt) = window((1280.0, 800.0));
+        let host = rt.state().host.clone().unwrap();
+        let file = host.workspace_dir.join("settings.json");
+        for (language, written) in [(Language::Vietnamese, true), (Language::System, false)] {
+            rt.update(|app, act| super::change(app, act, |a| a.language = language));
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.contains("\"language\""), written, "{text}");
+        }
+    }
+
+    #[test]
+    fn saved_settings_are_used_before_settings_is_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        {
+            let host = Host::open(&dir).unwrap();
+            let mut settings = agent::AgentWorkbenchSettings::default();
+            settings.notifications.notify_turn_finished = false;
+            settings.save(&host.store, 1).unwrap();
+        }
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        run_until(&mut rt, |app| {
+            !super::agent_notification_prefs(app).notify_turn_finished
+        });
+        assert!(rt.state().scope.logs.loaded);
+        assert!(rt.state().scope.sessions.loaded);
+        assert!(rt.state().scope.hosts.loaded);
     }
 
     /// `text` (JSON with comments) as plain JSON.

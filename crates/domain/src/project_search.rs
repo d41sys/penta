@@ -323,7 +323,11 @@ pub fn replace_in_project(
             let mut open_opts = OpenOptions::new();
             open_opts.write(true).create_new(true);
             let mut tmp_file = root.open_with(&tmp_name, &open_opts)?;
-            if let Err(err) = tmp_file.write_all(next.as_bytes()) {
+            // Before the text goes in: others may not be let to read it.
+            if let Err(err) = tmp_file
+                .set_permissions(meta.permissions())
+                .and_then(|()| tmp_file.write_all(next.as_bytes()))
+            {
                 drop(tmp_file);
                 let _ = root.remove_file(&tmp_name);
                 return Err(ProjectSearchError::Io(err));
@@ -386,6 +390,32 @@ mod tests {
         let updated = std::fs::read_to_string(dir.join("src/app.rs")).expect("read");
         assert_eq!(updated, "let token = new_api();\nnew_api();\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_file_keeps_who_may_read_and_run_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let modes = [("private.env", 0o600), ("run.sh", 0o755), ("fixed", 0o444)];
+        for (name, mode) in modes {
+            let path = root.path().join(name);
+            std::fs::write(&path, "old_api").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let opts = ProjectSearchOptions {
+            query: "old_api".to_string(),
+            ..ProjectSearchOptions::default()
+        };
+        let done = replace_in_project(root.path(), &opts, "new_api", false).unwrap();
+        assert_eq!(done.files_modified, modes.len());
+        for (name, mode) in modes {
+            let path = root.path().join(name);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new_api");
+            let now = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode, "{name}");
+        }
     }
 
     #[test]

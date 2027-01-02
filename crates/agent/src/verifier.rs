@@ -185,7 +185,7 @@ impl PocRequest {
             parts.push(shell_single_quote(&format!("{k}: {rendered_value}")));
         }
         if let Some(body) = &self.body {
-            parts.push("-d".to_string());
+            parts.push("--data-raw".to_string());
             parts.push(shell_single_quote(body));
         }
         parts.push("--".to_string());
@@ -2144,7 +2144,7 @@ mod tests {
         assert!(cmd.contains("-X 'POST; $(ID)'"));
         assert!(cmd.contains("-- '-K/etc/passwd'\\''$(whoami)'"));
         assert!(cmd.contains("'X-Test: foo'\\''; rm -rf /; echo '\\''bar'"));
-        assert!(cmd.contains("-d 'a=1&b='\\''$(cat /etc/passwd)'\\'''"));
+        assert!(cmd.contains("--data-raw 'a=1&b='\\''$(cat /etc/passwd)'\\'''"));
     }
 
     #[tokio::test]

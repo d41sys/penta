@@ -68,8 +68,8 @@ pub use privacy_lineage::{
 };
 pub use review::{safe_review_findings, safe_review_sarif};
 pub use scanner::{
-    FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
-    luhn_valid, shannon_entropy,
+    FindingCategory, PathScan, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner,
+    SkippedPath, iban_mod97_valid, luhn_valid, shannon_entropy,
 };
 pub use sweeper::{
     AlertSeverity, CanaryCallbackSignal, CanaryChannel, CanaryCorrelationReport, CanaryIncident,

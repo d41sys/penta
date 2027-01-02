@@ -1665,6 +1665,23 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                     remediation: None,
                 });
             }
+            let scope = policy::ScopePolicy::new(manifest.scope.allow, manifest.scope.deny, false);
+            let faults = crate::scope_faults(&scope);
+            if !faults.is_empty() {
+                let (summary, _) = scanner.redact_safe(&format!(
+                    "the scope in penta.yaml has entries that do not work: {}",
+                    faults.join(" ")
+                ));
+                checks.push(DoctorCheck {
+                    id: "config.scope".to_string(),
+                    category: "config".to_string(),
+                    status: DoctorStatus::Fail,
+                    summary,
+                    remediation: Some(
+                        "Correct these entries under `scope` in penta.yaml.".to_string(),
+                    ),
+                });
+            }
         }
         Err(err) => {
             let summary = if secret_hits.is_empty() {

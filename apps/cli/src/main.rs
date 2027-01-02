@@ -70,9 +70,9 @@ use policy::{
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
 use protect::{
-    AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
-    ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
-    verify_audit_entries,
+    AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PathScan,
+    PrivatePkiCa, ProtectionAuditEntry, SecretScanner, SecretVault, SkippedPath,
+    map_secret_blast_radius, verify_audit_entries,
 };
 use proxy::{
     ForeignHost, LoginBudget, ProxyConfig, ProxyStartOptions, RaceConfig, ReplayOptions,
@@ -83,10 +83,11 @@ use serde_json::Value;
 use workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
     EVAL_REPORT_SCHEMA_VERSION, EvalRunReport, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
-    PairedBootstrapConfig, PreRegisteredThresholds, PreRegisteredVerdict, WorkflowRunContext,
-    WorkflowSpec, analyze_cbom_path, builtin_workflows, compare_eval_runs,
-    evaluate_preregistered_verdict, find_builtin_workflow, import_inspect_eval_log_json,
-    load_workflow_checkpoint, probe_tls_endpoint_cbom, run_regression_benchmark, run_workflow,
+    NodeExecutionStatus, PairedBootstrapConfig, PreRegisteredThresholds, PreRegisteredVerdict,
+    WorkflowNodeKind, WorkflowRunContext, WorkflowRunStatus, WorkflowSpec, analyze_cbom_path,
+    builtin_workflows, compare_eval_runs, evaluate_preregistered_verdict, find_builtin_workflow,
+    import_inspect_eval_log_json, load_workflow_checkpoint, probe_tls_endpoint_cbom,
+    run_regression_benchmark, run_workflow,
 };
 use zeroize::Zeroizing;
 
@@ -2895,6 +2896,25 @@ fn scope_policy(
         .with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY)))
 }
 
+/// A line for each host and rule of `policy` that does not work, and what that does.
+pub(crate) fn scope_faults(policy: &ScopePolicy) -> Vec<String> {
+    policy
+        .unreadable_entries()
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "{}. Until it is corrected, {}.",
+                printable(&entry.why),
+                if entry.blocks {
+                    "nothing is sent to any host"
+                } else {
+                    "it lets nothing through"
+                }
+            )
+        })
+        .collect()
+}
+
 /// [`scope_policy`] for a command that sends: says once when the scope is no longer the signed
 /// one, and stops the command when the signed scope begins to let nothing be sent.
 fn sending_scope(
@@ -2905,6 +2925,9 @@ fn sending_scope(
     static WATCHED: std::sync::Once = std::sync::Once::new();
     let policy = scope_policy(layout, manifest, store)?;
     WATCHED.call_once(|| {
+        for fault in scope_faults(&policy) {
+            eprintln!("warning: the scope has an entry that does not work: {fault}");
+        }
         if matches!(policy.signed_scope(), Some(SignedScope::Trusted(_))) && !policy.is_as_signed()
         {
             eprintln!(
@@ -3724,6 +3747,17 @@ fn sign_registry_file(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Name on stderr what a secret scan did not read.
+fn warn_not_read(skipped: &[SkippedPath]) {
+    for SkippedPath { path, why } in skipped {
+        eprintln!(
+            "warning: {} was not read: {}",
+            printable(&path.to_string_lossy()),
+            printable(why)
+        );
+    }
+}
+
 /// How `command` works in the workspace it writes.
 fn entry(command: &Commands) -> Entry {
     match command {
@@ -3748,6 +3782,24 @@ fn lock(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
     policy::lock_workspace(dir, "the penta command line", entry).map_err(|e| e.to_string())
 }
 
+/// An error when the folder `dir` is no workspace: a command run in the wrong folder must not
+/// make an empty one there and work on that.
+fn require_workspace(dir: &Path) -> Result<(), String> {
+    let is_one = |dir: &Path| {
+        let layout = WorkspaceLayout::from_root(dir);
+        layout.db_file.is_file() || layout.config_file.is_file()
+    };
+    if is_one(dir) {
+        return Ok(());
+    }
+    let mut why = format!("'{}' is not a Penta workspace", dir.display());
+    let inside = dir.join(".penta").join("workspace");
+    if is_one(&inside) {
+        why.push_str(&format!(". Its workspace is '{}'", inside.display()));
+    }
+    Err(why)
+}
+
 /// Enter the workspace in `dir`, leaving its database current. It is created or upgraded only
 /// while nobody else is in the workspace.
 fn enter(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
@@ -3760,7 +3812,7 @@ fn enter(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
         Entry::Alone => lock(dir, entry),
         Entry::Main => {
             let hold = lock(dir, entry)?;
-            // A folder that is no workspace gets no database.
+            // `init` writes the database of a new one itself.
             if db.is_file() || layout.config_file.is_file() {
                 if hold.is_alone() {
                     if stale() {
@@ -3785,10 +3837,6 @@ fn enter(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
             Ok(hold)
         }
         Entry::Guest => {
-            // Refused before the locks, which would leave files in any folder.
-            if !db.is_file() && !layout.config_file.is_file() {
-                return Err(format!("'{}' is not a Penta workspace", dir.display()));
-            }
             let hold = lock(dir, entry)?;
             if !stale() {
                 return Ok(hold);
@@ -3829,6 +3877,7 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
             layout.root.display()
         ));
     }
+    require_workspace(&layout.root)?;
     let _alone = lock(&layout.root, Entry::Alone)?;
     drop(open_store(&layout.db_file)?);
     WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
@@ -3928,7 +3977,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
     let _hold = match writer_workspace(&cli.command) {
         // `init` of a workspace that is there already follows the same rule as any command.
         Some(Writes::Creates(dir)) => Some(enter(dir, Entry::Main)?),
-        Some(Writes::Existing(dir)) if dir.is_dir() => Some(enter(dir, entry(&cli.command))?),
+        Some(Writes::Existing(dir)) if dir.is_dir() => {
+            // Refused before the locks, which would leave files in any folder.
+            if !matches!(
+                cli.command,
+                // Any folder of text.
+                Commands::SearchFiles { .. }
+                    // For a workspace whose database is gone or older.
+                    | Commands::Storage {
+                        action: StorageCommands::Restore { .. } | StorageCommands::Salvage { .. }
+                    }
+            ) {
+                require_workspace(dir)?;
+            }
+            Some(enter(dir, entry(&cli.command))?)
+        }
         // A folder that is not there is the command's own error.
         Some(Writes::Existing(_)) | None => None,
     };
@@ -3974,7 +4037,25 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
             let layout = WorkspaceLayout::from_root(&dir);
-            let is_new = !layout.config_file.exists() && !layout.db_file.exists();
+            let existing = if layout.config_file.exists() {
+                Some(load_manifest(&layout).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            match &existing {
+                Some(manifest) => {
+                    if let Some(host) = scopes.iter().find(|h| !manifest.scope.allow.contains(h)) {
+                        return Err(format!(
+                            "this workspace exists and does not allow '{}'. Add it under \
+                             `scope: allow:` in {}",
+                            printable(host),
+                            layout.config_file.display()
+                        ));
+                    }
+                }
+                None => policy::check_host_entries(&scopes, &[]).map_err(|e| e.to_string())?,
+            }
+            let is_new = existing.is_none() && !layout.db_file.exists();
             let layout = domain::workspace::init_workspace_with_passive_lock(
                 &dir,
                 name,
@@ -3985,6 +4066,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             if is_new {
                 host::forget_deleted_workspace(&layout);
             }
+            if let Some(mut manifest) = existing
+                && passive_only
+                && !manifest.scope.passive_only_lock
+            {
+                manifest.scope.passive_only_lock = true;
+                domain::set_manifest_scope(&layout, &manifest.scope).map_err(|e| e.to_string())?;
+            }
+            let locked = load_manifest(&layout)
+                .map_err(|e| e.to_string())?
+                .scope
+                .passive_only_lock;
             let store = open_store(&layout.db_file)?;
             if local_only {
                 store.set_local_only(true).map_err(|e| e.to_string())?;
@@ -3993,7 +4085,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             println!("  config: {}", layout.config_file.display());
             println!("  db:     {}", layout.db_file.display());
             println!("  notes:  {}", layout.notes_file.display());
-            if passive_only {
+            if locked {
                 println!("  safety: passive_only_lock=true (NIST SP 800-82)");
             }
             if store.local_only().on {
@@ -4590,14 +4682,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 fail_on_hit,
             } => {
                 let scanner = SecretScanner::new();
-                let hits = scanner
+                let PathScan { hits, skipped } = scanner
                     .scan_path(&path, None, None)
                     .map_err(|e| e.to_string())?;
+                warn_not_read(&skipped);
                 if as_json {
                     let text = serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?;
                     println!("{text}");
                 } else if hits.is_empty() {
-                    println!("No secrets or PII detected in {}", path.display());
+                    println!(
+                        "No secrets or PII detected in {}{}",
+                        if skipped.is_empty() {
+                            ""
+                        } else {
+                            "what was read of "
+                        },
+                        path.display()
+                    );
                 } else {
                     println!("Detected {} secret/PII hit(s):", hits.len());
                     for h in &hits {
@@ -4616,6 +4717,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     return Err(format!(
                         "secret/PII protection gate failed: {} hit(s) detected",
                         hits.len()
+                    ));
+                }
+                if fail_on_hit && !skipped.is_empty() {
+                    return Err(format!(
+                        "secret/PII protection gate failed: {} file(s) or folder(s) were not read",
+                        skipped.len()
                     ));
                 }
                 Ok(())
@@ -4653,9 +4760,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             ProtectCommands::Topology { path } => {
-                let hits = SecretScanner::new()
+                let PathScan { hits, skipped } = SecretScanner::new()
                     .scan_path(&path, None, None)
                     .map_err(|e| e.to_string())?;
+                warn_not_read(&skipped);
                 let mut graph = AssetGraph::new();
                 let report = map_secret_blast_radius(&hits, &mut graph);
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -4792,6 +4900,33 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     state.verified_findings_count,
                     state.cleanup_executed
                 );
+                for step in state.node_records.values() {
+                    // What the scan did not read is told here and nowhere else.
+                    if step.kind == WorkflowNodeKind::ProtectScan
+                        && step.status == NodeExecutionStatus::Completed
+                    {
+                        println!("  {}: {}", step.node_id, printable(&step.summary));
+                    }
+                }
+                if matches!(
+                    state.status,
+                    WorkflowRunStatus::Failed | WorkflowRunStatus::Blocked
+                ) {
+                    let why = state
+                        .node_records
+                        .values()
+                        .find(|step| {
+                            matches!(
+                                step.status,
+                                NodeExecutionStatus::Failed | NodeExecutionStatus::Blocked
+                            )
+                        })
+                        .map_or_else(
+                            || "no step says why".to_string(),
+                            |step| format!("step '{}': {}", step.node_id, step.summary),
+                        );
+                    return Err(format!("the workflow did not finish: {}", printable(&why)));
+                }
                 Ok(())
             }
             WorkflowCommands::Bench => {
@@ -4852,6 +4987,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
+                if report.attempts.iter().all(|a| a.status_code == 0) {
+                    return Err("no request was answered".to_string());
+                }
                 // An error beside a status: the request was answered but not recorded, unless
                 // the error is that the answer was cut.
                 let unrecorded = report

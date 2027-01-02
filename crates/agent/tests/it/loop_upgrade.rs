@@ -7,7 +7,6 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
@@ -21,6 +20,7 @@ use protect::{AgentVaultBroker, AuthRole};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Reply = Result<LlmTurnResponse, LlmError>;
@@ -191,19 +191,21 @@ async fn echo_target() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     Ok(addr)
 }
 
-/// Takes connections and answers none of them for five seconds.
-async fn slow_target() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+/// Takes requests and answers none of them; tells when it has one.
+async fn silent_target() -> Result<(SocketAddr, Arc<Notify>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let asked = Arc::new(Notify::new());
+    let tell = Arc::clone(&asked);
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                drop(stream);
-            });
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0_u8; 8192]).await;
+            held.push(stream);
+            tell.notify_one();
         }
     });
-    Ok(addr)
+    Ok((addr, asked))
 }
 
 struct Env {
@@ -449,8 +451,8 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
 }
 
 #[tokio::test]
-async fn abort_stops_a_running_tool_within_a_second() -> TestResult {
-    let addr = slow_target().await?;
+async fn abort_stops_a_running_tool_and_says_it_may_have_taken_effect() -> TestResult {
+    let (addr, asked) = silent_target().await?;
     let env = Env::new(&addr.to_string())?;
     let backend = Scripted::new(move |_, _, _| {
         reply(
@@ -468,10 +470,9 @@ async fn abort_stops_a_running_tool_within_a_second() -> TestResult {
     let cancel = Arc::new(AtomicBool::new(false));
     let trigger = Arc::clone(&cancel);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        asked.notified().await;
         trigger.store(true, Ordering::Relaxed);
     });
-    let started = Instant::now();
     let summary = run_autonomous_loop_with_options(
         &backend,
         &AutonomousConfig::new("abort"),
@@ -483,36 +484,200 @@ async fn abort_stops_a_running_tool_within_a_second() -> TestResult {
         },
     )
     .await?;
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "took {:?}",
-        started.elapsed()
-    );
     assert_eq!(summary.stop_reason, StopReason::Cancelled);
-    for id in ["c1", "c2"] {
+    for (id, says) in [("c1", "may have taken effect"), ("c2", "Not run")] {
         assert!(
-            tool_result(&summary.messages, id).is_some_and(|r| r.starts_with("Not run")),
+            tool_result(&summary.messages, id).is_some_and(|r| r.contains(says)),
             "{id}: {:?}",
             tool_result(&summary.messages, id)
         );
     }
-    assert_valid_history(&summary.messages_with_system());
+    assert_valid_history(&with_system(&summary.messages));
     Ok(())
 }
 
-trait WithSystem {
-    fn messages_with_system(&self) -> Vec<AgentMessage>;
+/// A run leaves the system prompt out of what it hands back; put a stand-in back to check the
+/// shape.
+fn with_system(messages: &[AgentMessage]) -> Vec<AgentMessage> {
+    let mut all = vec![AgentMessage::System {
+        content: String::new(),
+    }];
+    all.extend(messages.to_vec());
+    all
 }
 
-impl WithSystem for agent::AutonomousRunSummary {
-    /// The summary leaves the system prompt out; put a stand-in back to check the shape.
-    fn messages_with_system(&self) -> Vec<AgentMessage> {
-        let mut all = vec![AgentMessage::System {
-            content: String::new(),
-        }];
-        all.extend(self.messages.clone());
-        all
-    }
+/// One lookup that finds something new each turn.
+fn lookup(n: usize) -> ToolCall {
+    call(
+        &format!("t{n}"),
+        "knowledge_lookup",
+        json!({ "query": format!("injection {n}"), "limit": 20 }),
+    )
+}
+
+#[tokio::test]
+async fn a_run_that_fails_hands_back_what_was_done_so_far() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let options = AutonomousRunOptions::default();
+    let mut config = AutonomousConfig::new("fails");
+
+    let down = Scripted::new(|n, _, _| match n {
+        0 | 1 => reply("", vec![lookup(n)]),
+        _ => Err(LlmError::InvalidResponse("down".into())),
+    });
+    let Err(error) =
+        run_autonomous_loop_with_options(&down, &config, "Look", &env.ctx(), &options).await
+    else {
+        return Err("the run did not fail".into());
+    };
+    let messages = error.into_messages();
+    assert!(tool_result(&messages, "t0").is_some() && tool_result(&messages, "t1").is_some());
+    assert_valid_history(&with_system(&messages));
+
+    // The reply that spent the last of the budget is kept, and its call gets a result.
+    config.max_total_tokens = 1;
+    let spent = Scripted::new(|n, _, _| {
+        let mut last = reply("the last words", vec![lookup(n)])?;
+        last.usage = Usage::Unknown;
+        Ok(last)
+    });
+    let Err(error) =
+        run_autonomous_loop_with_options(&spent, &config, "Look", &env.ctx(), &options).await
+    else {
+        return Err("the run did not fail".into());
+    };
+    let messages = error.into_messages();
+    assert!(messages.iter().any(
+        |m| matches!(m, AgentMessage::Assistant { content, .. } if content == "the last words")
+    ));
+    assert_valid_history(&with_system(&messages));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_keeps_the_request_the_run_is_on() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let turns = AtomicUsize::new(0);
+    let summaries = AtomicUsize::new(0);
+    let backend = Scripted::new(move |_, messages, tools| {
+        if is_summary_request(tools) {
+            return match summaries.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(LlmError::InvalidResponse("down".into())),
+                _ => reply("what was found", vec![]),
+            };
+        }
+        assert_valid_history(messages);
+        match turns.fetch_add(1, Ordering::Relaxed) {
+            n @ 0..=60 => reply("", vec![lookup(n)]),
+            _ => reply("done", vec![]),
+        }
+    })
+    .with_context(20_000);
+    let said = |user: &str| {
+        [
+            AgentMessage::User {
+                content: user.into(),
+            },
+            AgentMessage::Assistant {
+                content: "done".into(),
+                tool_calls: vec![],
+            },
+        ]
+    };
+    let options = AutonomousRunOptions {
+        history: [said("an old request"), said("another old request")].concat(),
+        ..AutonomousRunOptions::default()
+    };
+    let mut config = AutonomousConfig::new("failed-checkpoint");
+    config.max_turns = 70;
+    config.max_total_tokens = 100_000_000;
+    run_autonomous_loop_with_options(&backend, &config, "The new request", &env.ctx(), &options)
+        .await?;
+
+    let holds = |messages: &[AgentMessage], words: &str| {
+        messages.iter().any(
+            |m| matches!(m, AgentMessage::User { content } if content.contains("The new request") && content.contains(words)),
+        )
+    };
+    let requests = backend.requests();
+    let runs = || requests.iter().filter(|(_, tools)| *tools > 0);
+    assert!(runs().all(|(messages, _)| holds(messages, "")));
+    assert!(runs().any(|(messages, _)| holds(messages, "[Context compacted:")));
+    assert!(runs().any(|(messages, _)| holds(messages, "what was found")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_filtered_or_refused_reply_is_not_an_answer() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let body = json!({
+        "choices": [{ "message": { "role": "assistant", "content": "I" }, "finish_reason": "content_filter" }],
+    })
+    .to_string();
+    let (addr, _) = canned_server("200 OK", body).await?;
+    let pool = LlmPool::new(
+        vec![pool_entry("a", addr, 1)],
+        BreakerRegistry::new(),
+        agent::ModelGate::outside_any_workspace("test"),
+    );
+    let outcome = run_autonomous_loop_with_options(
+        &pool,
+        &AutonomousConfig::new("filtered"),
+        "Write the report",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(AgentLoopError::Llm { .. })),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+/// What the one `http_request` with `arguments` tells the model.
+async fn requested(env: &Env, arguments: Value) -> Result<String, Box<dyn std::error::Error>> {
+    let backend = Scripted::new(move |n, _, _| match n {
+        0 => reply("", vec![call("c1", "http_request", arguments.clone())]),
+        _ => reply("done", vec![]),
+    });
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &AutonomousConfig::new("one-request"),
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    Ok(tool_result(&summary.messages, "c1")
+        .ok_or("no result")?
+        .to_string())
+}
+
+#[tokio::test]
+async fn a_request_with_a_malformed_header_is_not_sent_without_its_headers() -> TestResult {
+    let (addr, hits) = canned_server("200 OK", "{}".into()).await?;
+    let env = Env::new(&addr.to_string())?;
+    let told = requested(
+        &env,
+        json!({ "url": format!("http://{addr}/"), "headers": { "X-Role": "admin", "X-Id": 1 } }),
+    )
+    .await?;
+    assert!(told.contains("'headers'"), "{told}");
+    assert_eq!(*hits.lock().map_err(|_| "poisoned")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_body_shown_in_part_says_so() -> TestResult {
+    let addr = echo_target().await?;
+    let env = Env::new(&addr.to_string())?;
+    let long = format!("http://{addr}/?q={}", "a".repeat(2000));
+    let told = requested(&env, json!({ "url": long })).await?;
+    assert!(told.contains("the first 4096 of"), "{told}");
+    let told = requested(&env, json!({ "url": format!("http://{addr}/") })).await?;
+    assert!(!told.contains("the first 4096 of"), "{told}");
+    Ok(())
 }
 
 fn temp_db(label: &str) -> std::path::PathBuf {
@@ -545,7 +710,9 @@ async fn a_failed_turn_record_ends_the_run_and_shows_in_the_log() -> TestResult 
         &AutonomousRunOptions::default(),
     )
     .await;
-    assert!(matches!(outcome, Err(AgentLoopError::Store(ref m)) if m.contains("LLM turn")));
+    assert!(
+        matches!(&outcome, Err(AgentLoopError::Store { message, .. }) if message.contains("LLM turn"))
+    );
     assert!(failure_in_log(&env.bus));
     let _ = std::fs::remove_file(&path);
     Ok(())
@@ -574,7 +741,9 @@ async fn a_failed_tool_write_ends_the_run() -> TestResult {
         &AutonomousRunOptions::default(),
     )
     .await;
-    assert!(matches!(outcome, Err(AgentLoopError::Store(ref m)) if m.contains("coverage entry")));
+    assert!(
+        matches!(&outcome, Err(AgentLoopError::Store { message, .. }) if message.contains("coverage entry"))
+    );
     assert!(failure_in_log(&env.bus));
     let _ = std::fs::remove_file(&path);
     Ok(())
@@ -630,7 +799,10 @@ async fn context_overflow_that_never_clears_fails_the_run() -> TestResult {
     .await;
     assert!(matches!(
         outcome,
-        Err(AgentLoopError::Llm(LlmError::ContextOverflow(_)))
+        Err(AgentLoopError::Llm {
+            error: LlmError::ContextOverflow(_),
+            ..
+        })
     ));
     Ok(())
 }

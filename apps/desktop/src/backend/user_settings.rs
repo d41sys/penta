@@ -8,9 +8,9 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -33,6 +33,33 @@ pub fn settings_path(headless: bool, workspace_dir: Option<&Path>) -> Option<Pat
     os::AppDirs::from_env().map(|dirs| dirs.config_dir.join(FILE_NAME))
 }
 
+/// A write in the background that failed, for the window to say.
+#[derive(Debug, Default)]
+struct Unsaved {
+    why: Mutex<Option<String>>,
+    /// Wakes the thread that watches the file, while there is one.
+    watch: Mutex<Weak<Sender<()>>>,
+}
+
+impl Unsaved {
+    fn why(&self) -> MutexGuard<'_, Option<String>> {
+        self.why.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn watch(&self) -> MutexGuard<'_, Weak<Sender<()>>> {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the watching thread when there is a failure to tell.
+    fn tell(&self) {
+        if self.why().is_some()
+            && let Some(watch) = self.watch().upgrade()
+        {
+            let _ = watch.send(());
+        }
+    }
+}
+
 /// The settings file and what was last read from it.
 #[derive(Debug)]
 pub struct UserSettings {
@@ -44,6 +71,7 @@ pub struct UserSettings {
     writer: Option<Sender<String>>,
     /// Writes handed to the writer and not on disk yet.
     unwritten: Arc<AtomicUsize>,
+    unsaved: Arc<Unsaved>,
     /// The file was made from what an earlier build kept, each group written whole.
     imported: bool,
 }
@@ -57,6 +85,7 @@ impl Default for UserSettings {
             broken: None,
             writer: None,
             unwritten: Arc::new(AtomicUsize::new(0)),
+            unsaved: Arc::default(),
             imported: false,
         }
     }
@@ -78,7 +107,11 @@ impl UserSettings {
             return settings;
         };
         if background {
-            settings.writer = Some(spawn_writer(path.clone(), settings.unwritten.clone()));
+            settings.writer = Some(spawn_writer(
+                path.clone(),
+                settings.unwritten.clone(),
+                settings.unsaved.clone(),
+            ));
         }
         match fs::read_to_string(&path) {
             Ok(text) => match SettingsFile::parse(&text) {
@@ -158,11 +191,14 @@ impl UserSettings {
     }
 
     /// Read the file again. `Ok(true)` when what it says changed; an error leaves the settings
-    /// as they were last read.
+    /// as they were last read. A write that failed since is said first, once.
     pub fn reload(&mut self) -> Result<bool, String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(false);
         };
+        if let Some(e) = self.unsaved.why().take() {
+            return Err(crate::i18n::format("settings.file_not_saved", &[("e", &e)]));
+        }
         if self.unwritten.load(Ordering::Acquire) > 0 {
             // Our own write is on its way: what is on disk now is older than what is in memory.
             return Ok(false);
@@ -190,13 +226,16 @@ impl UserSettings {
         }
     }
 
-    /// Call `changed` (from another thread) each time the file settles after a change on disk.
-    /// The watch lasts as long as the returned guard.
+    /// Call `changed` (from another thread) each time the file settles after a change on disk,
+    /// and when a write in the background failed. The watch lasts as long as the returned guard.
     pub fn watch(&self, changed: impl Fn() + Send + 'static) -> Option<WatchGuard> {
         let path = self.path.clone()?;
         let dir = path.parent()?.to_path_buf();
         fs::create_dir_all(&dir).ok()?;
         let (tx, rx) = mpsc::channel::<()>();
+        // Held by the watcher alone, so that the thread ends with it.
+        let tx = Arc::new(tx);
+        *self.unsaved.watch() = Arc::downgrade(&tx);
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
             // An editor may write in place, or write a sibling and rename it over the file.
             if ev.is_ok_and(|ev| ev.paths.iter().any(|p| p.file_name() == path.file_name())) {
@@ -220,6 +259,7 @@ impl UserSettings {
                 }
             })
             .ok()?;
+        self.unsaved.tell();
         Some(WatchGuard { _watcher: watcher })
     }
 
@@ -285,7 +325,11 @@ impl Default for Imported {
 }
 
 /// The thread that puts each new text on disk, in order, skipping the ones a later one replaced.
-fn spawn_writer(path: PathBuf, unwritten: Arc<AtomicUsize>) -> Sender<String> {
+fn spawn_writer(
+    path: PathBuf,
+    unwritten: Arc<AtomicUsize>,
+    unsaved: Arc<Unsaved>,
+) -> Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
     let spawned = thread::Builder::new()
         .name("settings-write".to_string())
@@ -296,10 +340,13 @@ fn spawn_writer(path: PathBuf, unwritten: Arc<AtomicUsize>) -> Sender<String> {
                     text = later;
                     taken += 1;
                 }
-                if let Err(e) = write_file(&path, &text) {
+                let failed = write_file(&path, &text).err();
+                if let Some(e) = &failed {
                     eprintln!("could not write {}: {e}", path.display());
                 }
+                *unsaved.why() = failed.map(|e| e.to_string());
                 unwritten.fetch_sub(taken, Ordering::AcqRel);
+                unsaved.tell();
             }
         });
     if let Err(e) = spawned {
@@ -391,6 +438,34 @@ mod tests {
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn a_write_that_failed_in_the_background_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut settings = UserSettings::open(Some(path.clone()), |_| None, true);
+        // A folder in its place: the file cannot be put there.
+        fs::create_dir(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _guard = settings
+            .watch(move || {
+                let _ = tx.send(());
+            })
+            .expect("the folder can be watched");
+        let look = Look {
+            size: 20,
+            dark: true,
+        };
+        settings.set("look", &look).unwrap();
+        loop {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("the failure is told");
+            if let Err(said) = settings.reload() {
+                assert!(said.contains("not saved"), "{said}");
+                break;
+            }
         }
     }
 

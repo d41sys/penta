@@ -70,11 +70,6 @@ impl Language {
             Language::Vietnamese => Some(vec!["vi".to_string()]),
         }
     }
-
-    /// Whether this is the default, which the settings file leaves out.
-    fn is_system(&self) -> bool {
-        *self == Language::System
-    }
 }
 
 /// React's `appearance.tabsPosition`.
@@ -327,10 +322,7 @@ struct Saved {
     restore_tabs: Option<bool>,
     #[serde(deserialize_with = "or_default")]
     notify_jobs: Option<bool>,
-    #[serde(
-        deserialize_with = "or_default",
-        skip_serializing_if = "Language::is_system"
-    )]
+    #[serde(deserialize_with = "or_default")]
     language: Language,
     #[serde(deserialize_with = "or_default")]
     chat_width: ChatWidth,

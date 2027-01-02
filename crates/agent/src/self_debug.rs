@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use domain::{AppLogEntry, LogRedactor, PerfSummary, WorkspaceStore};
-use policy::WorkspaceRoot;
+use policy::{FsConfinementError, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -174,7 +174,14 @@ impl AssistantMemoryStore {
         let next = match mode {
             WriteMode::Replace => scrubbed,
             WriteMode::Append => {
-                let mut existing = self.root.read_to_string(&rel).unwrap_or_default();
+                // Only a missing file is empty: one that cannot be read is not written over.
+                let mut existing = match self.root.read_to_string(&rel) {
+                    Ok(text) => text,
+                    Err(FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        String::new()
+                    }
+                    Err(e) => return Err(SelfDebugError::Io(e.to_string())),
+                };
                 if !existing.is_empty() && !existing.ends_with('\n') {
                     existing.push('\n');
                 }
@@ -611,6 +618,18 @@ mod tests {
         assert_eq!(store.file_count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_is_not_written_over_a_memory_file_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AssistantMemoryStore::open(dir.path()).unwrap();
+        let add = |note: &str| store.memory_write(&MemoryFile::Memory, WriteMode::Append, note);
+        add("first").unwrap();
+        let memory = dir.path().join(ASSISTANT_MEMORY_DIR).join("MEMORY.md");
+        std::fs::write(&memory, b"caf\xe9\n").unwrap();
+        assert!(add("second").is_err());
+        assert_eq!(std::fs::read(&memory).unwrap(), b"caf\xe9\n");
     }
 
     #[test]

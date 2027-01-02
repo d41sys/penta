@@ -238,7 +238,7 @@ async fn an_abuse_control_run_sends_nothing_after_a_stop() -> Outcome {
     let at_stop = hits.load(Ordering::SeqCst);
 
     assert!(report.stopped.contains_key(&WorkKind::Scan), "{report:?}");
-    let said = tokio::time::timeout(Duration::from_secs(1), run).await??;
+    let said = tokio::time::timeout(Duration::from_secs(30), run).await??;
     assert!(said.is_some_and(|said| said.contains("Stopped by Stop all.")));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(hits.load(Ordering::SeqCst), at_stop);

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::approval_rules::validate_always_allow_prefix;
+use crate::effect::OVERRIDE_FIELDS;
 
 /// The request headers a scope may be offered with, `content-type` aside: none of them makes a
 /// server take the request for another one. Any other header could, so it leaves no scope.
@@ -45,14 +46,6 @@ const ORDINARY_HEADERS: &[&str] = &[
     "x-request-id",
     "x-requested-with",
     "x-xsrf-token",
-];
-
-/// Parameters, in a query or a body, that servers read as the method of the request.
-const METHOD_PARAMS: &[&str] = &[
-    "_method",
-    "x-http-method",
-    "x-http-method-override",
-    "x-method-override",
 ];
 
 /// Rounds of escapes undone before a text counts as one that cannot be read.
@@ -334,7 +327,7 @@ fn names_method_override(text: &str) -> bool {
                 c => c.to_ascii_lowercase(),
             })
             .collect();
-        METHOD_PARAMS.iter().any(|name| {
+        OVERRIDE_FIELDS.iter().any(|name| {
             folded.match_indices(name).any(|(at, _)| {
                 !read.as_bytes()[..at]
                     .last()
@@ -551,6 +544,7 @@ mod tests {
             ("GET", "http://a.test/", "X-HTTP-Method-Override"),
             ("GET", "http://user:pw@a.test/", "accept"),
             ("GET", "http://a.test/?_method=DELETE", "accept"),
+            ("GET", "http://a.test/?_HttpMethod=DELETE", "accept"),
             ("PURGE", "http://a.test/", "accept"),
             ("GET", "file:///etc/passwd", "accept"),
         ] {
@@ -565,6 +559,16 @@ mod tests {
             );
             assert_eq!(scope, None, "{method} {url} {header}");
         }
+        let form = ApprovalScope::http(
+            who("agent", 1),
+            "http_request",
+            "POST",
+            "http://a.test/",
+            vec![],
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            b"a=1&_httpmethod=DELETE",
+        );
+        assert_eq!(form, None);
     }
 
     #[test]
