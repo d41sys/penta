@@ -147,7 +147,7 @@ fn in_place(button: El<App>) -> El<App> {
     row().shrink(0.0).child(button)
 }
 
-/// A control an ACP agent has no use for, drawn disabled with the reason in its tooltip.
+/// A control that decides nothing in this chat, drawn disabled with the reason in its tooltip.
 fn unavailable(cx: &Cx, key: &str, shown: &str, reason: &str) -> El<App> {
     in_place(
         quiet(cx, key, shown)
@@ -447,12 +447,21 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             mode_items(app, setup.mode),
         ));
     }
-    let model = linked.label(cx.strings(), setup.backend.as_ref());
-    bar =
+    let model_max = if short { 14 } else { MODEL_LABEL_MAX };
+    bar = if let Some(p) = linked.mode_provider(setup) {
+        // Settings say who answers in this mode: a pick made here would change nothing.
+        bar.child(unavailable(
+            cx,
+            "agent-model",
+            &shorten(&p.model, model_max),
+            &cx.format("agent.models.plan_role", &[("model", &p.model)]),
+        ))
+    } else {
+        let model = linked.label(cx.strings(), setup.backend.as_ref());
         bar.child(picker(
             cx,
             ("agent-model", cx.text("agent.models.label")),
-            &shorten(&model, if short { 14 } else { MODEL_LABEL_MAX }),
+            &shorten(&model, model_max),
             &cx.format("agent.models.tip", &[("model", &model)]),
             Picker::Model,
             c.open == Some(Picker::Model),
@@ -464,7 +473,8 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
                     |s| matches!(&setup.backend, Some(Backend::Acp(id)) if *id == s.agent_id),
                 ),
             ),
-        ));
+        ))
+    };
     if acp_chat {
         bar = bar.child(unavailable(
             cx,
@@ -473,7 +483,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx.text("agent.effort.acp"),
         ));
     } else {
-        let provider = linked.provider_for(setup.backend.as_ref());
+        let provider = linked.answering(setup);
         let words = if short {
             cx.text(setup.effort.key()).to_string()
         } else {

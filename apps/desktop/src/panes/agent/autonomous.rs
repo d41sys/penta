@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
-    LlmPoolEntry, LlmProviderKind, ModelGate, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
-    ToolCall, ToolDecision, call_requests, list_playbook_skills, run_autonomous_loop_with_options,
-    tool_reaches_target,
+    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmBackend,
+    LlmPool, LlmPoolEntry, LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute,
+    StopReason, ToolApprover, ToolCall, ToolDecision, call_requests, list_playbook_skills,
+    run_autonomous_loop_with_options, tool_reaches_target,
 };
 use policy::stop::Reach;
 use policy::{ActionRisk, NoiseProfile, PolicyDecision, ScopePolicy, SignedStop, SignedWatch};
@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use weft::Proxy;
 use weft::kit::Tone;
 
-use super::backend::provider_error_words;
+use super::backend::{Endpoint, provider_error_words};
 use super::chats::{ChatRow, ChatView, PendingCall, TaskRegistry};
 use super::limits::RunLimits;
 use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus};
@@ -33,6 +33,8 @@ use crate::host::{Host, now_ms};
 
 /// The model a send falls back to when no provider is linked: a local Ollama's.
 pub(super) const FALLBACK_MODEL: &str = "llama3.1";
+pub(super) const FALLBACK_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
+pub(super) const SETTINGS_CHANGED: &str = "The agent settings changed, so nothing was sent. Check the model under the message box, then try again.";
 const MAX_TOOL_RESULT_DISPLAY: usize = 16 * 1024;
 const MAX_STREAM_CHARS: usize = 64 * 1024;
 
@@ -395,6 +397,60 @@ pub fn select_chat(app: &mut App, id: ChatId) {
     meter::refresh(app);
 }
 
+/// Starts a new chat with what was said in chat `id`, up to the reply made at `up_to` (all of
+/// it for `None`), and opens it. False when there was nothing to take along.
+pub fn fork_chat(app: &mut App, id: ChatId, up_to: Option<i64>) -> bool {
+    let registry = Arc::clone(&app.agent.autonomous.registry);
+    let title = registry
+        .lock()
+        .get(&id)
+        .map(|t| t.meta.title.clone())
+        .unwrap_or_default();
+    let title = app.format("agent.fork.title", &[("title", &title)]);
+    match registry.fork(id, up_to, &title) {
+        Ok(fork) => {
+            select_chat(app, fork);
+            persist(app, fork);
+            app.toast(Tone::Success, app.text("agent.fork.done"));
+            true
+        }
+        Err(err) => {
+            let words = super::chats::say(app, &err);
+            app.toast(Tone::Warning, words);
+            false
+        }
+    }
+}
+
+/// `/fork` forks the open chat; words after it are the first message of the fork.
+fn fork_from_composer(app: &mut App, raw: String, words: String) {
+    let Some(id) = app.agent.autonomous.selected_id else {
+        app.toast(Tone::Warning, app.text("agent.fork.nothing"));
+        return;
+    };
+    // The chat that stays is not left with the command in its box.
+    app.agent.autonomous.prompt_text.clear();
+    if !fork_chat(app, id, None) {
+        app.agent.autonomous.prompt_text = raw;
+        return;
+    }
+    if words.is_empty() {
+        return;
+    }
+    app.agent.autonomous.prompt_text = words;
+    // One external agent works at a time: a message here would end the turn it is in.
+    let working = app.agent.acp.chat_id.is_some_and(|chat| {
+        let chats = app.agent.autonomous.registry.lock();
+        chats.get(&chat).is_some_and(|t| t.running)
+    });
+    let external = app.agent.autonomous.setup().backend.as_ref();
+    if working && external.is_some_and(Backend::is_acp) {
+        app.toast(Tone::Warning, app.text("agent.fork.not_sent"));
+        return;
+    }
+    send_prompt(app);
+}
+
 pub fn delete_chat(app: &mut App, id: ChatId) {
     app.agent.autonomous.registry.delete(id);
     app.agent.autonomous.unsent.remove(&Some(id));
@@ -499,19 +555,19 @@ pub fn resolve_tool_call(app: &mut App, id: ChatId, call_id: String, decision: T
 
 // ---- Sending ------------------------------------------------------------------------------
 
+/// What follows the command `name` (`/btw`) in `raw`, which may be nothing; `None` when `raw`
+/// is not that command.
+pub(super) fn slash<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let rest = raw.trim().strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 /// A `/goal` message in Act mode: the goal and the words the model gets.
 fn parse_prompt_and_goal(raw: &str, acts: bool) -> (String, Option<String>) {
-    let trimmed = raw.trim();
-    if acts
-        && let Some(rest) = trimmed.strip_prefix("/goal")
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        let goal = rest.trim();
-        if !goal.is_empty() {
-            return (goal.to_string(), Some(goal.to_string()));
-        }
+    match slash(raw, "/goal").filter(|goal| acts && !goal.is_empty()) {
+        Some(goal) => (goal.to_string(), Some(goal.to_string())),
+        None => (raw.trim().to_string(), None),
     }
-    (trimmed.to_string(), None)
 }
 
 pub fn send_prompt(app: &mut App) {
@@ -519,6 +575,10 @@ pub fn send_prompt(app: &mut App) {
     if let Some(question) = side::question_of(&raw) {
         app.agent.autonomous.prompt_text.clear();
         side::open_and_ask(app, question, None);
+        return;
+    }
+    if let Some(words) = slash(&raw, "/fork").map(str::to_string) {
+        fork_from_composer(app, raw, words);
         return;
     }
     if send_turn(app, raw, true) {
@@ -540,7 +600,6 @@ pub struct RunPlan {
 }
 
 impl RunPlan {
-    /// The options this plan gives the loop, the same for a run and for counting its request.
     /// The reference documents of the message.
     fn documents(&self) -> Vec<ContextDocument> {
         let mut docs: Vec<ContextDocument> = self
@@ -696,9 +755,17 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         // An external agent's model gets the words too: credentials stay out of them.
         let scrubber = protect::ModelVisibleScrubber::new(Some(&host.vault));
         let mut words = scrubber.scrub(&words);
+        let mut documents = plan.documents();
+        documents.extend(
+            registry
+                .lock()
+                .get(&chat_id)
+                .filter(|t| t.untold)
+                .map(|t| earlier_conversation(&t.history, &scrubber)),
+        );
         // What is attached goes with them, framed as the built-in agent gets it.
         words.push_str(&::agent::build_documents_block(
-            &plan.documents(),
+            &documents,
             &policy::generate_run_nonce(),
             &scrubber,
         ));
@@ -707,15 +774,71 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
     }
 
     let ui = app.ui.clone();
+    let linked = &app.agent.linked;
+    let named = linked.endpoint(linked.answering(&plan.setup));
     host.runtime().spawn(run_autonomous_task(RunRequest {
         host: Arc::clone(&host),
         registry,
         ui,
         chat_id,
         plan,
+        named,
         cancel,
     }));
     true
+}
+
+/// The conversation a fork brought along, as the reference an external agent's new session gets
+/// with the first message. Of a long one it is the newest part, and of a long message its start.
+fn earlier_conversation(
+    history: &[AgentMessage],
+    scrubber: &protect::ModelVisibleScrubber<'_>,
+) -> ContextDocument {
+    /// Under what one document may take of a request.
+    const MAX_BYTES: usize = 40 * 1024;
+    const MAX_MESSAGE_BYTES: usize = 10 * 1024;
+    const MAX_TOOL_BYTES: usize = 1_000;
+    // Secrets go before anything is cut: half of one would not be known.
+    let short = |text: &str, max| clip(&scrubber.scrub(text), max);
+    let mut parts: Vec<String> = Vec::new();
+    let mut room = MAX_BYTES;
+    for message in history.iter().rev() {
+        let words = match message {
+            AgentMessage::System { .. } => continue,
+            AgentMessage::User { content } => {
+                format!("Operator: {}", short(content, MAX_MESSAGE_BYTES))
+            }
+            AgentMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let calls: String = tool_calls
+                    .iter()
+                    .map(|c| {
+                        let arguments = short(&c.arguments.to_string(), MAX_TOOL_BYTES);
+                        format!("\nCalled {} {arguments}", c.name)
+                    })
+                    .collect();
+                let said = short(content, MAX_MESSAGE_BYTES);
+                // Each part is clean by now, so many calls can be cut as one.
+                clip(&format!("Agent: {said}{calls}"), 2 * MAX_MESSAGE_BYTES)
+            }
+            AgentMessage::ToolResult { name, content, .. } => {
+                format!("Result of {name}: {}", short(content, MAX_TOOL_BYTES))
+            }
+        };
+        let Some(left) = room.checked_sub(words.len() + 2) else {
+            break;
+        };
+        room = left;
+        parts.push(words);
+    }
+    parts.reverse();
+    ContextDocument {
+        name: "Earlier conversation: this chat continues it".to_string(),
+        history_id: None,
+        text: parts.join("\n\n"),
+    }
 }
 
 struct RunRequest {
@@ -724,6 +847,8 @@ struct RunRequest {
     ui: Option<Proxy<App>>,
     chat_id: ChatId,
     plan: RunPlan,
+    /// The model the composer named, when it knew one.
+    named: Option<Endpoint>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -883,7 +1008,7 @@ pub(super) struct Resolved {
     pub kind: LlmKind,
 }
 
-pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result<Resolved, String> {
+fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result<Resolved, String> {
     let id = match backend {
         Some(Backend::Provider(id)) => Some(id.as_str()),
         _ => None,
@@ -913,7 +1038,7 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
                 id: "ollama-local".to_string(),
                 name: "Ollama".to_string(),
                 provider: LlmProviderKind::Ollama,
-                base_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+                base_url: FALLBACK_URL.to_string(),
                 model: FALLBACK_MODEL.to_string(),
                 api_key: None,
                 enabled: true,
@@ -924,6 +1049,20 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
             kind: LlmKind::Ollama,
         }),
     }
+}
+
+/// The provider that does the work of `role`, or the chat's own when none is set for it.
+pub(super) fn resolve_for(
+    host: &Host,
+    role: Option<ModelRole>,
+    backend: Option<&Backend>,
+) -> Result<Resolved, String> {
+    let own = role
+        .map(|role| settings::role_provider(host, role))
+        .transpose()?
+        .flatten()
+        .map(Backend::Provider);
+    resolve_provider(host, own.as_ref().or(backend))
 }
 
 fn finish_with_error(
@@ -951,6 +1090,7 @@ async fn run_autonomous_task(req: RunRequest) {
         ui,
         chat_id,
         plan,
+        named,
         cancel,
     } = req;
     let began = policy::stop::Ticket::now();
@@ -964,14 +1104,23 @@ async fn run_autonomous_task(req: RunRequest) {
     let resolved = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
         let backend = plan.setup.backend.clone();
-        move || resolve_provider(&host, backend.as_ref())
+        let role = plan.setup.mode.run_mode().model_role();
+        move || {
+            let main = resolve_for(&host, role, backend.as_ref())?;
+            // Only when one is set: the run's own model does the small jobs otherwise.
+            let small = match settings::role_provider(&host, ModelRole::Small)? {
+                Some(id) => Some(resolve_provider(&host, Some(&Backend::Provider(id)))?),
+                None => None,
+            };
+            Ok::<_, String>((main, small))
+        }
     })
     .await
     .map_err(|e| e.to_string())
     .and_then(|res| res);
     // Unreadable settings or secrets must stop the run, not quietly send it to a keyless local
     // model.
-    let resolved = match resolved {
+    let (resolved, small) = match resolved {
         Ok(resolved) => resolved,
         Err(err) => {
             finish_with_error(
@@ -985,10 +1134,26 @@ async fn run_autonomous_task(req: RunRequest) {
         }
     };
     let Resolved { entry, name, kind } = resolved;
+    if named.is_some_and(|(url, model)| url != entry.base_url || model != entry.model) {
+        if let Some(proxy) = &ui {
+            proxy.send(|app: &mut App, _| super::load_agent_settings(app));
+        }
+        finish_with_error(&registry, &ui, chat_id, SETTINGS_CHANGED.to_string());
+        persist_now(&host, &registry, chat_id).await;
+        return;
+    }
     let base_url = entry.base_url.clone();
     let entries = settings::llm_pool_entries(&host, entry);
     let session = format!("agent-task-{chat_id}-{}", now_ms());
     let gate = ModelGate::for_workspace(&host.store, "agent", session.clone());
+    let small_backend = small.map(|small| {
+        let entries = settings::llm_pool_entries(&host, small.entry);
+        Arc::new(LlmPool::new(
+            entries,
+            host.llm_breakers.clone(),
+            gate.clone(),
+        )) as Arc<dyn LlmBackend>
+    });
     let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate)
         .with_reasoning_effort(plan.setup.effort.reasoning());
 
@@ -1006,6 +1171,7 @@ async fn run_autonomous_task(req: RunRequest) {
     let options = AutonomousRunOptions {
         pacer: Some(pacer),
         controls: Some(host.traffic().unpaced()),
+        small_backend,
         cancel: Some(cancel),
         approver: Some(build_approver(
             Arc::clone(&host),
@@ -1205,6 +1371,35 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_long_message_is_shortened_and_does_not_push_out_the_earlier_ones() {
+        let token = ["gh", "p_", "1234567890abcdefABCDEF1234567890wxyz"].concat();
+        let history = [
+            AgentMessage::User {
+                content: "find the admin page".into(),
+            },
+            AgentMessage::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "write_file".into(),
+                    arguments: json!({ "text": "a".repeat(60_000) }),
+                }],
+            },
+            AgentMessage::Assistant {
+                // The secret lies over the place where the message is cut.
+                content: format!("{} {token} {}", "b ".repeat(5_112), "c ".repeat(30_000)),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let scrubber = protect::ModelVisibleScrubber::new(None);
+        let text = earlier_conversation(&history, &scrubber).text;
+        assert!(text.contains("Operator: find the admin page"));
+        assert!(text.contains("Called write_file") && text.contains("Agent: b b"));
+        assert!(!text.contains(&token[..8]), "a part of the secret is told");
+        assert!(text.len() <= 40 * 1024);
+    }
 
     #[test]
     fn retry_sends_the_newest_user_message_not_the_composer() {

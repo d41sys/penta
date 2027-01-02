@@ -799,7 +799,7 @@ async fn send_limited_now(
         }
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| VerifyError::InvalidSpec(format!("invalid header name '{k}': {e}")))?;
-        let value = HeaderValue::from_str(v).map_err(|e| {
+        let value = HeaderValue::from_bytes(v.as_bytes()).map_err(|e| {
             VerifyError::InvalidSpec(format!("invalid header value for '{k}': {e}"))
         })?;
         validated_headers.push((name, value));
@@ -1032,8 +1032,8 @@ async fn prepare_under(
         }
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| denied(format!("request hook error: {e}")))?;
-        let value =
-            HeaderValue::from_str(value).map_err(|e| denied(format!("request hook error: {e}")))?;
+        let value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|e| denied(format!("request hook error: {e}")))?;
         request.headers_mut().append(name, value);
     }
     let held = proxy::hold(Some(controls), host_port, "verify_poc", &asked.method)

@@ -6,12 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
+use agent::ModelRole;
 use domain::init_workspace;
 use serde_json::json;
 use weft::Runtime;
 use weft::script::{Options, run};
 
 use super::autonomous::sync;
+use super::live::{self, two_providers};
 use super::model::{AgentEntry, Backend, FinishReason, PlanStep, Setup, ToolStatus};
 use crate::App;
 
@@ -40,12 +42,16 @@ fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
 
 /// Pictures of the pane as it is now, named `state`, when `PENTA_AGENT_SHOTS` names a folder.
 fn pictures(rt: &mut Runtime<App>, state: &str) {
+    pictures_at(rt, state, &[(1512, 949), (1280, 800), (900, 600)]);
+}
+
+fn pictures_at(rt: &mut Runtime<App>, state: &str, sizes: &[(u32, u32)]) {
     let Some(dir) = std::env::var_os("PENTA_AGENT_SHOTS").map(PathBuf::from) else {
         return;
     };
     std::fs::create_dir_all(dir.join("trees")).unwrap();
     let mut s = String::new();
-    for (w, h) in [(1512, 949), (1280, 800), (900, 600)] {
+    for (w, h) in sizes {
         for theme in ["light", "dark"] {
             let on = if theme == "dark" { "on" } else { "off" };
             s.push_str(&format!(
@@ -296,4 +302,52 @@ fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
     step(&mut rt, &shots, "press agent-new-chat\ntick 100\nsettle\n");
     assert_eq!(rt.state().agent.autonomous.selected_id, None);
     assert!(rt.rect_of("agent-empty-prompt-0").is_some());
+}
+
+#[test]
+fn a_model_set_for_plans_in_settings_is_the_one_a_plan_chat_names() {
+    let sizes = &[(1280, 800), (900, 600)];
+    // No request is sent: the port is never connected to.
+    let linked = two_providers(([127, 0, 0, 1], 9).into());
+    let folder = live::workspace("roles-settings", linked);
+    let (mut rt, shots) = live::open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "key , cmd\ntick 300\nsettle\npress settings-nav-agents\ntick 300\nsettle\n\
+         press settings-agent-role-reasoning\ntick 200\nsettle\n",
+    );
+    pictures_at(&mut rt, "roles-open", sizes);
+    step(
+        &mut rt,
+        &shots,
+        "press settings-agent-role-reasoning:list:2\ntick 100\n",
+    );
+    live::until(&mut rt, "the composer to know the choice", |a| {
+        a.agent.linked.role_provider(ModelRole::Reasoning).is_some()
+    });
+    step(&mut rt, &shots, "tick 300\nsettle\n");
+    pictures_at(&mut rt, "roles", sizes);
+
+    rt.update(|app, _| {
+        let mut entries = conversation();
+        entries.truncate(3);
+        seed_chat(app, "Invoice IDOR", entries, false, "");
+    });
+    step(
+        &mut rt,
+        &shots,
+        "key k cmd\ntick 100\nsettle\ntype Agent\ntick 100\nkey Enter\ntick 300\nsettle\n\
+         press agent-reply-2-4-fork\ntick 100\npress agent-mode\ntick 100\npress agent-mode:menu:1\n\
+         a11y on\ntick 300\nsettle\nexpect agent-model disabled = true\n\
+         expect agent-model tooltip = model-b answers in Plan mode. Change it in Settings › Agents, under “Plans and code review”.\n",
+    );
+    pictures_at(&mut rt, "forked-plan", sizes);
+    let fork = rt.state().agent.autonomous.selected_id.unwrap();
+    step(
+        &mut rt,
+        &shots,
+        &format!("press agent-chat-menu-{fork}\ntick 200\nsettle\n"),
+    );
+    pictures_at(&mut rt, "chat-menu", sizes);
 }

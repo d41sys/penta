@@ -1104,7 +1104,7 @@ fn validate_header_pair(name: &str, value: &str) -> Result<(), String> {
         ));
     }
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-        || HeaderValue::from_str(value).is_err()
+        || HeaderValue::from_bytes(value.as_bytes()).is_err()
     {
         return Err(format!(
             "invalid expanded HTTP header value for '{name}': contains forbidden CR/LF/NUL or invalid header characters"
