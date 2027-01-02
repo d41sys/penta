@@ -1235,6 +1235,25 @@ fn explaining_beside_an_external_agents_chat_names_the_model_and_waits_for_you()
 }
 
 #[test]
+fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (addr, seen) = provider();
+    let mut settings = two_providers(addr);
+    settings
+        .roles
+        .set(agent::ModelRole::Small, Some("p-b".to_string()));
+    let folder = workspace("explain-small", settings);
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "it was sent unasked");
+    let named = super::side::outside_model(rt.state());
+    assert_eq!(named.as_deref(), Some("model-b (Fake p-b)"));
+}
+
+#[test]
 fn explaining_asks_beside_the_chat_with_the_attached_request() {
     use crate::panes::message::{Agent, ask_agent};
     let (addr, seen) = provider();
@@ -1338,6 +1357,23 @@ fn acp_prompted(name: &str, on_prompt: &str) -> (Runtime<App>, PathBuf) {
     run_beside(&mut rt);
     send(&mut rt, &shots, "work");
     (rt, shots)
+}
+
+#[test]
+fn a_fork_made_while_the_external_agent_works_does_not_stop_it() {
+    let (mut rt, shots) = acp_prompted("acp-fork-busy", "sleep 2");
+    let original = rt.state().agent.autonomous.selected_id.unwrap();
+    until(&mut rt, "the session", |a| a.agent.acp.session.is_some());
+    send(&mut rt, &shots, "/fork try the other way");
+    let app = rt.state();
+    assert_ne!(app.agent.autonomous.selected_id, Some(original));
+    assert_eq!(app.agent.autonomous.prompt_text, "try the other way");
+    until(&mut rt, "the original's answer", |a| {
+        let chat = a.agent.autonomous.registry.view(original).unwrap();
+        chat.entries.iter().any(|e| {
+            matches!(e, AgentEntry::Finished { reason, .. } if *reason == FinishReason::Answered)
+        })
+    });
 }
 
 /// From here work runs beside the window, as in a real one: headless, the app waits for each
@@ -1571,27 +1607,47 @@ fn a_fork_takes_the_earlier_turns_along_and_leaves_the_original_as_it_was() {
 }
 
 #[test]
-fn an_external_agent_is_told_the_earlier_turns_of_a_fork_once() {
+fn an_external_agent_is_told_the_earlier_turns_of_a_fork_until_it_got_them() {
     let (mut rt, shots, log) = acp_chat("acp-fork");
+    // The agent of the fork fails the first message it gets.
+    let script = log.with_extension("sh");
+    let failed = log.with_extension("failed");
+    let _ = std::fs::remove_file(&failed);
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!(
+            "*'\"method\":\"session/prompt\"'*)\n      if [ ! -e '{0}' ]; then : > '{0}'; printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":-32000,\"message\":\"rate limited\"}}}}\\n' \"$id\"; continue; fi\n",
+            failed.display()
+        ),
+    );
+    // A new file: the first agent's shell still reads the old one.
+    std::fs::remove_file(&script).unwrap();
+    std::fs::write(&script, source).unwrap();
     send(&mut rt, &shots, "/fork go on from there");
     let prompts = || -> Vec<String> {
         let log = std::fs::read_to_string(&log).unwrap_or_default();
         let sent = log.lines().filter(|l| l.contains("session/prompt"));
         sent.map(str::to_string).collect()
     };
-    until(&mut rt, "the turn in the fork", |a| {
+    until(&mut rt, "the failed turn in the fork", |a| {
         prompts().len() == 2 && chat_is_over(a)
     });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-retry"));
+    until(&mut rt, "the turn in the fork", |a| {
+        prompts().len() == 3 && chat_is_over(a)
+    });
     send(&mut rt, &shots, "and then");
-    until(&mut rt, "the next turn", |_| prompts().len() == 3);
+    until(&mut rt, "the next turn", |_| prompts().len() == 4);
     let prompts = prompts();
-    assert!(prompts[1].contains("go on from there"), "{}", prompts[1]);
-    assert!(
-        prompts[1].contains("Operator: hello agent") && prompts[1].contains("acp-agent-answer"),
-        "{}",
-        prompts[1]
-    );
-    assert!(!prompts[2].contains("hello agent"), "{}", prompts[2]);
+    for told in &prompts[1..3] {
+        assert!(told.contains("go on from there"), "{told}");
+        assert!(
+            told.contains("Operator: hello agent") && told.contains("acp-agent-answer"),
+            "{told}"
+        );
+    }
+    assert!(!prompts[3].contains("hello agent"), "{}", prompts[3]);
     let chat = format!("{:?}", rt.state().agent.autonomous.open);
     assert!(!chat.contains("does not remember"), "{chat}");
 }

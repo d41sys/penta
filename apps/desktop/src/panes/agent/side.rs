@@ -103,8 +103,8 @@ pub fn question_of(raw: &str) -> Option<String> {
 /// Opens the panel and asks `question` in it. It is a new question, so what an earlier one
 /// had attached is left behind; `attachment` goes with this one and the ones typed after it.
 ///
-/// An external agent does not answer here, a linked model does: beside such a chat a question
-/// with an attachment is only typed, for the person to send. Returns whether it was.
+/// Where another model than the chat's answers (see [`outside_model`]), a question with an
+/// attachment is only typed, for the person to send. Returns whether it was.
 pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachment>) -> bool {
     app.agent.side.open = true;
     if app.agent.side.busy {
@@ -133,17 +133,19 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
     false
 }
 
-/// The model that gets the attachment, when it is not the chat's own: beside an external
-/// agent's chat the model of the small jobs answers, or else the default linked one, as
-/// [`resolve_for`] picks it, and the fallbacks when it fails.
+/// The model that gets the attachment, when it is not the chat's own: the model of the small
+/// jobs, or else, beside an external agent's chat, the default linked one, as [`resolve_for`]
+/// picks it, and the fallbacks when it fails.
 pub(super) fn outside_model(app: &App) -> Option<String> {
     let attached = app.agent.side.attached.as_ref()?;
-    if !attached.backend.as_ref().is_some_and(Backend::is_acp) {
-        return None;
-    }
     let linked = &app.agent.linked;
     let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
     let small = linked.role_provider(ModelRole::Small);
+    let backend = attached.backend.as_ref();
+    if !backend.is_some_and(Backend::is_acp) {
+        let own = linked.provider_for(backend).map(|p| &p.id);
+        small.filter(|p| Some(&p.id) != own)?;
+    }
     let Some(first) = small.or_else(|| linked.provider_for(None)) else {
         return Some(if linked.loaded {
             format!("{FALLBACK_MODEL} (Ollama)")
@@ -447,7 +449,14 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let outside = outside_model(app);
     let attached = side.attached.as_ref().map(|a| {
         let goes = match &outside {
-            Some(model) => cx.format("agent.side.outside", &[("model", model)]),
+            Some(model) => {
+                let key = if a.backend.as_ref().is_some_and(Backend::is_acp) {
+                    "agent.side.outside"
+                } else {
+                    "agent.side.small"
+                };
+                cx.format(key, &[("model", model)])
+            }
             None => cx.text("agent.side.attached").to_string(),
         };
         col()

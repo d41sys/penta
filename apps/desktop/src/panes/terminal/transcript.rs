@@ -4,9 +4,10 @@
 //! Nothing is recorded while the terminal runs: the file is made from the rows the terminal
 //! keeps anyway (as many as Settings › Terminal says), when it is asked for. They come after the
 //! emulator, which has carried out the escape sequences and joined what came in pieces, and the
-//! rows it wrapped are put together again, so a secret is whole when it is looked for.
+//! rows it wrapped are put together again, so a secret is whole when it is looked for. A line of
+//! which that cannot be said is left out.
 
-use std::sync::Arc;
+use std::ops::Range;
 
 use protect::ModelVisibleScrubber;
 use serde::Serialize;
@@ -14,6 +15,7 @@ use weft::kit::Tone;
 
 use super::TerminalTab;
 use super::blocks::MAX_TEXT;
+use super::screen::Rows;
 use crate::App;
 use crate::host::{Host, now_ms};
 
@@ -29,9 +31,26 @@ pub(super) struct Transcript {
     saved_at_ms: i64,
     /// The oldest lines are not here: the scrollback did not keep them.
     older_lines_gone: bool,
+    /// Lines are missing: the window's width changed over them under a full-screen program.
+    lines_left_out: bool,
     /// The commands the shell's hooks reported; empty for a shell without them.
     commands: Vec<Command>,
     text: String,
+    /// What the texts are made from.
+    #[serde(skip)]
+    rows: Rows,
+}
+
+/// How a save ended.
+enum Saved {
+    File {
+        path: String,
+        lines_left_out: bool,
+    },
+    /// There was nothing to write, or only pieces of lines.
+    Nothing {
+        held_back: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -43,6 +62,8 @@ struct Command {
     exit_status: Option<i32>,
     duration_ms: Option<u64>,
     output: String,
+    #[serde(skip)]
+    output_rows: Range<u64>,
 }
 
 /// A command as the block keeps it. One cut at the length a block keeps loses its last word,
@@ -58,41 +79,46 @@ fn whole_words(command: &str) -> String {
 }
 
 impl Transcript {
-    /// What `tab` holds now, not cleaned yet.
-    pub(super) fn of(tab: &TerminalTab, format: Format) -> Self {
+    /// What `tab` holds now. Its texts are made by [`Transcript::render`].
+    fn of(tab: &TerminalTab, format: Format) -> Self {
         let screen = &tab.screen;
-        let first = screen.first_whole_row();
+        let rows = screen.rows();
         let commands = screen.blocks().list().iter().filter_map(|b| {
             let refused = b.refused.as_ref();
             let command = b.command.as_deref().or(refused.map(|r| &*r.command))?;
-            let out = b.out_start.map(|from| {
-                let to = b.end.unwrap_or(u64::MAX);
-                screen.unwrapped(from.max(first), to)
-            });
             Some(Command {
                 folder: b.prompt.as_ref().map(|p| p.cwd.clone()).unwrap_or_default(),
                 command: whole_words(command),
                 refused: refused.map(|r| r.reason.clone()),
                 exit_status: b.status,
                 duration_ms: b.duration_ms,
-                output: out.unwrap_or_default(),
+                output: String::new(),
+                output_rows: b
+                    .out_start
+                    .map_or(0..0, |from| from..b.end.unwrap_or(u64::MAX)),
             })
         });
         Self {
             terminal: tab.title.clone(),
             saved_at_ms: now_ms(),
             older_lines_gone: screen.first_row() > 0,
+            lines_left_out: rows.resized(),
             commands: match format {
                 Format::Text => Vec::new(),
                 Format::Json => commands.collect(),
             },
-            text: screen.unwrapped(first, u64::MAX),
+            text: String::new(),
+            rows,
         }
     }
 
     /// The file's words: no control character, no secret of the vault, nothing that looks like
-    /// a credential.
-    pub(super) fn render(mut self, format: Format, host: &Host) -> Result<String, String> {
+    /// a credential. `None` when there are none. It takes long for a long scrollback.
+    fn render(mut self, format: Format, host: &Host) -> Result<Option<String>, String> {
+        self.text = self.rows.text(0..u64::MAX);
+        if self.text.is_empty() {
+            return Ok(None);
+        }
         let scrubber = ModelVisibleScrubber::new(Some(&host.vault));
         let clean = |text: &mut String| {
             // The vault's own secrets first, while they are whole.
@@ -100,18 +126,21 @@ impl Transcript {
         };
         clean(&mut self.text);
         if format == Format::Text {
-            return Ok(self.text);
+            return Ok(Some(self.text));
         }
         clean(&mut self.terminal);
         for c in &mut self.commands {
             clean(&mut c.folder);
             clean(&mut c.command);
+            c.output = self.rows.text(c.output_rows.clone());
             clean(&mut c.output);
             if let Some(reason) = &mut c.refused {
                 clean(reason);
             }
         }
-        serde_json::to_string(&self).map_err(|e| e.to_string())
+        serde_json::to_string(&self)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -127,10 +156,6 @@ pub(super) fn save(app: &mut App, format: Format) {
         return;
     }
     let transcript = Transcript::of(tab, format);
-    if transcript.text.is_empty() {
-        app.toast(Tone::Neutral, app.text("terminal.transcript.empty"));
-        return;
-    }
     app.spawn(
         async move {
             let file = format!(
@@ -141,19 +166,41 @@ pub(super) fn save(app: &mut App, format: Format) {
                     Format::Json => "json",
                 }
             );
+            let lines_left_out = transcript.lines_left_out;
+            let held_back = transcript.rows.leaves_out();
             let words = tokio::task::spawn_blocking({
-                let host = Arc::clone(&host);
+                let host = host.clone();
                 move || transcript.render(format, &host)
             })
             .await
             .map_err(|e| e.to_string())??;
-            host.save_export(file, words).await
+            let Some(words) = words else {
+                return Ok(Saved::Nothing { held_back });
+            };
+            let path = host.save_export(file, words).await?;
+            Ok(Saved::File {
+                path,
+                lines_left_out,
+            })
         },
-        |app, _, result| match result {
-            Ok(path) => app.toast(
-                Tone::Success,
-                app.format("terminal.transcript.saved", &[("path", &path)]),
-            ),
+        |app, _, result: Result<Saved, String>| match result {
+            Ok(Saved::File {
+                path,
+                lines_left_out,
+            }) => {
+                let key = if lines_left_out {
+                    "terminal.transcript.saved_in_part"
+                } else {
+                    "terminal.transcript.saved"
+                };
+                app.toast(Tone::Success, app.format(key, &[("path", &path)]));
+            }
+            Ok(Saved::Nothing { held_back: true }) => {
+                app.toast(Tone::Warning, app.text("terminal.transcript.held_back"));
+            }
+            Ok(Saved::Nothing { held_back: false }) => {
+                app.toast(Tone::Neutral, app.text("terminal.transcript.empty"));
+            }
             Err(e) => app.toast(
                 Tone::Danger,
                 app.format("terminal.transcript.not_saved", &[("error", &e)]),

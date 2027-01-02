@@ -92,6 +92,8 @@ struct SavedChat {
     grants: Vec<ApprovalScope>,
     #[serde(default)]
     acp_session: Option<AcpResume>,
+    #[serde(default)]
+    untold: bool,
 }
 
 /// The external agent's session of a chat, to continue it after it stopped.
@@ -121,6 +123,9 @@ pub struct TaskRecord {
     pub entries: Vec<AgentEntry>,
     pub grants: Vec<ApprovalScope>,
     pub acp_session: Option<AcpResume>,
+    /// An external agent has not been told `history` yet: a fork brought it along, and no
+    /// message of the fork has got through.
+    pub untold: bool,
     pub history: Vec<AgentMessage>,
     pub pending: HashMap<String, PendingCall>,
     pub cancel: Arc<AtomicBool>,
@@ -183,12 +188,6 @@ impl TaskRecord {
         }
     }
 
-    /// The conversation an external agent's new session has to be told of: a fork brings one
-    /// along, and only a session of its own knows it.
-    pub fn untold(&self) -> Option<&[AgentMessage]> {
-        (self.acp_session.is_none() && !self.history.is_empty()).then_some(&*self.history)
-    }
-
     /// The entries up to and including the reply made at `up_to` (all of them for `None`), and
     /// the conversation the model is given of them. `None` when there is no such reply.
     fn until(&self, up_to: Option<i64>) -> Option<(Vec<AgentEntry>, Vec<AgentMessage>)> {
@@ -247,6 +246,7 @@ impl TaskRecord {
             entries,
             grants: saved.grants,
             acp_session: saved.acp_session,
+            untold: saved.untold,
             history: saved.history,
             pending: HashMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -427,6 +427,7 @@ impl TaskRegistry {
         let setup = source.setup.clone();
         let id = self.add(&mut guard, title, setup, Some(from))?;
         if let Some(task) = guard.get_mut(&id) {
+            task.untold = task.setup.backend.as_ref().is_some_and(Backend::is_acp);
             task.entries = entries;
             task.history = history;
         }
@@ -460,6 +461,7 @@ impl TaskRegistry {
             entries: Vec::new(),
             grants: Vec::new(),
             acp_session: None,
+            untold: false,
             history: Vec::new(),
             pending: HashMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -568,6 +570,7 @@ impl TaskRegistry {
                 history: t.history.clone(),
                 grants: t.grants.clone(),
                 acp_session: t.acp_session.clone(),
+                untold: t.untold,
             });
         let chat = match saved {
             Some(saved) => {

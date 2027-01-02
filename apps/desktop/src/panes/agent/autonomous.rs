@@ -390,10 +390,21 @@ fn fork_from_composer(app: &mut App, raw: String, words: String) {
         app.agent.autonomous.prompt_text = raw;
         return;
     }
-    if !words.is_empty() {
-        app.agent.autonomous.prompt_text = words;
-        send_prompt(app);
+    if words.is_empty() {
+        return;
     }
+    app.agent.autonomous.prompt_text = words;
+    // One external agent works at a time: a message here would end the turn it is in.
+    let working = app.agent.acp.chat_id.is_some_and(|chat| {
+        let chats = app.agent.autonomous.registry.lock();
+        chats.get(&chat).is_some_and(|t| t.running)
+    });
+    let external = app.agent.autonomous.setup().backend.as_ref();
+    if working && external.is_some_and(Backend::is_acp) {
+        app.toast(Tone::Warning, app.text("agent.fork.not_sent"));
+        return;
+    }
+    send_prompt(app);
 }
 
 pub fn delete_chat(app: &mut App, id: ChatId) {
@@ -545,7 +556,6 @@ pub struct RunPlan {
 }
 
 impl RunPlan {
-    /// The options this plan gives the loop, the same for a run and for counting its request.
     /// The reference documents of the message.
     fn documents(&self) -> Vec<ContextDocument> {
         let mut docs: Vec<ContextDocument> = self
@@ -705,8 +715,8 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
             registry
                 .lock()
                 .get(&chat_id)
-                .and_then(|t| t.untold())
-                .map(earlier_conversation),
+                .filter(|t| t.untold)
+                .map(|t| earlier_conversation(&t.history, &scrubber)),
         );
         // What is attached goes with them, framed as the built-in agent gets it.
         words.push_str(&::agent::build_documents_block(
@@ -731,30 +741,42 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
 }
 
 /// The conversation a fork brought along, as the reference an external agent's new session gets
-/// with the first message. Of a long one it is the newest part.
-fn earlier_conversation(history: &[AgentMessage]) -> ContextDocument {
+/// with the first message. Of a long one it is the newest part, and of a long message its start.
+fn earlier_conversation(
+    history: &[AgentMessage],
+    scrubber: &protect::ModelVisibleScrubber<'_>,
+) -> ContextDocument {
     /// Under what one document may take of a request.
     const MAX_BYTES: usize = 40 * 1024;
-    const MAX_RESULT_CHARS: usize = 1_000;
+    const MAX_MESSAGE_BYTES: usize = 10 * 1024;
+    const MAX_TOOL_BYTES: usize = 1_000;
+    // Secrets go before anything is cut: half of one would not be known.
+    let short = |text: &str, max| clip(&scrubber.scrub(text), max);
     let mut parts: Vec<String> = Vec::new();
     let mut room = MAX_BYTES;
     for message in history.iter().rev() {
         let words = match message {
             AgentMessage::System { .. } => continue,
-            AgentMessage::User { content } => format!("Operator: {content}"),
+            AgentMessage::User { content } => {
+                format!("Operator: {}", short(content, MAX_MESSAGE_BYTES))
+            }
             AgentMessage::Assistant {
                 content,
                 tool_calls,
             } => {
                 let calls: String = tool_calls
                     .iter()
-                    .map(|c| format!("\nCalled {} {}", c.name, c.arguments))
+                    .map(|c| {
+                        let arguments = short(&c.arguments.to_string(), MAX_TOOL_BYTES);
+                        format!("\nCalled {} {arguments}", c.name)
+                    })
                     .collect();
-                format!("Agent: {content}{calls}")
+                let said = short(content, MAX_MESSAGE_BYTES);
+                // Each part is clean by now, so many calls can be cut as one.
+                clip(&format!("Agent: {said}{calls}"), 2 * MAX_MESSAGE_BYTES)
             }
             AgentMessage::ToolResult { name, content, .. } => {
-                let shown: String = content.chars().take(MAX_RESULT_CHARS).collect();
-                format!("Result of {name}: {shown}")
+                format!("Result of {name}: {}", short(content, MAX_TOOL_BYTES))
             }
         };
         let Some(left) = room.checked_sub(words.len() + 2) else {
@@ -1231,6 +1253,35 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_long_message_is_shortened_and_does_not_push_out_the_earlier_ones() {
+        let token = ["gh", "p_", "1234567890abcdefABCDEF1234567890"].concat();
+        let history = [
+            AgentMessage::User {
+                content: "find the admin page".into(),
+            },
+            AgentMessage::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "write_file".into(),
+                    arguments: json!({ "text": "a".repeat(60_000) }),
+                }],
+            },
+            AgentMessage::Assistant {
+                // The secret lies over the place where the message is cut.
+                content: format!("{} {token} {}", "b ".repeat(5_112), "c ".repeat(30_000)),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let scrubber = protect::ModelVisibleScrubber::new(None);
+        let text = earlier_conversation(&history, &scrubber).text;
+        assert!(text.contains("Operator: find the admin page"));
+        assert!(text.contains("Called write_file") && text.contains("Agent: b b"));
+        assert!(!text.contains(&token[..8]), "a part of the secret is told");
+        assert!(text.len() <= 40 * 1024);
+    }
 
     #[test]
     fn retry_sends_the_newest_user_message_not_the_composer() {

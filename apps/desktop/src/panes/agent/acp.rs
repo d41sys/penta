@@ -1280,10 +1280,9 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 app.agent.acp.session = Some(view);
                 app.agent.acp.status = BridgeStatus::Ready;
                 let earlier = with_chat(app, chat_id, |t| {
-                    // What a fork brought along goes with its first message.
-                    let told = t.untold().is_some();
                     t.acp_session = resume;
-                    if told {
+                    // What a fork brought along goes with the next message.
+                    if t.untold {
                         return 0;
                     }
                     t.entries
@@ -1484,6 +1483,9 @@ fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
             })
         },
         move |app, _, result| {
+            if result.is_ok() {
+                with_chat(app, chat_id, |t| t.untold = false);
+            }
             if app.agent.acp.status == BridgeStatus::Running {
                 app.agent.acp.status = if app.agent.acp.session.is_some() {
                     BridgeStatus::Ready
