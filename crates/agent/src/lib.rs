@@ -68,7 +68,7 @@ pub use cti_refresh::{
     CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
     refresh_kev,
 };
-pub use effect_gate::{tool_call_deletes, tool_call_doubt};
+pub use effect_gate::{call_requests, tool_call_deletes, tool_call_doubt};
 pub use egress::ModelGate;
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,

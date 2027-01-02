@@ -56,7 +56,8 @@ pub fn tool_call_doubt(call: &ToolCall) -> Option<String> {
 }
 
 /// What a call's arguments ask to send: each request's effect, method and URL.
-fn call_requests(call: &ToolCall) -> Vec<(Effect, &str, &str)> {
+#[must_use]
+pub fn call_requests(call: &ToolCall) -> Vec<(Effect, &str, &str)> {
     argument_sets(call).filter_map(request).collect()
 }
 

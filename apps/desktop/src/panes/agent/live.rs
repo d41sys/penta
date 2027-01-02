@@ -711,6 +711,48 @@ fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
 }
 
 #[test]
+fn always_allow_on_an_acp_card_after_the_signed_scope_stopped_holding_is_a_no_and_is_not_kept() {
+    let (mut rt, shots, log) = acp_asking(
+        "acp-scope-ended",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "fetch", "kind": "fetch",
+            "rawInput": { "url": "http://127.0.0.1:9/" },
+        }),
+    );
+    let host = rt.state().host.clone().unwrap();
+    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], Vec::new(), true);
+    host.runtime()
+        .block_on(async { *host.scope.lock().await = scope.clone() });
+    send(&mut rt, &shots, "fetch it");
+    until(&mut rt, "the approval card", |a| {
+        !a.agent.acp.permissions.is_empty()
+    });
+    let ended = scope.with_signed_scope(
+        &host.workspace_dir,
+        Err::<Option<String>, _>("its data is gone"),
+    );
+    host.runtime()
+        .block_on(async { *host.scope.lock().await = ended });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\npress agent-acp-perm-always\ntick 100",
+    );
+    let told = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|l| l["id"] == 901 && l.get("result").is_some())
+    };
+    until(&mut rt, "the answer", |_| told().is_some());
+    assert_eq!(told().unwrap()["result"]["outcome"]["optionId"], "no");
+    let chats = &rt.state().agent.autonomous;
+    let id = chats.selected_id.unwrap();
+    assert!(chats.registry.lock()[&id].grants.is_empty());
+}
+
+#[test]
 fn always_allow_on_an_acp_card_is_saved_with_the_chat() {
     let (mut rt, shots, _log) = acp_asking(
         "acp-saved",

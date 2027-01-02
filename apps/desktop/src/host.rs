@@ -607,12 +607,29 @@ impl Host {
         }
     }
 
+    /// What taking over `signed` keeps denied beside it.
+    pub fn denied_beside(
+        &self,
+        signed: &SignedEngagementScope,
+    ) -> impl Future<Output = Result<::host::DeniedBeside, String>> + Send + 'static {
+        let store = self.store.clone();
+        let layout = WorkspaceLayout::from_root(&self.workspace_dir);
+        let spec = signed.spec.clone();
+        async move {
+            tokio::task::spawn_blocking(move || ::host::denied_beside(&layout, &store, &spec))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Trust the key that signed `signed` from now on and make it the workspace's scope.
     pub fn take_signed_scope(
         &self,
         signed: SignedEngagementScope,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         self.change_signed_scope(move |layout, store| {
+            // An import that will fail on these trusts no key.
+            ::host::denied_beside(layout, store, &signed.spec)?;
             policy::trust_scope_signer(&signed).map_err(|e| e.to_string())?;
             ::host::take_signed_scope(layout, store, &signed)
         })

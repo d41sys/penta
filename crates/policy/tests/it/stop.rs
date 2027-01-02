@@ -123,12 +123,17 @@ async fn a_stop_of_what_sends_leaves_the_rest_and_the_switches_alone() -> Outcom
     }
     let switch = stop::on_stop(|| vec!["switched off".to_string()]);
     let model = stop::begin(WorkKind::ModelRequest);
+    let started = stop::Ticket::now();
+    assert_eq!(started.stopped_by(), None);
     let waiting = tokio::spawn(stop::run(
         WorkKind::Scan,
         tokio::time::sleep(Duration::from_secs(600)),
     ));
 
     let report = stop::stop_sending(Duration::from_secs(5)).await;
+
+    assert_eq!(started.stopped_by(), Some(stop::Reach::Sending));
+    assert_eq!(stop::Ticket::now().stopped_by(), None);
 
     assert_eq!(report.stopped.get(&WorkKind::Scan), Some(&1), "{report:?}");
     assert!(report.running.is_empty(), "{report:?}");

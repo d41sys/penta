@@ -1472,6 +1472,48 @@ fn a_command_that_needs_approval_waits_for_the_answer() {
 }
 
 #[test]
+fn a_command_approved_after_the_signed_scope_stopped_holding_is_refused() {
+    let Some((_guard, folder, mut rt)) = hooked("/bin/zsh") else {
+        return;
+    };
+    let host = rt.state().host.clone().unwrap();
+    host.store
+        .upsert_approval_rule(&domain::ApprovalRuleRecord {
+            id: "ask-curl".into(),
+            name: "Ask curl".into(),
+            enabled: true,
+            match_kind: "argv_prefix".into(),
+            pattern: "curl".into(),
+            action: "ask".into(),
+            created_at_ms: 1,
+        })
+        .unwrap();
+    let line = "curl http://127.0.0.1:9/";
+    command(&mut rt, &folder, line);
+    until(&mut rt, "the question", |app| {
+        app.terminal.pending_approval.is_some()
+    });
+    host.runtime().block_on(async {
+        let mut scope = host.scope.lock().await;
+        *scope = scope
+            .clone()
+            .with_signed_scope(&folder, Err::<Option<String>, _>("its data is gone"));
+    });
+    step(
+        &mut rt,
+        &folder,
+        "tick 100\nsettle\npress terminal-approval-confirm\n",
+    );
+    until(&mut rt, "the refusal", |app| {
+        blocks(app).iter().any(|b| {
+            b.refused
+                .as_ref()
+                .is_some_and(|r| r.command == line && r.reason.contains("its data is gone"))
+        })
+    });
+}
+
+#[test]
 fn the_prompt_jumps_between_commands() {
     for shell in HOOKED {
         let Some((_guard, folder, mut rt)) = hooked(shell) else {
