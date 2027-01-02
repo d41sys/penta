@@ -108,6 +108,7 @@ impl<'de> Deserialize<'de> for KeyBytes {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Key {
     kind: KeyKind,
     versions: BTreeMap<u32, KeyBytes>,
@@ -542,6 +543,14 @@ mod tests {
         };
         assert!(kms.verify(&relabelled, b"report").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_key_of_a_later_penta_is_not_written_over() -> Result<(), Box<dyn std::error::Error>> {
+        let kms = kms()?;
+        kms.create("files", KeyKind::Encryption)?;
+        let rotate = || kms.rotate("files").map(drop).map_err(|e| e.to_string());
+        crate::sealed::assert_a_later_field_is_kept(&kms.state, DOCUMENT, &["/files"], rotate)
     }
 
     #[test]

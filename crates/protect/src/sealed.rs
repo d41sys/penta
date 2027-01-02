@@ -2,7 +2,11 @@
 //! keys, machine identities with their leases, the private CA.
 //!
 //! Each is one AES-256-GCM ciphertext bound to its name, so a row cannot be edited or stand in
-//! for another. Someone who can write the database can still put back an older copy of a row.
+//! for another. A document with a field this version does not know is refused, not read without it:
+//! the next change would store it without that field, and an earlier CA or a key would be gone.
+//! What a document is made of therefore denies unknown fields.
+//!
+//! Someone who can write the database can still put back an older copy of a row.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -29,6 +33,10 @@ pub enum SealedError {
         "the stored {0} cannot be opened: it was changed, or sealed with another workspace's vault key"
     )]
     Unreadable(&'static str),
+    #[error(
+        "the stored {0} holds something this Penta does not know: a newer Penta may have written it. Nothing was changed; open this workspace with the newest Penta"
+    )]
+    Unknown(&'static str),
     #[error("the {0} could not be sealed")]
     Unsealable(&'static str),
     #[error("another process keeps changing the {0}; try again")]
@@ -36,6 +44,7 @@ pub enum SealedError {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Sealed {
     nonce_b64: String,
     ciphertext_b64: String,
@@ -157,7 +166,8 @@ impl SealedState {
 
     fn unseal(&self, name: &'static str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, SealedError> {
         let unreadable = || SealedError::Unreadable(name);
-        let sealed: Sealed = serde_json::from_str(sealed).map_err(|_| unreadable())?;
+        let sealed: Sealed =
+            serde_json::from_str(sealed).map_err(|_| SealedError::Unknown(name))?;
         let nonce: [u8; 12] = STANDARD
             .decode(&sealed.nonce_b64)
             .ok()
@@ -180,7 +190,45 @@ impl SealedState {
 }
 
 fn parse<T: DeserializeOwned>(name: &'static str, plain: &[u8]) -> Result<T, SealedError> {
-    serde_json::from_slice(plain).map_err(|_| SealedError::Unreadable(name))
+    serde_json::from_slice(plain).map_err(|_| SealedError::Unknown(name))
+}
+
+/// For the tests of each document: with a field of a later version in any of `parts` (JSON
+/// pointers), `change` is refused and what is stored stays as it is.
+#[cfg(test)]
+pub(crate) fn assert_a_later_field_is_kept(
+    state: &SealedState,
+    name: &'static str,
+    parts: &[&str],
+    change: impl Fn() -> Result<(), String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::Value;
+    let known: Value = state.read(name)?;
+    for part in parts {
+        let mut later = known.clone();
+        later
+            .pointer_mut(part)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("no object at {part:?}"))?
+            .insert("from_later".into(), Value::Bool(true));
+        let put = |value: &Value| {
+            state.update(name, |stored: &mut Value| {
+                stored.clone_from(value);
+                Ok::<_, SealedError>(())
+            })
+        };
+        put(&later)?;
+        let stored = state.store().sealed_document(name)?;
+        let refused = change()
+            .err()
+            .ok_or_else(|| format!("{part:?} was ignored"))?;
+        assert_eq!(refused, SealedError::Unknown(name).to_string(), "{part:?}");
+        assert_eq!(state.store().sealed_document(name)?, stored, "{part:?}");
+        put(&known)?;
+        change()?;
+        put(&known)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

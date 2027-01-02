@@ -93,6 +93,7 @@ pub enum LeaseRefusal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MachineIdentity {
     pub client_id: String,
     pub name: String,
@@ -101,6 +102,7 @@ pub struct MachineIdentity {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredIdentity {
     identity: MachineIdentity,
     secret_hash_hex: String,
@@ -121,6 +123,7 @@ pub enum LeaseState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lease {
     pub lease_id: String,
     pub client_id: String,
@@ -171,6 +174,7 @@ fn set_back(seen_ms: u64, now_ms: u64) -> bool {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Book {
     identities: BTreeMap<String, StoredIdentity>,
     leases: Vec<Lease>,
@@ -718,6 +722,31 @@ mod tests {
         ));
         leases.register("CI runner")?;
         Ok(())
+    }
+
+    #[test]
+    fn programs_and_leases_of_a_later_penta_are_not_written_over()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let mut vault = SecretVault::from_master_key([3_u8; 32]);
+        vault.put_secret("prod", "", "token", "value", AccessBundle::deny_all())?;
+        vault.save_to_store(&store)?;
+        let leases =
+            LeaseBroker::open(SealedState::open(&vault, &store, ProtectionAuditLog::new()))?;
+        let (ci, _) = leases.register("ci")?;
+        leases.grant(&vault, &ci.client_id, "prod/token", 600)?;
+        let program = format!("/identities/{}", ci.client_id);
+        crate::sealed::assert_a_later_field_is_kept(
+            &leases.state,
+            DOCUMENT,
+            &["", "/leases/0", &program, &format!("{program}/identity")],
+            || {
+                leases
+                    .register("other")
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 
     #[test]

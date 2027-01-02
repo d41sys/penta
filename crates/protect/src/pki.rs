@@ -115,6 +115,7 @@ pub enum CertState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssuedCertRecord {
     pub serial: String,
     /// The name of the authority that issued it.
@@ -131,6 +132,7 @@ pub struct IssuedCertRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revocation {
     pub at_ms: u64,
     pub reason: RevocationReason,
@@ -195,6 +197,7 @@ fn first_name() -> String {
 struct AuthorityKey(String);
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Authority {
     #[serde(default = "first_name")]
     name: String,
@@ -814,6 +817,23 @@ mod tests {
         assert!(ca(1, &store).signed_crl(Some("other")).is_err());
         assert_eq!(ca(1, &store).list()?.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn a_ca_of_a_later_penta_is_not_written_over() -> Result<(), Box<dyn std::error::Error>> {
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let ca = ca(1, &store);
+        let issue = || ca.issue("one.lab", &[], CertTemplate::ServerTls, 24);
+        let serial = issue()?.record.serial;
+        ca.revoke(&serial, RevocationReason::Superseded)?;
+        ca.replace_authority()?;
+        let old = format!("/earlier/0/issued/{serial}");
+        crate::sealed::assert_a_later_field_is_kept(
+            &ca.state,
+            DOCUMENT,
+            &["", "/earlier/0", &old, &format!("{old}/revoked")],
+            || issue().map(drop).map_err(|e| e.to_string()),
+        )
     }
 
     #[test]
