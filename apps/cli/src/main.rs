@@ -14,6 +14,8 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod review_cmd;
+mod scope_cmd;
 mod script_cmd;
 mod search_cmd;
 mod traffic_cmd;
@@ -34,7 +36,7 @@ use agent::{
     ModelProfile, ReplayLlmBackend, ScanFormat, StopReason, ingest_scan_output,
     run_autonomous_loop_with_options,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use doctor::{
     DoctorOptions, GateLane, SeverityThreshold, evaluate_severity_gate, gate_findings_from_store,
     load_findings_for_gate, run_doctor_diagnostics, validate_workspace_and_sqlite,
@@ -55,13 +57,13 @@ use domain::{
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpTraffic, McpWriteContext,
-    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
-    handle_mcp_server_request_with_ctx, installer,
+    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, RegistrySignature, TrustRoots,
+    Unsigned, handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
-    parse_burp_scope,
+    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SavedScope,
+    ScopePolicy, ScopeRuleKind, SignedScope, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold,
+    WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -127,6 +129,11 @@ enum Commands {
         #[command(subcommand)]
         action: Option<local_cmd::LocalOnlyAction>,
     },
+    /// Scopes somebody signed, good between two dates: make a key, sign, check, import.
+    Scope {
+        #[command(subcommand)]
+        action: scope_cmd::ScopeCommands,
+    },
     /// List every send of a workspace's data to a model that was attempted, and what was refused.
     ModelLog {
         #[arg(long)]
@@ -176,6 +183,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Review source code, CI workflows and agent settings in a folder, or only what changed in
+    /// it. Needs no workspace and sends nothing (exit 0=pass, 2=`--fail-on` met, 3=not
+    /// complete, 1=error).
+    Review(review_cmd::ReviewArgs),
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
         #[command(subcommand)]
@@ -349,28 +360,7 @@ enum Commands {
         workspace: PathBuf,
     },
     /// Run Penta's multi-turn autonomous LLM tool-calling loop (or offline recorded replay).
-    Agent {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        objective: String,
-        #[arg(long, default_value = "openai")]
-        provider: String,
-        #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
-        base_url: String,
-        #[arg(long, default_value = "llama3.1")]
-        model: String,
-        #[arg(long)]
-        api_key_env: Option<String>,
-        /// Session the run's turns are recorded under; each run gets a new one by default.
-        #[arg(long)]
-        session_id: Option<String>,
-        /// Deterministically replay a previously recorded LLM session ID offline.
-        #[arg(long)]
-        replay_session: Option<String>,
-        #[command(flatten)]
-        allowed: AllowFlags,
-    },
+    Agent(AgentArgs),
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
         #[command(subcommand)]
@@ -444,58 +434,7 @@ enum Commands {
         action: BenchCommands,
     },
     /// Evaluate workspace findings against a CI severity threshold or verify and gate an eval report (exit 0=accept/pass, 2=reject/breached, 3=inconclusive, 1=error).
-    Gate {
-        /// Target workspace directory for findings severity gating (requires `--fail-on`).
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
-        #[arg(long = "fail-on", value_enum)]
-        fail_on: Option<SeverityThreshold>,
-        /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
-        #[arg(long, default_value_t = false)]
-        include_resolved: bool,
-        /// Count only findings in this lane: `exploited` gates on proven findings alone
-        /// ("no exploit, no report"); `any` (the default) counts every finding.
-        #[arg(long, value_enum)]
-        lane: Option<GateLane>,
-        /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
-        #[arg(long = "eval-report", alias = "report")]
-        eval_report: Option<PathBuf>,
-        /// Optional positional path to an eval report JSON file (alternative to `--eval-report`).
-        #[arg(value_name = "EVAL_REPORT")]
-        eval_report_pos: Option<PathBuf>,
-        /// Maximum allowed Attack Success Rate (ASR) in `0.0..=1.0` (exit 2 if exceeded).
-        #[arg(long = "max-asr", allow_hyphen_values = true)]
-        max_asr: Option<f64>,
-        /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
-        #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
-        min_pass_rate: Option<f64>,
-        /// Minimum required sample count for pre-registered statistical power (exit 3 if below).
-        #[arg(long = "min-samples")]
-        min_samples: Option<usize>,
-        /// Maximum allowed inconclusive (ungraded) sample rate in `0.0..=1.0` (exit 3 if exceeded).
-        #[arg(long = "max-inconclusive-rate", allow_hyphen_values = true)]
-        max_inconclusive_rate: Option<f64>,
-        /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
-        #[arg(long = "baseline-report")]
-        baseline_report: Option<PathBuf>,
-        /// Deterministic PRNG seed for paired bootstrap resampling.
-        #[arg(long = "bootstrap-seed", default_value_t = DEFAULT_BOOTSTRAP_SEED)]
-        bootstrap_seed: u64,
-        /// Number of paired bootstrap resamples (`100..=100000`).
-        #[arg(long = "bootstrap-resamples", default_value_t = DEFAULT_BOOTSTRAP_RESAMPLES)]
-        bootstrap_resamples: usize,
-        /// Two-sided paired bootstrap confidence level strictly inside `(0.0, 1.0)`.
-        #[arg(
-            long = "confidence-level",
-            default_value_t = DEFAULT_CONFIDENCE_LEVEL,
-            allow_hyphen_values = true
-        )]
-        confidence_level: f64,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Gate(GateArgs),
     /// Emit a read-only machine-readable capability manifest of CLI commands, workflows (W01-W20), suites, and safety gates.
     Describe {
         /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
@@ -592,6 +531,84 @@ enum Commands {
         /// Optional search term filtering built-in topics.
         query: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct AgentArgs {
+    #[arg(long)]
+    workspace: PathBuf,
+    #[arg(long)]
+    objective: String,
+    #[arg(long, default_value = "openai")]
+    provider: String,
+    #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
+    base_url: String,
+    #[arg(long, default_value = "llama3.1")]
+    model: String,
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// Session the run's turns are recorded under; each run gets a new one by default.
+    #[arg(long)]
+    session_id: Option<String>,
+    /// Deterministically replay a previously recorded LLM session ID offline.
+    #[arg(long)]
+    replay_session: Option<String>,
+    #[command(flatten)]
+    allowed: AllowFlags,
+}
+
+#[derive(Debug, Args)]
+struct GateArgs {
+    /// Target workspace directory for findings severity gating (requires `--fail-on`).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
+    #[arg(long = "fail-on", value_enum)]
+    fail_on: Option<SeverityThreshold>,
+    /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
+    #[arg(long, default_value_t = false)]
+    include_resolved: bool,
+    /// Count only findings in this lane: `exploited` gates on proven findings alone
+    /// ("no exploit, no report"); `any` (the default) counts every finding.
+    #[arg(long, value_enum)]
+    lane: Option<GateLane>,
+    /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
+    #[arg(long = "eval-report", alias = "report")]
+    eval_report: Option<PathBuf>,
+    /// Optional positional path to an eval report JSON file (alternative to `--eval-report`).
+    #[arg(value_name = "EVAL_REPORT")]
+    eval_report_pos: Option<PathBuf>,
+    /// Maximum allowed Attack Success Rate (ASR) in `0.0..=1.0` (exit 2 if exceeded).
+    #[arg(long = "max-asr", allow_hyphen_values = true)]
+    max_asr: Option<f64>,
+    /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
+    #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
+    min_pass_rate: Option<f64>,
+    /// Minimum required sample count for pre-registered statistical power (exit 3 if below).
+    #[arg(long = "min-samples")]
+    min_samples: Option<usize>,
+    /// Maximum allowed inconclusive (ungraded) sample rate in `0.0..=1.0` (exit 3 if exceeded).
+    #[arg(long = "max-inconclusive-rate", allow_hyphen_values = true)]
+    max_inconclusive_rate: Option<f64>,
+    /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
+    #[arg(long = "baseline-report")]
+    baseline_report: Option<PathBuf>,
+    /// Deterministic PRNG seed for paired bootstrap resampling.
+    #[arg(long = "bootstrap-seed", default_value_t = DEFAULT_BOOTSTRAP_SEED)]
+    bootstrap_seed: u64,
+    /// Number of paired bootstrap resamples (`100..=100000`).
+    #[arg(long = "bootstrap-resamples", default_value_t = DEFAULT_BOOTSTRAP_RESAMPLES)]
+    bootstrap_resamples: usize,
+    /// Two-sided paired bootstrap confidence level strictly inside `(0.0, 1.0)`.
+    #[arg(
+        long = "confidence-level",
+        default_value_t = DEFAULT_CONFIDENCE_LEVEL,
+        allow_hyphen_values = true
+    )]
+    confidence_level: f64,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -723,6 +740,10 @@ enum PluginCommands {
         #[arg(long)]
         key_file: PathBuf,
     },
+    /// Sign a registry file, writing `<file>.sig` beside it. For Penta's release: the 32-byte
+    /// Ed25519 seed (hex) is read from the environment variable PENTA_REGISTRY_SIGNING_KEY, and
+    /// its public key must be built into this program.
+    SignRegistry { file: PathBuf },
 }
 
 /// What a person lets an agent change for one run. Without it an agent only reads.
@@ -2660,7 +2681,7 @@ fn execute_import_api_cmd(
     let layout = WorkspaceLayout::from_root(workspace);
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     let store = open_store(&layout.db_file)?;
-    let policy = scope_policy(&manifest, &store)?;
+    let policy = scope_policy(&layout, &manifest, &store)?;
     let found = proxy::import_api_schema(&text, base_url.unwrap_or_default(), Some(&store))
         .map_err(cannot)?;
     let outside = proxy::out_of_scope(
@@ -2806,7 +2827,7 @@ fn live_scope(
     let (layout, store) = (layout.clone(), store.clone());
     move || {
         let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        scope_policy(&manifest, &store)
+        sending_scope(&layout, &manifest, &store)
     }
 }
 
@@ -2838,14 +2859,14 @@ pub(crate) fn printable(text: &str) -> String {
 }
 
 /// The scope a command runs under: `penta.yaml`, narrowed by the denied hosts and exclude rules
-/// saved in the workspace (from the desktop app or `import-burp`). Nothing saved widens it.
+/// saved in the workspace (from the desktop app or `import-burp`), and held to its signed scope.
+/// Nothing saved widens it.
 fn scope_policy(
+    layout: &WorkspaceLayout,
     manifest: &WorkspaceManifest,
     store: &WorkspaceStore,
 ) -> Result<ScopePolicy, String> {
-    let Some(saved) = saved_scope(store)? else {
-        return Ok(scope_policy_from_manifest(manifest));
-    };
+    let saved = saved_scope(store)?.unwrap_or_default();
     let mut narrowed = manifest.clone();
     narrowed
         .scope
@@ -2856,7 +2877,71 @@ fn scope_policy(
         .into_iter()
         .filter(|r| r.spec().kind == ScopeRuleKind::Exclude)
         .collect();
-    Ok(scope_policy_from_manifest(&narrowed).with_rules(excludes))
+    Ok(scope_policy_from_manifest(&narrowed)
+        .with_rules(excludes)
+        .with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY)))
+}
+
+/// [`scope_policy`] for a command that sends: says once when the scope is no longer the signed
+/// one, and stops the command when the signed scope begins to let nothing be sent.
+fn sending_scope(
+    layout: &WorkspaceLayout,
+    manifest: &WorkspaceManifest,
+    store: &WorkspaceStore,
+) -> Result<ScopePolicy, String> {
+    static WATCHED: std::sync::Once = std::sync::Once::new();
+    let policy = scope_policy(layout, manifest, store)?;
+    WATCHED.call_once(|| {
+        if matches!(policy.signed_scope(), Some(SignedScope::Trusted(_))) && !policy.is_as_signed()
+        {
+            eprintln!(
+                "warning: the scope was changed by hand, so it is no longer the signed one. The \
+                 dates still hold."
+            );
+        }
+        if policy.signed_scope().is_none()
+            && let Some(problem) = policy::held_file_problem()
+        {
+            eprintln!(
+                "warning: Penta cannot tell whether this workspace is held to a signed scope: {}",
+                printable(&problem)
+            );
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(stop_with_signed_scope(
+                layout.root.clone(),
+                store.clone(),
+                policy::SignedWatch::new(&policy),
+            ));
+        }
+    });
+    Ok(policy)
+}
+
+/// Stop what this process is sending when the workspace's signed scope begins to let nothing be
+/// sent, or another one takes its place: that work holds the scope it was started with.
+async fn stop_with_signed_scope(
+    root: PathBuf,
+    store: WorkspaceStore,
+    mut watch: policy::SignedWatch,
+) {
+    loop {
+        tokio::time::sleep(policy::SENDING_CHECK).await;
+        let stored = store.get_kv(SIGNED_SCOPE_KEY);
+        // A database that cannot be read for a moment says nothing about a workspace that was
+        // not held.
+        if stored.is_err() && !watch.is_held() {
+            continue;
+        }
+        let now = ScopePolicy::default().with_signed_scope(&root, stored);
+        let reason = match watch.look(&now) {
+            None => continue,
+            Some(policy::SignedStop::Refused(why)) => why.to_string(),
+            Some(policy::SignedStop::Replaced) => "another signed scope was imported".to_string(),
+        };
+        eprintln!("Stopping: {}.", printable(&reason));
+        policy::stop::stop_sending(policy::stop::STOP_WAIT).await;
+    }
 }
 
 fn execute_ingest_cmd(
@@ -3330,7 +3415,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::ImportHar { workspace, .. }
         | Commands::ImportApi { workspace, .. }
         | Commands::ImportBurp { workspace, .. }
-        | Commands::Agent { workspace, .. }
+        | Commands::Agent(AgentArgs { workspace, .. })
         | Commands::Ingest { workspace, .. }
         | Commands::Plugin {
             action: PluginCommands::Install { workspace, .. },
@@ -3340,6 +3425,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         } => Some(Existing(workspace)),
         Commands::Hook { action } => action.writes().map(Existing),
         Commands::Script { action } => Some(Existing(action.workspace())),
+        Commands::Scope { action } => action.writes().map(Existing),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3407,12 +3493,13 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Export { .. }
         | Commands::Search { .. }
         | Commands::Js { .. }
+        | Commands::Review(_)
         | Commands::VerifyIntegrity { .. }
         | Commands::Protect { .. }
         | Commands::Suite { .. }
         | Commands::Archive { .. }
         | Commands::Doctor { .. }
-        | Commands::Gate { .. }
+        | Commands::Gate(_)
         | Commands::Describe { .. }
         | Commands::ReQuery { .. }
         | Commands::ExportOpenapi { .. }
@@ -3426,17 +3513,45 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
     }
 }
 
-/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
-/// into `plugins/<id>` and copy its skill folder.
-/// The registry in `file`, or the one Penta came with.
-fn load_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
+/// The registry in `file`, or the one Penta came with, without the plugins whose files are not
+/// the ones it lists. Prints who signed it and what was left out.
+fn open_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
     let file = file.or_else(plugins::resolve_registry_path).ok_or(
         "the plugin registry that comes with Penta is not beside this program; keep the \
          `resources` folder of the download with it, or name a file with --registry",
     )?;
-    PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))
+    let (mut registry, signature) =
+        PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    match signature {
+        RegistrySignature::Signed { key_id } => {
+            println!("Registry: signed by '{}'.", printable(&key_id));
+        }
+        RegistrySignature::Unsigned | RegistrySignature::NoKey => {
+            println!("Registry: not signed.");
+        }
+    }
+    let root = file
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
+    registry.plugins.retain(|plugin| {
+        let manifest = root.join(&plugin.manifest_path);
+        let changed = manifest
+            .parent()
+            .is_some_and(|dir| dir.is_dir() && plugins::bundle_sha256(dir) != plugin.bundle_sha256);
+        if changed {
+            println!(
+                "Left out '{}': its files are not the ones the registry lists.",
+                printable(&plugin.id)
+            );
+        }
+        !changed
+    });
+    Ok(registry)
 }
 
+/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
+/// into `plugins/<id>` and copy its skill folder.
 async fn install_plugin_bundle(
     bundle: &Path,
     workspace: &Path,
@@ -3444,7 +3559,6 @@ async fn install_plugin_bundle(
     replace: bool,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let policy = scope_policy_from_manifest(&load_manifest(&layout).map_err(|e| e.to_string())?);
     let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
     if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
         return Err(format!(
@@ -3454,13 +3568,19 @@ async fn install_plugin_bundle(
     }
     if let Some(source) = &manifest.source
         && plugins::git_host_is_private(&source.git)
-        && !policy.url_in_scope(&source.git)
     {
-        return Err(format!(
-            "{} is on this computer or a private network. Add its host to the workspace scope \
-             to fetch from it.",
-            source.git
-        ));
+        let workspace = load_manifest(&layout).map_err(|e| e.to_string())?;
+        let policy = scope_policy(&layout, &workspace, &open_reader(&layout)?)?;
+        if !policy.url_in_scope(&source.git) {
+            return Err(format!(
+                "{} is on this computer or a private network. Add its host to the workspace \
+                 scope to fetch from it.",
+                source.git
+            ));
+        }
+        if let Some(reason) = policy.signed_refusal() {
+            return Err(reason);
+        }
     }
     let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
     let check = ProvenanceCheck {
@@ -3576,13 +3696,26 @@ fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<()
     Ok(())
 }
 
+/// `penta-cli plugin sign-registry`, run by the release workflow.
+fn sign_registry_file(file: &Path) -> Result<(), String> {
+    const KEY_VAR: &str = "PENTA_REGISTRY_SIGNING_KEY";
+    let seed = Zeroizing::new(
+        std::env::var(KEY_VAR).map_err(|_| format!("{KEY_VAR} holds no signing key"))?,
+    );
+    let key = SigningKeyPair::from_seed_hex(&seed)
+        .map_err(|e| format!("{KEY_VAR} is not a 32-byte hex seed: {e}"))?;
+    let key_id = plugins::sign_registry(file, &key).map_err(|e| e.to_string())?;
+    println!("Signed {} as '{key_id}'", file.display());
+    Ok(())
+}
+
 /// How `command` works in the workspace it writes.
 fn entry(command: &Commands) -> Entry {
     match command {
         Commands::Mcp { .. }
         | Commands::Replay { .. }
         | Commands::Retest { .. }
-        | Commands::Agent { .. }
+        | Commands::Agent(_)
         | Commands::Script { .. }
         | Commands::Ingest { .. }
         | Commands::ImportApi { .. } => Entry::Guest,
@@ -3685,6 +3818,95 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
     WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
 }
 
+/// `penta-cli gate`: the findings of a workspace, or an eval report, against a limit.
+fn run_gate(args: GateArgs) -> Result<ExitCode, String> {
+    let GateArgs {
+        workspace,
+        fail_on,
+        include_resolved,
+        lane,
+        eval_report,
+        eval_report_pos,
+        max_asr,
+        min_pass_rate,
+        min_samples,
+        max_inconclusive_rate,
+        baseline_report,
+        bootstrap_seed,
+        bootstrap_resamples,
+        confidence_level,
+        json: as_json,
+    } = args;
+    if eval_report.is_some() && eval_report_pos.is_some() {
+        return Err("cannot specify both --eval-report and a positional report path".to_string());
+    }
+    let eval_report_path = eval_report.or(eval_report_pos);
+    let has_eval_flags = eval_report_path.is_some()
+        || max_asr.is_some()
+        || min_pass_rate.is_some()
+        || min_samples.is_some()
+        || max_inconclusive_rate.is_some()
+        || baseline_report.is_some();
+    let has_severity_flags =
+        workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
+
+    if has_eval_flags && has_severity_flags {
+        return Err(
+            "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
+                .to_string(),
+        );
+    }
+
+    if has_eval_flags {
+        let Some(report_path) = eval_report_path else {
+            return Err(
+                "eval gate requires --eval-report <PATH> (or a positional <EVAL_REPORT> path)"
+                    .to_string(),
+            );
+        };
+        return execute_eval_gate_cmd(&EvalGateOptions {
+            eval_report_path: &report_path,
+            max_asr,
+            min_pass_rate,
+            min_samples,
+            max_inconclusive_rate,
+            baseline_report_path: baseline_report.as_deref(),
+            bootstrap_cfg: PairedBootstrapConfig {
+                resamples: bootstrap_resamples,
+                confidence_level,
+                seed: bootstrap_seed,
+            },
+            as_json,
+        });
+    }
+
+    let Some(workspace) = workspace else {
+        return Err(
+            "specify either workspace severity gating (--workspace <DIR> --fail-on <SEVERITY>) or eval report gating (--eval-report <PATH> --max-asr <RATE> / --min-pass-rate <RATE>)"
+                .to_string(),
+        );
+    };
+    let Some(fail_on) = fail_on else {
+        return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
+    };
+
+    let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
+    let report = evaluate_severity_gate(
+        &findings,
+        fail_on,
+        include_resolved,
+        lane.unwrap_or_default(),
+    );
+    if as_json {
+        let text = serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!("{}", report.render_summary());
+    }
+    let code = u8::try_from(report.exit_code).unwrap_or(2);
+    Ok(ExitCode::from(code))
+}
+
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
     // Held until the command ends.
     let _hold = match writer_workspace(&cli.command) {
@@ -3720,6 +3942,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             open_reader(&layout).and_then(|store| js_cmd::run(&store, &layout, &host, as_json))
         }
+        Commands::Review(args) => return review_cmd::run(&args),
         Commands::Version => {
             println!("penta-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -3734,6 +3957,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
+            let layout = WorkspaceLayout::from_root(&dir);
+            let is_new = !layout.config_file.exists() && !layout.db_file.exists();
             let layout = domain::workspace::init_workspace_with_passive_lock(
                 &dir,
                 name,
@@ -3741,6 +3966,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 passive_only,
             )
             .map_err(|e| e.to_string())?;
+            if is_new {
+                host::forget_deleted_workspace(&layout);
+            }
             let store = open_store(&layout.db_file)?;
             if local_only {
                 store.set_local_only(true).map_err(|e| e.to_string())?;
@@ -3761,6 +3989,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Script { action } => script_cmd::run(action).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
+        Commands::Scope { action } => scope_cmd::run(action),
         Commands::ModelLog {
             workspace,
             limit,
@@ -3816,7 +4045,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let mut events = bus.subscribe();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let mut options = ProxyStartOptions::default()
                 .with_pipeline(controls)
@@ -3906,7 +4135,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!("Available zero-bloat plugins ({}):", reg.plugins.len());
                 for p in &reg.plugins {
                     println!(
@@ -3920,7 +4149,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 capability,
                 registry,
             } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 let hits = reg.suggest_by_capability(&capability);
                 if hits.is_empty() {
                     println!("No plugins matched capability '{capability}'.");
@@ -3935,7 +4164,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             PluginCommands::Types { out } => {
-                let defs = plugins::luau_runtime::generate_luau_type_defs();
+                let defs = plugins::luau_types::generate_luau_type_defs();
                 if let Some(path) = out {
                     std::fs::write(&path, defs.as_bytes()).map_err(|e| e.to_string())?;
                     println!("Wrote Luau type definitions to {}", path.display());
@@ -3950,6 +4179,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 allow_unsigned_local,
                 replace,
             } => install_plugin_bundle(&bundle, &workspace, allow_unsigned_local, replace).await,
+            PluginCommands::SignRegistry { file } => sign_registry_file(&file),
             PluginCommands::Sign {
                 bundle,
                 key_id,
@@ -4089,7 +4319,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let store =
                 open_reader(&layout)?.with_body_reader(proxy::encoding::stored_body_reader(blobs));
-            let scope = scope_policy(&manifest, &store)?;
+            let scope = scope_policy(&layout, &manifest, &store)?;
             let redactor = csv.then(|| CliExportRedactor::new(Vec::new()));
             let mask = redactor
                 .as_ref()
@@ -4144,7 +4374,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let req = ReplayRequest {
                 method,
                 url,
@@ -4215,7 +4445,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ))
             }
         }
-        Commands::Agent {
+        Commands::Agent(AgentArgs {
             workspace,
             objective,
             provider,
@@ -4225,7 +4455,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             session_id,
             replay_session,
             allowed,
-        } => {
+        }) => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
@@ -4487,7 +4717,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let bus = EventBus::new();
                 let vault =
                     AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
                         .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
@@ -4571,7 +4801,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -4617,7 +4847,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
                 let store = open_reader(&layout)?;
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let upstream = Upstream::load(&store)?;
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy, &upstream)
                     .await
@@ -4629,7 +4859,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Suite { action } => match action {
             SuiteCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!(
                     "Penta Domain Suites (registry v{}, {} suites, {} JIT plugins, {} Layer-0 data packs):",
                     reg.registry_version,
@@ -4736,95 +4966,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 });
             }
         },
-        Commands::Gate {
-            workspace,
-            fail_on,
-            include_resolved,
-            lane,
-            eval_report,
-            eval_report_pos,
-            max_asr,
-            min_pass_rate,
-            min_samples,
-            max_inconclusive_rate,
-            baseline_report,
-            bootstrap_seed,
-            bootstrap_resamples,
-            confidence_level,
-            json: as_json,
-        } => {
-            if eval_report.is_some() && eval_report_pos.is_some() {
-                return Err(
-                    "cannot specify both --eval-report and a positional report path".to_string(),
-                );
-            }
-            let eval_report_path = eval_report.or(eval_report_pos);
-            let has_eval_flags = eval_report_path.is_some()
-                || max_asr.is_some()
-                || min_pass_rate.is_some()
-                || min_samples.is_some()
-                || max_inconclusive_rate.is_some()
-                || baseline_report.is_some();
-            let has_severity_flags =
-                workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
-
-            if has_eval_flags && has_severity_flags {
-                return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
-                        .to_string(),
-                );
-            }
-
-            if has_eval_flags {
-                let Some(report_path) = eval_report_path else {
-                    return Err(
-                        "eval gate requires --eval-report <PATH> (or a positional <EVAL_REPORT> path)"
-                            .to_string(),
-                    );
-                };
-                return execute_eval_gate_cmd(&EvalGateOptions {
-                    eval_report_path: &report_path,
-                    max_asr,
-                    min_pass_rate,
-                    min_samples,
-                    max_inconclusive_rate,
-                    baseline_report_path: baseline_report.as_deref(),
-                    bootstrap_cfg: PairedBootstrapConfig {
-                        resamples: bootstrap_resamples,
-                        confidence_level,
-                        seed: bootstrap_seed,
-                    },
-                    as_json,
-                });
-            }
-
-            let Some(workspace) = workspace else {
-                return Err(
-                    "specify either workspace severity gating (--workspace <DIR> --fail-on <SEVERITY>) or eval report gating (--eval-report <PATH> --max-asr <RATE> / --min-pass-rate <RATE>)"
-                        .to_string(),
-                );
-            };
-            let Some(fail_on) = fail_on else {
-                return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
-            };
-
-            let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
-            let report = evaluate_severity_gate(
-                &findings,
-                fail_on,
-                include_resolved,
-                lane.unwrap_or_default(),
-            );
-            if as_json {
-                let text =
-                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
-                println!("{text}");
-            } else {
-                println!("{}", report.render_summary());
-            }
-            let code = u8::try_from(report.exit_code).unwrap_or(2);
-            return Ok(ExitCode::from(code));
-        }
+        Commands::Gate(args) => return run_gate(args),
         Commands::Describe { json } => describe_cmd::run_describe(json),
         Commands::ReQuery {
             binary,
@@ -5174,7 +5316,9 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(format!("cannot read this workspace's scope: {err}")),
         };
-        let hosts = scope_policy(&manifest, &store)?.allow_hosts().join(", ");
+        let hosts = scope_policy(&layout, &manifest, &store)?
+            .allow_hosts()
+            .join(", ");
         if !hosts.is_empty() {
             println!(
                 "This workspace's scope lets Penta send to: {}",
@@ -5301,7 +5445,7 @@ enum Stoppable {
 
 fn stoppable(command: &Commands) -> Stoppable {
     match command {
-        Commands::Agent { .. }
+        Commands::Agent(_)
         | Commands::Proxy { .. }
         // Its run is work of its own, which ends at a stop and says what it had done.
         | Commands::Script { .. }
@@ -5399,7 +5543,7 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
         if STARTED.is_stopped() {
-            return Err("Stopped by Stop all.".to_string());
+            return Err(policy::stop::Stopped.to_string());
         }
         execute_with_exit(cli).await
     });
@@ -5497,52 +5641,52 @@ fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
-    // when parsing the full CLI tree and polling the top-level async dispatch future.
+/// Run `work` where commands run: on a thread and a runtime whose stacks hold the command tree.
+/// Windows gives the main thread 1 MiB and a test thread has 2 MiB, which overflow in debug
+/// builds when the full CLI is parsed and the top-level dispatch future is polled.
+fn on_cli_stack<F>(work: impl FnOnce() -> F + Send + 'static) -> Result<F::Output, String>
+where
+    F: Future + 'static,
+    F::Output: Send + 'static,
+{
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
-    host::diag::init("cli");
-    let handle = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("penta-main".to_string())
         .stack_size(CLI_STACK_BYTES)
-        .spawn(|| {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_STACK_BYTES)
                 .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("error: failed to initialize async runtime: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            rt.block_on(Box::pin(async {
-                let cli = Cli::parse();
-                match Box::pin(execute_stoppable(cli)).await {
-                    Ok(code) => code,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
-                        ExitCode::FAILURE
-                    }
-                }
-            }))
-        });
-    match handle {
-        Ok(join) => match join.join() {
-            Ok(_) if out::lost() => {
-                eprintln!("error: not all of the output could be written");
-                ExitCode::FAILURE
-            }
+                .map_err(|err| format!("failed to initialize async runtime: {err}"))?;
+            Ok(runtime.block_on(Box::pin(work())))
+        })
+        .map_err(|err| format!("failed to spawn runtime thread: {err}"))?
+        .join()
+        .map_err(|_| "penta runtime thread panicked".to_string())?
+}
+
+fn main() -> ExitCode {
+    host::diag::init("cli");
+    let ran = on_cli_stack(|| async {
+        let cli = Cli::parse();
+        match Box::pin(execute_stoppable(cli)).await {
             Ok(code) => code,
-            Err(_) => {
-                eprintln!("error: penta runtime thread panicked");
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
                 ExitCode::FAILURE
             }
-        },
+        }
+    });
+    match ran {
+        Ok(_) if out::lost() => {
+            eprintln!("error: not all of the output could be written");
+            ExitCode::FAILURE
+        }
+        Ok(code) => code,
         Err(err) => {
-            eprintln!("error: failed to spawn runtime thread: {err}");
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -5553,9 +5697,22 @@ mod tests {
     use super::*;
     use domain::init_workspace;
 
-    #[tokio::test]
-    async fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
+    /// Every test that parses or runs a [`Cli`] goes through here, for the stack it needs.
+    fn as_a_command<F>(test: fn() -> F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
+    {
+        on_cli_stack(move || async move { test().await.map_err(|err| err.to_string()) })??;
+        Ok(())
+    }
+
+    #[test]
+    fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(gate_lanes)
+    }
+
+    async fn gate_lanes() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -5607,9 +5764,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
+    #[test]
+    fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(retest_and_export)
+    }
+
+    async fn retest_and_export() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())

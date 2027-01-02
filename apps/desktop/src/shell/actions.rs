@@ -14,7 +14,7 @@ use crate::backend::workspace_catalog::{
     CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path, home_folder,
     proposed_folder,
 };
-use crate::panes::{self, Block, Pane};
+use crate::panes::{self, Block, Pane, files};
 
 impl App {
     /// Tell every pane of the active tab it is in view and keep its tab visible in the strip.
@@ -49,13 +49,13 @@ impl App {
 
     /// Show or hide the files panel, and keep the choice for the workspace.
     pub fn toggle_files_panel(&mut self, act: &mut Act) {
-        crate::panes::files::toggle_panel(self, act);
+        files::toggle_panel(self, act);
         self.save_files_panel();
     }
 
     /// Show the files panel with the cursor in its filter.
     pub fn focus_files_filter(&mut self, act: &mut Act) {
-        crate::panes::files::focus_filter(self, act);
+        files::focus_filter(self, act);
         self.save_files_panel();
     }
 
@@ -526,9 +526,15 @@ impl App {
         self.shell.workspace_gate_error = None;
     }
 
+    /// Create the workspace typed in the dialog's create row and go to it, asking first about
+    /// unsaved files: nothing is created when the person stays.
+    pub fn create_and_open_workspace(&mut self, act: &mut Act) {
+        self.ask_to_leave(act, files::Leave::NewWorkspace);
+    }
+
     /// Validate and initialize a new workspace directory from the dialog's create row, then
     /// switch to it. A failure stands under the field it is about.
-    pub fn create_and_open_workspace(&mut self, act: &mut Act) {
+    pub(crate) fn create_workspace(&mut self, act: &mut Act) {
         let raw_path = self.shell.workspace_create_path.trim().to_owned();
         let raw_name = self.shell.workspace_create_name.trim().to_owned();
         match create_workspace_dir(Path::new(&raw_path), &raw_name) {
@@ -537,7 +543,7 @@ impl App {
                 self.shell.workspace_create_name.clear();
                 self.shell.workspace_create_path.clear();
                 self.shell.workspace_create_path_chosen = false;
-                self.switch_workspace(act, created);
+                self.leave(act, files::Leave::Workspace(created), false);
             }
             Err(err) => {
                 self.shell.workspace_gate_error = Some(GateError {

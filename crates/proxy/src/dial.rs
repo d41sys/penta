@@ -218,6 +218,24 @@ pub async fn route(
     finish(policy, resolver, pipeline, way, bare, port, addrs).await
 }
 
+/// Why a connection to `target` (`host:port`) that was let through when it was opened may not
+/// stay open under `policy`, the scope in force now. `browsing`: hosts outside the scope are
+/// relayed, and a signed scope's dates are not about them.
+pub(crate) fn no_longer_allowed(
+    policy: &ScopePolicy,
+    target: &str,
+    browsing: bool,
+) -> Option<String> {
+    if policy.denies(target) {
+        return Some(format!("target '{target}' matches workspace denylist"));
+    }
+    let bare = target.rsplit_once(':').map_or(target, |(host, _)| host);
+    if policy.in_scope(target) || policy.in_scope(bare) {
+        return policy.signed_refusal();
+    }
+    (!browsing).then(|| format!("target '{target}' is outside workspace scope"))
+}
+
 /// Where the traffic of a host outside the scope goes when it is only relayed, never recorded:
 /// the address rules of authorized browsing, then the upstream proxy whose rule matches, if any.
 /// Such a name must resolve here; it is never left to the proxy. The proxy still resolves the

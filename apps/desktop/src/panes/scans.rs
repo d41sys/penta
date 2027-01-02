@@ -167,7 +167,11 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
                     .iter()
                     .any(|t| t.id == task_id && t.state.is_running());
             let toast = ended.then(|| ending_toast(&task)).flatten();
+            let told = ended.then(|| model::ended(&task)).flatten();
             upsert_task(&mut app.scans.tasks, *task);
+            if let Some((ended, took)) = told {
+                app.job_ended(ended, took);
+            }
             if let Some((tone, words)) = toast {
                 app.toast(tone, words);
             }
@@ -320,6 +324,7 @@ fn go_on(app: &mut App, id: u64) {
     };
     match host.go_on_scan_task(id, app.ui.clone()) {
         Ok(()) => {
+            app.may_notify();
             app.scans.answers_filter_open = false;
             refresh_tasks(app);
         }
@@ -344,6 +349,7 @@ fn start(app: &mut App, spec: ScanTaskSpec) {
             if guesses && app.headless() {
                 wait_for_end(&host, id);
             }
+            app.may_notify();
             app.scans.wizard_open = false;
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
@@ -429,6 +435,7 @@ pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
         message_spec(msg, active).and_then(|spec| host.start_scan_task(spec, app.ui.clone()));
     match started {
         Ok(id) => {
+            app.may_notify();
             app.open_pane(act, Pane::Scans);
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
@@ -487,6 +494,7 @@ fn rerun(app: &mut App, task_id: u64) {
     };
     match host.rerun_scan_task(task_id, app.ui.clone()) {
         Ok(new_id) => {
+            app.may_notify();
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, new_id);
             app.toast(
@@ -792,6 +800,50 @@ mod tests {
             active_oast_dns: Arc::new(Mutex::new(None)),
         };
         (deps, dir)
+    }
+
+    #[test]
+    fn a_scan_that_ended_is_told_by_its_kind_end_count_and_time() {
+        use crate::shell::job_ended::{Count, End, Ended, Job};
+
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Crawl);
+        spec.seeds = vec!["https://shop.test/".into()];
+        let (_, mut task, _) = ScanRegistry::new().insert_task(spec).unwrap();
+        assert_eq!(super::model::ended(&task), None);
+        task.state = ScanState::Failed;
+        task.finished_at_ms = Some(task.created_at_ms + 31_000);
+        task.requests_sent = 7;
+        task.issue_counts = [("High".to_string(), 2), ("Low".to_string(), 1)].into();
+        let crawl = Ended {
+            job: Job::Crawl,
+            end: End::Failed,
+            count: Some(Count::Requests(7)),
+        };
+        let took = std::time::Duration::from_secs(31);
+        assert_eq!(super::model::ended(&task), Some((crawl, took)));
+        task.kind = ScanKind::CrawlAndAudit;
+        task.state = ScanState::Incomplete;
+        let scan = Ended {
+            job: Job::Scan,
+            end: End::Incomplete,
+            count: Some(Count::Issues(3)),
+        };
+        assert_eq!(super::model::ended(&task), Some((scan, took)));
+
+        // What these look for is no issue.
+        task.issue_counts.clear();
+        task.paths_found = 120;
+        let count = |task: &_| super::model::ended(task).and_then(|(ended, _)| ended.count);
+        task.kind = ScanKind::Discovery;
+        assert_eq!(count(&task), Some(Count::Paths(120)));
+        task.kind = ScanKind::ParamDiscovery;
+        assert_eq!(count(&task), Some(Count::Parameters(120)));
+        task.kind = ScanKind::VirtualHosts;
+        assert_eq!(count(&task), Some(Count::Hosts(120)));
+
+        // The person stopped it, so they know.
+        task.state = ScanState::Stopped;
+        assert_eq!(super::model::ended(&task), None);
     }
 
     #[cfg(unix)]

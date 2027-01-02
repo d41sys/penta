@@ -387,7 +387,8 @@ impl App {
         } else {
             prefs.notify_turn_finished
         };
-        if !allowed || self.inline {
+        let seen = prefs.notify_in_background_only && self.shell.job_ended.in_front();
+        if !allowed || seen || self.inline {
             return;
         }
         act.notify("penta-agent", title, body);
@@ -584,9 +585,74 @@ impl App {
         panes::on_event(self, act, &ev);
     }
 
-    /// Switch the active workspace in-process: cleanly shut down services on the old host,
-    /// open `folder`, record it in `~/.penta/desktop.json`, reset pane states, re-subscribe
-    /// the event bus bridge, resume the REST API if enabled, and refresh visible panes.
+    /// Before the window closes or the app quits: `true`, with everything shut down, when no
+    /// unsaved file is lost and, when it is `by_person`, no plugin job runs and the Mac is off
+    /// the proxy. Else the person is asked or told, and [`App::leave`] goes on when they agree.
+    fn may_exit(&mut self, act: &mut Act, to: &files::Leave, by_person: bool) -> bool {
+        if self.exited {
+            return true;
+        }
+        files::forget_answers(self);
+        if !self.nothing_lost(act, to, !by_person) || (by_person && !self.mac_proxy_lets_go()) {
+            return false;
+        }
+        self.shutdown_for_exit();
+        true
+    }
+
+    /// Whether `to` throws away no unsaved file and, unless it may `stop_jobs`, stops no
+    /// running plugin job. Else the person is asked.
+    fn nothing_lost(&mut self, act: &mut Act, to: &files::Leave, stop_jobs: bool) -> bool {
+        files::may_leave(self, act, to, stop_jobs)
+            && (stop_jobs
+                || match to {
+                    files::Leave::Window => panes::extensions::confirm_exit(self, act, false),
+                    files::Leave::Quit => panes::extensions::confirm_exit(self, act, true),
+                    files::Leave::Workspace(folder) => {
+                        panes::extensions::confirm_switch(self, act, folder)
+                    }
+                    files::Leave::File(_) | files::Leave::NewWorkspace => true,
+                })
+    }
+
+    /// Do `to`, asking first about what it throws away.
+    pub(crate) fn ask_to_leave(&mut self, act: &mut Act, to: files::Leave) {
+        files::forget_answers(self);
+        self.leave(act, to, false);
+    }
+
+    /// Do `to`, or go on with it after an answer. Each time, what the person has not answered
+    /// for yet is asked about: a file may have been edited while another question was open.
+    pub(crate) fn leave(&mut self, act: &mut Act, to: files::Leave, stop_jobs: bool) {
+        if !self.nothing_lost(act, &to, stop_jobs) {
+            return;
+        }
+        match to {
+            files::Leave::File(path) => files::close(self, &path),
+            files::Leave::Window => {
+                if self.shut_down_by_person() {
+                    act.close();
+                }
+            }
+            files::Leave::Quit => {
+                if self.shut_down_by_person() {
+                    act.quit();
+                }
+            }
+            files::Leave::Workspace(folder) => self.enter_workspace(act, folder),
+            files::Leave::NewWorkspace => self.create_workspace(act),
+        }
+    }
+
+    /// Shut down, unless the Mac still needs the proxy.
+    fn shut_down_by_person(&mut self) -> bool {
+        let free = self.mac_proxy_lets_go();
+        if free {
+            self.shutdown_for_exit();
+        }
+        free
+    }
+
     /// Flush pending Repeater edits, stop the plugin jobs (waiting for their teardown) and
     /// shut the workspace's services down, before the app exits.
     pub fn shutdown_for_exit(&mut self) {
@@ -631,10 +697,15 @@ impl App {
         }
     }
 
+    /// Go to the workspace of `folder`, asking first about unsaved files and running jobs.
     pub fn switch_workspace(&mut self, act: &mut Act, folder: PathBuf) {
-        if !panes::extensions::confirm_switch(self, act, &folder) {
-            return;
-        }
+        self.ask_to_leave(act, files::Leave::Workspace(folder));
+    }
+
+    /// Switch the active workspace in-process: cleanly shut down services on the old host,
+    /// open `folder`, record it in `~/.penta/desktop.json`, reset pane states, re-subscribe
+    /// the event bus bridge, resume the REST API if enabled, and refresh visible panes.
+    fn enter_workspace(&mut self, act: &mut Act, folder: PathBuf) {
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
@@ -830,6 +901,7 @@ impl ui::UiState for App {
 
 fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
     authz::follow_live(host, ui, epoch);
+    shell::stop::watch_signed_scope(host, ui, epoch);
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
     host.runtime().spawn(async move {
@@ -909,6 +981,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 
 fn view(app: &App, cx: &Cx) -> El<App> {
     i18n::sync(cx);
+    app.shell.job_ended.look(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -921,6 +994,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .chain(panes::editor::decoded::dialog(app, cx))
         .chain(panes::editor::tags::dialog(app, cx))
         .chain(shell::palette(app, cx))
+        .chain(files::dialog(app, cx))
         .chain(crash_notice::dialog(app, cx))
         .collect();
     let toasts = toast_stack(app, cx);
@@ -1237,23 +1311,14 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     });
     // Flush pending Repeater edits and cleanly shut down background services (proxy, lab, PTY,
     // ACP agents, REST API) before the window exits.
-    // With plugin jobs running, the operator is asked first (the jobs are stopped, waiting
-    // for their teardown, only after they agree); a system logout or shutdown is not asked.
-    rt.on_close_request(|app: &mut App, act| {
-        if !panes::extensions::confirm_exit(app, act, false) || !app.mac_proxy_lets_go() {
-            return false;
-        }
-        app.shutdown_for_exit();
-        true
-    });
+    // With unsaved files or plugin jobs running, the operator is asked first (the jobs are
+    // stopped, waiting for their teardown, only after they agree). A system logout or shutdown
+    // is held back for unsaved files only.
+    rt.on_close_request(|app: &mut App, act| app.may_exit(act, &files::Leave::Window, true));
+    rt.on_focus_lost(|app: &mut App, _| app.shell.job_ended.left());
     rt.on_quit(|app: &mut App, act, reason| {
-        if matches!(reason, weft::QuitReason::User)
-            && (!panes::extensions::confirm_exit(app, act, true) || !app.mac_proxy_lets_go())
-        {
-            return false;
-        }
-        app.shutdown_for_exit();
-        true
+        let by_person = matches!(reason, weft::QuitReason::User);
+        app.may_exit(act, &files::Leave::Quit, by_person)
     });
     let ui = rt.proxy();
     if !headless && let Some(dir) = ::host::stop::runtime_dir() {

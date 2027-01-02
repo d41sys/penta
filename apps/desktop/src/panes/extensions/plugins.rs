@@ -7,22 +7,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use domain::WorkspaceStore;
+use domain::{Actor, EventKind, WorkspaceStore};
 use plugins::installer::{self, IncomingInstall};
 use plugins::provenance::{self, Provenance, ProvenanceCheck, TrustRoots, Unsigned};
 use plugins::{
     CollectedOutput, DockerClient, HostPlan, IngestTarget, LicenseClass, OutputFormat, ParamKind,
-    ParamValue, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, asset_kind_for,
-    build_tier2_run_argv, check_proxy_enforceable, collect_outputs, container_mounts_workspace,
-    container_name_for, finding_candidates_to_sarif, parse_asset_records, plan_host_action,
-    probe_requirements, quote_command, read_output_file, render_and_gate_action_args,
-    render_tier1_argv, resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules,
-    workspace_readable,
+    ParamValue, ParsedOutput, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError,
+    asset_kind_for, build_tier2_run_argv, check_proxy_enforceable, collect_outputs,
+    container_mounts_workspace, container_name_for, finding_candidates_to_sarif,
+    parse_asset_records, plan_host_action, probe_requirements, quote_command, read_output_file,
+    render_and_gate_action_args, render_tier1_argv, resolve_plugin_env, run_host_plan,
+    run_output_parser, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 use policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
+use protocol::UiNode;
 use weft::kit::{SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Strings, col, el, row, wrap_row};
 
@@ -30,7 +31,8 @@ use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use ui::{self, Kind, Size, Tokens, form, text as role};
+use crate::panes::files::Leave;
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
 /// Lines of a job's output kept for the live tail.
@@ -258,6 +260,41 @@ pub(super) struct Job {
     pub outputs: Vec<CollectedOutput>,
     pub skipped: Vec<String>,
     pub ingest: IngestCounts,
+    /// What the plugin's parser made of the output; `None` while it runs, without a parser, or
+    /// when the parser returned nothing.
+    pub result: Option<RunResult>,
+    /// The output as printed is shown instead of the result.
+    show_log: bool,
+}
+
+/// What a plugin's `parser:` file made of a run's output.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum RunResult {
+    View(Box<UiNode>),
+    /// Any other value it returned, as text.
+    Text(Arc<str>),
+    /// Why there is no result.
+    Failed(String),
+}
+
+/// Run the parser `source` over what the run printed.
+fn parse_result(source: Result<String, String>, output: &str) -> Option<RunResult> {
+    let parsed = source
+        .and_then(|source| run_output_parser(&source, output).map_err(|e| e.to_string()))
+        .map_err(RunResult::Failed);
+    match parsed {
+        Err(failed) => Some(failed),
+        Ok(None) => None,
+        Ok(Some(ParsedOutput::View(view))) => Some(RunResult::View(Box::new(view))),
+        Ok(Some(ParsedOutput::Data(serde_json::Value::String(text)))) => {
+            Some(RunResult::Text(text.into()))
+        }
+        Ok(Some(ParsedOutput::Data(data))) => Some(RunResult::Text(
+            serde_json::to_string_pretty(&data)
+                .unwrap_or_else(|_| data.to_string())
+                .into(),
+        )),
+    }
 }
 
 pub(super) struct Plugins {
@@ -274,15 +311,12 @@ pub(super) struct Plugins {
     secret_drafts: BTreeMap<(String, String), String>,
     /// A workspace switch waiting for the operator to stop the running jobs.
     pub switch_to: Option<PathBuf>,
-    switch_confirmed: Option<PathBuf>,
     /// Plugins being read, installed, updated or removed, by id.
     pub work: BTreeMap<String, Work>,
     /// The last failure of each plugin's install, update or removal, by id.
     pub failed: BTreeMap<String, Failure>,
     /// Why the last Git fetch failed, shown in its dialog.
     git_error: Option<String>,
-    /// The operator agreed to stop the running jobs and close or quit.
-    exit_confirmed: bool,
     git_url: String,
     git_commit: String,
     pub(super) busy: Option<String>,
@@ -320,11 +354,9 @@ impl Default for Plugins {
             secrets: Secrets::default(),
             secret_drafts: BTreeMap::new(),
             switch_to: None,
-            switch_confirmed: None,
             work: BTreeMap::new(),
             failed: BTreeMap::new(),
             git_error: None,
-            exit_confirmed: false,
             git_url: String::new(),
             git_commit: String::new(),
             busy: None,
@@ -993,7 +1025,18 @@ pub(super) fn running_job_of(id: &str) -> Job {
         outputs: Vec::new(),
         skipped: Vec::new(),
         ingest: IngestCounts::default(),
+        result: None,
+        show_log: false,
     }
+}
+
+/// A plugin job that runs until it is told to stop, for tests of what leaving asks.
+#[cfg(test)]
+pub(crate) fn start_endless_job(app: &mut App) {
+    let job = running_job_of("endless");
+    // Its teardown takes no time.
+    job.stopped.store(true, Ordering::Release);
+    app.extensions.plugins.jobs.push(job);
 }
 
 /// Whether a run of plugin `id` is still going: its folder is in use until it stops.
@@ -1500,6 +1543,8 @@ fn start_job(app: &mut App, p: Pending) {
             outputs: Vec::new(),
             skipped: Vec::new(),
             ingest: IngestCounts::default(),
+            result: None,
+            show_log: false,
         },
     );
     st.job_sel = Some(id);
@@ -1546,6 +1591,11 @@ fn start_job(app: &mut App, p: Pending) {
     } = p;
     app.spawn(
         async move {
+            // Read before the run: the run cannot choose what reads its output.
+            let parser = manifest.parser.as_ref().map(|rel| {
+                let bytes = read_output_file(&dirs.plugin_dir, rel)?;
+                String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))
+            });
             let (outcome, search_dir) = match start {
                 Start::Host { plan, proxy } => {
                     let cwd = plan.cwd.clone();
@@ -1610,6 +1660,20 @@ fn start_job(app: &mut App, p: Pending) {
                 }
             };
             stopped.store(true, Ordering::Release);
+            let printed = match (&outcome, parser) {
+                (Ok(StreamedOutcome::Exited(o)), Some(parser)) if !o.stdout.trim().is_empty() => {
+                    Some((parser, o.stdout.clone()))
+                }
+                _ => None,
+            };
+            let result = match printed {
+                Some((parser, text)) => {
+                    tokio::task::spawn_blocking(move || parse_result(parser, &text))
+                        .await
+                        .unwrap_or_else(|e| Some(RunResult::Failed(e.to_string())))
+                }
+                None => None,
+            };
             let routed = tokio::task::spawn_blocking(move || {
                 let collected = collect_outputs(&manifest, &action, &search_dir, &dirs, started)
                     .map_err(|e| e.to_string())?;
@@ -1619,14 +1683,15 @@ fn start_job(app: &mut App, p: Pending) {
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
-            (outcome, routed)
+            (outcome, routed, result)
         },
-        move |app, _, (outcome, routed)| {
+        move |app, _, (outcome, routed, result)| {
             let Some(job) = app.extensions.plugins.jobs.iter_mut().find(|j| j.id == id) else {
                 return;
             };
             job.ended_ms = Some(now_ms());
             job.cancel = None;
+            job.result = result;
             job.status = match outcome {
                 Ok(StreamedOutcome::Exited(o)) => JobStatus::Exited(o.exit_code),
                 Ok(StreamedOutcome::Cancelled { .. }) => JobStatus::Cancelled,
@@ -1650,6 +1715,18 @@ fn start_job(app: &mut App, p: Pending) {
             } else {
                 Tone::Warning
             };
+            if let JobStatus::Exited(code) = job.status {
+                host.bus().publish_with_payload(
+                    Actor::Plugin,
+                    EventKind::PluginExecuted,
+                    words.clone(),
+                    serde_json::json!({
+                        "plugin_id": job.plugin_id,
+                        "action": job.action,
+                        "exit_code": code,
+                    }),
+                );
+            }
             app.toast(tone, words);
         },
     );
@@ -1739,14 +1816,9 @@ fn cancel_running_jobs(plugins: &Plugins) {
     }
 }
 
-/// Before switching to `folder`: `true` when nothing runs or the operator already agreed to
-/// stop the jobs for this switch; otherwise ask on the Runs page and return `false`.
+/// Before switching to `folder`: `true` when nothing runs; otherwise ask on the Runs page and
+/// return `false`.
 pub(crate) fn confirm_switch(app: &mut App, act: &mut weft::Act, folder: &Path) -> bool {
-    let st = &mut app.extensions.plugins;
-    if st.switch_confirmed.as_deref() == Some(folder) {
-        st.switch_confirmed = None;
-        return true;
-    }
     if !has_running_jobs(app) {
         return true;
     }
@@ -1757,11 +1829,10 @@ pub(crate) fn confirm_switch(app: &mut App, act: &mut weft::Act, folder: &Path) 
     false
 }
 
-/// Before closing the window (`quit: false`) or quitting: `true` when nothing runs or the
-/// operator already agreed to stop the jobs; otherwise ask on the Runs page and return
-/// `false`, so the app neither closes with jobs running nor blocks without saying why.
+/// Before closing the window (`quit: false`) or quitting: `true` when nothing runs;
+/// otherwise ask on the Runs page and return `false`, so the app neither closes with jobs running nor blocks without saying why.
 pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bool {
-    if app.extensions.plugins.exit_confirmed || !has_running_jobs(app) {
+    if !has_running_jobs(app) {
         return true;
     }
     app.extensions.plugins.dialog = Some(PluginDialog::Exit { quit });
@@ -1772,17 +1843,9 @@ pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bo
 
 fn stop_jobs_and_exit(app: &mut App, act: &mut weft::Act, quit: bool) {
     app.extensions.plugins.dialog = None;
-    app.extensions.plugins.exit_confirmed = true;
-    if !app.mac_proxy_lets_go() {
-        return;
-    }
     // Stops the jobs (waiting for their teardown), then the workspace's services.
-    app.shutdown_for_exit();
-    if quit {
-        act.quit();
-    } else {
-        act.close();
-    }
+    let to = if quit { Leave::Quit } else { Leave::Window };
+    app.leave(act, to, true);
 }
 
 fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
@@ -1790,9 +1853,8 @@ fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
     let Some(folder) = app.extensions.plugins.switch_to.take() else {
         return;
     };
-    // `switch_workspace` stops the jobs and waits for them before the old host goes away.
-    app.extensions.plugins.switch_confirmed = Some(folder.clone());
-    app.switch_workspace(act, folder);
+    // Stops the jobs and waits for them before the old host goes away.
+    app.leave(act, Leave::Workspace(folder), true);
 }
 
 /// Cancel every running job and wait, at most `limit`, until each one's process group is
@@ -2311,13 +2373,12 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "",
                     value(cx.text(tier_key(p.manifest.runtime.tier)).to_string()),
                 ),
-                form::row(
+                form::stacked(
                     cx,
                     "extensions-approve-sandbox",
-                    size,
                     cx.text("extensions.approve.sandbox"),
                     "",
-                    value(p.sandbox.clone()),
+                    role::body(t, p.sandbox.clone()).w_full(),
                 ),
                 form::row(
                     cx,
@@ -2345,19 +2406,20 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         )],
                     ),
                 ),
-                form::row(
+                form::stacked(
                     cx,
                     "extensions-approve-folder",
-                    size,
                     cx.text("extensions.approve.folder"),
                     "",
-                    value(
+                    role::body(
+                        t,
                         p.dirs
                             .run_dir
                             .strip_prefix(&p.dirs.workspace)
                             .map(|r| r.display().to_string())
                             .unwrap_or_default(),
-                    ),
+                    )
+                    .w_full(),
                 ),
             ];
             if p.manifest.env_for(&p.action).next().is_some() {
@@ -2958,13 +3020,12 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         );
     }
     let (words, tone) = status_words(cx, &job.status);
-    let mut facts = vec![form::row(
+    let mut facts = vec![form::stacked(
         cx,
         "extensions-run-command",
-        size,
         cx.text("extensions.approve.command"),
         "",
-        ui::form::value(t, job.command.clone()),
+        role::body(t, job.command.clone()).w_full(),
     )];
     facts.push(form::row(
         cx,
@@ -2975,13 +3036,21 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         ui::form::value(t, job.run_rel.clone()),
     ));
     if let JobStatus::Failed(e) = &job.status {
-        facts.push(form::row(
+        facts.push(form::stacked(
             cx,
             "extensions-run-error",
-            size,
             cx.text("extensions.job.error"),
             "",
-            role::body(t, e.clone()).color(t.colors.danger),
+            role::body(t, e.clone()).color(t.colors.danger).w_full(),
+        ));
+    }
+    if let Some(RunResult::Failed(e)) = &job.result {
+        facts.push(form::stacked(
+            cx,
+            "extensions-run-parser",
+            cx.text("extensions.job.result"),
+            cx.text("extensions.job.result_failed"),
+            role::body(t, e.clone()).color(t.colors.warning).w_full(),
         ));
     }
     for (i, e) in job.ingest.errors.iter().chain(&job.skipped).enumerate() {
@@ -3041,6 +3110,41 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     } else {
         lines
     };
+    let result = job
+        .result
+        .as_ref()
+        .filter(|r| !matches!(r, RunResult::Failed(_)));
+    let switch = result.map(|_| {
+        row().child(
+            ui::segmented(
+                "extensions-run-shown",
+                cx.text("extensions.job.shown"),
+                [
+                    cx.text("extensions.job.result"),
+                    cx.text("extensions.script.output"),
+                ],
+            )
+            .selected(Some(usize::from(job.show_log)))
+            .on_select(move |app: &mut App, _, i| {
+                let jobs = &mut app.extensions.plugins.jobs;
+                if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
+                    job.show_log = i == 1;
+                }
+            })
+            .build(cx),
+        )
+    });
+    let shown = match result {
+        Some(RunResult::View(view)) if !job.show_log => col()
+            .w_full()
+            .h_full()
+            .child(ui::plugin_view::render_ui_node(view, cx))
+            .fade_scroll_y(cx, "extensions-run-result", ui::Surface::Island),
+        Some(RunResult::Text(text)) if !job.show_log => {
+            ui::code_view("extensions-run-result", Arc::clone(text), 0).build(cx)
+        }
+        _ => ui::code_view("extensions-run-log", log_text, version).build(cx),
+    };
     let strip = ui::part::title_strip(
         t,
         "extensions-run-strip",
@@ -3062,13 +3166,8 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
             .pad_xy(tk.inset, tk.gap)
             .gap(tk.gap)
             .child(form::rows(cx, "extensions-run-facts", facts))
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(ui::code_view("extensions-run-log", log_text, version).build(cx)),
-            )])
+            .children(switch)
+            .child(col().w_full().grow(1.0).h(0.0).child(shown))])
         .build(t)
 }
 
@@ -3386,6 +3485,8 @@ printf '# Report\n' > out/report.md
             outputs: Vec::new(),
             skipped: Vec::new(),
             ingest: IngestCounts::default(),
+            result: None,
+            show_log: false,
         };
         (job, rx, stopped)
     }
