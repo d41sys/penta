@@ -411,8 +411,10 @@ impl State<'_> {
                 };
                 self.headers_open.insert(cur);
                 self.out.push(depth, "while (true) {".to_string());
-                let next = self.block(cur, stops, Some(&ctx), depth + 1);
-                self.seq(next, stops, Some(&ctx), depth + 1);
+                // No stop of the code around the loop: the body reaching one leaves the loop,
+                // which has to be said (`break`).
+                let next = self.block(cur, &[], Some(&ctx), depth + 1);
+                self.seq(next, &[], Some(&ctx), depth + 1);
                 self.out.push(depth, "}".to_string());
                 self.headers_open.remove(&cur);
                 b = exit.filter(|&e| !self.emitted[e]);

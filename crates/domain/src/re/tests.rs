@@ -15,6 +15,45 @@ fn analyze(bytes: Vec<u8>) -> Result<Binary, ReError> {
     Binary::analyze(bytes, &Control::default())
 }
 
+#[test]
+fn a_guarded_loop_keeps_its_way_out() -> TestResult {
+    // test eax, eax; jle end; top: dec eax; jg top; end: ret
+    let code = [0x85, 0xc0, 0x7e, 0x04, 0xff, 0xc8, 0x7f, 0xfc, 0xc3];
+    let bin = analyze(elf64(
+        0x3e,
+        ELF_TEXT,
+        &code,
+        b"x\0",
+        &[("main", ELF_TEXT, 2)],
+    ))?;
+    let p = Project::new(bin.blake3());
+    let main = bin.decompile_lines(&p, ELF_TEXT)?.join("\n");
+    assert!(
+        main.contains("while (true) {") && main.contains("break;"),
+        "{main}"
+    );
+    Ok(())
+}
+
+#[test]
+fn position_independent_code_holds_no_address_as_a_number() {
+    let mov_edx_4096 = [0xba, 0x00, 0x10, 0x00, 0x00];
+    let imm = |pie| {
+        disasm::Decoder::new(Arch::X86_64)
+            .position_independent(pie)
+            .decode(&mov_edx_4096, 0)
+            .and_then(|d| d.imm)
+    };
+    assert_eq!((imm(false), imm(true)), (Some(0x1000), None));
+}
+
+#[test]
+fn a_byte_pattern_that_is_no_hex_is_an_error() {
+    for bad in ["€€", "+5"] {
+        assert!(parse_byte_pattern(bad).is_err(), "{bad}");
+    }
+}
+
 /// A quote is checked against what the file holds at the address, in each form the tools show it.
 #[test]
 fn a_quote_counts_only_where_the_file_itself_holds_it() -> TestResult {

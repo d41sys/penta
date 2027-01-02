@@ -744,7 +744,8 @@ impl Binary {
                 ReError::NotFound(format!("{addr:#x} is not backed by bytes in the file"))
             })?;
         let v = self.view(project);
-        let mut dec = Decoder::new(self.image.arch);
+        let mut dec =
+            Decoder::new(self.image.arch).position_independent(self.image.position_independent);
         let step = if self.image.arch == Arch::Aarch64 {
             4
         } else {
@@ -1210,7 +1211,11 @@ fn text_needle(filter: Option<&str>) -> Result<Option<String>, ReError> {
 /// Parse `48 8b ?? 05` (spaces optional) into bytes with wildcards.
 pub fn parse_byte_pattern(p: &str) -> Result<Vec<Option<u8>>, ReError> {
     let compact: String = p.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() || !compact.len().is_multiple_of(2) {
+    // ASCII only: the pairs are cut by byte, and a sign is no digit.
+    if compact.is_empty()
+        || !compact.len().is_multiple_of(2)
+        || !compact.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?')
+    {
         return Err(ReError::InvalidQuery(
             "a byte pattern is pairs of hex digits or ??, like 48 8b ?? 05".to_string(),
         ));
