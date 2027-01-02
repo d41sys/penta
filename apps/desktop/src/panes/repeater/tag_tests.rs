@@ -513,6 +513,27 @@ fn a_row_of_the_headers_view_is_parted_outside_the_tags_while_they_run() {
 }
 
 #[test]
+fn a_body_row_edit_of_a_request_sent_as_typed_keeps_its_length_right() {
+    let (port, wire) = target();
+    let (_temp, mut rt) = window(port, "GET / HTTP/1.1\n\n", true);
+    rt.update(|app, _| {
+        toggle_auto_length(app);
+        set_text(
+            app,
+            "POST / HTTP/1.1\nHost: a\nContent-Type: application/x-www-form-urlencoded\nContent-Length: 10\n\na=<@base64_encode>bob</@base64_encode>&n=1",
+        );
+        app.repeater.pair.request = crate::panes::editor::view::Mode::Headers;
+    });
+    rt.run_proxied();
+    press(&mut rt, "repeater-request-inspector-body-1-remove");
+    send_it(&mut rt);
+    let wire = wire.lock().unwrap();
+    let (head, body) = split(&wire[0]);
+    assert!(head.contains("Content-Length: 6"), "{head}");
+    assert_eq!(body, b"a=Ym9i");
+}
+
+#[test]
 fn a_body_held_as_bytes_goes_out_as_it_is_with_tags_on() {
     let (port, wire) = target();
     let bytes = vec![0x1f, 0x8b, 0x00, 0xff];

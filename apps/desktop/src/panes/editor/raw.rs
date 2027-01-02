@@ -12,10 +12,12 @@
 //! inside it, and it is read and written as it is typed while the text round it is encoded.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use proxy::tags;
+use proxy::tags::{self, Piece, Place};
 
 use super::convert::{url_decode, url_encode};
+use crate::http_text::crlf_body;
 
 /// Why an Inspector edit was not made, in words for the person who typed it.
 pub type Refused = &'static str;
@@ -53,6 +55,9 @@ pub struct Raw {
     parsed_len: usize,
     /// Whether its conversion tags run ([`proxy::tags`]).
     tags: bool,
+    /// With tags, the body when parsed: an edit may change the length it is sent with and not
+    /// the one it is typed with.
+    parsed: Option<Arc<str>>,
 }
 
 /// A head line's header name and value (trimmed), or `None` for a line that is not a header:
@@ -103,6 +108,7 @@ impl Raw {
             eol,
             parsed_len: body.len(),
             tags,
+            parsed: tags.then(|| Arc::from(body)),
         }
     }
 
@@ -125,18 +131,37 @@ impl Raw {
             .collect()
     }
 
-    /// Plain text that was decoded, as it is typed in this message: a `<@` in it is no tag.
-    fn plain(&self, text: String) -> String {
-        if self.tags {
-            tags::escape(&text).into_owned()
-        } else {
-            text
+    /// `text`, which tags are read in, as it is typed: what is written for them as it is and the
+    /// plain text decoded, with each `<@` that decoding made written so that it starts no tag.
+    fn read_round_tags(text: &str, decode: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let mut out = String::with_capacity(text.len());
+        // Whether the last piece is a `<@` or `</@` that the next may make a tag of.
+        let mut started = false;
+        for (tag, piece) in tags::pieces(text) {
+            if tag {
+                out.push_str(piece);
+                started = matches!(piece, "<@" | "</@");
+                continue;
+            }
+            let plain = decode(piece)?;
+            let named = piece.starts_with(|c: char| c.is_ascii_alphabetic());
+            if started && !named && plain.starts_with(|c: char| c.is_ascii_alphabetic() || c == '@')
+            {
+                out.push('@');
+            }
+            out.push_str(&tags::escape(&plain));
+            started = false;
         }
+        Some(out)
     }
 
     /// A query or form value as a person reads it.
     fn form_read(&self, text: &str) -> String {
-        self.round_tags(text, |plain| self.plain(form_decode(plain)))
+        if !self.tags {
+            return form_decode(text);
+        }
+        Self::read_round_tags(text, |plain| Some(form_decode(plain)))
+            .unwrap_or_else(|| text.to_string())
     }
 
     /// A value typed into the Inspector, written into a query or form.
@@ -152,18 +177,10 @@ impl Raw {
         let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
             return raw.to_string();
         };
-        let mut out = String::with_capacity(inner.len());
-        for (tag, piece) in tags::pieces(inner) {
-            if tag {
-                out.push_str(piece);
-                continue;
-            }
-            match serde_json::from_str::<String>(&format!("\"{piece}\"")) {
-                Ok(text) => out.push_str(&self.plain(text)),
-                Err(_) => return raw.to_string(),
-            }
-        }
-        out
+        Self::read_round_tags(inner, |plain| {
+            serde_json::from_str(&format!("\"{plain}\"")).ok()
+        })
+        .unwrap_or_else(|| raw.to_string())
     }
 
     /// `text` as a JSON string of the body.
@@ -175,12 +192,16 @@ impl Raw {
         format!("\"{inner}\"")
     }
 
-    /// Whether `text` reads as JSON, a tag in it standing for a value or for part of a string.
+    /// Whether `text` reads as JSON, a whole tag in it standing for a value or for part of a
+    /// string.
     fn reads_as_json(&self, text: &str) -> bool {
         let filled: String = if self.tags {
             tags::pieces(text)
                 .into_iter()
-                .map(|(tag, piece)| if tag { "1" } else { piece })
+                .map(|(tag, piece)| match tag && piece.ends_with('>') {
+                    true => "1",
+                    false => piece,
+                })
                 .collect()
         } else {
             text.to_string()
@@ -205,6 +226,21 @@ impl Raw {
         }
     }
 
+    /// The length the body is sent with when an edit changed it: what its tags make, with the
+    /// line breaks of a request sent as it is typed. `None` when it did not change, and when a
+    /// tag cannot run, so that no length is known.
+    fn new_length(&self) -> Option<usize> {
+        let Some(parsed) = &self.parsed else {
+            return (self.body.len() != self.parsed_len).then_some(self.body.len());
+        };
+        if **parsed == *self.body {
+            return None;
+        }
+        let body = crlf_body(&self.body);
+        let made = tags::expand(&[Piece::Text(&body)], Place::Body).ok()?;
+        Some(made.bytes.len())
+    }
+
     /// The message as text: the head lines as they are and, when the body's length changed
     /// (and it is not chunked), every `Content-Length` set to it, or one added for a
     /// non-empty body that had none.
@@ -212,8 +248,10 @@ impl Raw {
         let chunked = self
             .header("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let len =
-            (!chunked && self.body.len() != self.parsed_len).then(|| self.body.len().to_string());
+        let len = (!chunked)
+            .then(|| self.new_length())
+            .flatten()
+            .map(|len| len.to_string());
         let mut text = String::with_capacity(
             self.start.len()
                 + self.lines.iter().map(|l| l.len() + 2).sum::<usize>()
@@ -968,7 +1006,7 @@ pub fn body_params(raw: &Raw) -> Vec<BodyParam> {
             let Some(b) = boundary(&raw.content_type_raw()) else {
                 return Vec::new();
             };
-            parts(&raw.body, &b)
+            parts(&raw.shape(&raw.body), &b)
                 .into_iter()
                 .map(|p| BodyParam {
                     name: raw.body[p.name.0..p.name.1].to_string(),
@@ -1003,9 +1041,9 @@ fn splice(body: &str, span: (usize, usize), with: &str) -> String {
     out
 }
 
-/// A multipart part name as written in `name="…"`: refused with a quote or a line break.
-fn part_name(text: &str) -> Result<(), Refused> {
-    if text.contains(['"', '\r', '\n']) {
+/// A multipart part name of `raw` as written in `name="…"`: refused with a quote or a line break.
+fn part_name(raw: &Raw, text: &str) -> Result<(), Refused> {
+    if raw.shape(text).contains(['"', '\r', '\n']) {
         return Err(PART_NAME);
     }
     Ok(())
@@ -1056,11 +1094,11 @@ pub fn set_body_param(raw: &Raw, index: usize, field: Field, text: &str) -> Edit
         }
         Some(BodyKind::Multipart) => {
             if let Some(b) = boundary(&raw.content_type_raw())
-                && let Some(p) = parts(&raw.body, &b).get(index)
+                && let Some(p) = parts(&raw.shape(&raw.body), &b).get(index)
             {
                 out.body = match field {
                     Field::Name => {
-                        part_name(text)?;
+                        part_name(raw, text)?;
                         splice(&raw.body, p.name, text)
                     }
                     Field::Value if p.file => return Err(FILE_PART),
@@ -1108,7 +1146,7 @@ pub fn add_body_param(raw: &Raw, name: &str, value: &str) -> Edit {
         }
         Some(BodyKind::Multipart) => {
             let b = boundary(&raw.content_type_raw()).ok_or(NO_CLOSE)?;
-            part_name(name)?;
+            part_name(raw, name)?;
             part_value(value, &b)?;
             let close = raw.body.rfind(&format!("--{b}--")).ok_or(NO_CLOSE)?;
             let first = raw.body.find(&format!("--{b}")).unwrap_or(close);
@@ -1147,7 +1185,7 @@ pub fn remove_body_param(raw: &Raw, index: usize) -> Raw {
         }
         Some(BodyKind::Multipart) => {
             if let Some(b) = boundary(&raw.content_type_raw())
-                && let Some(p) = parts(&raw.body, &b).get(index)
+                && let Some(p) = parts(&raw.shape(&raw.body), &b).get(index)
             {
                 out.body = splice(&raw.body, p.whole, "");
             }
@@ -1348,6 +1386,7 @@ pub fn request_for_url(text: &str, current: Option<&Raw>) -> Option<(String, Str
         eol,
         parsed_len: 0,
         tags: false,
+        parsed: None,
     };
     Some((format!("{scheme}://{host}{target}"), raw.to_text()))
 }
@@ -1949,6 +1988,83 @@ mod tests {
         assert_eq!(out.body, r#"{"t":<@timestamp_ms/>,"s":"a"}"#);
         let out = set_body_param(&raw, 1, Field::Value, "<@uuid/>\"").unwrap();
         assert_eq!(out.body, r#"{"t":<@timestamp/>,"s":"<@uuid/>\""}"#);
+        // The start of a tag is no value: it is text until the tag is whole.
+        for start in ["<@", "</@", "<@@"] {
+            let out = set_body_param(&raw, 0, Field::Value, start).unwrap();
+            assert_eq!(out.body, format!(r#"{{"t":"{start}","s":"a"}}"#));
+        }
+    }
+
+    #[test]
+    fn text_that_only_decoding_makes_a_tag_of_is_shown_escaped() {
+        let text = with_body(
+            "/?v=<@%75uid/>&w=<@%40uuid/>&x=</@%6dd5>",
+            "application/json",
+            r#"{"v":"<@\u0075uid/>"}"#,
+        );
+        let raw = Raw::with_tags(&text, true);
+        let rows = query_params(&raw);
+        assert_eq!(
+            rows,
+            named(&[("v", "<@@uuid/>"), ("w", "<@@@uuid/>"), ("x", "</@@md5>")])
+        );
+        assert_eq!(param_list(&raw), named(&[("v", "<@@uuid/>")]));
+        // Written back, each is still sent as the same text.
+        let sent = |query: &str| {
+            let made = tags::expand(&[Piece::Text(query)], Place::Body).unwrap();
+            form_decode(&String::from_utf8(made.bytes).unwrap())
+        };
+        for (at, (_, value)) in rows.iter().enumerate() {
+            let out = set_query_param(&raw, at, Field::Value, value).unwrap();
+            assert_eq!(
+                sent(raw.request_line().1),
+                sent(out.request_line().1),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_name_ends_outside_its_tags() {
+        let name = r#"<@hmac_sha1("k")>a</@hmac_sha1>"#;
+        let text = with_body(
+            "/",
+            "multipart/form-data; boundary=XyZ",
+            &format!(
+                "--XyZ\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\nv\r\n--XyZ--\r\n"
+            ),
+        );
+        let raw = Raw::with_tags(&text, true);
+        assert_eq!(param_list(&raw), named(&[(name, "v")]));
+        let out = set_body_param(&raw, 0, Field::Name, "n").unwrap();
+        assert!(out.body.contains("; name=\"n\"\r\n"), "{}", out.body);
+        let back = set_body_param(&out, 0, Field::Name, name).unwrap();
+        assert_eq!(back.body, raw.body);
+        assert_eq!(
+            set_body_param(&raw, 0, Field::Name, &format!("{name}\"")),
+            Err(PART_NAME)
+        );
+    }
+
+    #[test]
+    fn a_body_edit_writes_the_length_its_tags_are_sent_with() {
+        let edited = |body: &str, at: usize, value: &str| {
+            let text = with_body("/", "application/x-www-form-urlencoded", body);
+            let raw = Raw::with_tags(&text, true);
+            let out = set_body_param(&raw, at, Field::Value, value).unwrap();
+            (cl(&text), cl(&out.to_text()))
+        };
+        let (_, length) = edited("a=<@base64_encode>bob</@base64_encode>&n=1", 1, "12");
+        assert_eq!(length, "a=Ym9i&n=12".len());
+        // As long as before in the editor, not on the wire.
+        let (_, length) = edited("a=<@sha256>bob</@sha256>", 0, "<@sha512>bob</@sha512>");
+        assert_eq!(length, 2 + 128);
+        // A request sent as it is typed has its line breaks written as CRLF.
+        let (_, length) = edited("a=x\ny&n=1", 1, "12");
+        assert_eq!(length, "a=x\r\ny&n=12".len());
+        // A tag that cannot run gives no length to write.
+        let (before, length) = edited("a=<@base64_decode>!</@base64_decode>&n=1", 1, "12");
+        assert_eq!(length, before);
     }
 
     #[test]

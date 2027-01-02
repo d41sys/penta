@@ -847,7 +847,7 @@ pub fn lines(head: &str) -> Vec<&str> {
     lines
 }
 
-/// How long the `('key')` that starts `text` is; 0 when there is none.
+/// How long the `('key')` that starts `text` is; 0 when there is none that is whole.
 fn key_len(text: &str) -> usize {
     let Some(quote) = text
         .strip_prefix('(')
@@ -863,10 +863,14 @@ fn key_len(text: &str) -> usize {
         } else if c == '\\' {
             skip = true;
         } else if c == quote {
-            return at + 1;
+            let end = at + c.len_utf8();
+            return match text[end..].starts_with(')') {
+                true => end + 1,
+                false => 0,
+            };
         }
     }
-    text.len()
+    0
 }
 
 #[cfg(test)]
@@ -1252,6 +1256,7 @@ mod tests {
             "a=<@md5>x&b=1",
             "a=<@md5%3Ex&b=</@md5>",
             "a=<@hmac_sha1('k&b",
+            "a=<@hmac_sha1('k'>x&b</@hmac_sha1>",
         ] {
             assert_eq!(super::masked(text), text);
         }
