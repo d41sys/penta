@@ -12,11 +12,15 @@
 //! source. No submenu holds another.
 //!
 //! Find comments, Find scripts and Find references show what they find in a dialog
-//! ([`State`], drawn by [`overlay`]) with Copy. Open response in browser and Request in
+//! ([`State`], drawn by [`overlay`]) with Copy. Show as page draws the response in another
+//! ([`page`]). Open response in browser and Request in
 //! browser use the testing browser, which goes through the proxy: the response is served
 //! sandboxed from `proxy::show`, never written to a file.
 
+pub mod page;
+
 use std::rc::Rc;
+use std::sync::Arc;
 
 use agent::ContextDocument;
 use domain::store::TrafficAnnotationPatch;
@@ -42,6 +46,28 @@ use crate::panes::{
 use ui::theme;
 use ui::{self, Tokens, grid, space, text as role};
 
+/// Makes the request of a message again once its record is gone.
+#[derive(Clone)]
+pub struct Again(Arc<dyn Fn() -> Result<Message, String> + Send + Sync>);
+
+impl Again {
+    pub fn new(make: impl Fn() -> Result<Message, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(make))
+    }
+}
+
+impl std::fmt::Debug for Again {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Again")
+    }
+}
+
+impl PartialEq for Again {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// One recorded or held exchange, as much of it as the sender has.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Message {
@@ -59,6 +85,8 @@ pub struct Message {
     /// The recorded exchange this is, when it is one: Highlight and notes write its
     /// annotations, and an unread message is read from it.
     pub record: Option<i64>,
+    /// How an unread message's request is had when its record is gone, if it can be.
+    pub again: Option<Again>,
     /// The tool the message comes from, as Organizer names it ("Proxy", "Repeater").
     pub source: String,
 }
@@ -74,6 +102,7 @@ impl Message {
             request_body: Some(d.request_body.to_vec()),
             response: (!d.response_text.is_empty()).then(|| d.response_text.clone()),
             record: Some(d.record.id),
+            again: None,
             source: source.to_string(),
         }
     }
@@ -106,6 +135,7 @@ impl Message {
             request_body: None,
             response,
             record: None,
+            again: None,
             source: source.to_string(),
         }
     }
@@ -120,6 +150,7 @@ impl Message {
             request_body: None,
             response: d.response_raw.clone(),
             record: d.item.source_traffic_id,
+            again: None,
             source: "Organizer".to_string(),
         }
     }
@@ -427,34 +458,51 @@ fn change_scope(app: &mut App, name: String, add: bool) {
     });
 }
 
-/// Run `then` with `msg` read in full: as it is, or read from its record first.
-fn with_read(
+/// Run `then` with `msg` read in full, or why it cannot be: as it is, or read from its record
+/// first. `part` is the half `then` needs: a request whose record is gone may be made again, a
+/// response may not.
+fn try_read(
     app: &mut App,
     act: &mut Act,
     msg: &Message,
-    then: impl FnOnce(&mut App, &mut Act, &Message) + Send + 'static,
+    part: Part,
+    then: impl FnOnce(&mut App, &mut Act, Result<&Message, String>) + Send + 'static,
 ) {
     let Some(id) = msg.record.filter(|_| !msg.is_read()) else {
-        then(app, act, msg);
+        then(app, act, Ok(msg));
         return;
     };
     let Some(host) = app.host.clone() else { return };
     let source = msg.source.clone();
-    app.spawn(
-        host.traffic_detail(id),
-        move |app, act, result| match result {
-            Ok(d) => then(app, act, &Message::from_detail(&d, &source)),
-            Err(e) => {
-                let said = app.format("message.not_read", &[("id", &id), ("error", &e)]);
-                app.toast(Tone::Danger, said);
-            }
-        },
-    );
+    let again = msg.again.clone().filter(|_| part == Part::Request);
+    app.spawn(host.find_traffic_detail(id), move |app, act, result| {
+        let read = match (result, again) {
+            (Ok(Some(d)), _) => Ok(Message::from_detail(&d, &source)),
+            (Ok(None), Some(again)) => (again.0)(),
+            (Ok(None), None) => Err(app.format("message.gone", &[("id", &id)])),
+            (Err(e), _) => Err(app.format("message.not_read", &[("id", &id), ("error", &e)])),
+        };
+        then(app, act, read.as_ref().map_err(Clone::clone));
+    });
+}
+
+/// [`try_read`] that says in a toast why the message cannot be read.
+fn with_read(
+    app: &mut App,
+    act: &mut Act,
+    msg: &Message,
+    part: Part,
+    then: impl FnOnce(&mut App, &mut Act, &Message) + Send + 'static,
+) {
+    try_read(app, act, msg, part, move |app, act, read| match read {
+        Ok(msg) => then(app, act, msg),
+        Err(why) => app.toast(Tone::Danger, why),
+    });
 }
 
 /// Read `msg` if it needs it, then load it into `to`.
 pub fn send_read(app: &mut App, act: &mut Act, to: Pane, msg: &Message, part: Part) {
-    with_read(app, act, msg, move |app, act, m| {
+    with_read(app, act, msg, part, move |app, act, m| {
         send(app, act, to, m, part)
     });
 }
@@ -645,7 +693,7 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
     let for_issue = Rc::clone(&msg);
     notes.push(MenuOption::new(app.text("message.record_issue")).on_press(
         move |s: &mut App, act| {
-            with_read(s, act, &for_issue, findings::record_issue);
+            with_read(s, act, &for_issue, Part::Request, findings::record_issue);
         },
     ));
     items.push(MenuOption::separator());
@@ -763,19 +811,27 @@ pub(crate) fn ask_agent(app: &mut App, id: i64, what: Agent) {
 
 /// Engagement tools › a passive scan (the passive rules over the response, nothing sent) and
 /// an active scan (the audit checks against the request), each a task in Scans; the CSRF and
-/// clickjacking PoCs; Find references, comments and scripts; then the response and the
-/// request in the testing browser.
+/// clickjacking PoCs; Find references, comments and scripts; then the response as a picture of
+/// its page, and the response and the request in the testing browser.
 fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let has_response = msg.response.is_some() || !msg.is_read();
     let scan = |key: &str, active: bool| {
         let msg = Rc::clone(msg);
-        MenuOption::new(app.text(key))
-            .on_press(move |s: &mut App, act| scans::scan_message(s, act, &msg, active))
+        MenuOption::new(app.text(key)).on_press(move |s: &mut App, act| {
+            // A scan reads the record itself; only a request that can be made again is read here.
+            if active && msg.again.is_some() {
+                with_read(s, act, &msg, Part::Request, |s, act, m| {
+                    scans::scan_message(s, act, m, true)
+                });
+            } else {
+                scans::scan_message(s, act, &msg, active);
+            }
+        })
     };
     let poc_item = |key: &str, tab: PocTab| {
         let msg = Rc::clone(msg);
         MenuOption::new(app.text(key)).on_press(move |s: &mut App, act| {
-            with_read(s, act, &msg, move |s, act, m| {
+            with_read(s, act, &msg, Part::Request, move |s, act, m| {
                 poc::receive_on(s, act, m, tab)
             });
         })
@@ -787,6 +843,7 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
             .on_press(move |s: &mut App, act| find_in(s, act, &msg, what))
     };
     let for_show = Rc::clone(msg);
+    let for_page = Rc::clone(msg);
     let url = msg.url.clone();
     let method = msg.method.clone();
     vec![
@@ -800,10 +857,19 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
         find("message.find.comments", Find::Comments),
         find("message.find.scripts", Find::Scripts),
         MenuOption::separator(),
+        MenuOption::new(app.text("message.show_page"))
+            .disabled(!page::may_show(msg))
+            .on_press(move |s: &mut App, act| {
+                with_read(s, act, &for_page, Part::Response, |s, _, m| {
+                    page::open(s, m)
+                });
+            }),
         MenuOption::new(app.text("message.open_response"))
             .disabled(!has_response)
             .on_press(move |s: &mut App, act| {
-                with_read(s, act, &for_show, |s, _, m| show_response(s, m));
+                with_read(s, act, &for_show, Part::Response, |s, _, m| {
+                    show_response(s, m)
+                });
             }),
         MenuOption::new(app.text("message.request_in_browser"))
             .on_press(move |s: &mut App, _| request_in_browser(s, &method, &url)),
@@ -885,7 +951,7 @@ fn copies(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
             s.toast(Tone::Neutral, said);
         }),
         MenuOption::new(app.text("message.curl_command")).on_press(move |s: &mut App, act| {
-            with_read(s, act, &for_curl, |s, act, m| {
+            with_read(s, act, &for_curl, Part::Request, |s, act, m| {
                 act.copy(curl(m));
                 let said = s.text("message.curl_copied");
                 s.toast(Tone::Neutral, said);
@@ -895,7 +961,7 @@ fn copies(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     items.extend(LANGS.iter().map(|&(lang, name)| {
         let msg = Rc::clone(msg);
         MenuOption::new(name).on_press(move |s: &mut App, act| {
-            with_read(s, act, &msg, move |s, act, m| {
+            with_read(s, act, &msg, Part::Request, move |s, act, m| {
                 act.copy(code(m, lang));
                 let said = s.format("message.copied_as", &[("name", &name)]);
                 s.toast(Tone::Neutral, said);
@@ -908,7 +974,7 @@ fn copies(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
         MenuOption::new(app.text("message.links"))
             .disabled(msg.response.is_none() && msg.is_read())
             .on_press(move |s: &mut App, act| {
-                with_read(s, act, &for_links, |s, act, m| {
+                with_read(s, act, &for_links, Part::Response, |s, act, m| {
                     let links = linkfinder::links(response_body(m), &m.url);
                     if links.is_empty() {
                         let said = s.text("message.no_links");
@@ -1000,11 +1066,12 @@ pub struct Results {
     request: u64,
 }
 
-/// The message menu's own state: its results dialog.
-#[derive(Clone, Debug, Default)]
+/// The message menu's own state: its dialogs.
+#[derive(Debug, Default)]
 pub struct State {
-    results: Option<Results>,
-    /// The last find started; each new one takes the next number.
+    pub(crate) results: Option<Results>,
+    pub(crate) page: Option<page::PageView>,
+    /// The last find or drawing started; each new one takes the next number.
     requests: u64,
 }
 
@@ -1095,17 +1162,19 @@ fn find_in(app: &mut App, act: &mut Act, msg: &Message, what: Find) {
         );
         return;
     }
-    with_read(app, act, msg, move |app, _, m| {
-        let rows = found_in(m, what);
-        if let Some(r) = app
-            .message
-            .results
-            .as_mut()
-            .filter(|r| r.request == request)
-        {
-            r.msg = m.clone();
-        }
-        fill(&mut app.message, request, Ok(rows));
+    try_read(app, act, msg, Part::Response, move |app, _, read| {
+        let rows = read.map(|m| {
+            if let Some(r) = app
+                .message
+                .results
+                .as_mut()
+                .filter(|r| r.request == request)
+            {
+                r.msg = m.clone();
+            }
+            found_in(m, what)
+        });
+        fill(&mut app.message, request, rows);
     });
 }
 
@@ -1173,17 +1242,23 @@ fn open_staged(app: &mut App, staged: Result<String, NotStaged>) {
             });
             return;
         }
-        Err(NotStaged::TextOnly) => app.text("message.text_only"),
-        Err(NotStaged::Gone(id)) => app.format("message.exchange_gone", &[("id", &id)]),
-        Err(NotStaged::NoBody) => app.text("message.no_body"),
-        Err(NotStaged::Encoding(encoding, e)) => app.format(
-            "message.not_decoded",
-            &[("encoding", &encoding), ("error", &e)],
-        ),
-        Err(NotStaged::Other(e)) => e,
+        Err(e) => not_staged_words(&e),
     };
     let said = app.format("message.not_opened", &[("error", &error)]);
     app.toast(Tone::Danger, said);
+}
+
+fn not_staged_words(error: &NotStaged) -> String {
+    match error {
+        NotStaged::TextOnly => crate::i18n::text("message.text_only"),
+        NotStaged::Gone(id) => crate::i18n::format("message.exchange_gone", &[("id", id)]),
+        NotStaged::NoBody => crate::i18n::text("message.no_body"),
+        NotStaged::Encoding(encoding, e) => crate::i18n::format(
+            "message.not_decoded",
+            &[("encoding", encoding), ("error", e)],
+        ),
+        NotStaged::Other(e) => e.clone(),
+    }
 }
 
 fn browser_not_opened(app: &mut App, error: &str) {
@@ -1191,13 +1266,12 @@ fn browser_not_opened(app: &mut App, error: &str) {
     app.toast(Tone::Danger, said);
 }
 
-/// Stage exchange `id`'s response from its stored bytes.
-fn stage_record(
+/// Exchange `id` and its response's body from the stored bytes, not compressed.
+fn stored_response(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-    url: &str,
-) -> Result<String, NotStaged> {
+) -> Result<(TrafficRecord, Vec<u8>), NotStaged> {
     let other = |e: String| NotStaged::Other(e);
     let record = store
         .get_traffic_by_id(id)
@@ -1217,12 +1291,24 @@ fn stage_record(
         }
         None => raw,
     };
+    Ok((record, body))
+}
+
+/// Stage exchange `id`'s response from its stored bytes.
+fn stage_record(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    id: i64,
+    url: &str,
+) -> Result<String, NotStaged> {
+    let (record, body) = stored_response(store, blobs, id)?;
+    let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let content_type = headers.get_joined("content-type").unwrap_or_default();
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {content_type}",
         record.status_code
     );
-    proxy::show::stage(&head, &body, Some(url)).map_err(|e| other(e.to_string()))
+    proxy::show::stage(&head, &body, Some(url)).map_err(|e| NotStaged::Other(e.to_string()))
 }
 
 /// The value of header `name` in a response head (status line, then header lines).
@@ -1291,8 +1377,16 @@ fn request_in_browser(app: &mut App, method: &str, url: &str) {
 const RESULTS_H: f32 = 240.0;
 const RESULTS_W: f32 = 640.0;
 
-/// The results dialog, when it is open.
+/// The open dialogs of the menu.
 pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
+    results(app, cx)
+        .into_iter()
+        .chain(page::dialog(app, cx))
+        .collect()
+}
+
+/// The results dialog, when it is open.
+fn results(app: &App, cx: &Cx) -> Vec<El<App>> {
     let Some(r) = &app.message.results else {
         return Vec::new();
     };
@@ -1433,6 +1527,7 @@ mod tests {
                 load: Load::Loading,
                 request: 2,
             }),
+            page: None,
             requests: 2,
         };
         fill(&mut state, 1, Ok(vec![["old".into(), "row".into()]]));

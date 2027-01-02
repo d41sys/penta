@@ -550,10 +550,20 @@ impl Host {
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<i64, String>> + Send + 'static {
         let sessions = Arc::clone(&self.ws_sessions);
+        let scope = Arc::clone(&self.scope);
         // The error words are read here, on the window's thread: the future runs on another.
         let closed = crate::i18n::text("websockets.rep.session_closed");
         async move {
             let session = session_lookup(&sessions, connection_id, closed)?;
+            let refused = session.refusal(&scope.lock().await.for_operator());
+            if let Some(reason) = refused {
+                sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&connection_id);
+                session.close().await;
+                return Err(reason);
+            }
             session.send(opcode, bytes).await.map_err(|e| e.to_string())
         }
     }

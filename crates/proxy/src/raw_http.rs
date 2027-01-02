@@ -5,7 +5,8 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
+    Actor, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
+    TrafficScheme, WorkspaceStore,
 };
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde_json::json;
@@ -18,8 +19,9 @@ use crate::egress::{
     validate_request_target_path,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
+use crate::reach::{AnswerBy, TargetTimeouts, Until};
 use crate::replay::{
-    Attempt, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    Attempt, Cut, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
 };
 use crate::suite::ToolSource;
 use crate::upstream::Upstream;
@@ -32,6 +34,16 @@ const MAX_CHUNK_META_BYTES: usize = 64 * 1024;
 
 pub(crate) trait RawIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawIo for T {}
+
+/// A connection to a [`RawTarget`], TLS done.
+pub(crate) struct RawLink {
+    pub io: Box<dyn RawIo>,
+    /// Why its certificate was not trusted.
+    pub cert_error: Option<String>,
+    /// As [`Route::remote_ip`].
+    pub remote_ip: String,
+    pub timeouts: TargetTimeouts,
+}
 
 /// A scope-approved origin and the pinned way to it.
 #[derive(Debug, Clone)]
@@ -110,43 +122,46 @@ impl RawTarget {
     }
 
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
-        let (io, cert_error, _) = self.open(&[b"http/1.1"]).await?;
-        Ok(RawConn::new(io, cert_error))
+        let (link, _) = self.open(&[b"http/1.1"]).await?;
+        Ok(RawConn::new(link))
     }
 
-    /// A connection that agreed on HTTP/2 by ALPN, with why its certificate was not trusted;
-    /// `None` when the server does not speak it.
-    pub(crate) async fn connect_h2(
-        &self,
-    ) -> Result<Option<(Box<dyn RawIo>, Option<String>)>, ReplayError> {
+    /// A connection that agreed on HTTP/2 by ALPN; `None` when the server does not speak it.
+    pub(crate) async fn connect_h2(&self) -> Result<Option<RawLink>, ReplayError> {
         if !self.https {
             return Ok(None);
         }
-        let (io, cert_error, h2) = self.open(&[b"h2", b"http/1.1"]).await?;
-        Ok(h2.then_some((io, cert_error)))
+        let (link, h2) = self.open(&[b"h2", b"http/1.1"]).await?;
+        Ok(h2.then_some(link))
     }
 
-    /// The stream to the target, TLS done, and whether `h2` was agreed on.
-    async fn open(
-        &self,
-        alpn: &[&[u8]],
-    ) -> Result<(Box<dyn RawIo>, Option<String>, bool), ReplayError> {
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, self.route.connect(true))
+    /// The connection to the target, and whether `h2` was agreed on.
+    async fn open(&self, alpn: &[&[u8]]) -> Result<(RawLink, bool), ReplayError> {
+        let tcp = self
+            .route
+            .connect_within(CONNECT_TIMEOUT, true)
             .await
-            .map_err(|_| ReplayError::Transport("connect timed out".into()))?
-            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
+            .map_err(|e| ReplayError::of_io("connect failed", &e))?;
         tcp.tcp()
             .set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
+        let link = |io, cert_error, remote_ip| RawLink {
+            io,
+            cert_error,
+            remote_ip,
+            timeouts: self.route.timeouts(),
+        };
+        let remote_ip = self.route.remote_ip(&tcp);
         if !self.https {
-            return Ok((Box::new(tcp), None, false));
+            return Ok((link(Box::new(tcp), None, remote_ip), false));
         }
-        let tls = tokio::time::timeout(CONNECT_TIMEOUT, self.route.tls(tcp, alpn))
+        let tls = self
+            .route
+            .tls(tcp, alpn, Some(CONNECT_TIMEOUT))
             .await
-            .map_err(|_| ReplayError::Transport("TLS handshake timed out".into()))?
-            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+            .map_err(|e| ReplayError::of_io("TLS handshake failed", &e))?;
         let h2 = tls.stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        Ok((Box::new(tls.stream), tls.cert_error, h2))
+        Ok((link(Box::new(tls.stream), tls.cert_error, remote_ip), h2))
     }
 }
 
@@ -217,12 +232,17 @@ pub(crate) struct RawResponse {
     pub body: Vec<u8>,
     /// Why the upstream certificate was not trusted, when the connection was TLS.
     pub cert_error: Option<String>,
+    /// As [`Route::remote_ip`].
+    pub remote_ip: String,
     /// The connection sits at the start of the next response. False when the body was cut
     /// at [`MAX_RAW_RESPONSE_BYTES`] (the rest is still unread), ran to the close, or the
     /// response switched protocols: nothing more may be read from it as HTTP/1.1.
     pub reusable: bool,
     /// The protocol it came over.
     pub version: HttpVersion,
+    /// Why `body` is not all of it: its end was still to come when the time was up. Said of a
+    /// body that only the close ends; any other one that is cut is an error.
+    pub cut: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,43 +266,51 @@ impl std::fmt::Display for RawReadError {
     }
 }
 
+impl From<RawReadError> for ReplayError {
+    fn from(err: RawReadError) -> Self {
+        match err {
+            RawReadError::Timeout => Self::TimedOut(err.to_string()),
+            RawReadError::Closed | RawReadError::Invalid(_) => Self::Transport(err.to_string()),
+        }
+    }
+}
+
 pub(crate) struct RawConn {
-    io: Box<dyn RawIo>,
+    link: RawLink,
     /// Bytes read past the end of the previous response.
     buf: Vec<u8>,
-    cert_error: Option<String>,
     /// The longest `buf` has been, so a test can bound what a response makes it hold.
     #[cfg(test)]
     peak_buf: usize,
 }
 
 impl RawConn {
-    pub(crate) fn new(io: Box<dyn RawIo>, cert_error: Option<String>) -> Self {
+    pub(crate) fn new(link: RawLink) -> Self {
         Self {
-            io,
+            link,
             buf: Vec::new(),
-            cert_error,
             #[cfg(test)]
             peak_buf: 0,
         }
     }
 
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
-        self.io
+        self.link
+            .io
             .write_all(bytes)
             .await
             .map_err(|e| ReplayError::Transport(format!("write failed: {e}")))?;
-        self.io
+        self.link
+            .io
             .flush()
             .await
             .map_err(|e| ReplayError::Transport(format!("write failed: {e}")))
     }
 
     /// Read more bytes into the buffer; `Ok(false)` on end of stream.
-    async fn fill(&mut self, deadline: Instant) -> Result<bool, RawReadError> {
-        let left = deadline.saturating_duration_since(Instant::now());
+    async fn fill(&mut self, until: Until) -> Result<bool, RawReadError> {
         let mut chunk = [0_u8; 16 * 1024];
-        match tokio::time::timeout(left, self.io.read(&mut chunk)).await {
+        match tokio::time::timeout(until.next_read(), self.link.io.read(&mut chunk)).await {
             Err(_) => Err(RawReadError::Timeout),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
             Ok(Err(e)) => Err(RawReadError::Invalid(e.to_string())),
@@ -300,29 +328,49 @@ impl RawConn {
 
     /// Read responses until a final one: `1xx` interim responses (`100 Continue`, `103 Early
     /// Hints`) are skipped, so the response read is the one that answers the request. `101`
-    /// is final.
+    /// is final. Within `timeout`, or the workspace's limits where it sets them.
     pub(crate) async fn read_final_response(
         &mut self,
         timeout: Duration,
         head_only: bool,
     ) -> Result<RawResponse, RawReadError> {
-        let deadline = Instant::now() + timeout;
+        let by = AnswerBy::new(self.link.timeouts, timeout);
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let resp = self.read_response(left, head_only).await?;
+            let resp = self.read(by.head(), || by.body(), head_only).await?;
             if !(100..200).contains(&resp.status) || resp.status == 101 {
                 return Ok(resp);
             }
         }
     }
 
-    /// Read one response. `head_only` is for responses to `HEAD`.
+    /// Read one response within `timeout`, whatever the workspace's limits are: for a caller
+    /// that judges by the time it takes. `head_only` is for responses to `HEAD`.
     pub(crate) async fn read_response(
         &mut self,
         timeout: Duration,
         head_only: bool,
     ) -> Result<RawResponse, RawReadError> {
-        let deadline = Instant::now() + timeout;
+        let until = Until::within(Instant::now(), timeout);
+        self.read(until, || until, head_only).await
+    }
+
+    /// Read one response within `timeout`, or the workspace's limits where it sets them.
+    pub(crate) async fn read_answer(
+        &mut self,
+        timeout: Duration,
+        head_only: bool,
+    ) -> Result<RawResponse, RawReadError> {
+        let by = AnswerBy::new(self.link.timeouts, timeout);
+        self.read(by.head(), || by.body(), head_only).await
+    }
+
+    /// Read one response: its head until `head`, its body until what `body` says by then.
+    async fn read(
+        &mut self,
+        head_by: Until,
+        body_by: impl FnOnce() -> Until,
+        head_only: bool,
+    ) -> Result<RawResponse, RawReadError> {
         let head_end = loop {
             if let Some(i) = find(&self.buf, b"\r\n\r\n") {
                 break i + 4;
@@ -330,10 +378,11 @@ impl RawConn {
             if self.buf.len() > 64 * 1024 {
                 return Err(RawReadError::Invalid("response head too large".into()));
             }
-            if !self.fill(deadline).await? {
+            if !self.fill(head_by).await? {
                 return Err(RawReadError::Closed);
             }
         };
+        let until = body_by();
         let head = String::from_utf8_lossy(&self.buf[..head_end]).to_string();
         let mut lines = head.split("\r\n");
         let status = lines
@@ -348,13 +397,14 @@ impl RawConn {
         self.buf.drain(..head_end);
         let header = |name: &str| headers.get(name);
         let mut reusable = status != 101;
+        let mut cut = None;
         let body = if head_only || status < 200 || status == 204 || status == 304 {
             Vec::new()
         } else if headers
             .get_all("transfer-encoding")
             .any(|v| v.to_ascii_lowercase().contains("chunked"))
         {
-            let (body, cut) = self.read_chunked(deadline).await?;
+            let (body, cut) = self.read_chunked(until).await?;
             reusable &= !cut;
             body
         } else if let Some(len) =
@@ -363,7 +413,7 @@ impl RawConn {
             reusable &= len <= MAX_RAW_RESPONSE_BYTES;
             let len = len.min(MAX_RAW_RESPONSE_BYTES);
             while self.buf.len() < len {
-                if !self.fill(deadline).await? {
+                if !self.fill(until).await? {
                     return Err(RawReadError::Closed);
                 }
             }
@@ -375,9 +425,17 @@ impl RawConn {
                 if self.buf.len() >= MAX_RAW_RESPONSE_BYTES {
                     break;
                 }
-                match self.fill(deadline).await {
+                match self.fill(until).await {
                     Ok(true) => {}
-                    Ok(false) | Err(RawReadError::Timeout) => break,
+                    Ok(false) => break,
+                    Err(RawReadError::Timeout) => {
+                        cut = Some(format!(
+                            "{CUT_BODY_REASON} after {} bytes: the server neither sent more nor \
+                             closed the connection in time",
+                            self.buf.len()
+                        ));
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -387,9 +445,11 @@ impl RawConn {
             status,
             headers,
             body,
-            cert_error: self.cert_error.clone(),
+            cert_error: self.link.cert_error.clone(),
+            remote_ip: self.link.remote_ip.clone(),
             reusable,
             version: HttpVersion::Http11,
+            cut,
         })
     }
 
@@ -403,10 +463,10 @@ impl RawConn {
     /// A size line (with its extensions) and the trailer section are each bounded by
     /// [`MAX_CHUNK_META_BYTES`]; a size that does not fit, or is too long to frame, is an
     /// error.
-    async fn read_chunked(&mut self, deadline: Instant) -> Result<(Vec<u8>, bool), RawReadError> {
+    async fn read_chunked(&mut self, until: Until) -> Result<(Vec<u8>, bool), RawReadError> {
         let mut body = Vec::new();
         loop {
-            let Some(line_end) = self.line_end(deadline).await? else {
+            let Some(line_end) = self.line_end(until).await? else {
                 return Err(RawReadError::Closed);
             };
             let size_text = String::from_utf8_lossy(&self.buf[..line_end]).to_string();
@@ -424,7 +484,7 @@ impl RawConn {
                 // Trailers end with an empty line.
                 let mut trailers = 0_usize;
                 loop {
-                    let Some(i) = self.line_end(deadline).await? else {
+                    let Some(i) = self.line_end(until).await? else {
                         return Ok((body, false));
                     };
                     self.buf.drain(..i + 2);
@@ -442,7 +502,7 @@ impl RawConn {
                 if body.len() == MAX_RAW_RESPONSE_BYTES {
                     return Ok((body, true));
                 }
-                if self.buf.is_empty() && !self.fill(deadline).await? {
+                if self.buf.is_empty() && !self.fill(until).await? {
                     return Err(RawReadError::Closed);
                 }
                 let take = left
@@ -453,7 +513,7 @@ impl RawConn {
                 left -= take;
             }
             while self.buf.len() < 2 {
-                if !self.fill(deadline).await? {
+                if !self.fill(until).await? {
                     return Err(RawReadError::Closed);
                 }
             }
@@ -468,7 +528,7 @@ impl RawConn {
 
     /// Where the next CRLF starts in the buffer, reading more as needed; `None` on end of
     /// stream. A line longer than [`MAX_CHUNK_META_BYTES`] is an error.
-    async fn line_end(&mut self, deadline: Instant) -> Result<Option<usize>, RawReadError> {
+    async fn line_end(&mut self, until: Until) -> Result<Option<usize>, RawReadError> {
         loop {
             if let Some(i) = find(&self.buf, b"\r\n") {
                 return Ok(Some(i));
@@ -476,7 +536,7 @@ impl RawConn {
             if self.buf.len() > MAX_CHUNK_META_BYTES {
                 return Err(RawReadError::Invalid("chunk line too long".into()));
             }
-            if !self.fill(deadline).await? {
+            if !self.fill(until).await? {
                 return Ok(None);
             }
         }
@@ -506,7 +566,15 @@ pub(crate) fn record_exchange(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
     let encoding = resp.headers.get_joined("content-encoding");
-    let body_text = crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body);
+    let body_text = match &resp.cut {
+        Some(_) => crate::encoding::decode_cut_body_for_text(encoding.as_deref(), &resp.body),
+        None => crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body),
+    };
+    let state_reason = match &resp.cut {
+        Some(cut) if state_reason.is_empty() => cut.clone(),
+        Some(cut) => format!("{cut}; {state_reason}"),
+        None => state_reason,
+    };
     let record = TrafficRecord {
         request_body_missing: false,
         id: 0,
@@ -522,7 +590,10 @@ pub(crate) fn record_exchange(
         scheme: TrafficScheme::from_scheme(if target.https { "https" } else { "http" }),
         tool: tool.traffic_tool(),
         http_version: resp.version.name().to_string(),
-        state: domain::TrafficState::Complete,
+        state: match resp.cut {
+            Some(_) => domain::TrafficState::Failed,
+            None => domain::TrafficState::Complete,
+        },
         state_reason,
     };
     let (id, unstored) = crate::replay::record_sent(
@@ -533,6 +604,7 @@ pub(crate) fn record_exchange(
         &resp.body,
         &body_text,
         duration_ms,
+        &resp.remote_ip,
     )?;
     if let Some(err) = &resp.cert_error {
         crate::note_unverified_tls(store, id, err);
@@ -746,9 +818,9 @@ pub(crate) async fn send_verbatim(
     let answer = async {
         let mut conn = target.connect().await?;
         conn.write(raw).await?;
-        conn.read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
+        conn.read_answer(VERBATIM_RESPONSE_TIMEOUT, head_only)
             .await
-            .map_err(|e| ReplayError::Transport(e.to_string()))
+            .map_err(ReplayError::from)
     };
     let resp = match answer.await {
         Ok(resp) => resp,
@@ -778,10 +850,11 @@ pub(crate) async fn send_verbatim(
         duration_ms,
         String::new(),
     )?;
-    let body_utf8 = crate::encoding::decode_body_for_text(
-        resp.headers.get_joined("content-encoding").as_deref(),
-        &resp.body,
-    );
+    let encoding = resp.headers.get_joined("content-encoding");
+    let body_utf8 = match &resp.cut {
+        Some(_) => crate::encoding::decode_cut_body_for_text(encoding.as_deref(), &resp.body),
+        None => crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body),
+    };
     Ok((
         req,
         ReplayResponse {
@@ -794,6 +867,7 @@ pub(crate) async fn send_verbatim(
             http_version: HttpVersion::Http11,
             connection_reused: false,
             withheld: None,
+            cut: resp.cut.map(Cut::BrokeOff),
         },
     ))
 }
@@ -803,18 +877,22 @@ mod tests {
     use super::*;
     use tokio::net::TcpStream;
 
+    fn over(io: impl RawIo + 'static) -> RawConn {
+        RawConn::new(RawLink {
+            io: Box::new(io),
+            cert_error: None,
+            remote_ip: String::new(),
+            timeouts: TargetTimeouts::default(),
+        })
+    }
+
     fn conn(bytes: &[u8]) -> RawConn {
         let (client, mut server) = tokio::io::duplex(1 << 16);
         let bytes = bytes.to_vec();
         tokio::spawn(async move {
             let _ = server.write_all(&bytes).await;
         });
-        RawConn {
-            io: Box::new(client),
-            buf: Vec::new(),
-            cert_error: None,
-            peak_buf: 0,
-        }
+        over(client)
     }
 
     #[tokio::test]
@@ -892,12 +970,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
-        Ok(RawConn {
-            io: Box::new(TcpStream::connect(addr).await?),
-            buf: Vec::new(),
-            cert_error: None,
-            peak_buf: 0,
-        })
+        Ok(over(TcpStream::connect(addr).await?))
     }
 
     #[tokio::test]
@@ -971,12 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn a_silent_server_times_out() {
         let (client, _server) = tokio::io::duplex(64);
-        let mut c = RawConn {
-            io: Box::new(client),
-            buf: Vec::new(),
-            cert_error: None,
-            peak_buf: 0,
-        };
+        let mut c = over(client);
         assert_eq!(
             c.read_response(Duration::from_millis(50), false).await,
             Err(RawReadError::Timeout)

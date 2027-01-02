@@ -804,8 +804,8 @@ fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, Stri
     }
 }
 
-/// The decision on the command line `cmd`: the scope's passive-only lock (as agents' commands
-/// get it) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
+/// The decision on the command line `cmd`: the scope's passive-only lock and signed dates (as
+/// agents' commands get them) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
 /// stricter of the two, so the lock is never loosened by a saved allow rule. The decision lands
 /// in the command audit.
 fn decide_command(
@@ -815,7 +815,7 @@ fn decide_command(
     actor: &str,
 ) -> PolicyDecision {
     let gate = approval_gate::decide_command(store, cmd);
-    let decision = if scope.passive_only_lock() {
+    let decision = if scope.passive_only_lock() || scope.signed_refusal().is_some() {
         evaluate_shell_command_with_policy(cmd, scope).strictest(gate)
     } else {
         gate

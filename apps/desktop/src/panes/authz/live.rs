@@ -47,7 +47,7 @@ pub(crate) struct LiveAuthz {
 
 impl LiveAuthz {
     pub(crate) fn new(on: bool) -> Self {
-        let run = AttackControl::default();
+        let run = AttackControl::for_switch();
         if !on {
             run.stop();
         }
@@ -72,7 +72,7 @@ impl LiveAuthz {
         if !on {
             run.stop();
         } else if run.is_stopped() {
-            *run = Arc::new(AttackControl::default());
+            *run = Arc::new(AttackControl::for_switch());
             self.said_unscoped.store(false, Ordering::Relaxed);
         }
     }
@@ -242,7 +242,15 @@ impl Host {
                 if control.is_stopped() {
                     continue;
                 }
-                match checker.check(id, &control).await {
+                // The switch outlives a stop of what sends; the check under way, which holds the
+                // scope it was started with, does not.
+                let sending = policy::stop::Ticket::now();
+                let checked = tokio::select! {
+                    biased;
+                    () = sending.stopped() => Err(policy::stop::Stopped.to_string()),
+                    checked = checker.check(id, &control) => checked,
+                };
+                match checked {
                     Ok(Some(result)) => {
                         if let Some(why) = &result.unrecorded {
                             authz.say(LiveNote::Warned(why.clone()));

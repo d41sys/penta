@@ -138,7 +138,7 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
             cx.text("code.source.head_ref"),
             st.diff_head_ref.clone(),
         )
-        .placeholder(cx.text("code.source.head"))
+        .placeholder(cx.text("code.source.as_now"))
         .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
         .on_submit(|s: &mut App, _| open_folder(s))
         .build(cx)

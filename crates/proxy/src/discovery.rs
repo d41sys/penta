@@ -343,6 +343,9 @@ async fn fetch(
     };
     ctx.pacer
         .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
+    if resp.broke_off() {
+        return Ok(Fetched::NoAnswer);
+    }
     let location = resp.headers.get("location").map(str::to_string);
     Ok(Fetched::Reply(Reply {
         status: resp.status_code,

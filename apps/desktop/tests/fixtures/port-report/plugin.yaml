@@ -1,0 +1,21 @@
+apiVersion: penta/v1
+id: port-report
+name: Port report
+version: 1.0.0
+summary: Prints the ports of a saved scan.
+license: MIT
+risk: passive
+runtime:
+  tier: 3
+  network: none
+  filesystem: none
+  host:
+    command: ["printf"]
+    cwd: run
+parser: parser.luau
+actions:
+  - name: report
+    description: Print the ports.
+    risk: passive
+    args_template: ["%s\\n", "80 open http", "443 open https", "8443 closed https-alt"]
+guide: GUIDE.md

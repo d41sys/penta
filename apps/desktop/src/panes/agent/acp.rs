@@ -309,14 +309,18 @@ fn note(app: &mut App, id: ChatId, text: String, error: bool) {
 
 /// Ends the running turn of chat `id`, with how it ended.
 fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
-    with_chat(app, id, |t| {
-        t.running = false;
+    let tell = with_chat(app, id, |t| {
         t.push(AgentEntry::Finished {
             at_ms: now_ms(),
             reason,
             detail,
         });
+        // An agent that leaves between turns ends none, and one the person stopped is no news.
+        std::mem::replace(&mut t.running, false) && !t.cancel.load(Ordering::Relaxed)
     });
+    if tell == Some(true) {
+        super::autonomous::tell_turn_ended(app, reason);
+    }
     sync(app);
     persist(app, id);
 }
@@ -359,8 +363,14 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
     }
     match event {
         AcpUiEvent::KeptLocal { .. } => {
+            let why = app.text("settings.local.agent_stopped");
+            if let Some(id) = chat
+                && with_chat(app, id, |t| t.running) == Some(true)
+            {
+                end_turn(app, id, FinishReason::Error, why.to_string());
+            }
             forget_session(app);
-            app.toast(Tone::Warning, app.text("settings.local.agent_stopped"));
+            app.toast(Tone::Warning, why);
         }
         AcpUiEvent::Update { update, .. } => {
             if let Some(id) = chat {
@@ -386,6 +396,7 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
                 respond_permission(app, perm.key, None);
             } else {
                 app.agent.acp.permissions.push(*perm);
+                super::autonomous::tell_it_waits(app);
                 sync(app);
             }
         }
@@ -408,10 +419,8 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
             acp.chat_id = None;
             let stopped = acp.started.is_stopped();
             if let Some(id) = chat {
-                let (had_turn, ended) = with_chat(app, id, |t| {
-                    (std::mem::replace(&mut t.running, false), ending(&t.entries))
-                })
-                .unwrap_or_default();
+                let (had_turn, ended) =
+                    with_chat(app, id, |t| (t.running, ending(&t.entries))).unwrap_or_default();
                 if stopped {
                     // Between turns the toast of the stop says it all.
                     if had_turn {
@@ -1482,51 +1491,62 @@ fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
                 (e.to_string(), stalled)
             })
         },
-        move |app, _, result| {
-            if result.is_ok() {
-                with_chat(app, chat_id, |t| t.untold = false);
-            }
-            if app.agent.acp.status == BridgeStatus::Running {
-                app.agent.acp.status = if app.agent.acp.session.is_some() {
-                    BridgeStatus::Ready
-                } else {
-                    BridgeStatus::Idle
-                };
-            }
-            // The agent's end, heard first, has ended the turn.
-            let ended = with_chat(app, chat_id, |t| !t.running && ending(&t.entries).is_some());
-            if ended == Some(true) {
-                return;
-            }
-            // Agents answer a stop in their own ways: with an end, an error, or nothing.
-            if started.is_stopped() && result.as_ref().map_or(true, |stop| stop != "end_turn") {
-                end_stopped_turn(app, chat_id);
-                return;
-            }
-            let (reason, detail) = match result {
-                Ok(stop) => match stop.as_str() {
-                    "end_turn" => (FinishReason::Answered, String::new()),
-                    "cancelled" => (FinishReason::Cancelled, String::new()),
-                    "max_tokens" | "max_turn_requests" => (
-                        FinishReason::TurnLimit,
-                        format!("The agent stopped: {stop}."),
-                    ),
-                    other => (
-                        FinishReason::Error,
-                        format!("The agent ended the turn: {other}."),
-                    ),
-                },
-                Err((err, stalled)) => {
-                    // An agent that went silent is not asked again in the same process.
-                    if let Some(generation) = stalled {
-                        stop_stalled(app, generation);
-                    }
-                    (FinishReason::Error, err)
-                }
-            };
-            end_turn(app, chat_id, reason, detail);
-        },
+        move |app, _, result| prompt_ended(app, chat_id, started, result),
     );
+}
+
+/// The agent answered the message of chat `chat_id` with why it stopped, or the message failed;
+/// with the failure comes the generation of the session when it went silent.
+fn prompt_ended(
+    app: &mut App,
+    chat_id: ChatId,
+    started: policy::stop::Ticket,
+    result: Result<String, (String, Option<u64>)>,
+) {
+    if result.is_ok() {
+        with_chat(app, chat_id, |t| t.untold = false);
+    }
+    if app.agent.acp.status == BridgeStatus::Running {
+        app.agent.acp.status = if app.agent.acp.session.is_some() {
+            BridgeStatus::Ready
+        } else {
+            BridgeStatus::Idle
+        };
+    }
+    // The agent's end, heard first, has ended the turn.
+    let ended = with_chat(app, chat_id, |t| !t.running && ending(&t.entries).is_some());
+    if ended == Some(true) {
+        return;
+    }
+    // Agents answer a stop in their own ways: with an end, an error, or nothing.
+    if started.is_stopped() && result.as_ref().map_or(true, |stop| stop != "end_turn") {
+        end_stopped_turn(app, chat_id);
+        return;
+    }
+    let mut silent = None;
+    let (reason, detail) = match result {
+        Ok(stop) => match stop.as_str() {
+            "end_turn" => (FinishReason::Answered, String::new()),
+            "cancelled" => (FinishReason::Cancelled, String::new()),
+            "max_tokens" | "max_turn_requests" => (
+                FinishReason::TurnLimit,
+                format!("The agent stopped: {stop}."),
+            ),
+            other => (
+                FinishReason::Error,
+                format!("The agent ended the turn: {other}."),
+            ),
+        },
+        Err((err, stalled)) => {
+            silent = stalled;
+            (FinishReason::Error, err)
+        }
+    };
+    end_turn(app, chat_id, reason, detail);
+    // An agent that went silent is not asked again in the same process.
+    if let Some(generation) = silent {
+        stop_stalled(app, generation);
+    }
 }
 
 /// Cancels the turn the agent is working on, and answers what it was waiting on with nothing.
@@ -1693,6 +1713,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::panes::agent::model::Setup;
 
     fn gate(
         store: &WorkspaceStore,
@@ -2396,5 +2417,128 @@ mod tests {
         // While the next session starts there is none live: the old one's events are stale.
         acp.session = None;
         assert!(!acp.is_current(3) && acp.is_current(4));
+    }
+
+    /// A person in another app, and a chat whose outside agent is at work on a message.
+    fn at_work() -> (tempfile::TempDir, weft::Runtime<App>, ChatId) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).unwrap();
+        let app = App::new(&folder, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.window_focus(false);
+        let setup = Setup {
+            mode: ChatMode::Act,
+            ..Setup::default()
+        };
+        let registry = Arc::clone(&rt.state().agent.autonomous.registry);
+        let id = registry.create("T", setup).unwrap();
+        rt.update(|app, _| {
+            with_chat(app, id, |t| t.running = true);
+            let acp = &mut app.agent.acp;
+            acp.chat_id = Some(id);
+            acp.generation = 1;
+            acp.status = BridgeStatus::Running;
+            acp.session = Some(AcpSessionView {
+                generation: 1,
+                agent_id: "a".into(),
+                agent_name: "A".into(),
+                session_id: "s".into(),
+                models: Vec::new(),
+                current_model: None,
+                proxy_url: None,
+                penta_tools_unavailable: None,
+            });
+        });
+        (dir, rt, id)
+    }
+
+    /// The titles of the notifications shown, and whether the Dock icon is marked.
+    fn told(rt: &mut weft::Runtime<App>) -> (Vec<String>, bool) {
+        rt.frame();
+        let titles = rt.posted_notifications().iter();
+        let titles = titles.map(|n| n.title.clone()).collect();
+        let marked = rt
+            .app_requests()
+            .iter()
+            .any(|r| matches!(r, weft::AppRequest::Badge(Some(_))));
+        (titles, marked)
+    }
+
+    fn asks() -> AcpUiEvent {
+        AcpUiEvent::Permission(Box::new(PendingPermissionView {
+            generation: 1,
+            key: "k".into(),
+            title: "Run ls".into(),
+            tool_kind: "execute".into(),
+            command: Some("ls".into()),
+            command_is_title: false,
+            input: None,
+            reason: String::new(),
+            options: Vec::new(),
+            offer: None,
+        }))
+    }
+
+    #[test]
+    fn a_turn_of_an_outside_agent_is_told_however_it_ends_but_not_when_stopped() {
+        let silent = Err(("no answer".to_string(), Some(1)));
+        for (stop, result, title) in [
+            (
+                false,
+                Ok("end_turn".to_string()),
+                Some("Agent turn finished"),
+            ),
+            (false, silent.clone(), Some("Agent turn failed")),
+            (true, silent, None),
+            (true, Ok("refusal".to_string()), None),
+        ] {
+            let (_dir, mut rt, id) = at_work();
+            rt.update(|app, _| {
+                if stop {
+                    app.agent.autonomous.registry.cancel(id);
+                }
+                prompt_ended(app, id, policy::stop::Ticket::now(), result.clone());
+            });
+            let titles: Vec<String> = title.iter().map(|t| t.to_string()).collect();
+            assert_eq!(told(&mut rt), (titles, false), "{stop} {result:?}");
+            let ended = with_chat(rt.state(), id, |t| {
+                (t.running, ending(&t.entries).is_some())
+            });
+            assert_eq!(ended, Some((false, true)));
+        }
+    }
+
+    #[test]
+    fn an_agent_stopped_to_keep_data_local_is_told_only_during_a_turn() {
+        for (running, titles) in [
+            (true, vec!["Agent turn failed".to_string()]),
+            (false, vec![]),
+        ] {
+            let (_dir, mut rt, id) = at_work();
+            rt.update(|app, _| {
+                with_chat(app, id, |t| t.running = running);
+                apply_event(app, AcpUiEvent::KeptLocal { generation: 1 });
+                assert!(app.agent.acp.session.is_none());
+            });
+            assert_eq!(told(&mut rt), (titles, false));
+        }
+    }
+
+    #[test]
+    fn a_question_marks_the_dock_icon_only_for_a_person_who_is_elsewhere() {
+        for back in [false, true] {
+            let (_dir, mut rt, _) = at_work();
+            rt.update(|app, _| {
+                apply_event(app, asks());
+                if back {
+                    app.shell.job_ended.returned();
+                }
+            });
+            let (titles, marked) = told(&mut rt);
+            assert_eq!(titles, ["Agent needs approval"]);
+            assert_eq!(marked, !back);
+        }
     }
 }

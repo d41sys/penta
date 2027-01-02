@@ -294,6 +294,16 @@ pub struct AttackControl {
 }
 
 impl AttackControl {
+    /// For a switch that stays on: only a stop of everything ends it
+    /// ([`policy::stop::Ticket::for_switch`]).
+    #[must_use]
+    pub fn for_switch() -> Self {
+        Self {
+            ticket: policy::stop::Ticket::for_switch(),
+            ..Self::default()
+        }
+    }
+
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
     }
@@ -2054,13 +2064,22 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, planned: Planned) -> 
     shared.throttle_ms.store(next, Ordering::Relaxed);
 
     let len = resp.body.len();
-    let (baseline_status, _) = *shared
-        .baseline
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert((resp.status_code, len));
+    let (baseline_status, _) = {
+        let mut baseline = shared
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The part of a cut answer that came is nothing to compare others with.
+        match &resp.cut {
+            Some(_) => baseline.unwrap_or((resp.status_code, len)),
+            None => *baseline.get_or_insert((resp.status_code, len)),
+        }
+    };
     let (matches, extracts, reflected) = shared.grep.inspect(&resp, &payloads);
-    let sample = Sample::of(&resp, &payloads);
+    let sample = match &resp.cut {
+        Some(_) => Sample::unanswered(),
+        None => Sample::of(&resp, &payloads),
+    };
     let row = IntruderRow {
         index,
         payloads,
@@ -2071,7 +2090,7 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, planned: Planned) -> 
         traffic_id: Some(resp.traffic_id),
         anomaly: baseline_status != resp.status_code,
         odd: None,
-        error: None,
+        error: resp.cut.as_ref().map(ToString::to_string),
         matches,
         extracts,
         reflected,
@@ -2249,6 +2268,11 @@ where
                     response,
                 } = send_one(&shared, index, planned).await;
                 let next = match response {
+                    // The value may be cut off in the middle, or not be there yet.
+                    Some(resp) if resp.cut.is_some() => Err(
+                        "only the start of the response came, so no payload is taken from it"
+                            .into(),
+                    ),
                     Some(resp) => {
                         let headers: String = resp
                             .headers

@@ -32,7 +32,14 @@ type Reflected XSS on /search, parameter q.
 tick 100
 settle
 
+== quit-unsaved
+quit user
+tick 300
+settle
+
 == saved
+press files-unsaved-dismiss
+tick 300
 press files-save
 tick 500
 settle

@@ -1,0 +1,20 @@
+== run-question
+press extensions-subtab:0
+tick 100
+press extensions-installed-row-plugin-port-report
+tick 100
+settle
+press extensions-plugin-run
+tick 1500
+settle
+expect extensions-approve-primary w > 0
+== run-result
+press extensions-approve-primary
+tick 3000
+settle
+expect extensions-run-result w > 0
+== run-output
+press extensions-run-shown:1
+tick 100
+settle
+expect extensions-run-log w > 0

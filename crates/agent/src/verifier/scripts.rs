@@ -3,9 +3,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use domain::{BlobStore, HeaderList, TrafficState, WorkspaceStore};
+use domain::{BlobStore, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
-use proxy::browser::{RecordedScript, ScriptSource};
+use proxy::browser::ScriptSource;
+use proxy::recorded::{RecordedPart, newest_part};
 use serde::{Deserialize, Serialize};
 
 /// The most addresses kept of each kind: a page can make up as many as it likes.
@@ -81,99 +82,23 @@ impl<'a> PageScriptSource<'a> {
     }
 
     /// The newest answer to `url` and its History id, when it is in scope and whole.
-    fn find(&self, url: &str) -> Result<Option<(i64, RecordedScript)>, String> {
+    fn find(&self, url: &str) -> Result<Option<(i64, RecordedPart)>, String> {
         if self.policy.evaluate_url(url, ActionRisk::Passive) != PolicyDecision::Allow {
             return Ok(None);
         }
-        let Ok(url) = url::Url::parse(url) else {
-            return Ok(None);
-        };
-        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-            return Ok(None);
-        };
-        let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
-        let unreadable = |e: &dyn std::fmt::Display| format!("History could not be read: {e}");
-        let Some(row) = self
-            .history
-            .store
-            .newest_page_as_sent(url.scheme(), host, port, path, |headers| {
-                proxy::asks_for_host(headers, host, port) && asks_as_a_browser(headers)
-            })
-            .map_err(|e| unreadable(&e))?
-        else {
-            return Ok(None);
-        };
-        // Part of a script is not the script; what else a row says does not matter.
-        if row.state != TrafficState::Complete || row.response_body_cut() {
-            return Ok(None);
-        }
-        let Some(hash) = &row.response_blob_hash else {
-            return Ok(None);
-        };
-        let body = self.history.blobs.get(hash).map_err(|e| unreadable(&e))?;
-        if proxy::is_withheld_body(&body) {
-            return Ok(None);
-        }
-        let headers =
-            HeaderList::from_json(&row.response_headers_json).map_err(|e| unreadable(&e))?;
-        let codings = headers.get_joined("content-encoding").unwrap_or_default();
-        let Some(body) = proxy::encoding::unpack_for_export(&codings, &body) else {
-            return Ok(None);
-        };
-        // Redaction changed this one, so it is not what the target sent.
-        if String::from_utf8_lossy(&body).contains(protect::REDACTED_MARKER) {
-            return Ok(None);
-        }
-        if is_not_script(headers.get("content-type").unwrap_or_default(), &body) {
-            return Ok(None);
-        }
-        let headers = headers
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
-        Ok(Some((row.id, RecordedScript { headers, body })))
+        let found = newest_part(self.history.store, self.history.blobs, url, None)?;
+        let found = found.map(|found| (found.traffic_id, found.part));
+        // Redaction changed one with its mark, so it is not what the target sent.
+        Ok(found.filter(|(_, part)| {
+            let kind = part
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map_or("", |(_, value)| value);
+            !String::from_utf8_lossy(&part.body).contains(protect::REDACTED_MARKER)
+                && !is_not_script(kind, &part.body)
+        }))
     }
-}
-
-/// Whether a request holds only headers a browser sends with a script's address. Any other may
-/// be a probe's, such as `X-Forwarded-Host`, and a site may write its value into the answer.
-fn asks_as_a_browser(headers: &HeaderList) -> bool {
-    const SENT: &[&str] = &[
-        "accept",
-        "accept-encoding",
-        "accept-language",
-        "authorization",
-        "cache-control",
-        "connection",
-        "cookie",
-        "device-memory",
-        "dnt",
-        "downlink",
-        "dpr",
-        "ect",
-        "host",
-        "if-modified-since",
-        "if-none-match",
-        "origin",
-        "pragma",
-        "priority",
-        "proxy-connection",
-        "purpose",
-        "referer",
-        "rtt",
-        "save-data",
-        "service-worker",
-        "te",
-        "upgrade-insecure-requests",
-        "user-agent",
-        "viewport-width",
-        "width",
-        "x-requested-with",
-    ];
-    headers.iter().all(|(name, _)| {
-        let name = name.to_ascii_lowercase();
-        name.starts_with("sec-") || SENT.contains(&name.as_str())
-    })
 }
 
 /// Whether an answer at a script's address is a page or data: a sign-in page or an error sent
@@ -191,7 +116,7 @@ fn is_not_script(content_type: &str, body: &[u8]) -> bool {
 }
 
 impl ScriptSource for PageScriptSource<'_> {
-    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String> {
+    fn script(&self, url: &str) -> Result<Option<RecordedPart>, String> {
         let found = self.find(url)?;
         let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((traffic_id, script)) = found else {

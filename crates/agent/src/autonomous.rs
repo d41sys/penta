@@ -2313,10 +2313,16 @@ async fn execute_agent_tool(
                             doubt.map_or_else(String::new, |doubt| format!(" session={doubt}"));
                         format!(" role={}{expired}{doubt}", role.name)
                     });
+                    let cut = resp.cut.as_ref().map_or_else(String::new, |why| {
+                        format!(
+                            " body_cut=only the start of the body came, so what is missing in it \
+                             proves nothing ({why})"
+                        )
+                    });
                     (
                         ToolOutput {
                             head: format!(
-                                "traffic_id={} status={} duration_ms={}{sent_as}",
+                                "traffic_id={} status={} duration_ms={}{sent_as}{cut}",
                                 resp.traffic_id, resp.status_code, resp.duration_ms
                             ),
                             framed: Some(("http_response", snippet)),

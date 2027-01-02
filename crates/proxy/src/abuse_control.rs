@@ -372,10 +372,19 @@ async fn run_abuse_control_test_with_pacer_now(
 
         // Pass `None` for the per-probe EventBus so raw query strings/credentials
         // never leak onto live audit streams; `publish_ace_event` emits the redacted summary.
-        let resp = match replay_request(&probe_req, policy, store, blobs, None).await {
+        let resp = match replay_request(&probe_req, policy, store, blobs, None)
+            .await
+            .and_then(|resp| {
+                // A status that blocks came whole, whatever became of the body.
+                if config.block_statuses.contains(&resp.status_code) {
+                    Ok(resp)
+                } else {
+                    resp.whole()
+                }
+            }) {
             Ok(resp) => resp,
             Err(err) => {
-                if matches!(err, ReplayError::Transport(_)) {
+                if matches!(err, ReplayError::Transport(_) | ReplayError::TimedOut(_)) {
                     pacer.record_outcome(&validated.host_port, 503, 0);
                 }
                 return Err(map_replay_error(err));
@@ -649,7 +658,9 @@ fn map_replay_error(err: ReplayError) -> AceError {
         }
         ReplayError::PolicyDenied(reason) => AceError::PolicyDenied(reason),
         ReplayError::Dns(reason) => AceError::DnsBlocked(reason),
-        ReplayError::Transport(reason) => AceError::Transport(reason),
+        ReplayError::Transport(reason) | ReplayError::TimedOut(reason) => {
+            AceError::Transport(reason)
+        }
         err @ ReplayError::Http2(_) => AceError::Transport(err.to_string()),
         ReplayError::Store(reason) => AceError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),

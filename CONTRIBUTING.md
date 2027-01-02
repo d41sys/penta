@@ -36,6 +36,8 @@ just check
 
 It needs `brew install just cargo-nextest cargo-deny`. `just check` is the gate CI runs: `fmt`, `lint`, `test`, `spec` and `deny`; CI also runs `just live`, and `just advisories` daily. `lint`, `test` and `live` cover only the packages changed since `origin/main`; `-p <package>` names others. Run one recipe alone while iterating; `just` lists them.
 
+Each test process gets a temporary folder of its own (`scripts/test-tmp`), removed when it ends; write what you want to look at afterwards to `target/`.
+
 ## Design Rules
 
 - Every new plugin must include both `plugin.yaml` and a concise beginner `GUIDE.md`.

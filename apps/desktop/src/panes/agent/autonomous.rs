@@ -257,7 +257,7 @@ enum Refresh {
 
 fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
     if let Some(proxy) = ui {
-        proxy.send(move |app: &mut App, act| match what {
+        proxy.send(move |app: &mut App, _| match what {
             Refresh::Stream => sync_stream(app, id),
             Refresh::Chat => {
                 sync(app);
@@ -268,26 +268,52 @@ fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
                     .as_ref()
                     .is_some_and(|o| o.state == super::model::AgentTaskState::WaitingApproval)
                 {
-                    app.notify_agent(
-                        act,
-                        &app.text("agent.notify.approval"),
-                        &app.text("agent.notify.approval_body"),
-                        true,
-                    );
+                    tell_it_waits(app);
                 }
             }
             Refresh::Done => {
                 sync(app);
                 meter::refresh(app);
-                app.notify_agent(
-                    act,
-                    &app.text("agent.notify.done"),
-                    &app.text("agent.notify.done_body"),
-                    false,
-                );
+                if let Some(reason) = turn_end(app, id) {
+                    tell_turn_ended(app, reason);
+                }
             }
         });
     }
+}
+
+/// How the newest turn of chat `id` ended.
+fn turn_end(app: &App, id: ChatId) -> Option<FinishReason> {
+    let chats = app.agent.autonomous.registry.lock();
+    chats
+        .get(&id)?
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            AgentEntry::Finished { reason, .. } => Some(*reason),
+            _ => None,
+        })
+}
+
+/// Tells by the system that an agent waits for the person to allow something.
+pub(super) fn tell_it_waits(app: &App) {
+    app.notify_agent("agent.notify.approval", "agent.notify.approval_body", true);
+}
+
+/// Tells by the system how a turn ended, unless the person ended it.
+pub(super) fn tell_turn_ended(app: &App, reason: FinishReason) {
+    let (title, body) = match reason {
+        FinishReason::Answered | FinishReason::GoalAchieved => {
+            ("agent.notify.done", "agent.notify.done_body")
+        }
+        FinishReason::GoalImpossible | FinishReason::TurnLimit | FinishReason::CutOff => {
+            ("agent.notify.early", "agent.notify.why")
+        }
+        FinishReason::Error => ("agent.notify.failed", "agent.notify.why"),
+        FinishReason::Cancelled => return,
+    };
+    app.notify_agent(title, body, false);
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -645,6 +671,7 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return false;
     };
+    app.may_notify();
     let chat_id = match app.agent.autonomous.selected_id {
         Some(id) => id,
         None => {

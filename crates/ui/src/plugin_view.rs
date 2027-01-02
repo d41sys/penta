@@ -1,11 +1,14 @@
-//! Native Weft renderer for bounded plugin `UiNode` trees (`penta-protocol`), used by
-//! custom Luau plugin panes, HTTP message inspectors, and Terminal Security Command Lenses.
+//! Native Weft renderer for bounded plugin `UiNode` trees (`penta-protocol`): the results of
+//! plugin parsers and Terminal Security Command Lenses.
 
-use protocol::{UiKind, UiLimits, UiNode, UiTone};
+use protocol::{UiKind, UiLimits, UiNode, UiTone, cell_text};
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, el, row};
 
 use crate::{self as ui, Tokens, space, text};
+
+/// Rows of a table that are drawn; how many more there are is said below them.
+const MAX_TABLE_ROWS: usize = 200;
 
 fn map_tone(tone: UiTone) -> Tone {
     match tone {
@@ -38,7 +41,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
     let label = node.label.as_deref().unwrap_or_default();
 
     match node.kind {
-        UiKind::Col | UiKind::Section | UiKind::List | UiKind::Tabs => {
+        UiKind::Col | UiKind::Section | UiKind::List => {
             let mut box_el = col().w_full().gap(space::SM);
             if !label.is_empty() {
                 box_el = box_el.child(text::label(t, label));
@@ -48,7 +51,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
             }
             box_el
         }
-        UiKind::Row | UiKind::Split => {
+        UiKind::Row => {
             let mut box_el = row().w_full().gap(space::SM).align(Align::Center);
             for child in &node.children {
                 box_el = box_el.child(render_inner(child, cx));
@@ -71,7 +74,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
             }
             box_el
         }
-        UiKind::Text | UiKind::Markdown => {
+        UiKind::Text => {
             let mut line = text::body(t, label);
             if node.tone == UiTone::Muted {
                 line = line.color(t.colors.text_muted);
@@ -88,11 +91,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
             .child(text::data(t, label).selectable()),
         UiKind::Badge => ui::tag(cx, label, map_tone(node.tone)),
         UiKind::KeyValue => {
-            let val = node
-                .props
-                .get("value")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
+            let val = node.props.get("value").map(cell_text).unwrap_or_default();
             row()
                 .w_full()
                 .gap(space::SM)
@@ -100,7 +99,7 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
                 .child(text::label(t, label).color(t.colors.text_muted))
                 .child(text::data(t, val).grow(1.0).min_w(0.0))
         }
-        UiKind::Table | UiKind::VirtualTable => {
+        UiKind::Table => {
             let columns: Vec<String> = node
                 .props
                 .get("columns")
@@ -111,46 +110,49 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let rows: Vec<Vec<String>> = node
+            let all = node
                 .props
                 .get("rows")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .take(200)
-                        .filter_map(|r| {
-                            r.as_array().map(|cells| {
-                                cells
-                                    .iter()
-                                    .map(|c| c.as_str().unwrap_or_default().to_string())
-                                    .collect()
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                .map_or(&[][..], Vec::as_slice);
+            let rows = all
+                .iter()
+                .take(MAX_TABLE_ROWS)
+                .filter_map(|r| Some(r.as_array()?.iter().map(cell_text).collect::<Vec<_>>()));
             let mut tbl = col().w_full().gap(space::XXS);
             if !columns.is_empty() {
-                let mut hdr = row().w_full().gap(space::MD).pad_xy(space::XS, space::XXS);
+                let mut hdr = row().w_full().gap(space::MD).pad_xy(0.0, space::XXS);
                 for col_name in &columns {
                     hdr = hdr.child(
                         text::label(t, col_name.as_str())
                             .color(t.colors.text_muted)
-                            .grow(1.0)
-                            .min_w(0.0),
+                            .w(0.0)
+                            .grow(1.0),
                     );
                 }
                 tbl = tbl.child(hdr).child(ui::divider(t));
             }
             for r in rows {
-                let mut line = row().w_full().gap(space::MD).pad_xy(space::XS, space::XXS);
+                let mut line = row().w_full().gap(space::MD).pad_xy(0.0, space::XXS);
                 for cell in r {
-                    line = line.child(text::data(t, cell).max_lines(1).grow(1.0).min_w(0.0));
+                    line = line.child(text::data(t, cell).w(0.0).grow(1.0));
                 }
                 tbl = tbl.child(line);
             }
+            if all.len() > MAX_TABLE_ROWS {
+                let more = cx.format(
+                    "ui.plugin_more_rows",
+                    &[("count", &(all.len() - MAX_TABLE_ROWS))],
+                );
+                tbl = tbl.child(
+                    text::label(t, more)
+                        .color(t.colors.text_muted)
+                        .pad_xy(0.0, space::XXS),
+                );
+            }
             tbl
         }
+        UiKind::Input => text::label(t, label),
         UiKind::Button => {
             let key = node.key.as_deref().unwrap_or("plugin-btn");
             let action_label = node
@@ -176,6 +178,5 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
             None,
             None,
         ),
-        UiKind::Input | UiKind::Select | UiKind::Switch | UiKind::Progress => text::label(t, label),
     }
 }

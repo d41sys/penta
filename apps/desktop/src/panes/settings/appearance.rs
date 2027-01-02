@@ -369,6 +369,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 pub(super) fn reset(a: Appearance) -> Appearance {
     Appearance {
         restore_tabs: a.restore_tabs,
+        notify_jobs: a.notify_jobs,
         language: a.language,
         chat_width: a.chat_width,
         terminal_text: a.terminal_text,
