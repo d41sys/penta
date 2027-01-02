@@ -1,0 +1,110 @@
+#!/usr/bin/perl
+# Gives a test process a TMPDIR of its own and removes it when the process ends, however it ends.
+# Cargo and nextest start every test binary through this (`runner` in .cargo/config.toml):
+#
+#   scripts/test-tmp <program> [args]           a test gets the folder; `cargo run` just runs
+#   scripts/test-tmp --check <command> [args]   runs a command that runs tests, then names what
+#                                               they left and fails
+#
+# No modules: they would cost more than the rest of it, once per test.
+use strict;
+use warnings;
+
+my $check = @ARGV && $ARGV[0] eq '--check' && shift @ARGV;
+die "usage: test-tmp [--check] <command> [args]\n" unless @ARGV;
+
+# Test binaries are in `deps`; what `cargo run` starts is not, and is left as it was.
+unless ($check || $ENV{NEXTEST} || $ARGV[0] =~ m{/deps/[^/]+$}) {
+    exec { $ARGV[0] } @ARGV or die "test-tmp: $ARGV[0]: $!\n";
+}
+
+# Short, as the path of a Unix socket has room for 103 bytes: $TMPDIR takes half of them on macOS.
+# Under --check every folder is in that run's own, so another run's are never looked at.
+my $parent = delete $ENV{PENTA_TEST_TMP} // '/tmp';
+my $tmp;
+until (defined $tmp) {
+    my $name = join '', map { ('a' .. 'z', 0 .. 9)[rand 36] } 1 .. 6;
+    my $path = $parent eq '/tmp' ? "/tmp/pt-$name" : "$parent/$name";
+    if (mkdir $path, 0700) { $tmp = $path }
+    elsif (!-e $path) { die "test-tmp: $path: $!\n" }
+}
+
+# Signals end the child, not this. One that was ignored at the start stays so, for both.
+my ($pid, $got);
+my @signals = grep { ($SIG{$_} // '') ne 'IGNORE' } qw(HUP INT QUIT TERM);
+for (@signals) {
+    $SIG{$_} = sub {
+        $got = $_[0];
+        # The command under --check is in this process group, so the terminal reaches it too, and
+        # nextest takes a second signal as "kill now".
+        kill $got, $pid if $pid && !$check;
+    };
+}
+
+$pid = fork;
+if (!defined $pid) {
+    my $why = $!;
+    rmdir $tmp;
+    die "test-tmp: fork: $why\n";
+}
+if (!$pid) {
+    $SIG{$_} = 'DEFAULT' for @signals;
+    kill $got, $$ if $got;
+    $ENV{ $check ? 'PENTA_TEST_TMP' : 'TMPDIR' } = $tmp;
+    no warnings 'exec';
+    exec { $ARGV[0] } @ARGV or warn "test-tmp: $ARGV[0]: $!\n";
+    exit 127;
+}
+# A signal that came while forking had no child to go to.
+kill $got, $pid if $got && !$check;
+waitpid $pid, 0;
+my $status = $?;
+$pid = 0;
+
+my @left = $check ? left($tmp, 2) : ();
+# A process the test started may still be writing as it ends.
+for (1 .. 20) {
+    last if remove($tmp);
+    select undef, undef, undef, 0.05;
+}
+warn "test-tmp: could not remove $tmp\n" if -e $tmp;
+if (@left) {
+    warn "test-tmp: this run left temporary files behind:\n", map { "  $_\n" } @left;
+    $status ||= 1 << 8;
+}
+
+# End as the child did, so that an abort is still told as one.
+if (my $signal = $status & 127) {
+    $SIG{$_} = 'DEFAULT' for @signals;
+    kill $signal, $$;
+    exit 128 + $signal;
+}
+exit $status >> 8;
+
+# What is in a folder, as paths, down to `$depth` levels.
+sub left {
+    my ($dir, $depth) = @_;
+    opendir my $handle, $dir or return;
+    my @found;
+    for (sort grep { !/^\.\.?$/ } readdir $handle) {
+        my $path = "$dir/$_";
+        push @found, $path;
+        push @found, left($path, $depth - 1) if $depth > 1 && !-l $path && -d _;
+    }
+    return @found;
+}
+
+# Removes a folder and what is in it, a read-only one too; never what a link points at.
+sub remove {
+    my ($dir) = @_;
+    my $mode = (lstat $dir)[2] // return 1;
+    chmod 0700, $dir if ($mode & 0700) != 0700;
+    if (opendir my $handle, $dir) {
+        for (grep { !/^\.\.?$/ } readdir $handle) {
+            my $path = "$dir/$_";
+            if (!-l $path && -d _) { remove($path) }
+            else                   { unlink $path }
+        }
+    }
+    return rmdir($dir) || !-e $dir;
+}
