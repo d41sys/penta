@@ -378,6 +378,13 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
     if !app.agent.acp.is_current(generation) {
         return;
     }
+    // While the next session starts, the one it retired still gets a last word in, such as that
+    // it closed: the chat and the waiting message are the new one's.
+    if app.agent.acp.status == BridgeStatus::Starting
+        && !app.agent.acp.runtime.is_current(generation)
+    {
+        return;
+    }
     match event {
         AcpUiEvent::KeptLocal { .. } => {
             let why = app.text("settings.local.agent_stopped");

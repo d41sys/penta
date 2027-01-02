@@ -1890,7 +1890,7 @@
   "agent.notify.approval_body": "Review the pending tool call in Penta Agent.",
   "agent.notify.done": "Agent turn finished",
   "agent.notify.done_body": "Open Penta to read the answer.",
-  "agent.chats.unreadable": "The saved chats could not be read: {error}",
+  "agent.chats.unreadable": "The saved chats could not be read. Their list was set aside, so you can start new chats: {error}",
   "agent.chats.load_error": "Saved chats: {error}",
   "agent.chats.not_read": "The saved chats are not read yet, so nothing was sent. Try again in a moment.",
   "agent.chats.not_saved": "The chat was not saved in full: {error}",

@@ -1069,6 +1069,7 @@ const WGET_OPTIONS: ClientOptions = ClientOptions {
         "content-disposition",
         "content-on-error",
         "continue",
+        "cookies",
         "convert-file-only",
         "convert-links",
         "debug",
@@ -1089,6 +1090,7 @@ const WGET_OPTIONS: ClientOptions = ClientOptions {
         "inet4-only",
         "inet6-only",
         "iri",
+        "keep-session-cookies",
         "mirror",
         "netrc",
         "page-requisites",
@@ -1423,7 +1425,7 @@ fn detect_mutating_httpie(
             .is_some_and(|at| letters(&first[..at]))
         {
             return Some(format!(
-                "'{first}' may become the HTTPie method at run time; denied"
+                "'{first}' may become the HTTPie method at run time; write the method, like GET, before it"
             ));
         }
     }
@@ -1763,7 +1765,7 @@ fn visit_simple(
     if words.is_empty() {
         return Ok(());
     }
-    if fed && words == ["exec"] {
+    if fed && is_bare_exec(&words) {
         ctx.shell_stdin_fed = true;
     }
     visit_evaluated_arguments(simple, &words, ctx, depth)?;
@@ -1771,6 +1773,15 @@ fn visit_simple(
         ctx.written_words.extend(words.iter().cloned());
     }
     unwrap_and_push(&words, ctx, depth)
+}
+
+/// `exec` with nothing to run, also behind `command` or `builtin`: its redirections stay for
+/// the rest of the shell.
+fn is_bare_exec(words: &[String]) -> bool {
+    let mut rest = words
+        .iter()
+        .skip_while(|w| PREFIX_WORDS.contains(&w.as_str()) || w.starts_with('-'));
+    rest.next().is_some_and(|w| w == "exec") && rest.all(|w| w.starts_with('-'))
 }
 
 /// The words evaluated as arithmetic: every argument of `let`, and an array index in a variable
@@ -4520,6 +4531,10 @@ mod tests {
             "xh https://t/x <<< x",
             "{ http https://t/x; } < body.json",
             "exec < body.json; http https://t/x",
+            "command exec < body.json; http https://t/x",
+            // Unquoted, the variable splits into the method and the URL.
+            "X='DELETE victim.example'; http $X/users q==1",
+            "builtin exec < body.json; http https://t/x",
             "echo https://t/x | xargs http",
             "while read u; do xh \"$u\"; done < urls.txt",
         ] {
@@ -4557,6 +4572,8 @@ mod tests {
             "xhs https://t/api 'X-Trace:a=b'",
             "curlie -sk https://t/api q==1",
             "wget -qO- -e robots=off --tries=2 --no-check-certificate https://t/",
+            "wget --no-cookies --keep-session-cookies https://t/",
+            "http GET \"$BASE/users\" q==1",
             "curl --url https://t/ --request GET",
             "curl -s --retry 2 --referer https://t/ https://t/a",
             "docker run --rm -e A=1 -it alpine ls",

@@ -424,13 +424,11 @@ fn refresh_lab_status(app: &mut App) {
     };
     app.spawn(
         async move {
-            let lab_info = host
-                .active_lab
+            host.active_lab
                 .lock()
                 .await
                 .as_ref()
-                .map(|l| (l.base_url(), l.addr.to_string()));
-            lab_info
+                .map(|l| (l.base_url(), l.addr.to_string()))
         },
         |app, _, lab_info| {
             if let Some((url, scope_host)) = lab_info {

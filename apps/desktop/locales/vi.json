@@ -2011,7 +2011,7 @@
   "agent.notify.approval_body": "Xem lời gọi công cụ đang chờ trong Penta Agent.",
   "agent.notify.done": "Agent đã xong lượt",
   "agent.notify.done_body": "Mở Penta để đọc câu trả lời.",
-  "agent.chats.unreadable": "Không đọc được chat đã lưu: {error}",
+  "agent.chats.unreadable": "Không đọc được chat đã lưu. Danh sách đã được cất riêng để bạn mở chat mới: {error}",
   "agent.chats.load_error": "Chat đã lưu: {error}",
   "agent.chats.not_read": "Chưa đọc xong các chat đã lưu nên chưa gửi gì. Hãy thử lại sau giây lát.",
   "agent.chats.not_saved": "Chat chưa được lưu đầy đủ: {error}",

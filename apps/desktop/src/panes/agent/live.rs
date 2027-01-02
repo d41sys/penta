@@ -459,29 +459,27 @@ fn a_reply_that_could_not_be_saved_is_told() {
 fn a_new_chat_is_not_saved_over_the_saved_ones_that_could_not_be_read() {
     const INDEX: &str = "agent_chats_v1";
     const CHAT: &str = "agent_chat_v1_1";
+    // A chat of a newer Penta. Anything but a JSON object is not read back from under a chat's key.
+    const EARLIER: &str = r#"{"from":2}"#;
     let (addr, seen) = provider();
     let folder = workspace("unread-chats", two_providers(addr));
-    let store = WorkspaceStore::open(&database("unread-chats")).unwrap();
+    let store = WorkspaceStore::open(database("unread-chats")).unwrap();
     store.set_kv(INDEX, "{cut off", 1).unwrap();
-    store.set_kv(CHAT, "an earlier chat", 1).unwrap();
+    store.set_kv(CHAT, EARLIER, 1).unwrap();
     let (mut rt, shots) = open(&folder);
 
     send(&mut rt, &shots, "hello");
     linger(&mut rt);
     let saved = |key: &str| store.get_kv(key).unwrap().unwrap();
-    assert_eq!(saved(INDEX), "{cut off");
-    assert_eq!(saved(CHAT), "an earlier chat");
+    assert_eq!(saved(CHAT), EARLIER);
     assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
 
-    // Once they can be read, the message goes, in a chat with a number of its own.
-    store
-        .set_kv(INDEX, r#"{"next_id":2,"chats":[]}"#, 1)
-        .unwrap();
+    // The damaged list is set aside, and the message goes, in a chat with a number of its own.
     rt.update(|app, _| super::autonomous::load_saved(app));
     until(&mut rt, "the saved chats", |a| a.agent.autonomous.loaded);
     send(&mut rt, &shots, "again");
     until(&mut rt, "the reply", chat_is_over);
-    assert_eq!(saved(CHAT), "an earlier chat");
+    assert_eq!(saved(CHAT), EARLIER);
 }
 
 #[test]

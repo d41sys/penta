@@ -635,9 +635,13 @@ impl TaskRegistry {
     /// Reads the saved chats of the workspace and adds the ones not already here.
     pub fn load(&self, store: &WorkspaceStore) -> Result<usize, String> {
         let index: Index = match store.get_kv(INDEX_KEY).map_err(|e| e.to_string())? {
-            Some(json) if !json.is_empty() => {
-                serde_json::from_str(&json).map_err(|e| format!("{UNREADABLE}{e}"))?
-            }
+            Some(json) if !json.is_empty() => match serde_json::from_str(&json) {
+                Ok(index) => index,
+                Err(e) => {
+                    set_index_aside(store, &json)?;
+                    return Err(format!("{UNREADABLE}{e}"));
+                }
+            },
             _ => return Ok(0),
         };
         let mut loaded = Vec::new();
@@ -671,6 +675,22 @@ impl TaskRegistry {
             .fetch_max(floor.max(index.next_id), Ordering::Relaxed);
         Ok(added)
     }
+}
+
+/// Keeps an index that cannot be read under another name and starts an empty one, so that the
+/// next read lets new chats be made. Their numbers start at the clock's, above every saved
+/// chat's, which keeps those from being written over.
+fn set_index_aside(store: &WorkspaceStore, damaged: &str) -> Result<(), String> {
+    let now = now_ms();
+    let fresh = Index {
+        next_id: u64::try_from(now).unwrap_or(u64::MAX / 2),
+        chats: Vec::new(),
+    };
+    let fresh = serde_json::to_string(&fresh).map_err(|e| e.to_string())?;
+    store
+        .set_kv(&format!("{INDEX_KEY}.damaged.{now}"), damaged, now)
+        .and_then(|()| store.set_kv(INDEX_KEY, &fresh, now))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -756,6 +776,23 @@ mod tests {
             serde_json::from_str(&store.get_kv(INDEX_KEY).unwrap().unwrap()).unwrap();
         let ids: Vec<ChatId> = index.chats.iter().map(|m| m.id).collect();
         assert_eq!(ids, [7, id]);
+    }
+
+    #[test]
+    fn a_damaged_index_is_kept_aside_and_new_chats_can_be_made() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        store.set_kv(&chat_key(7), "{}", 1).unwrap();
+        store.set_kv(INDEX_KEY, "{not json", 1).unwrap();
+
+        let registry = TaskRegistry::default();
+        assert!(registry.load(&store).unwrap_err().starts_with(UNREADABLE));
+        assert_eq!(registry.load(&store).unwrap(), 0);
+        let id = registry.create("New", Setup::default()).unwrap();
+        assert!(id > 7);
+        // The damaged list is kept under the number the new chats start at.
+        let aside = format!("{INDEX_KEY}.damaged.{id}");
+        assert_eq!(store.get_kv(&aside).unwrap().unwrap(), "{not json");
+        assert_eq!(store.get_kv(&chat_key(7)).unwrap().unwrap(), "{}");
     }
 
     #[test]

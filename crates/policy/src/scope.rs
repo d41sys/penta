@@ -856,7 +856,9 @@ impl ScopePolicy {
         Self {
             allow_hosts: allow_hosts
                 .into_iter()
-                .map(|h| host_entry(&h, false).unwrap_or_else(|_| normalize_host_rule(&h)))
+                // Kept as written when it names no host: spelled as a URL would, `172.16`
+                // is the host 172.0.0.16, which nobody allowed.
+                .map(|h| host_entry(&h, false).unwrap_or_else(|_| h.trim().to_ascii_lowercase()))
                 .collect(),
             deny_hosts: deny_hosts
                 .into_iter()
@@ -1803,6 +1805,7 @@ fn port_of(host: &str) -> Option<u16> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1906,7 +1909,15 @@ mod tests {
             );
         }
         // An allowed one opens nothing, and the others go on working.
-        for entry in ["https://shop.example/", "10.0.0.0/8", "shop.example/a"] {
+        for entry in [
+            "https://shop.example/",
+            "10.0.0.0/8",
+            "shop.example/a",
+            // The start of many addresses to a person, one other address to a URL.
+            "192.168.1",
+            "10.1",
+            "172.16",
+        ] {
             let host = vec![entry.to_string()];
             assert!(check_host_entries(&host, &[]).is_err(), "{entry}");
             let policy = ScopePolicy::new(
@@ -1916,6 +1927,13 @@ mod tests {
             );
             assert!(!policy.url_in_scope("https://shop.example/a"), "{entry}");
             assert!(policy.url_in_scope("https://b.example/"), "{entry}");
+            for other in [
+                "http://192.168.0.1/",
+                "http://10.0.0.1/",
+                "http://172.0.0.16/",
+            ] {
+                assert!(!policy.url_in_scope(other), "{entry} let {other} through");
+            }
             let told = policy.unreadable_entries();
             assert!(
                 told.len() == 1 && !told[0].blocks && told[0].place == EntryPlace::Allow,
