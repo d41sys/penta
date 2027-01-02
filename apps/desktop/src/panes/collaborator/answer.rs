@@ -168,7 +168,7 @@ fn save(app: &mut App, answer: Option<Answer>) {
                         "collaborator.toast.answer_reset"
                     }),
                 );
-                poll(app, false, false);
+                poll(app, false);
             }
             Err(e) => {
                 if let Some(form) = &mut app.collaborator.answer {

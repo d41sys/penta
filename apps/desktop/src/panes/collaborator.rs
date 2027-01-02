@@ -175,12 +175,19 @@ pub struct CollaboratorSnapshot {
     pub interactions: Vec<CollaboratorInteraction>,
     /// Interactions before the listed ones, which are the newest.
     pub older: usize,
-    /// Callbacks since the list was cleared that were counted and not kept.
-    pub dropped: u64,
+    /// Callbacks since the list was cleared that were counted and not kept, by payload id.
+    pub dropped: HashMap<String, u64>,
     /// The comments of the interactions that have one, by callback id.
     pub comments: BTreeMap<i64, String>,
     /// Who sent the payloads of the listed interactions, by payload id.
     senders: HashMap<String, origin::Sender>,
+}
+
+impl CollaboratorSnapshot {
+    /// The id of the newest interaction; 0 when there is none.
+    fn newest(&self) -> i64 {
+        self.interactions.first().map_or(0, |hit| hit.record.id)
+    }
 }
 
 /// `comments` with `id`'s comment set to `text` (trimmed, one line, cut long), or removed when
@@ -414,42 +421,46 @@ fn smtp_summary(words: &Strings, conv: &SmtpConversation, recipients: &str) -> S
 
 /// The conversation as it went: client turns `C:`, server turns `S:`, and the message, in
 /// place where it was sent, one `M:` line per CRLF line. Everything received is escaped, so a
-/// message line or a CR inside a command cannot pass for a turn.
+/// message line or a CR inside a command cannot pass for a turn. A message with no place in the
+/// turns that were kept, or in a mail fetched without any, comes last.
 fn smtp_transcript(words: &Strings, conv: &SmtpConversation, message: &str) -> String {
+    let push_message = |out: &mut String| {
+        let body = message.strip_suffix("\r\n").unwrap_or(message);
+        for line in body.split("\r\n") {
+            out.push_str("M: ");
+            out.push_str(&shown(line));
+            out.push('\n');
+        }
+        if conv.outcome == SmtpOutcome::MessageTooLarge {
+            out.push_str(&words.format(
+                "collaborator.mail.cut_off",
+                &[("bytes", &conv.message_bytes)],
+            ));
+            out.push('\n');
+        }
+    };
     let mut out = String::new();
     for turn in &conv.turns {
         match turn {
             SmtpTurn::Client(line) => {
                 out.push_str("C: ");
                 out.push_str(&shown(line));
+                out.push('\n');
             }
             SmtpTurn::Server(line) => {
                 out.push_str("S: ");
                 out.push_str(&shown(line));
+                out.push('\n');
             }
-            SmtpTurn::Message => {
-                let body = message.strip_suffix("\r\n").unwrap_or(message);
-                for (i, line) in body.split("\r\n").enumerate() {
-                    if i > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str("M: ");
-                    out.push_str(&shown(line));
-                }
-                if conv.outcome == SmtpOutcome::MessageTooLarge {
-                    out.push('\n');
-                    out.push_str(&words.format(
-                        "collaborator.mail.cut_off",
-                        &[("bytes", &conv.message_bytes)],
-                    ));
-                }
-            }
+            SmtpTurn::Message => push_message(&mut out),
         }
-        out.push('\n');
     }
     if conv.turns_cut {
         out.push_str(words.get("collaborator.mail.turns_cut"));
         out.push('\n');
+    }
+    if !message.is_empty() && !conv.turns.iter().any(|t| matches!(t, SmtpTurn::Message)) {
+        push_message(&mut out);
     }
     out
 }
@@ -1035,21 +1046,23 @@ impl Host {
         }
     }
 
+    /// Clear what the person saw: the interactions up to `through`, and as many of those not
+    /// kept as `dropped` says. What came meanwhile stays.
     pub(crate) fn collaborator_clear_view(
         &self,
+        through: i64,
+        dropped: HashMap<String, u64>,
     ) -> impl Future<Output = Result<CollaboratorSnapshot, String>> + Send + 'static {
         let store = self.store.clone();
         let catchers = self.catchers();
         async move {
-            let newest = store
-                .list_oast_callbacks(1)
-                .map_err(|e| e.to_string())?
-                .first()
-                .map_or(0, |r| r.id);
+            let cleared = store.oast_cleared_through().map_err(|e| e.to_string())?;
             let mut settings = load_settings(&store);
-            settings.cleared_through_id = newest;
+            settings.cleared_through_id = cleared.max(through);
             save_json(&store, SETTINGS_KV, &settings)?;
-            store.clear_oast_drops().map_err(|e| e.to_string())?;
+            store
+                .clear_oast_drops(&dropped)
+                .map_err(|e| e.to_string())?;
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
@@ -1203,8 +1216,10 @@ impl State {
         self.smtp_port_text = settings.smtp_port.to_string();
     }
 
+    /// The form takes the saved settings with the first snapshot, whatever asked for it, and
+    /// with `sync_form`.
     fn apply_snapshot(&mut self, snap: CollaboratorSnapshot, sync_form: bool) {
-        if sync_form {
+        if sync_form || !self.loaded {
             self.apply_settings(&snap.status.settings);
         }
         // A chosen interaction that is gone (Clear view) closes its detail; none opens by itself.
@@ -1220,8 +1235,7 @@ impl State {
 
 pub fn opened(app: &mut App, _act: &mut Act) {
     pair::load_wrap(app, |app| &mut app.collaborator.pair);
-    let sync = !app.collaborator.loaded;
-    poll(app, sync, false);
+    poll(app, false);
 }
 
 fn is_oast_event(ev: &WorkspaceEvent) -> bool {
@@ -1253,16 +1267,22 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             app.text("collaborator.toast.callback_unwritten"),
         );
     }
+    if ev.payload["turned_away"] == true {
+        app.toast(
+            Tone::Danger,
+            app.text("collaborator.toast.callback_turned_away"),
+        );
+    }
     let of_server = ev.payload["server"] == true;
     if of_server {
         server::heard(app, ev);
     }
     if of_server || app.collaborator.auto_poll {
-        poll(app, false, false);
+        poll(app, false);
     }
 }
 
-fn poll(app: &mut App, sync_form: bool, announce: bool) {
+fn poll(app: &mut App, announce: bool) {
     let Some(host) = app.host.clone() else { return };
     if app.collaborator.polling {
         app.collaborator.pending_poll = true;
@@ -1277,7 +1297,7 @@ fn poll(app: &mut App, sync_form: bool, announce: bool) {
                 Ok(snap) => {
                     app.collaborator.poll_error = None;
                     let count = snap.interactions.len();
-                    app.collaborator.apply_snapshot(snap, sync_form);
+                    app.collaborator.apply_snapshot(snap, false);
                     if announce {
                         let words =
                             app.plural("collaborator.toast.polled", count as f64, &[("n", &count)]);
@@ -1292,7 +1312,7 @@ fn poll(app: &mut App, sync_form: bool, announce: bool) {
             }
             if app.collaborator.pending_poll {
                 app.collaborator.pending_poll = false;
-                poll(app, false, false);
+                poll(app, false);
             }
         },
     );
@@ -1318,6 +1338,8 @@ fn start_http(app: &mut App, force_allow_network: bool) {
     let allow_network = force_allow_network || app.collaborator.allow_network;
     if !is_loopback_address(&bind) && !allow_network {
         app.collaborator.confirm_network = true;
+        // The question is asked there.
+        app.collaborator.panel = Panel::Settings;
         return;
     }
     app.collaborator.confirm_network = false;
@@ -1352,7 +1374,7 @@ fn start_http(app: &mut App, force_allow_network: bool) {
                     let words = app.format("collaborator.toast.http_failed", &[("error", &why)]);
                     app.toast(Tone::Danger, words);
                     // A failed start has already shut the previous catcher down: show that.
-                    poll(app, false, false);
+                    poll(app, false);
                 }
             }
         },
@@ -1470,7 +1492,7 @@ fn start_dns(app: &mut App, force_allow_network: bool) {
                     let words = app.format("collaborator.toast.dns_failed", &[("error", &why)]);
                     app.toast(Tone::Danger, words);
                     // A failed start has already shut the previous catcher down: show that.
-                    poll(app, false, false);
+                    poll(app, false);
                 }
             }
         },
@@ -1537,7 +1559,7 @@ fn start_smtp(app: &mut App, force_allow_network: bool) {
                     let words = app.format("collaborator.toast.smtp_failed", &[("error", &why)]);
                     app.toast(Tone::Danger, words);
                     // A failed start has already shut the previous catcher down: show that.
-                    poll(app, false, false);
+                    poll(app, false);
                 }
             }
         },
@@ -1663,8 +1685,12 @@ fn clear_view(app: &mut App) {
     if app.collaborator.busy {
         return;
     }
+    let Some(shown) = &app.collaborator.snapshot else {
+        return;
+    };
+    let cleared = host.collaborator_clear_view(shown.newest(), shown.dropped.clone());
     app.collaborator.busy = true;
-    app.spawn(host.collaborator_clear_view(), |app, _, res| {
+    app.spawn(cleared, |app, _, res| {
         app.collaborator.busy = false;
         match res {
             Ok(snap) => {
@@ -1815,7 +1841,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 if let Some(host) = &app.host {
                     host.callback_server.ask_now();
                 }
-                poll(app, false, true);
+                poll(app, true);
             },
         )
         .primary(
@@ -1883,7 +1909,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let body = if !s.loaded {
         match &s.poll_error {
             Some(err) => ui::error_state(cx, "collaborator-error", err, |app: &mut App, _| {
-                poll(app, true, false);
+                poll(app, false);
             }),
             None => ui::loading_state(cx, "collaborator-loading", cx.text("collaborator.loading")),
         }
@@ -2447,7 +2473,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                 .on_change(|app: &mut App, _, on| {
                     app.collaborator.auto_poll = on;
                     if on {
-                        poll(app, false, false);
+                        poll(app, false);
                     }
                 })
                 .build(cx),
@@ -2959,7 +2985,10 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     };
     let region = |body: El<App>| part_of(vec![body]);
 
-    let dropped = s.snapshot.as_ref().map_or(0, |sn| sn.dropped);
+    let dropped: u64 = s
+        .snapshot
+        .as_ref()
+        .map_or(0, |sn| sn.dropped.values().sum());
     // Under the rows, where it is in sight however narrow the pane and long the list.
     let not_kept = (dropped > 0).then(|| {
         let words = cx.plural(
@@ -3723,7 +3752,7 @@ mod tests {
         assert_eq!(snapshot.interactions.len(), 50);
         // The 200 of the one and the callback to the other, without those listed.
         assert_eq!(snapshot.older, domain::MAX_OAST_KEPT + 1 - 50);
-        assert_eq!(snapshot.dropped, 7);
+        assert_eq!(snapshot.dropped, HashMap::from([(flooded.to_string(), 7)]));
         let hits: Vec<(&str, u64)> = snapshot
             .identifiers
             .iter()
@@ -3745,16 +3774,17 @@ mod tests {
         for _ in 0..domain::MAX_OAST_KEPT + 6 {
             store.record_oast_callback(&call).unwrap();
         }
+        let seen = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
         let cleared = host
             .runtime()
-            .block_on(host.collaborator_clear_view())
+            .block_on(host.collaborator_clear_view(seen.newest(), seen.dropped))
             .unwrap();
         assert!(cleared.interactions.is_empty());
-        assert_eq!((cleared.older, cleared.dropped), (0, 0));
+        assert_eq!((cleared.older, cleared.dropped.len()), (0, 0));
 
         store.record_oast_callback(&call).unwrap();
         let called = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
-        assert_eq!((called.interactions.len(), called.dropped), (1, 0));
+        assert_eq!((called.interactions.len(), called.dropped.len()), (1, 0));
         assert_eq!(called.identifiers[0].hits, 208);
 
         // Full, and called again after a while.
@@ -3774,6 +3804,108 @@ mod tests {
             rt.run_proxied();
         }
         let words = crate::i18n::text("collaborator.toast.only_counted");
+        let told = rt.state().shell.notes.iter().filter(|n| n.text == words);
+        assert_eq!(told.count(), 1);
+    }
+
+    #[test]
+    fn clear_view_clears_only_what_was_shown() {
+        let (_temp, mut rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let store = &host.store;
+        let (full, other) = ("aaaaaaaaaaaaaaaaaaa1", "bbbbbbbbbbbbbbbbbbb2");
+        called_back(store, &[(full, &[])]);
+        let call = hit(0, "", &format!("/cb/{full}")).record;
+        for _ in 0..domain::MAX_OAST_KEPT + 1 {
+            store.record_oast_callback(&call).unwrap();
+        }
+        rt.update(|app, _| {
+            app.collaborator.auto_poll = false;
+            poll(app, false);
+        });
+        rt.run_proxied();
+        let shown = rt.state().collaborator.snapshot.as_ref().unwrap();
+        assert_eq!(shown.dropped.values().sum::<u64>(), 2);
+
+        // While the list is read: one more that is kept and one that is only counted.
+        called_back(store, &[(other, &[])]);
+        store.record_oast_callback(&call).unwrap();
+        rt.update(|app, _| clear_view(app));
+        rt.run_proxied();
+        let left = rt.state().collaborator.snapshot.as_ref().unwrap();
+        let paths: Vec<&str> = left
+            .interactions
+            .iter()
+            .map(|hit| hit.record.path.as_str())
+            .collect();
+        assert_eq!(paths, [format!("/cb/{other}")]);
+        assert_eq!(left.dropped.values().sum::<u64>(), 1);
+    }
+
+    /// A callback may come before the pane was ever opened.
+    #[test]
+    fn the_form_takes_the_saved_settings_when_an_event_comes_first() {
+        let (_temp, mut rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let saved = CollaboratorSettings {
+            port: 9012,
+            public_base_url: "https://oast.example.test".to_string(),
+            ..CollaboratorSettings::default()
+        };
+        save_json(&host.store, SETTINGS_KV, &saved).unwrap();
+        rt.update(|app, act| {
+            let ev = WorkspaceEvent {
+                id: 1,
+                timestamp_ms: 1,
+                actor: domain::Actor::System,
+                kind: EventKind::TrafficExchangeCaptured,
+                summary: "Callback".to_string(),
+                payload: serde_json::json!({ "oast": true }),
+            };
+            on_event(app, act, &ev);
+        });
+        for _ in 0..3 {
+            rt.run_proxied();
+        }
+        assert!(rt.state().collaborator.loaded);
+        rt.update(|app, act| app.open_pane(act, Pane::Collaborator));
+        for _ in 0..3 {
+            rt.run_proxied();
+        }
+        let form = &rt.state().collaborator;
+        assert_eq!(form.port_text, "9012");
+        assert_eq!(form.public_base, "https://oast.example.test");
+    }
+
+    #[test]
+    fn start_in_the_empty_list_asks_before_it_listens_to_the_network() {
+        let (_temp, mut rt) = window();
+        rt.update(|app, act| app.open_pane(act, Pane::Collaborator));
+        for _ in 0..3 {
+            rt.run_proxied();
+        }
+        rt.update(|app, _| app.collaborator.bind_address = "0.0.0.0".to_string());
+        rt.frame();
+        assert!(rt.press_key("collaborator-empty-start"));
+        rt.frame();
+        assert!(rt.rect_of("collaborator-confirm-http").is_some());
+    }
+
+    #[test]
+    fn a_callback_turned_away_is_told_in_a_toast() {
+        let (_temp, mut rt) = window();
+        rt.update(|app, act| {
+            let ev = WorkspaceEvent {
+                id: 1,
+                timestamp_ms: 1,
+                actor: domain::Actor::System,
+                kind: EventKind::TrafficExchangeCaptured,
+                summary: "Callback".to_string(),
+                payload: serde_json::json!({ "oast": true, "turned_away": true }),
+            };
+            on_event(app, act, &ev);
+        });
+        let words = crate::i18n::text("collaborator.toast.callback_turned_away");
         let told = rt.state().shell.notes.iter().filter(|n| n.text == words);
         assert_eq!(told.count(), 1);
     }
@@ -3901,7 +4033,10 @@ mod tests {
             Some(payloads[0].identifier.as_str())
         );
 
-        let cleared = host.collaborator_clear_view().await.unwrap();
+        let cleared = host
+            .collaborator_clear_view(polled.newest(), polled.dropped)
+            .await
+            .unwrap();
         assert!(cleared.interactions.is_empty());
 
         let forgotten = host.collaborator_forget_identifiers().await.unwrap();
@@ -4161,6 +4296,26 @@ mod tests {
         assert_eq!(request_line(&words(), &http), "GET /cb/a\\r\\nX-Fake: 1");
         assert_eq!(shown(&http.record.token), "a\\u{0}");
         assert_eq!(shown_lines("a\r\nb\rc\nd"), "a\nb\\rc\nd");
+    }
+
+    #[test]
+    fn a_message_is_shown_also_without_its_place_in_the_conversation() {
+        let mut mail = mail_hit(11, "a@x.test", "b@oast.test", "Subject: hi\r\n\r\nbody\r\n");
+        let message = mail.record.body_preview.clone();
+        let conv = mail.smtp.as_mut().unwrap();
+        let shown_in = |conv: &SmtpConversation| {
+            let text = smtp_transcript(&words(), conv, &message);
+            text.matches("M: Subject: hi\nM: \nM: body\n").count()
+        };
+        assert_eq!(shown_in(conv), 1);
+        // The turns were cut before the message, and a fetched mail has none.
+        conv.turns.truncate(2);
+        conv.turns_cut = true;
+        assert_eq!(shown_in(conv), 1);
+        conv.turns.clear();
+        conv.turns_cut = false;
+        assert_eq!(shown_in(conv), 1);
+        assert_eq!(smtp_transcript(&words(), conv, ""), "");
     }
 
     #[tokio::test]

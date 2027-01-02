@@ -418,6 +418,8 @@ pub struct SiteExchange {
     pub account: String,
     /// A rule of Penta's gave the answer, not the server.
     pub answered_by_penta: bool,
+    /// History has part of the response's body only.
+    pub response_cut: bool,
 }
 
 impl WorkspaceStore {
@@ -433,6 +435,7 @@ impl WorkspaceStore {
              FROM traffic_exchanges ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let reason: String = row.get(11)?;
             Ok(SiteExchange {
                 id: row.get(0)?,
                 timestamp_ms: row.get(1)?,
@@ -450,7 +453,8 @@ impl WorkspaceStore {
                     .get::<_, Option<i64>>(9)?
                     .and_then(|n| u64::try_from(n).ok()),
                 account: row.get(10)?,
-                answered_by_penta: row.get::<_, String>(11)?.starts_with(ANSWERED_REASON),
+                answered_by_penta: reason.starts_with(ANSWERED_REASON),
+                response_cut: super::says_cut(&reason),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

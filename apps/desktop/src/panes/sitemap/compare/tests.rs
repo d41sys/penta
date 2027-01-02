@@ -22,6 +22,7 @@ fn seen(id: i64, account: &str, path: &str, status_code: u16) -> SiteMapRow {
         size: Some(1000),
         account: account.into(),
         answered_by_penta: false,
+        response_cut: false,
     }
 }
 
@@ -142,6 +143,28 @@ fn access_is_checked_with_a_request_that_succeeded() {
         .map(|place| place.check.as_ref().map(|picked| picked.id))
         .collect();
     assert_eq!(checks, [Some(2), None]);
+}
+
+#[test]
+fn a_request_authorization_leaves_out_is_not_offered_to_it() {
+    let rows = [
+        seen(1, "admin", "/admin/app.js", 200),
+        SiteMapRow {
+            in_scope: false,
+            ..seen(2, "admin", "/admin/b", 200)
+        },
+        SiteMapRow {
+            response_cut: true,
+            ..seen(3, "admin", "/admin/c", 200)
+        },
+        seen(4, "admin", "/admin/d", 200),
+    ];
+    let result = compare(&rows, &two_accounts());
+    let checks: Vec<_> = result.groups[Group::OnlyLeft.index()]
+        .iter()
+        .filter_map(|place| place.check.as_ref().map(|picked| picked.id))
+        .collect();
+    assert_eq!(checks, [4]);
 }
 
 #[test]

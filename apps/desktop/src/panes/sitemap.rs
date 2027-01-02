@@ -112,6 +112,8 @@ pub struct SiteMapRow {
     pub account: String,
     /// A rule of Penta's gave the answer, not the server.
     pub answered_by_penta: bool,
+    /// History has part of the response's body only.
+    pub response_cut: bool,
 }
 
 /// The response's kind, by its `Content-Type`, as the Filter popover groups it.
@@ -350,6 +352,7 @@ impl Host {
                             size: record.response_length,
                             account: record.account,
                             answered_by_penta: record.answered_by_penta,
+                            response_cut: record.response_cut,
                         }
                     })
                     .collect();
@@ -2273,6 +2276,7 @@ mod tests {
                 size: None,
                 account: String::new(),
                 answered_by_penta: false,
+                response_cut: false,
             })
             .collect();
         let started = std::time::Instant::now();
@@ -2353,6 +2357,7 @@ mod tests {
             size: None,
             account: String::new(),
             answered_by_penta: false,
+            response_cut: false,
         }
     }
 

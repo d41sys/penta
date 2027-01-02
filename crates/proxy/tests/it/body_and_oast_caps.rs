@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::ScopePolicy;
-use proxy::oast::{MAX_OAST_CALLBACK_BODY_BYTES, start_loopback_oast_catcher};
+use proxy::oast::{
+    MAX_CONCURRENT_OAST_CONNECTIONS, MAX_OAST_CALLBACK_BODY_BYTES, start_loopback_oast_catcher,
+};
 use proxy::{ProxyConfig, ReplayError, ReplayRequest, replay_request, start_proxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -60,7 +63,7 @@ async fn oast_catcher_caps_oversized_content_length_and_chunked_bodies_with_413(
         );
     }
 
-    // 2. Oversized Content-Length fails fast with 413 Payload Too Large.
+    // 2. Oversized Content-Length is answered with 413 Payload Too Large.
     {
         let mut client = TcpStream::connect(catcher.listen_addr).await?;
         let header = format!(
@@ -69,8 +72,10 @@ async fn oast_catcher_caps_oversized_content_length_and_chunked_bodies_with_413(
             MAX_OAST_CALLBACK_BODY_BYTES + 1
         );
         client.write_all(header.as_bytes()).await?;
-        let mut resp_buf = Vec::new();
-        client.read_to_end(&mut resp_buf).await?;
+        client
+            .write_all(&vec![b'A'; MAX_OAST_CALLBACK_BODY_BYTES + 1])
+            .await?;
+        let resp_buf = read_response_allowing_reset(&mut client).await?;
         let resp_text = String::from_utf8_lossy(&resp_buf);
         assert!(
             resp_text.starts_with("HTTP/1.1 413 Payload Too Large"),
@@ -113,12 +118,123 @@ async fn oast_catcher_caps_oversized_content_length_and_chunked_bodies_with_413(
         );
     }
 
-    // Only the single valid callback should have been recorded.
+    // Each called, whatever became of its body.
     let recorded = store.list_oast_callbacks(10)?;
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].token, "exact-ok");
-    assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 1);
+    let kept: Vec<(&str, String)> = recorded
+        .iter()
+        .rev()
+        .map(|call| {
+            let body = &call.body_preview;
+            (call.token.as_str(), body.chars().rev().take(2).collect())
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("exact-ok", "…x".to_string()),
+            ("too-big-cl", "…A".to_string()),
+            ("too-big-chunked", "…B".to_string()),
+        ]
+    );
+    assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 3);
 
+    catcher.shutdown().await;
+    Ok(())
+}
+
+/// Wait until the newest callback kept is to `token`; its body.
+async fn body_of(
+    store: &WorkspaceStore,
+    token: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    for _ in 0..1500 {
+        if let Some(call) = store.list_oast_callbacks(1)?.pop()
+            && call.token == token
+        {
+            return Ok(call.body_preview);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(format!("{token} was never kept").into())
+}
+
+#[tokio::test]
+async fn a_callback_that_is_broken_off_is_kept_with_what_came()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let mut catcher =
+        start_loopback_oast_catcher("127.0.0.1:0", store.clone(), EventBus::new()).await?;
+    let half = |token: &str| {
+        format!("POST /cb/{token} HTTP/1.1\r\nHost: cb\r\nContent-Length: 100\r\n\r\nhalf")
+    };
+
+    let mut client = TcpStream::connect(catcher.listen_addr).await?;
+    client.write_all(half("hangs-up").as_bytes()).await?;
+    drop(client);
+    assert_eq!(body_of(&store, "hangs-up").await?, "half…");
+
+    // Gone before it could be answered.
+    let mut client = TcpStream::connect(catcher.listen_addr).await?;
+    client
+        .write_all(b"GET /cb/does-not-wait HTTP/1.1\r\nHost: cb\r\n\r\n")
+        .await?;
+    drop(client);
+    assert_eq!(body_of(&store, "does-not-wait").await?, "");
+
+    // Never sends the rest.
+    let mut client = TcpStream::connect(catcher.listen_addr).await?;
+    client.write_all(half("stalls").as_bytes()).await?;
+    let answer = read_response_allowing_reset(&mut client).await?;
+    assert!(
+        answer.starts_with(b"HTTP/1.1 408"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(body_of(&store, "stalls").await?, "half…");
+    catcher.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_callback_turned_away_counts_as_missed_and_is_told_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+    let mut catcher =
+        start_loopback_oast_catcher("127.0.0.1:0", store.clone(), bus.clone()).await?;
+    let calls = MAX_CONCURRENT_OAST_CONNECTIONS + 10;
+
+    // Those that were answered take no place, though their clients keep them open.
+    let mut answered = Vec::new();
+    for _ in 0..calls {
+        let mut client = TcpStream::connect(catcher.listen_addr).await?;
+        client
+            .write_all(b"GET /cb/any HTTP/1.1\r\nHost: cb\r\n\r\n")
+            .await?;
+        assert!(client.read(&mut [0_u8; 1024]).await? > 0);
+        answered.push(client);
+    }
+    assert_eq!(store.missed_oast_callbacks(), 0);
+    assert_eq!(store.count_oast_callbacks(0)?, calls);
+    drop(answered);
+
+    let mut silent = Vec::new();
+    for _ in 0..calls {
+        silent.push(TcpStream::connect(catcher.listen_addr).await?);
+    }
+    for _ in 0..1500 {
+        if store.missed_oast_callbacks() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(store.missed_oast_callbacks() > 1);
+    let told = bus
+        .snapshot()
+        .iter()
+        .filter(|event| event.payload["turned_away"] == true)
+        .count();
+    assert_eq!(told, 1);
     catcher.shutdown().await;
     Ok(())
 }

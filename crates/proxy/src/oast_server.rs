@@ -162,7 +162,10 @@ pub enum Unheard {
     Lost(Loss),
     #[error("the callback server did not answer in time")]
     Late,
-    #[error("a callback to this computer could not be written to the workspace")]
+    #[error(
+        "a callback to this computer could not be written to the workspace, or came while too \
+         many connections were open"
+    )]
     Unwritten,
 }
 
@@ -814,6 +817,7 @@ fn arrived(zone: &ServerZone, told: Told, cut_short: bool) -> (Arrived, String) 
         });
     let full_id = cut(told.full_id, 1024);
     let token = named.unwrap_or_else(|| full_id.clone());
+    let longer = told.raw_request.len() > MAX_RAW_BYTES;
     let raw = cut(told.raw_request, MAX_RAW_BYTES);
     let (label, method, path, headers_json, body) =
         match told.protocol.to_ascii_lowercase().as_str() {
@@ -872,6 +876,7 @@ fn arrived(zone: &ServerZone, told: Told, cut_short: bool) -> (Arrived, String) 
             path,
             headers_json,
             body,
+            cut: cut_short || longer,
             remote_addr: cut(told.remote_address, 256),
             at_ms,
         },
@@ -1147,8 +1152,6 @@ impl Inner {
                     };
                     idle
                 }
-                // Whoever stopped it has said so.
-                Err((ServerTrouble::Stopped, _)) => return,
                 Err((what @ ServerTrouble::Token, _)) => {
                     return self.stand(
                         run,
@@ -1158,14 +1161,17 @@ impl Inner {
                         },
                     );
                 }
+                // A stop that is to end this has done so: the loop begins with that. After one
+                // of what sends, callbacks are fetched on.
                 Err((what, asked)) => {
-                    let wait = if matches!(what, ServerTrouble::Unwritten(_)) {
-                        ASK_EVERY
-                    } else {
-                        let wait = retry.max(asked.unwrap_or_default().min(RETRY_MAX));
-                        retry = (retry * 2).min(RETRY_MAX);
-                        wait
-                    };
+                    let wait =
+                        if matches!(what, ServerTrouble::Unwritten(_) | ServerTrouble::Stopped) {
+                            ASK_EVERY
+                        } else {
+                            let wait = retry.max(asked.unwrap_or_default().min(RETRY_MAX));
+                            retry = (retry * 2).min(RETRY_MAX);
+                            wait
+                        };
                     self.stand(
                         run,
                         ServerStanding::Trouble {
@@ -1459,8 +1465,9 @@ impl CallbackServer {
     /// so does this computer. With `anyway`, also when the server cannot be told.
     ///
     /// # Errors
-    /// The server could not be asked or told, and the session goes on; everything was stopped,
-    /// and the session stays, paused; or it could not be removed here.
+    /// The server could not be asked or told, or what sends was stopped, and the session goes
+    /// on; everything was stopped, and the session stays, paused; or it could not be removed
+    /// here.
     pub async fn remove(&self, anyway: bool) -> Result<(), ServerTrouble> {
         // Not asked meanwhile: a session it finds gone is registered anew.
         let session = {
@@ -1474,10 +1481,8 @@ impl CallbackServer {
                 .await
                 .unwrap_or(Err(ServerTrouble::Stopped));
             if let Err(e) = ended {
-                // The stop pauses it.
-                if e != ServerTrouble::Stopped {
-                    self.start(&mut self.inner.live());
-                }
+                // Unless a stop paused it.
+                self.start(&mut self.inner.live());
                 return Err(e);
             }
         }

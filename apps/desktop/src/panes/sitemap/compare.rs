@@ -163,7 +163,7 @@ struct Place {
     path: String,
     left: Option<Seen>,
     right: Option<Seen>,
-    /// The request to check access with: one that was answered with success.
+    /// The request to check access with: one that Authorization can, answered with success.
     check: Option<authz::Picked>,
 }
 
@@ -321,7 +321,12 @@ fn compare(rows: &[SiteMapRow], ask: &Question) -> Compared {
     };
     // Only now: an answer the filter hides was still a visit.
     let passes = |row: &SiteMapRow| keeps(row, &ask.filter, &needle);
-    let succeeded = |row: &&SiteMapRow| (200..300).contains(&row.status_code);
+    let checkable = |row: &&SiteMapRow| {
+        (200..300).contains(&row.status_code)
+            && row.in_scope
+            && !row.response_cut
+            && !authz::is_static(&row.path)
+    };
     for ((scheme, host, method, path), [left, right]) in places {
         let (group, shown) = if right.is_empty() {
             let row = best(left.iter().copied().filter(|row| passes(row)));
@@ -348,8 +353,8 @@ fn compare(rows: &[SiteMapRow], ask: &Question) -> Compared {
         let check = [l, r]
             .into_iter()
             .flatten()
-            .find(succeeded)
-            .or_else(|| best(left.iter().chain(&right).copied().filter(succeeded)));
+            .find(checkable)
+            .or_else(|| best(left.iter().chain(&right).copied().filter(checkable)));
         out.groups[group.index()].push(Place {
             method: method.to_string(),
             origin: origin_label(scheme, host),
@@ -914,7 +919,11 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
     })
     .build(cx);
-    let mut note = cx.text(s.group.note_key()).to_string();
+    let mut note = format!(
+        "{} {}",
+        cx.text(s.group.note_key()),
+        cx.text("sitemap.compare.one_place")
+    );
     if let Some(r) = s.result.as_ref().filter(|r| r.same > 0) {
         note.push(' ');
         note.push_str(&cx.plural("sitemap.compare.same", r.same as f64, &[("count", &r.same)]));

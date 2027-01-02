@@ -5,15 +5,16 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use domain::{EventBus, WorkspaceStore};
-use http_body_util::Full;
+use domain::{Actor, EventBus, EventKind, WorkspaceStore};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use protect::StoredHoneytokens;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
@@ -25,7 +26,12 @@ use crate::oast_hit::{Arrived, caught, record_of, summary_of};
 pub const MAX_OAST_CALLBACK_BODY_BYTES: usize = 64 * 1024;
 /// Maximum number of concurrent accepted OAST callback connections.
 pub const MAX_CONCURRENT_OAST_CONNECTIONS: usize = 64;
-const OAST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// For the head of a request, and then for its body.
+const OAST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// For both, and the answer.
+const OAST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// The person hears of connections turned away again once there were none for this long.
+const TURNED_AWAY_QUIET: Duration = Duration::from_secs(60 * 60);
 
 /// Length of identifiers from [`generate_oast_identifier`].
 pub const OAST_IDENTIFIER_LEN: usize = domain::OAST_ID_LEN;
@@ -58,6 +64,31 @@ impl RunningOastCatcher {
     }
 }
 
+/// What arrives of a callback's body, up to [`MAX_OAST_CALLBACK_BODY_BYTES`], and the status to
+/// answer with when that is not all of it.
+async fn read_body(body: &mut Incoming) -> (Vec<u8>, Option<StatusCode>) {
+    let mut kept = Vec::new();
+    let broken = tokio::time::timeout(OAST_READ_TIMEOUT, async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else {
+                return Some(StatusCode::BAD_REQUEST);
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let room = MAX_OAST_CALLBACK_BODY_BYTES - kept.len();
+            kept.extend_from_slice(data.get(..room).unwrap_or(&data));
+            if data.len() > room {
+                return Some(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(Some(StatusCode::REQUEST_TIMEOUT));
+    (kept, broken)
+}
+
 /// Start a loopback-only HTTP callback catcher on `127.0.0.1:<port>` (pass `127.0.0.1:0` for ephemeral).
 pub async fn start_loopback_oast_catcher(
     bind_addr: &str,
@@ -67,7 +98,8 @@ pub async fn start_loopback_oast_catcher(
     start_oast_catcher(bind_addr, false, store, bus).await
 }
 
-/// Start the HTTP callback catcher. Every request is stored as an `OastCallbackRecord`; the
+/// Start the HTTP callback catcher. Every request is stored as an `OastCallbackRecord`, also one
+/// whose body is too large, too slow or broken off, with what came of it. The
 /// token is the first path segment after `/cb/`, and a payload with an answer set (see
 /// [`crate::set_answer`]) gets that in place of `ok`.
 ///
@@ -105,6 +137,7 @@ pub async fn start_oast_catcher(
     let honeytokens = Arc::new(StoredHoneytokens::new(store.clone(), bus.clone()));
 
     let task = tokio::spawn(async move {
+        let mut turned_away_at: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -115,7 +148,20 @@ pub async fn start_oast_catcher(
                         continue;
                     };
                     let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                        drop(stream);
+                        // It may have been a callback: no scan under way takes silence for an
+                        // answer.
+                        store.miss_oast_callback();
+                        if turned_away_at
+                            .replace(Instant::now())
+                            .is_none_or(|last| last.elapsed() >= TURNED_AWAY_QUIET)
+                        {
+                            bus.publish_with_payload(
+                                Actor::System,
+                                EventKind::TrafficExchangeCaptured,
+                                "A callback was turned away: too many connections".to_string(),
+                                serde_json::json!({ "oast": true, "turned_away": true }),
+                            );
+                        }
                         continue;
                     };
                     let st = store.clone();
@@ -125,7 +171,7 @@ pub async fn start_oast_catcher(
                     tokio::spawn(async move {
                         let _permit = permit;
                         let io = TokioIo::new(stream);
-                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let svc = service_fn(move |req: Request<Incoming>| {
                             let st = st.clone();
                             let ev_bus = ev_bus.clone();
                             let hits = Arc::clone(&hits);
@@ -143,41 +189,19 @@ pub async fn start_oast_catcher(
                                     .to_string();
                                 let headers_json =
                                     crate::capture_headers(req.headers()).to_json();
-                                let (parts, mut body) = req.into_parts();
-                                let body_bytes = match crate::read_incoming_body_bounded(
-                                    &parts.headers,
-                                    &mut body,
-                                    MAX_OAST_CALLBACK_BODY_BYTES,
-                                )
-                                .await
-                                {
-                                    Ok(bytes) => bytes,
-                                    Err(crate::BoundedBodyError::TooLarge { limit }) => {
-                                        return Ok::<_, hyper::Error>(
-                                            Response::builder()
-                                                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                                                .body(Full::new(Bytes::from(format!(
-                                                    "OAST callback body exceeded maximum allowed size of {limit} bytes"
-                                                ))))
-                                                .unwrap_or_else(|_| {
-                                                    Response::new(Full::new(Bytes::new()))
-                                                }),
-                                        );
-                                    }
-                                    Err(crate::BoundedBodyError::ReadFailed(_)) => {
-                                        return Ok::<_, hyper::Error>(
-                                            Response::builder()
-                                                .status(StatusCode::BAD_REQUEST)
-                                                .body(Full::new(Bytes::from_static(
-                                                    b"failed to read OAST callback body",
-                                                )))
-                                                .unwrap_or_else(|_| {
-                                                    Response::new(Full::new(Bytes::new()))
-                                                }),
-                                        );
+                                let (body, broken) = read_body(&mut req.into_body()).await;
+                                let answer = match broken {
+                                    None => crate::oast_answer::answer_to(&st, &path),
+                                    Some(status) => {
+                                        let why = status.canonical_reason().unwrap_or_default();
+                                        let mut answer =
+                                            Response::new(Full::new(Bytes::from_static(
+                                                why.as_bytes(),
+                                            )));
+                                        *answer.status_mut() = status;
+                                        answer
                                     }
                                 };
-                                let answer = crate::oast_answer::answer_to(&st, &path);
                                 let record = record_of(
                                     &st,
                                     &canaries,
@@ -187,7 +211,8 @@ pub async fn start_oast_catcher(
                                         method,
                                         path,
                                         headers_json,
-                                        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+                                        body: String::from_utf8_lossy(&body).into_owned(),
+                                        cut: broken.is_some(),
                                         remote_addr: remote.to_string(),
                                         at_ms: crate::now_ms(),
                                     },
@@ -205,7 +230,14 @@ pub async fn start_oast_catcher(
                         });
                         let _ = tokio::time::timeout(
                             OAST_CONNECTION_TIMEOUT,
-                            http1::Builder::new().serve_connection(io, svc),
+                            http1::Builder::new()
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(OAST_READ_TIMEOUT)
+                                // One that stays open takes the place of another callback.
+                                .keep_alive(false)
+                                // Who sends a request and is gone at once has called, too.
+                                .half_close(true)
+                                .serve_connection(io, svc),
                         )
                         .await;
                     });

@@ -1364,15 +1364,20 @@ pub struct TrafficRecord {
     pub request_body_missing: bool,
 }
 
+/// Whether a row's reason says that History has part of the response's body only.
+pub(crate) fn says_cut(state_reason: &str) -> bool {
+    [CUT_BODY_REASON, CAPTURE_CUT_REASON]
+        .iter()
+        .any(|reason| state_reason.contains(reason))
+}
+
 impl TrafficRecord {
     /// The stored response body is less than what the server had to send: it broke off on the
     /// way or History kept its start only. What is in it was received; nothing in it being
     /// missing means anything.
     #[must_use]
     pub fn response_body_cut(&self) -> bool {
-        [CUT_BODY_REASON, CAPTURE_CUT_REASON]
-            .iter()
-            .any(|reason| self.state_reason.contains(reason))
+        says_cut(&self.state_reason)
     }
 
     /// A rule of Penta's gave this answer: no server was asked, so it says nothing of the site.
@@ -2166,31 +2171,29 @@ impl WorkspaceStore {
         self.update_traffic(id, record, req_body_text, resp_body_text, duration_ms)
     }
 
-    /// Name the body a held request will be sent with, before it goes: the pending row then
-    /// holds what reaches the target. The body it replaces is queued for removal.
-    pub fn set_pending_request_body(&self, id: i64, hash: &str) -> Result<(), StoreError> {
-        let written = (|| {
-            let mut conn = self
-                .conn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO blob_removal_retries (hash, due_ms)
-                 SELECT request_blob_hash, 0 FROM traffic_exchanges
-                 WHERE id = ?1 AND state = 'pending'
-                   AND request_blob_hash IS NOT NULL AND request_blob_hash IS NOT ?2
-                 ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
-                params![id, hash],
-            )?;
-            tx.execute(
-                "UPDATE traffic_exchanges SET request_blob_hash = ?2, request_body_missing = 0
-                 WHERE id = ?1 AND state = 'pending'",
-                params![id, hash],
-            )?;
-            tx.commit()?;
-            Ok::<_, StoreError>(())
-        })();
+    /// Write the request of a pending row again, as `record` has it, when it was changed before
+    /// it goes: the row then holds what reaches the target, also when nothing answers. A body it
+    /// replaces is queued for removal. Returns `false` when the row is gone or finished.
+    pub fn edit_pending_request(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+    ) -> Result<bool, StoreError> {
+        let written = self
+            .update_traffic(id, record, req_body_text, "", None)
+            .and_then(|written| {
+                if written {
+                    self.conn
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .execute(
+                            "UPDATE traffic_exchanges SET edited = 1 WHERE id = ?1",
+                            params![id],
+                        )?;
+                }
+                Ok(written)
+            });
         self.noted(written, recording::Unwritten::Refused)
     }
 

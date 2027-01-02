@@ -21,6 +21,8 @@ pub(crate) struct Arrived {
     pub path: String,
     pub headers_json: String,
     pub body: String,
+    /// The body went on after what there is of it.
+    pub cut: bool,
     pub remote_addr: String,
     pub at_ms: i64,
 }
@@ -58,6 +60,16 @@ pub fn shown_received(text: &str, max: usize) -> String {
         }
     }
     out
+}
+
+/// The start of an HTTP `body`, with a `…` where more of it came than is kept.
+fn preview(body: &str, cut: bool) -> String {
+    let mut chars = body.chars();
+    let mut kept: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+    if cut || chars.next().is_some() {
+        kept.push('…');
+    }
+    kept
 }
 
 /// The record of a callback, with the canaries in it counted and masked.
@@ -101,7 +113,7 @@ pub(crate) fn record_of(
         path: arrived.path,
         headers_json: arrived.headers_json,
         body_preview: if arrived.label.is_empty() {
-            arrived.body.chars().take(PREVIEW_CHARS).collect()
+            preview(&arrived.body, arrived.cut)
         } else {
             arrived.body
         },
