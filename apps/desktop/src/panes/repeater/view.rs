@@ -198,13 +198,15 @@ fn recorded(hop: &Hop) -> Message {
     msg
 }
 
-/// `draft` with its tags run, as the message menu takes it.
-fn made(draft: Draft<'_>) -> Result<Message, String> {
+/// `draft` with its tags run, as the message menu takes it; `again` when it was sent and its
+/// record is gone.
+fn made(draft: Draft<'_>, again: bool) -> Result<Message, String> {
     let prepared = draft.prepare()?;
     let (head, body) = prepared.sent();
     let text = format!("{head}\r\n\r\n{}", String::from_utf8_lossy(body));
     let mut msg = Message::from_raw(&prepared.request.url, text, None, "Repeater");
     msg.request_body = Some(body.to_vec());
+    msg.remade = again && prepared.varies.is_some();
     Ok(msg)
 }
 
@@ -222,17 +224,18 @@ pub(super) fn request_message(tab: &Tab) -> Result<Message, String> {
             let (text, target) = (tab.text.clone(), tab.target.clone());
             let (auto_length, held) = (tab.auto_length, tab.held.clone());
             msg.again = Some(Again::new(move || {
-                made(Draft {
+                let draft = Draft {
                     text: &text,
                     target: &target,
                     auto_length,
                     tags: true,
                     held: held.as_ref(),
-                })
+                };
+                made(draft, true)
             }));
             return Ok(msg);
         }
-        return made(tab.draft());
+        return made(tab.draft(), false);
     }
     let url = match sent {
         Some(hop) => hop.url.clone(),

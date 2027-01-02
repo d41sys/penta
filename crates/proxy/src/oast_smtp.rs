@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use domain::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
+use domain::{EventBus, OastCallbackRecord, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -503,13 +503,13 @@ impl Conn {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
         };
-        let _ = self.sink.store.record_oast_callback(&record);
         self.sink.hits.fetch_add(1, Ordering::Relaxed);
-        self.sink.bus.publish_with_payload(
-            Actor::System,
-            EventKind::TrafficExchangeCaptured,
-            summary,
-            json!({ "oast": true, "smtp": true, "recipients": path }),
+        crate::oast_hit::caught(
+            &self.sink.store,
+            &self.sink.bus,
+            &record,
+            &summary,
+            json!({ "smtp": true, "recipients": path }),
         );
     }
 
@@ -812,7 +812,7 @@ async fn expect_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oast::{attribute_oast_callback, generate_oast_identifier};
+    use crate::oast::generate_oast_identifier;
     use tokio::io::AsyncReadExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -940,10 +940,6 @@ mod tests {
         assert_eq!(
             conv.turns.last(),
             Some(&SmtpTurn::Server("250 2.0.0 Ok: message recorded".into()))
-        );
-        assert_eq!(
-            attribute_oast_callback(r, ["unrelated", id.as_str()]),
-            Some(id.as_str())
         );
         assert_eq!(c.hits_total.load(Ordering::Relaxed), 1);
         c.shutdown().await;

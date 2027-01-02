@@ -226,6 +226,7 @@ fn note(app: &App, note: &str) -> String {
         policy::stop::NOTE_UNSEEN => app.text("toast.stop.note.unseen"),
         policy::stop::NOTE_AUTHZ_OFF => app.text("toast.stop.note.authz_off"),
         policy::stop::NOTE_ENRICH_OFF => app.text("toast.stop.note.enrich_off"),
+        proxy::oast_server::NOTE_CALLBACKS_PAUSED => app.text("toast.stop.note.callbacks_paused"),
         policy::stop::NOTE_WINDOWS_TERMINALS => app.text("toast.stop.note.windows_terminals"),
         system_proxy::NOTE_BACK => app.text("shell.mac_proxy.off"),
         other => {
