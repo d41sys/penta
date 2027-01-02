@@ -5,7 +5,7 @@ mod marks;
 pub mod security;
 mod session;
 pub mod shell_integration;
-pub mod transcript;
+mod transcript;
 mod utf8;
 
 pub use gate::{CommandGate, DEFAULT_GATE_WAIT, MAX_LINE_BYTES, PolicyGate, Verdict};
@@ -21,12 +21,7 @@ pub use shell_integration::install_shell_integration;
 
 pub use utf8::Utf8Stream;
 
-pub use transcript::{
-    BoundedTranscriptLog, MAX_ESCAPE_SEQ_BYTES, MAX_SINGLE_ENTRY_BYTES, MAX_TRANSCRIPT_ENTRIES,
-    MAX_TRANSCRIPT_TOTAL_BYTES, MIN_TRANSCRIPT_TOTAL_BYTES, SanitizeMode, SanitizeStats,
-    TerminalStreamSanitizer, TranscriptDirection, TranscriptEntry, TranscriptLogStats,
-    redact_terminal_secrets, sanitize_terminal_text,
-};
+pub use transcript::clean_transcript;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};

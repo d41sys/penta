@@ -53,6 +53,10 @@ const SHAPES: &[(&str, &str)] = &[
         "agent.said.settings_unread",
     ),
     (
+        super::autonomous::SETTINGS_CHANGED,
+        "agent.said.settings_changed",
+    ),
+    (
         "The agent stopped. Send the message again to start a new session.",
         "agent.said.stopped",
     ),
@@ -66,6 +70,7 @@ const SHAPES: &[(&str, &str)] = &[
         "A new session starts for this chat: the agent does not remember the earlier messages.",
         "agent.said.new_session",
     ),
+    (super::chats::FORKED, "agent.said.forked"),
     (
         "Penta's proxy is off: this agent's web traffic will not be recorded. Start the proxy, then send again.",
         "agent.said.proxy_off",

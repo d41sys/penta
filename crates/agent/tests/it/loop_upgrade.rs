@@ -247,6 +247,66 @@ fn traffic_id_of(result: &str) -> Option<String> {
     Some(rest.chars().take_while(char::is_ascii_digit).collect())
 }
 
+/// A run long enough to need a checkpoint, with `small` for the small jobs; the run's own model.
+async fn run_with_small(small: Arc<Scripted>) -> Result<Scripted, Box<dyn std::error::Error>> {
+    let env = Env::new("127.0.0.1")?;
+    let turns = AtomicUsize::new(0);
+    let backend = Scripted::new(move |_, _, tools| {
+        if is_summary_request(tools) {
+            return reply("written by the run's own model", vec![]);
+        }
+        match turns.fetch_add(1, Ordering::Relaxed) {
+            n @ 0..=60 => reply(
+                "",
+                vec![call(
+                    &format!("t{n}"),
+                    "knowledge_lookup",
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
+                )],
+            ),
+            _ => reply("done", vec![]),
+        }
+    })
+    .with_context(20_000);
+    let options = AutonomousRunOptions {
+        small_backend: Some(small),
+        ..AutonomousRunOptions::default()
+    };
+    let mut config = AutonomousConfig::new("small-jobs");
+    config.max_turns = 70;
+    config.max_total_tokens = u64::MAX;
+    config.max_history_messages = 100_000;
+    run_autonomous_loop_with_options(&backend, &config, "Assess", &env.ctx(), &options).await?;
+    Ok(backend)
+}
+
+/// The last objective sent, which carries the checkpoint.
+fn last_objective(backend: &Scripted) -> String {
+    match backend.requests().last().and_then(|(m, _)| m.get(1)) {
+        Some(AgentMessage::User { content }) => content.clone(),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test]
+async fn the_small_model_writes_the_checkpoints_and_the_runs_own_steps_in_when_it_fails()
+-> TestResult {
+    let small = Arc::new(Scripted::new(|_, _, _| {
+        reply("written by the small model", vec![])
+    }));
+    let main = run_with_small(Arc::clone(&small)).await?;
+    assert!(!small.requests().is_empty());
+    assert!(main.requests().iter().all(|(_, tools)| *tools > 0));
+    assert!(last_objective(&main).contains("written by the small model"));
+
+    let broken = Arc::new(Scripted::new(|_, _, _| {
+        Err(LlmError::InvalidResponse("down".into()))
+    }));
+    let main = run_with_small(broken).await?;
+    assert!(last_objective(&main).contains("written by the run's own model"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResult {
     const SECRET: &str = "Bearer sekret-token-xyz-123";
