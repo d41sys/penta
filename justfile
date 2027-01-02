@@ -27,17 +27,18 @@ lint *args:
     pkgs="$(cargo xtask changed {{args}})"; [ -z "$pkgs" ] || \
         cargo clippy $pkgs --no-deps --all-targets -- -D warnings
 
+# `scripts/test-tmp --check` fails a run that leaves temporary files behind, and names them.
 # Tests of the changed packages but the live ones, binaries side by side (`just test -p penta`)
 test *args:
     pkgs="$(cargo xtask changed {{args}})"; [ -z "$pkgs" ] || \
-        cargo nextest run $pkgs --profile ci --no-tests=pass -E 'not ({{live_tests}})' {{args}}
+        scripts/test-tmp --check cargo nextest run $pkgs --profile ci --no-tests=pass -E 'not ({{live_tests}})' {{args}}
 
 # If changed: real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement; the layout lint in Vietnamese
 live *args:
     pkgs="$(cargo xtask changed --only pty,penta,proxy {{args}})"; [ -z "$pkgs" ] || \
-        cargo nextest run $pkgs --profile ci --no-tests=pass -E '{{live_tests}}' {{args}}
+        scripts/test-tmp --check cargo nextest run $pkgs --profile ci --no-tests=pass -E '{{live_tests}}' {{args}}
     pkgs="$(cargo xtask changed --only penta {{args}})"; [ -z "$pkgs" ] || \
-        LAYOUT_LINT_LOCALE=vi cargo nextest run $pkgs --profile ci --test layout_lint
+        LAYOUT_LINT_LOCALE=vi scripts/test-tmp --check cargo nextest run $pkgs --profile ci --test layout_lint
 
 # Crate layers; plugins, guides and the registry agree
 spec:
