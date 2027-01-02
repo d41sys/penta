@@ -10,6 +10,7 @@ pub mod api_audit;
 pub mod api_import;
 pub mod api_map;
 pub mod api_scan;
+mod as_received;
 mod asked_host;
 pub mod audit_config;
 pub mod authz;
@@ -122,6 +123,7 @@ use tokio_rustls::TlsAcceptor;
 
 use relay::{ProxyBody, full};
 
+use crate::as_received::AsReceived;
 use crate::asked_host::AskedHosts;
 use crate::in_flight::{ExchangeStart, InFlightSlot};
 
@@ -1298,6 +1300,7 @@ async fn forward_http_exchange(
     if state.vault_broker.is_some() {
         drop_secret_cookies(req.headers_mut());
     }
+    let req_as_received = AsReceived::of(req.headers());
     let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
@@ -1667,6 +1670,7 @@ async fn forward_http_exchange(
     {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
+    req_as_received.say(in_flight, "request");
 
     // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler, nor
     // for what passes through)
@@ -1950,7 +1954,7 @@ async fn forward_http_exchange(
         let upstream_req = match build_upstream_request(
             wire_method.clone(),
             &wire_uri,
-            &wire_headers,
+            (&wire_headers, &req_as_received),
             &authority,
             proxy_auth_hdr.as_deref(),
             wire_req_bytes.clone(),
@@ -2016,6 +2020,15 @@ async fn forward_http_exchange(
     let http_version = in_flight::version_label(upstream_resp.version());
 
     let mut status_code = upstream_resp.status().as_u16();
+    let mut resp_as_received = AsReceived::of(upstream_resp.headers());
+    resp_as_received.say(in_flight, "response");
+    // A secret is masked in the text, so only the text may go on.
+    if vault_injected
+        .as_ref()
+        .is_some_and(|inj| !inj.redactor.is_empty())
+    {
+        resp_as_received = AsReceived::default();
+    }
     let mut resp_headers = capture_headers(upstream_resp.headers());
     let (_, resp_body) = upstream_resp.into_parts();
     let mut resp_body = reach::TimedBody::new(resp_body, route.timeouts());
@@ -2142,8 +2155,11 @@ async fn forward_http_exchange(
             resp_body,
             checkin,
             redactor,
-            status,
-            &client_headers,
+            &relay::Head {
+                status,
+                headers: &client_headers,
+                as_received: &resp_as_received,
+            },
         );
     }
     // A response passes to the client as it arrives, unless something has to read it whole:
@@ -2339,7 +2355,12 @@ async fn forward_http_exchange(
             capture_limit,
             checkin,
         };
-        return relay::pass_on(exchange, work, download, status, &client_headers);
+        let head = relay::Head {
+            status,
+            headers: &client_headers,
+            as_received: &resp_as_received,
+        };
+        return relay::pass_on(exchange, work, download, &head);
     } else if cut.is_none() {
         checkin.done();
     }
@@ -2533,8 +2554,8 @@ async fn forward_http_exchange(
     }
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
-    for (name, value) in resp_headers.iter() {
-        client_resp = client_resp.header(name, value.as_bytes());
+    for (name, value) in resp_as_received.lines(&resp_headers) {
+        client_resp = client_resp.header(name, value);
     }
     client_resp.body(full(resp_bytes_obj)).unwrap_or_else(|_| {
         error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
@@ -2597,16 +2618,18 @@ async fn handle_websocket_upgrade(
     // Without an extension offer the server cannot pick permessage-deflate, so frames stay
     // plain text that History, Intercept and rewrite rules can read.
     req_headers.remove("sec-websocket-extensions");
-    let mut raw_handshake = format!("GET {path_and_query} HTTP/1.1\r\n");
+    let mut raw_handshake = format!("GET {path_and_query} HTTP/1.1\r\n").into_bytes();
     if !req_headers.contains("host") {
-        raw_handshake.push_str(&format!("Host: {host_port}\r\n"));
+        raw_handshake.extend_from_slice(format!("Host: {host_port}\r\n").as_bytes());
     }
-    for (k, v) in req_headers.iter() {
+    for (k, v) in AsReceived::of(req.headers()).lines(&req_headers) {
         if !k.eq_ignore_ascii_case("proxy-connection") {
-            raw_handshake.push_str(&format!("{k}: {v}\r\n"));
+            for part in [k.as_bytes(), b": ", v, b"\r\n"] {
+                raw_handshake.extend_from_slice(part);
+            }
         }
     }
-    raw_handshake.push_str("\r\n");
+    raw_handshake.extend_from_slice(b"\r\n");
 
     if upstream_tls {
         let tls = match route.tls(tcp, &[], None).await {
@@ -2648,7 +2671,7 @@ async fn handle_websocket_upgrade(
 async fn complete_ws_tunnel<S>(
     req: &mut Request<Incoming>,
     mut upstream: S,
-    raw_handshake: String,
+    raw_handshake: Vec<u8>,
     state: Arc<ProxyState>,
     (host_port, asked, scheme): (&str, &AskedHosts, TrafficScheme),
     (cert_error, remote_ip, timeouts, opened): (
@@ -2696,9 +2719,8 @@ where
     {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
-    if upstream.write_all(raw_handshake.as_bytes()).await.is_err()
-        || upstream.flush().await.is_err()
-    {
+    AsReceived::of(req.headers()).say(&mut pending, "request");
+    if upstream.write_all(&raw_handshake).await.is_err() || upstream.flush().await.is_err() {
         return pending
             .fail_with_response(error_response(
                 StatusCode::BAD_GATEWAY,
@@ -2754,9 +2776,8 @@ where
         }
     };
 
-    let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
-    let mut lines = head_str.lines();
-    let status_line = lines.next().unwrap_or("");
+    let mut lines = header_buf[..header_end].split(|b| *b == b'\n');
+    let status_line = String::from_utf8_lossy(lines.next().unwrap_or_default());
     let status_num = status_line
         .split_whitespace()
         .nth(1)
@@ -2767,10 +2788,11 @@ where
     let mut resp_builder =
         Response::builder().status(StatusCode::from_u16(status_num).unwrap_or(StatusCode::OK));
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let (key, val) = (k.trim(), v.trim());
-            resp_builder = resp_builder.header(key, val.as_bytes());
-            resp_headers.push(key, val);
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            let key = String::from_utf8_lossy(line[..colon].trim_ascii());
+            let value = line[colon + 1..].trim_ascii();
+            resp_builder = resp_builder.header(&*key, value);
+            resp_headers.push(key, String::from_utf8_lossy(value));
         }
     }
 
@@ -3437,7 +3459,7 @@ fn strip_connection_specific(headers: &mut HeaderList) {
 fn build_upstream_request(
     method: Method,
     wire_uri: &str,
-    headers: &HeaderList,
+    (headers, as_received): (&HeaderList, &AsReceived),
     authority: &str,
     proxy_authorization: Option<&str>,
     body: Bytes,
@@ -3474,14 +3496,13 @@ fn build_upstream_request(
     } else {
         Request::builder().method(method).uri(wire_uri)
     };
-    for (name, value) in headers.iter() {
+    for (name, value) in as_received.lines(headers) {
         if name.eq_ignore_ascii_case("proxy-connection")
             || (h2 && name.eq_ignore_ascii_case("host"))
         {
             continue;
         }
-        // As bytes: of text, `http` takes ASCII only.
-        builder = builder.header(name, value.as_bytes());
+        builder = builder.header(name, value);
     }
     if !h2 && host_line.is_none() {
         builder = builder.header(hyper::header::HOST, authority);

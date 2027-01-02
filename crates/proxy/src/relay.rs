@@ -22,6 +22,7 @@ use policy::stop::Work;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::as_received::AsReceived;
 use crate::in_flight::{self, InFlight};
 use crate::pool::Checkin;
 use crate::reach::TimedBody;
@@ -106,11 +107,17 @@ fn outlet() -> (Outlet, Streamed) {
     (Outlet { frames, end }, body)
 }
 
-fn answer(status: StatusCode, headers: &HeaderList, body: ProxyBody) -> Response<ProxyBody> {
-    let mut answer = Response::builder().status(status);
-    for (name, value) in headers.iter() {
-        // As bytes: of text, `http` takes ASCII only.
-        answer = answer.header(name, value.as_bytes());
+/// What the client gets before the body.
+pub(crate) struct Head<'a> {
+    pub status: StatusCode,
+    pub headers: &'a HeaderList,
+    pub as_received: &'a AsReceived,
+}
+
+fn answer(head: &Head<'_>, body: ProxyBody) -> Response<ProxyBody> {
+    let mut answer = Response::builder().status(head.status);
+    for (name, value) in head.as_received.lines(head.headers) {
+        answer = answer.header(name, value);
     }
     answer.body(body).unwrap_or_else(|_| {
         let mut failed = Response::new(full("response build failed"));
@@ -434,8 +441,7 @@ pub(crate) fn stream(
     upstream: TimedBody<Incoming>,
     checkin: Checkin,
     redactor: Option<protect::ResponseRedactor>,
-    status: StatusCode,
-    client_headers: &HeaderList,
+    head: &Head<'_>,
 ) -> Response<ProxyBody> {
     let (client, body) = outlet();
     tokio::spawn(async move {
@@ -443,7 +449,7 @@ pub(crate) fn stream(
         let _checkin = checkin;
         relay(exchange, work, upstream, redactor, client).await;
     });
-    answer(status, client_headers, Either::Right(body))
+    answer(head, Either::Right(body))
 }
 
 /// A response on its way to the client as it arrives.
@@ -462,8 +468,7 @@ pub(crate) fn pass_on(
     exchange: Exchange,
     work: Work,
     download: Download,
-    status: StatusCode,
-    client_headers: &HeaderList,
+    head: &Head<'_>,
 ) -> Response<ProxyBody> {
     // No body to wait for (HEAD, 204, 304, a length of nothing): the row is written now,
     // because the client has the whole answer once it has the headers.
@@ -471,11 +476,11 @@ pub(crate) fn pass_on(
         download.checkin.done();
         let duration_ms = u64::try_from(exchange.started.elapsed().as_millis()).unwrap_or(0);
         exchange.record(&Bytes::new(), None, false, duration_ms);
-        return answer(status, client_headers, full(Bytes::new()));
+        return answer(head, full(Bytes::new()));
     }
     let (client, body) = outlet();
     tokio::spawn(copy(exchange, work, download, client));
-    answer(status, client_headers, Either::Right(body))
+    answer(head, Either::Right(body))
 }
 
 /// The start of a body, and how long the whole of it was.

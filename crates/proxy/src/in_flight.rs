@@ -183,10 +183,16 @@ impl InFlightSlot {
         }
     }
 
-    /// Say `note` on the row, however it ends.
+    /// Say `note` on the row, after what it says already, however it ends.
     pub(crate) fn note(&mut self, note: String) {
         if let Some(pending) = &mut self.0 {
-            pending.note = Some(note);
+            match &mut pending.note {
+                Some(said) => {
+                    said.push_str("; ");
+                    said.push_str(&note);
+                }
+                none => *none = Some(note),
+            }
         }
     }
 
