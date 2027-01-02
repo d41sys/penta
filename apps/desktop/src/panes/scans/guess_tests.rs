@@ -526,13 +526,27 @@ async fn a_rate_limit_ends_the_run_with_its_reason_and_it_goes_on_later() {
         }
         catch_all(asked)
     });
+    let down = Arc::clone(&limited);
+    let silent = Server::new(move |_, asked| match down.load(Ordering::SeqCst) {
+        1 => (0, String::new()),
+        _ => (404, format!("no {}", asked.1)),
+    });
     let tasks = Tasks::new();
     let many: Vec<String> = (0..40).map(|n| format!("name{n}")).collect();
     let mut words: Vec<&str> = many.iter().map(String::as_str).collect();
     words.push("admin");
     let mut spec = paths(&server, &words);
     spec.seeds.push(server.url("/shop/"));
+    spec.seeds.insert(0, silent.url("/"));
     let first = tasks.run(spec).await;
+    for (base, why) in [
+        (silent.url("/"), "the server does not answer"),
+        (server.url("/"), "the server is limiting requests"),
+    ] {
+        let told = format!("{base}: Ended early: {why}");
+        let found = first.log.iter().any(|line| line.message == told);
+        assert!(found, "{told}: {:?}", first.log);
+    }
     {
         let asked = server.asked.lock().unwrap();
         let other = asked.iter().any(|a| a.1.starts_with("/shop/"));
@@ -550,7 +564,8 @@ async fn a_rate_limit_ends_the_run_with_its_reason_and_it_goes_on_later() {
     let last = tasks.go_on(first.summary.id).await;
     assert_eq!(last.summary.state, ScanState::Finished);
     assert_eq!(last.summary.halt, None);
-    assert_eq!(last.summary.items_done, 2);
+    assert_eq!(last.summary.items_done, 3);
+    assert_eq!(silent.times("/admin"), 1);
     assert_eq!(server.times("/shop/admin"), 1);
     assert_eq!(shown(&last), ["admin"]);
 }

@@ -143,17 +143,18 @@ fn bar(app: &App, cx: &Cx, detail: &ScanTaskDetail) -> El<App> {
         n => format!("{} {n}", cx.text("ui.filter")),
     };
     let show = s.show_hidden;
+    let panel_w = FILTER_W.min(cx.size().0 - 2.0 * tk.inset);
     let panel = s.answers_filter_open.then(|| {
         ui::popover_panel(
             "scans-answers-filter-panel",
             FILTER,
             cx.text("scans.filter.title"),
         )
-        .width(FILTER_W)
+        .width(panel_w)
         .child(filter_fields(
             cx,
             "scans-answers",
-            FILTER_W - 2.0 * tk.inset,
+            panel_w - 2.0 * tk.inset,
             &s.answers_filter,
             |app| &mut app.scans.answers_filter,
         ))
@@ -315,7 +316,7 @@ fn line_view(cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32) -> El<App
     let cols = [
         grid::Col::text(cx.text("ui.method"), 80.0).drops(2),
         grid::Col::fill("URL", 220.0),
-        grid::Col::num(cx.text("ui.status"), 72.0),
+        grid::Col::num(cx.text("ui.status"), 88.0),
         grid::Col::num(cx.text("scans.filter.length"), 80.0),
         grid::Col::num(cx.text("scans.filter.words"), 72.0).drops(3),
         grid::Col::num(cx.text("scans.filter.lines"), 72.0).drops(4),

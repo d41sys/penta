@@ -244,6 +244,10 @@ pub(super) async fn search(
             if let Some(warning) = &report.warning {
                 e.log("warn", format!("{base}: {warning}"));
             }
+            // The task has one ending, which a later target's can be.
+            if let Some(halt) = report.halt.filter(|_| spec.seeds.len() > 1) {
+                e.log("warn", format!("{base}: Ended early: {halt}"));
+            }
             if let Some(err) = &report.error {
                 e.log("error", format!("{base}: {err}"));
                 e.summary.error = Some(err.clone());
