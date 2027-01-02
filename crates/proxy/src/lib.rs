@@ -1045,6 +1045,23 @@ async fn accept_connections(listener: TcpListener, state: Arc<ProxyState>) {
     }
 }
 
+/// Read on until the method of a request line has ended. hyper judges what it reads only once a
+/// blank line has arrived, so a client of another protocol that sends one line and waits for the
+/// answer would wait for ever.
+async fn starts_a_request<S: AsyncRead + Unpin>(client: &mut S, seen: &mut Vec<u8>) -> bool {
+    loop {
+        let mut line = seen.iter().skip_while(|&&b| b == b'\r' || b == b'\n');
+        if let Some(&end) =
+            line.find(|&&b| !(b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)))
+        {
+            return end == b' ';
+        }
+        if seen.len() > 64 || !matches!(client.read_buf(seen).await, Ok(n) if n > 0) {
+            return false;
+        }
+    }
+}
+
 /// TLS record content type `handshake`: the first byte a TLS client sends.
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -3194,8 +3211,17 @@ async fn handle_connect(
                     Ok(Ok(0) | Err(_)) => None,
                     Ok(Ok(_)) => {
                         let target = (host.clone(), port);
+                        let mut seen = vec![first[0]];
+                        let http = first[0] != TLS_HANDSHAKE_RECORD
+                            && tokio::select! {
+                                http = tokio::time::timeout(
+                                    CLIENT_HELLO_TIMEOUT,
+                                    starts_a_request(&mut client, &mut seen),
+                                ) => http.unwrap_or(false),
+                                () = state.stopped.wait() => return,
+                            };
                         let client = PrefixedStream {
-                            prefix: Bytes::copy_from_slice(&first),
+                            prefix: Bytes::from(seen),
                             inner: client,
                         };
                         let state = Arc::clone(&state);
@@ -3203,6 +3229,8 @@ async fn handle_connect(
                             serve_mitm(client, server_cfg, state, target, client_name, has_key)
                                 .await;
                             None
+                        } else if !http {
+                            Some("what the client sent is neither TLS nor HTTP".to_string())
                         } else {
                             // As a browser does for `ws://`.
                             serve_tunnel(client, state, target, false, has_key)

@@ -605,15 +605,6 @@ mod tests {
             text: "[Binary body, 3 bytes]".into(),
             bytes: vec![0x00, 0xff, 0xfe],
         });
-        let sent = |raw: &str| Sent {
-            sent_at_ms: 0,
-            target: "https://a.test".into(),
-            raw: raw.into(),
-            tags: false,
-            hops: Vec::new(),
-            stop: RedirectStop::Final,
-            error: None,
-        };
         let hop = Hop {
             method: "POST".into(),
             url: "https://a.test/up".into(),
@@ -628,6 +619,15 @@ mod tests {
             reused: None,
             cut: None,
             restored: Restored::Live,
+        };
+        let sent = |raw: &str| Sent {
+            sent_at_ms: 0,
+            target: "https://a.test".into(),
+            raw: raw.into(),
+            tags: false,
+            hops: vec![Arc::new(hop.clone())],
+            stop: RedirectStop::Final,
+            error: None,
         };
         let exact = Some(vec![0x00, 0xff, 0xfe]);
         assert_eq!(request_message(&tab).unwrap().request_body, exact);
