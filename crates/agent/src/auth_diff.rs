@@ -82,7 +82,7 @@ async fn visitor_refused(
 /// credential is put on by hand.
 enum Side {
     Account(Arc<AccountLogin>),
-    Stored(roles::Applied),
+    Stored(Box<roles::Applied>),
 }
 
 impl Side {
@@ -95,7 +95,7 @@ impl Side {
         let mut applied = roles::apply(store, vault, name, url)?;
         Ok(match applied.account.take() {
             Some(account) => Self::Account(account),
-            None => Self::Stored(applied),
+            None => Self::Stored(Box::new(applied)),
         })
     }
 
