@@ -17,14 +17,14 @@ const RBAC_GROUP: &str = "rbac.authorization.k8s.io";
 const WHOLE_CLUSTER: &str = "*";
 /// What a role must be able to do with a role or binding to change it.
 const WRITE: &[&str] = &["create", "update", "patch"];
-/// What makes pods, by API group.
+/// What makes pods and may be given another account later, by API group.
 const WORKLOADS: &[(&str, &[&str])] = &[
     ("", &["replicationcontrollers"]),
     (
         "apps",
         &["deployments", "daemonsets", "statefulsets", "replicasets"],
     ),
-    ("batch", &["jobs", "cronjobs"]),
+    ("batch", &["cronjobs"]),
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -575,6 +575,8 @@ fn allow(
         if WORKLOADS
             .iter()
             .any(|(group, kinds)| rule.on(group, kinds, verbs))
+            // A job keeps the account it was made with.
+            || rule.on_all("batch", &["jobs"], &["create"])
         {
             links.add(
                 role,

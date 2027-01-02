@@ -376,6 +376,7 @@ fn depends_on(cx: &Cx, hops: &[PathHop]) -> El<App> {
                 Doubt::Certificates => "graph.path.doubt.certificates",
                 Doubt::Crack => "graph.path.doubt.crack",
                 Doubt::Boundary => "graph.path.doubt.boundary",
+                Doubt::Disabled => "graph.path.doubt.disabled",
                 Doubt::OtherPolicies => "graph.path.doubt.other_policies",
             });
             let line = cx.format(

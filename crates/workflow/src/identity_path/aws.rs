@@ -44,22 +44,23 @@ const MAX_WORK: usize = 20_000_000;
 pub(super) struct Facts {
     /// Users, groups and roles the file holds.
     identities: Vec<String>,
-    statements: Vec<Statement>,
+    /// What the policy pasted for an identity, or those written into it, say.
+    statements: Vec<(String, Vec<Statement>)>,
     trusts: Vec<Trust>,
     /// A user and a group it is in.
     members: Vec<(String, String)>,
-    /// A user or role, and what its permissions boundary says: nothing is allowed that the
-    /// boundary does not allow too.
-    boundaries: Vec<(String, Vec<Statement>)>,
-    /// The managed policies and boundaries the file holds, and those it only names.
-    policies: BTreeSet<String>,
-    named_policies: BTreeSet<String>,
+    /// An identity and a managed policy it has; the policy may be in another file.
+    attached: Vec<(String, String)>,
+    /// A user or role and its permissions boundary, a managed policy too: nothing is allowed
+    /// that the boundary does not allow as well.
+    boundaries: Vec<(String, String)>,
+    /// The managed policies the file holds.
+    policies: BTreeMap<String, Vec<Statement>>,
 }
 
-/// One statement of a policy `who` has, cut down to [`ACTIONS`].
+/// One statement of a policy, cut down to [`ACTIONS`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Statement {
-    who: String,
     allow: bool,
     conditional: bool,
     actions: Vec<String>,
@@ -206,7 +207,24 @@ pub(super) fn read(principal: &str, text: &str) -> Result<Facts, IdentityFileErr
             return Err(IdentityFileError::NoPrincipal);
         }
         facts.identities.push(principal.to_string());
-        facts.statements = policy_of(principal, &statements);
+        facts
+            .statements
+            .push((principal.to_string(), policy_of(&statements)));
+    }
+    // AWS never changes this one, and an export of an account's own policies leaves it out.
+    let administrator = facts
+        .attached
+        .iter()
+        .chain(&facts.boundaries)
+        .map(|(_, arn)| arn)
+        .find(|arn| arn.ends_with(":iam::aws:policy/AdministratorAccess"))
+        .cloned();
+    if let Some(arn) = administrator {
+        let all = json!({ "Effect": "Allow", "Action": "*", "Resource": "*" });
+        facts
+            .policies
+            .entry(arn)
+            .or_insert_with(|| policy_of(&[all]));
     }
     if facts == Facts::default() {
         return Err(IdentityFileError::NoIdentities);
@@ -256,7 +274,7 @@ fn names_action(statement: &Value, action: &str) -> bool {
 }
 
 /// The statements of a policy that are about [`ACTIONS`].
-fn policy_of(who: &str, statements: &[Value]) -> Vec<Statement> {
+fn policy_of(statements: &[Value]) -> Vec<Statement> {
     let mut found = Vec::new();
     for statement in statements {
         let Some(allow) = effect(statement) else {
@@ -271,7 +289,6 @@ fn policy_of(who: &str, statements: &[Value]) -> Vec<Statement> {
             continue;
         }
         found.push(Statement {
-            who: who.to_string(),
             allow,
             conditional: statement.get("Condition").is_some(),
             actions,
@@ -291,7 +308,6 @@ fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 }
 
 fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
-    let mut policies: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for policy in list(value, "Policies") {
         let current = list(policy, "PolicyVersionList")
             .find(|v| v.get("IsDefaultVersion").and_then(Value::as_bool) == Some(true));
@@ -299,24 +315,10 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             text_at(policy, "/Arn"),
             current.and_then(|v| v.get("Document")),
         ) {
-            policies.insert(arn, statements_of(document)?);
+            let statements = policy_of(&statements_of(document)?);
+            facts.policies.insert(arn.to_string(), statements);
         }
     }
-    facts.policies = policies.keys().map(ToString::to_string).collect();
-    // AWS never changes this one, and an export of an account's own policies leaves it out.
-    let administrator = [json!({ "Effect": "Allow", "Action": "*", "Resource": "*" })];
-    let mut policy = |arn: &str| -> Option<&[Value]> {
-        if let Some(statements) = policies.get(arn) {
-            return Some(statements);
-        }
-        if arn.ends_with(":iam::aws:policy/AdministratorAccess") {
-            return Some(&administrator);
-        }
-        facts.named_policies.insert(arn.to_string());
-        None
-    };
-    let (mut identities, mut statements, mut boundaries) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut members, mut trusts) = (Vec::new(), Vec::new());
     let groups: BTreeMap<&str, &str> = list(value, "GroupDetailList")
         .filter_map(|g| Some((text_at(g, "/GroupName")?, text_at(g, "/Arn")?)))
         .collect();
@@ -329,35 +331,30 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             let Some(who) = text_at(item, "/Arn").filter(|arn| identity(arn).is_some()) else {
                 continue;
             };
-            identities.push(who.to_string());
+            facts.identities.push(who.to_string());
+            let mut own = Vec::new();
             for inline in list(item, inline) {
                 if let Some(document) = inline.get("PolicyDocument") {
-                    statements.extend(policy_of(who, &statements_of(document)?));
+                    own.extend(policy_of(&statements_of(document)?));
                 }
             }
+            facts.statements.push((who.to_string(), own));
             for attached in list(item, "AttachedManagedPolicies") {
-                if let Some(held) = text_at(attached, "/PolicyArn").and_then(&mut policy) {
-                    statements.extend(policy_of(who, held));
+                if let Some(arn) = text_at(attached, "/PolicyArn") {
+                    facts.attached.push((who.to_string(), arn.to_string()));
                 }
             }
-            if let Some(held) = text_at(item, BOUNDARY).and_then(&mut policy) {
-                boundaries.push((who.to_string(), policy_of(who, held)));
-            }
+            facts.bounded(who, item);
             for group in strings(item.get("GroupList")) {
                 if let Some(arn) = groups.get(group.as_str()) {
-                    members.push((who.to_string(), (*arn).to_string()));
+                    facts.members.push((who.to_string(), (*arn).to_string()));
                 }
             }
             if details == "RoleDetailList" {
-                trusts.extend(trust_of(who, item)?);
+                facts.trusts.extend(trust_of(who, item)?);
             }
         }
     }
-    facts.identities = identities;
-    facts.statements = statements;
-    facts.boundaries = boundaries;
-    facts.members = members;
-    facts.trusts = trusts;
     Ok(())
 }
 
@@ -367,9 +364,7 @@ fn read_role(role: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
         .ok_or_else(|| broken("its role has no ARN"))?;
     facts.identities.push(arn.to_string());
     facts.trusts.extend(trust_of(arn, role)?);
-    facts
-        .named_policies
-        .extend(text_at(role, BOUNDARY).map(ToString::to_string));
+    facts.bounded(arn, role);
     Ok(())
 }
 
@@ -418,6 +413,12 @@ fn web_subjects(statement: &Value) -> Option<Vec<String>> {
 }
 
 impl Facts {
+    fn bounded(&mut self, who: &str, item: &Value) {
+        if let Some(arn) = text_at(item, BOUNDARY) {
+            self.boundaries.push((who.to_string(), arn.to_string()));
+        }
+    }
+
     /// Whether this is what one policy attached to `principal` says.
     pub(super) fn is_of(&self, principal: &str) -> bool {
         self.identities.len() == 1
@@ -499,27 +500,27 @@ impl<'a> World<'a> {
             trusts: BTreeMap::new(),
             groups: BTreeMap::new(),
             boundaries: BTreeMap::new(),
-            missing: files
-                .iter()
-                .flat_map(|f| &f.named_policies)
-                .filter(|arn| !files.iter().any(|f| f.policies.contains(*arn)))
-                .map(String::as_str)
-                .collect(),
+            missing: BTreeSet::new(),
         };
+        let policies: BTreeMap<&str, &[Statement]> = files
+            .iter()
+            .flat_map(|f| &f.policies)
+            .map(|(arn, statements)| (arn.as_str(), statements.as_slice()))
+            .collect();
         for facts in files {
             world
                 .known
                 .extend(facts.identities.iter().map(String::as_str));
-            for statement in &facts.statements {
-                let who = statement.who.as_str();
-                world.statements.entry(who).or_default().push(statement);
-                world.known.extend(
-                    statement
-                        .resources
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|r| statement.allow && identity(r).is_some()),
-                );
+            for (who, statements) in &facts.statements {
+                world.allow(who, statements);
+            }
+            for (who, arn) in &facts.attached {
+                match policies.get(arn.as_str()) {
+                    Some(statements) => world.allow(who, statements),
+                    None => {
+                        world.missing.insert(arn);
+                    }
+                }
             }
             for trust in &facts.trusts {
                 world.trusts.insert(&trust.role, trust);
@@ -532,14 +533,32 @@ impl<'a> World<'a> {
                         .filter(|p| identity(p).is_some()),
                 );
             }
-            for (who, boundary) in &facts.boundaries {
-                world.boundaries.insert(who, boundary);
+            for (who, arn) in &facts.boundaries {
+                if let Some(boundary) = policies.get(arn.as_str()) {
+                    world.boundaries.insert(who, boundary);
+                } else {
+                    world.boundaries.remove(who.as_str());
+                    world.missing.insert(arn);
+                }
             }
             for (user, group) in &facts.members {
                 world.groups.entry(user).or_default().insert(group);
             }
         }
         world
+    }
+
+    /// Gives `who` what a policy says.
+    fn allow(&mut self, who: &'a str, statements: &'a [Statement]) {
+        self.statements.entry(who).or_default().extend(statements);
+        self.known.extend(
+            statements
+                .iter()
+                .filter(|s| s.allow)
+                .flat_map(|s| &s.resources)
+                .map(String::as_str)
+                .filter(|r| identity(r).is_some()),
+        );
     }
 
     pub(super) fn end(arn: &str) -> End {

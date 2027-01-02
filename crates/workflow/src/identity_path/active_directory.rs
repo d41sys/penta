@@ -7,7 +7,7 @@ use domain::AssetKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{Doubt, End, IdentityFileError, Links, broken, strings, text_at};
+use super::{Doubt, End, IdentityFileError, Links, broken, clean, strings, text_at};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Facts {
@@ -16,6 +16,8 @@ pub(super) struct Facts {
     steps: Vec<Step>,
     /// The SID of a domain, and its name in capitals.
     domains: BTreeSet<(String, String)>,
+    /// The users and computers the file tells of, and whether they may sign in.
+    enabled: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,6 +210,12 @@ fn read_object(meta: &str, item: &Value, facts: &mut Facts) {
         .flatten()
         .filter_map(|a| Some((text_at(a, "/PrincipalSID")?, text_at(a, "/RightName")?)))
         .collect();
+    // The account that signs a domain's tickets is always disabled, and its key works.
+    if let Some(enabled) = flag(props, &["enabled"])
+        .filter(|_| matches!(meta, "users" | "computers") && !id.ends_with("-502"))
+    {
+        facts.enabled.insert(id.to_string(), enabled);
+    }
     let held = by_holder(&rights);
     let own_sid = domain_sid(id);
     let domain = text_at(item, "/Properties/domain")
@@ -447,6 +455,18 @@ pub(super) fn join(files: &[&Facts], links: &mut Links) {
         }
     }
     join_signed_in(&domains, &end, links);
+
+    // The newest file that tells of an account is right.
+    let enabled: BTreeMap<&String, bool> = files
+        .iter()
+        .flat_map(|f| &f.enabled)
+        .map(|(id, enabled)| (id, *enabled))
+        .collect();
+    links.disabled = enabled
+        .into_iter()
+        .filter(|(_, enabled)| !enabled)
+        .map(|(id, _)| clean(&format!("ad:{id}")))
+        .collect();
 }
 
 /// Puts every account of a domain in the groups that hold all of them, where a file gives

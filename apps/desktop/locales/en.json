@@ -4582,6 +4582,7 @@
   "graph.ingest.identity_not_removed": "The file was not removed: {error}",
   "graph.path.doubt.boundary": "only by changing another identity, as its permissions boundary stays.",
   "graph.ingest.missing_policies": {"one": "{count} AWS policy is in no imported file, so what it allows or denies is not seen.", "other": "{count} AWS policies are in no imported file, so what they allow or deny is not seen."},
+  "graph.path.doubt.disabled": "only if the account is enabled; the files say it is disabled.",
   "intercept.queue_full": "Intercept queue full: {count} message(s) passed without holding. Forward or drop held messages to make room.",
   "intercept.start_proxy_first": "Start the MITM proxy first before enabling intercept.",
   "intercept.switch.on": "Intercept on",

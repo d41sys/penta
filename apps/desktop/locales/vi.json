@@ -4682,6 +4682,7 @@
   "graph.ingest.identity_not_removed": "Chưa gỡ được tệp: {error}",
   "graph.path.doubt.boundary": "chỉ bằng cách sửa một danh tính khác, vì permissions boundary của nó vẫn còn.",
   "graph.ingest.missing_policies": {"other": "{count} policy AWS không có trong tệp nào đã nhập, nên không biết chúng cho hay chặn gì."},
+  "graph.path.doubt.disabled": "chỉ khi tài khoản được bật; các tệp cho biết nó đang bị tắt.",
   "intercept.queue_full": "Hàng đợi Intercept đầy: {count} message đi qua mà không bị giữ. Chuyển tiếp hoặc chặn bớt để có chỗ.",
   "intercept.start_proxy_first": "Hãy chạy proxy MITM trước khi bật Intercept.",
   "intercept.switch.on": "Intercept bật",

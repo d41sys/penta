@@ -90,6 +90,8 @@ pub enum Doubt {
     Crack,
     /// The identity's permissions boundary holds whatever policy it gets.
     Boundary,
+    /// The files say the account is disabled, and who may change it can enable it.
+    Disabled,
     /// A policy in no file may deny it.
     OtherPolicies,
 }
@@ -111,6 +113,7 @@ impl fmt::Display for Doubt {
             Self::Boundary => {
                 "only by changing another identity, as its permissions boundary stays"
             }
+            Self::Disabled => "only if the account is enabled: the files say it is disabled",
             Self::OtherPolicies => "only if no policy outside these files denies it",
         })
     }
@@ -345,6 +348,7 @@ impl IdentityFiles {
         Ok(IdentityGraph {
             nodes: links.nodes,
             links: links.edges,
+            disabled: links.disabled,
             missing_roles,
             missing_policies: aws.missing_policies(),
         })
@@ -377,6 +381,8 @@ pub fn is_identity(node: &AssetNode) -> bool {
 pub struct IdentityGraph {
     nodes: BTreeMap<String, AssetNode>,
     links: Edges,
+    /// The accounts that may not sign in.
+    disabled: BTreeSet<String>,
     /// Kubernetes roles that bindings name and no file holds.
     pub missing_roles: usize,
     /// AWS policies that files name and none holds.
@@ -416,7 +422,9 @@ impl IdentityGraph {
     fn shortest(&self, from: &str, to: &str, doubtful: bool) -> Option<Vec<PathHop>> {
         let mut next: BTreeMap<&str, Vec<Way<'_>>> = BTreeMap::new();
         for ((source, target, relation), doubts) in &self.links {
-            if doubtful || doubts.is_empty() {
+            // No other way avoids a disabled account at either end.
+            let avoidable = target != to && self.disabled.contains(target);
+            if doubtful || (doubts.is_empty() && !avoidable) {
                 next.entry(source)
                     .or_default()
                     .push((target, relation, doubts));
@@ -445,11 +453,15 @@ impl IdentityGraph {
         let mut at = to;
         loop {
             let step = *met.get(at)?;
+            let mut doubts = step.map_or_else(Vec::new, |(_, _, doubts)| doubts.to_vec());
+            if self.disabled.contains(at) {
+                doubts.push(Doubt::Disabled);
+            }
             hops.push(PathHop {
                 id: at.to_string(),
                 label: self.nodes.get(at)?.label.clone(),
                 relation: step.map(|(_, relation, _)| relation.to_string()),
-                doubts: step.map_or_else(Vec::new, |(_, _, doubts)| doubts.to_vec()),
+                doubts,
             });
             match step {
                 Some((before, _, _)) => at = before,
@@ -492,6 +504,7 @@ impl End {
 struct Links {
     nodes: BTreeMap<String, AssetNode>,
     edges: Edges,
+    disabled: BTreeSet<String>,
 }
 
 impl Links {
@@ -989,6 +1002,13 @@ items:
             reached(&format!("{token}, resourceNames: [b]")),
             [false, true, false]
         );
+        let job = |verb: &str| {
+            reached(&format!(
+                "apiGroups: [batch], resources: [jobs], verbs: [{verb}]"
+            ))
+        };
+        assert_eq!(job("create"), [true, true, false]);
+        assert_eq!(job("patch"), [false; 3]);
         let reads = r#"apiGroups: [""], resources: [pods], verbs: [get, list]"#;
         assert_eq!(reached(reads), [false; 3]);
     }
@@ -1021,6 +1041,74 @@ items:
             r#""PermissionsBoundary": {"PermissionsBoundaryArn":
                 "arn:aws:iam::123456789012:policy/edge"},"#
         )));
+    }
+
+    #[test]
+    fn a_policy_in_another_file_holds_for_the_role_that_has_it() {
+        let edge = "arn:aws:iam::123456789012:policy/edge";
+        let role = |more: &str| {
+            let text = format!(r#"{{"RoleDetailList": [{{"Arn": "{ROLE}", {more}}}]}}"#);
+            read(IdentityFormat::AwsIam, &text)
+        };
+        let policies = |action: &str| {
+            let text = format!(
+                r#"{{"RoleDetailList": [], "Policies": [{{"Arn": "{edge}",
+                "PolicyVersionList": [{{"IsDefaultVersion": true, "Document": {{"Statement": [
+                    {{"Effect": "Allow", "Action": "{action}", "Resource": "*"}}]}}}}]}}]}}"#
+            );
+            read(IdentityFormat::AwsIam, &text)
+        };
+        // Whether the role reaches its account, and how many policies are not seen.
+        let seen = |files: Vec<IdentityFile>| {
+            let all = graph(files);
+            let way = all.path(&format!("aws:iam:{ROLE}"), "aws:admin:123456789012");
+            (way.is_some(), all.missing_policies)
+        };
+        let attached = || {
+            role(&format!(
+                r#""AttachedManagedPolicies": [{{"PolicyArn": "{edge}"}}]"#
+            ))
+        };
+        assert_eq!(seen(vec![attached()]), (false, 1));
+        assert_eq!(seen(vec![attached(), policies("iam:*")]), (true, 0));
+        let bounded = || {
+            role(&format!(
+                r#""PermissionsBoundary": {{"PermissionsBoundaryArn": "{edge}"}},
+                "AttachedManagedPolicies": [
+                    {{"PolicyArn": "arn:aws:iam::aws:policy/AdministratorAccess"}}]"#
+            ))
+        };
+        assert_eq!(seen(vec![bounded()]), (true, 1));
+        assert_eq!(seen(vec![bounded(), policies("s3:*")]), (false, 0));
+    }
+
+    #[test]
+    fn a_path_through_a_disabled_account_says_so() {
+        let users = |enabled: bool| {
+            let text = format!(
+                r#"{{"meta": {{"type": "users", "version": 6}}, "data": [
+                {{"ObjectIdentifier": "S-1-5-21-1-2-3-1201",
+                 "Properties": {{"name": "OLD@CORP.LOCAL", "enabled": {enabled}}},
+                 "Aces": [{{"PrincipalSID": "S-1-5-21-1-2-3-1200", "RightName": "GenericAll"}}]}}]}}"#
+            );
+            read(IdentityFormat::BloodHound, &text)
+        };
+        let admins = || {
+            let text = r#"{"meta": {"type": "groups", "version": 6}, "data": [
+                {"ObjectIdentifier": "S-1-5-21-1-2-3-512", "Properties": {"name": "ADMINS@CORP.LOCAL"},
+                 "Members": [{"ObjectIdentifier": "S-1-5-21-1-2-3-1201", "ObjectType": "User"}]}]}"#;
+            read(IdentityFormat::BloodHound, text)
+        };
+        let doubts = |enabled: bool| {
+            graph(vec![users(enabled), admins()])
+                .path("ad:S-1-5-21-1-2-3-1200", "ad:S-1-5-21-1-2-3-512")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| h.doubts)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(doubts(false), [vec![], vec![Doubt::Disabled], vec![]]);
+        assert_eq!(doubts(true), [vec![], vec![], vec![]]);
     }
 
     #[test]
