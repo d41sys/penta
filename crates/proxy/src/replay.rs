@@ -884,7 +884,7 @@ async fn exchange(
                     .any(|h| k.eq_ignore_ascii_case(h))
                     || (k.eq_ignore_ascii_case("te") && !v.eq_ignore_ascii_case("trailers")));
             if !forbidden {
-                builder = builder.header(k, v);
+                builder = builder.header(k, v.as_bytes());
             }
         }
         if !h2 && host_header.is_none() {

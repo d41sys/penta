@@ -44,10 +44,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
+- Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
 - A WebSocket message held in Intercept leaves the list when the side it is for closes the connection; it stayed there, and Forward sent it nowhere. When only the side that sent it has closed, it stays, and Forward still delivers it.
 - When the scope closes a Repeater WebSocket connection, a notice and its message list say why.
-- Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front. Outside agents, such as Claude Code and Codex, now notify too, when a turn ends and when they wait for your permission. The mark on the Dock icon goes away when you come back. If macOS blocks the notifications, Settings says so beside the switches.
 - Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.
