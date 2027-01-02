@@ -73,6 +73,7 @@ pub fn load_agent_settings(app: &mut App) {
                 meter::refresh(app);
             }
             Err(err) => {
+                app.agent.linked.failed = true;
                 let err = app.format("agent.settings_error", &[("error", &err)]);
                 app.toast(Tone::Danger, err);
                 app.read_failed();

@@ -122,8 +122,8 @@ impl Host {
         }
     }
 
-    /// Write `content` to `exports/<file_name>` in the workspace, redacted of secrets as every
-    /// export is; resolves to the path written.
+    /// Write `content` to `exports/<file_name>` in the workspace, for its owner only and redacted
+    /// of secrets as every export is; resolves to the path written.
     pub fn save_export(
         &self,
         file_name: String,
@@ -135,8 +135,19 @@ impl Host {
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new(EXPORT_DIR).join(&file_name);
-                let (safe, _) = protect::SecretScanner::new().redact_safe_file(&rel, &content);
-                root.write_bytes(&rel, safe.as_bytes())
+                let scanner = protect::SecretScanner::new();
+                let safe = if rel.extension().is_some_and(|e| e == "json") {
+                    // Value by value: masking the finished file could break its syntax.
+                    let tree: serde_json::Value =
+                        serde_json::from_str(&content).map_err(|e| e.to_string())?;
+                    let (safe, _) = scanner
+                        .redact_safe_strings(&tree)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_string_pretty(&safe).map_err(|e| e.to_string())?
+                } else {
+                    scanner.redact_safe_file(&rel, &content).0
+                };
+                root.write_private_atomic(&rel, safe.as_bytes())
                     .map_err(|e| format!("write {}: {e}", rel.display()))?;
                 Ok(workspace_dir.join(rel).display().to_string())
             })

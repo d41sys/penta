@@ -486,6 +486,51 @@ fn the_agent_request_is_shown_whole_before_anything_is_sent() {
 }
 
 #[test]
+fn code_does_not_go_to_a_model_the_dialog_did_not_show() {
+    use crate::panes::agent::settings::{AgentSettings, LlmKind, LlmProvider, save_settings};
+    let mut w = window(|repo| {
+        write_repo(repo);
+    });
+    let set = |w: &Window, model: &str| {
+        let settings = AgentSettings {
+            providers: vec![LlmProvider {
+                id: "p".into(),
+                name: "P".into(),
+                kind: LlmKind::Openai,
+                base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+                model: model.into(),
+                fallback: false,
+            }],
+            default_provider: "p".into(),
+            ..AgentSettings::default()
+        };
+        let host = w.rt.state().host.as_ref().unwrap();
+        save_settings(host, settings, Default::default()).unwrap();
+    };
+    set(&w, "model-a");
+    w.open_and_scan();
+    w.rt.update(|app, act| scan::open_file(app, act, "util.py".to_string(), None));
+    w.until("read", |r| r.viewer.load == state::Load::Ready);
+    w.rt.update(|app, _| {
+        app.code_review.review.viewer.selection = Some((7, 9));
+        agent::open(app);
+    });
+    w.until("prepared", |r| r.agent.preview.is_some());
+    set(&w, "model-b");
+    w.rt.update(|app, _| agent::send(app));
+    w.until("prepared for the other model", |r| {
+        r.agent
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.model == "model-b")
+    });
+    let a = &w.r().agent;
+    assert!(!a.running && a.reply.is_none());
+    let told = a.error.as_deref().unwrap();
+    assert!(told.contains("nothing was sent"), "{told}");
+}
+
+#[test]
 fn a_hostile_report_cannot_dismiss_or_overwrite_a_built_in_finding() {
     let mut w = window(|repo| {
         write_repo(repo);
