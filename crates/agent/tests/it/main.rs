@@ -12,6 +12,7 @@ mod agent_tasks;
 #[path = "../../../policy/tests/it/alone.rs"]
 mod alone;
 mod autonomous_failover_streaming;
+mod binary_tools;
 mod budget;
 mod effect_gate;
 mod global_stop;

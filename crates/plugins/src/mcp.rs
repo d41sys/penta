@@ -5,7 +5,7 @@
 //! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta-cli mcp serve` with bounded
 //!    limits, strict hash validation, and credential scrubbing. Read-only: `list_assets`,
 //!    `query_traffic`, `search_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
-//!    `re_*`.
+//!    `re_*` (binaries of the workspace; those that open a file or save a name pass the policy).
 //!    Behind `penta-policy` (scope, passive lock, approval rules): `send_http`,
 //!    `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
 //!    `record_finding` (candidates only) and `verify_poc` (only with a proof gate attached).
@@ -39,10 +39,14 @@ mod mask_key;
 mod re_tools;
 mod write_tools;
 pub use mask_key::{mask_key, workspace_view};
-pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
+pub(crate) use re_tools::CitedAddress;
+pub use re_tools::{
+    ReEdit, ReGuard, ReProjectError, ReSession, ReToolKind, call_re_tool, load_re_project,
+    re_tool_descriptors, re_tool_kind, save_re_edit,
+};
 pub use write_tools::{
-    McpTraffic, McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool,
-    is_write_tool, load_approval_rules,
+    McpTraffic, McpWriteContext, PocFuture, PocSubmission, PocVerifier, binary_finding_schema,
+    is_read_tool, is_write_tool, load_approval_rules, record_binary_finding,
 };
 
 /// The content search of History, offered to agents of both kinds.
@@ -1055,7 +1059,13 @@ fn dispatch(
         )),
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
-            if let Some(res) = re_tools::call(re, name, req.params.get("arguments")) {
+            let guard = ReGuard {
+                store,
+                blobs,
+                view,
+                control: Default::default(),
+            };
+            if let Some(res) = re_tools::call(&guard, re, name, req.params.get("arguments")) {
                 res
             } else {
                 match name {
@@ -1168,8 +1178,8 @@ fn rpc_response(req: &JsonRpcRequest, result: Result<Value, (i64, String)>) -> J
 
 /// Handle one JSON-RPC 2.0 MCP server request with the read-only tools of
 /// [`handle_mcp_server_request_with_re`] plus the tools that send requests, read the source
-/// folder or write findings. Those, and `re_load`, `re_rename` and `re_comment`, go through the
-/// authorize step of [`McpWriteContext`]; a refused call is a tool result with
+/// folder or write findings. Those, and the `re_*` tools that open a file or save a name, go
+/// through the authorize step of [`McpWriteContext`]; a refused call is a tool result with
 /// `isError: true`, not a JSON-RPC error.
 pub async fn handle_mcp_server_request_with_ctx(
     req: &JsonRpcRequest,
@@ -1180,51 +1190,29 @@ pub async fn handle_mcp_server_request_with_ctx(
     sealed(req, &ctx.view, ctx.store, ctx.blobs, response)
 }
 
-/// Why the binary a `re_*` call reads may not be shown: it is a body of History that holds a
-/// secret, known now or learned since it was loaded.
-fn refused_binary(
-    ctx: &McpWriteContext<'_>,
-    re: &ReSession,
-    arguments: Option<&Value>,
-) -> Result<(), String> {
-    let text = |key| arguments.and_then(|a| a.get(key)).and_then(Value::as_str);
-    let Some(path) = text("path").or_else(|| text("handle").and_then(|h| re.path_of(h))) else {
-        return Ok(());
-    };
-    // What cannot be read here is refused by the tool itself.
-    let Ok(bytes) = re.read(path) else {
-        return Ok(());
-    };
-    let hash = blake3::hash(&bytes).to_hex();
-    ctx.view
-        .may_show_bytes(ctx.store, ctx.blobs, &hash, &bytes, true)
-}
-
 async fn dispatch_with_ctx(
     req: &JsonRpcRequest,
-    re: Option<&mut ReSession>,
+    mut re: Option<&mut ReSession>,
     ctx: &McpWriteContext<'_>,
 ) -> JsonRpcResponse {
     match req.method.as_str() {
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             let arguments = req.params.get("arguments");
-            if let Some(result) = write_tools::call_write_tool(ctx, name, arguments).await {
-                return rpc_response(req, Ok(result));
-            }
-            if let Some(session) = re.as_deref()
-                && name.starts_with("re_")
-                && let Err(why) = refused_binary(ctx, session, arguments)
+            if let Some(result) =
+                write_tools::call_write_tool(ctx, name, arguments, re.as_deref_mut()).await
             {
-                return rpc_response(req, Err((JSONRPC_SERVER_ERROR, why)));
+                return rpc_response(req, Ok(result));
             }
             let re = match re {
                 Some(session) if re_tools::is_gated_tool(name) => {
                     return match write_tools::authorize_re(ctx, name, arguments) {
-                        Ok(()) => match re_tools::call(Some(session), name, arguments) {
-                            Some(result) => rpc_response(req, result),
-                            None => dispatch(req, &ctx.view, ctx.store, ctx.blobs, None),
-                        },
+                        Ok(()) => {
+                            match re_tools::call(&ctx.re_guard(), Some(session), name, arguments) {
+                                Some(result) => rpc_response(req, result),
+                                None => dispatch(req, &ctx.view, ctx.store, ctx.blobs, None),
+                            }
+                        }
                         Err(refused) => rpc_response(req, Ok(refused)),
                     };
                 }
@@ -1250,7 +1238,7 @@ async fn dispatch_with_ctx(
 
 fn append_re_tools(mut list: Value, with_re: bool) -> Value {
     if with_re && let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
-        tools.extend(re_tools::tool_descriptors());
+        tools.extend(re_tool_descriptors());
     }
     list
 }

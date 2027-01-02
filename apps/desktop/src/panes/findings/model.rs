@@ -13,6 +13,7 @@ use agent::{
     CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
+use domain::re::BinaryPlace;
 use domain::{
     AttackCheck, BlobStore, ControlCheck, CoverageEntryRecord, ExportRedactor, FindingAttachment,
     FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord,
@@ -269,12 +270,23 @@ impl IssueRow {
         match (&self.host, &self.path) {
             (Some(h), Some(p)) => format!("{h}{p}"),
             (Some(h), None) => h.clone(),
-            _ => self
-                .finding
-                .asset_id
-                .clone()
-                .unwrap_or_else(|| "workspace".to_string()),
+            _ => match self.binary_place() {
+                Some(place) => place.label(),
+                None => self
+                    .finding
+                    .asset_id
+                    .clone()
+                    .unwrap_or_else(|| "workspace".to_string()),
+            },
         }
+    }
+
+    /// The address in a binary the finding is at, when it is at one.
+    pub fn binary_place(&self) -> Option<BinaryPlace> {
+        self.finding
+            .asset_id
+            .as_deref()
+            .and_then(BinaryPlace::parse)
     }
 }
 
