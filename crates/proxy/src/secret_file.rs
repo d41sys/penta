@@ -15,12 +15,14 @@ use policy::fs_root::create_private_dir;
 use policy::{FsConfinementError, WorkspaceLock, WorkspaceRoot, effective_user};
 use zeroize::Zeroizing;
 
-/// The login passwords, the proxy passwords, the JWT keys, the headers of remote MCP servers
-/// and, before each id, a client certificate with its key.
+/// The login passwords, the proxy passwords, the JWT keys, the headers of remote MCP servers,
+/// the alert channels with their addresses and, before each id, a client certificate with its
+/// key.
 pub(crate) const LOGINS: &str = ".penta-vault-logins.json";
 pub(crate) const PROXY_PASSWORDS: &str = ".penta-vault-proxy-auth.json";
 pub const JWT_KEYS_FILE: &str = ".penta-vault-jwt-keys.json";
 pub(crate) const MCP_HEADERS: &str = ".penta-vault-mcp-headers.json";
+pub(crate) const ALERT_CHANNELS: &str = ".penta-vault-alert-channels.json";
 pub(crate) const CERT_PREFIX: &str = ".penta-vault-client-cert-";
 /// After a certificate's file name: the file naming the destination it was saved for.
 pub(crate) const BINDING_SUFFIX: &str = ".for";
@@ -293,6 +295,28 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
+    /// Keep `name` under another name beside it, as if none were saved. Returns where.
+    ///
+    /// # Errors
+    /// It cannot be read, written or removed.
+    pub(crate) fn set_aside(&self, name: &str) -> Result<PathBuf, String> {
+        let (Some(folder), Some(path)) = (self.folder()?, &self.new) else {
+            return Err(NO_HOME.to_string());
+        };
+        let _lock = Self::locked(&folder)?;
+        let failed = |e: &dyn std::fmt::Display| format!("cannot set {name} aside: {e}");
+        let held = read_optional(&folder, name)
+            .map_err(|e| failed(&e))?
+            .ok_or_else(|| failed(&"it is gone"))?;
+        let aside = format!("{name}.damaged-{}", crate::now_ms());
+        folder
+            .write_private_atomic(&aside, &held)
+            .map_err(|e| failed(&e))?;
+        self.sync().map_err(|e| failed(&e))?;
+        remove_optional(&folder, name).map_err(|e| failed(&e))?;
+        Ok(path.join(aside))
+    }
+
     /// Whether there is a home folder to save in.
     pub(crate) fn can_save(&self) -> Result<(), String> {
         let why = if self.relative {
@@ -351,9 +375,11 @@ impl<'a> Secrets<'a> {
     /// # Errors
     /// The new file cannot be written. The old one stays.
     fn move_in(&self, name: &str) -> Result<Moved, String> {
-        // Older versions recorded no destination and had no file of MCP headers: one found in a
-        // workspace is not adopted.
-        if name == MCP_HEADERS || name.starts_with(CERT_PREFIX) && name.ends_with(BINDING_SUFFIX) {
+        // Older versions recorded no destination and had no file of MCP headers or alert
+        // channels: one found in a workspace is not adopted.
+        if [MCP_HEADERS, ALERT_CHANNELS].contains(&name)
+            || name.starts_with(CERT_PREFIX) && name.ends_with(BINDING_SUFFIX)
+        {
             return Ok(Moved::Done);
         }
         // Whatever cannot be read as a plain file of this folder is left, and said. A link is
@@ -471,7 +497,14 @@ impl<'a> Secrets<'a> {
             .and_then(|path| WorkspaceRoot::open(path).ok());
         let entries = folder.and_then(|folder| folder.read_dir(None, usize::MAX).ok());
         entries.into_iter().flatten().any(|entry| {
-            [LOGINS, PROXY_PASSWORDS, JWT_KEYS_FILE, MCP_HEADERS].contains(&entry.name.as_str())
+            [
+                LOGINS,
+                PROXY_PASSWORDS,
+                JWT_KEYS_FILE,
+                MCP_HEADERS,
+                ALERT_CHANNELS,
+            ]
+            .contains(&entry.name.as_str())
                 || entry.name.starts_with(CERT_PREFIX) && entry.name.ends_with(".pem")
         })
     }

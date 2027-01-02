@@ -1,7 +1,7 @@
 //! The crate's integration tests build into this one binary: one link, not one per file.
 
 mod archive_scale;
-mod archive_verify_vault_refs;
+mod archive_verify;
 mod backup;
 mod binary_diff_and_apk;
 mod blob_compression;

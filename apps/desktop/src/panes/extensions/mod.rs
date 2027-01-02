@@ -41,6 +41,7 @@ mod live;
 mod permissions;
 mod plugins;
 mod scripts;
+mod suggest;
 
 pub use actions::opened;
 use actions::*;

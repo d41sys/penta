@@ -16,7 +16,7 @@ use weft::{Builtin, Cx, El, col};
 
 use super::permissions::{self, Permission};
 use super::plugins::{self, Failure, Work, license_tone, license_warning};
-use super::{ExtensionsTab, State};
+use super::{ExtensionsTab, State, suggest};
 use crate::App;
 use crate::i18n;
 use crate::panes::Pane;
@@ -44,11 +44,13 @@ pub(super) struct Available {
     pub plugin: LoadedPlugin,
     pub manifest: Option<PluginManifest>,
     pub permissions: Vec<Permission>,
+    /// The technology of this workspace it is for, of those `seen` here.
+    pub suggested: Option<suggest::Seen>,
 }
 
 impl Available {
     /// Read the manifest of `plugin`'s bundle.
-    pub fn load(plugin: LoadedPlugin) -> Available {
+    pub fn load(plugin: LoadedPlugin, seen: &[suggest::Seen]) -> Available {
         let manifest = plugin
             .bundle_dir
             .as_deref()
@@ -56,6 +58,7 @@ impl Available {
             .map(|(m, _)| m);
         let permissions = manifest.as_ref().map(permissions::of).unwrap_or_default();
         Available {
+            suggested: suggest::reason(&plugin.suggest_tech, seen),
             plugin,
             manifest,
             permissions,
@@ -371,9 +374,11 @@ fn leftovers(st: &State) -> impl Iterator<Item = (&String, &Failure)> {
 }
 
 /// The registry's plugins that are not installed, filtered by the query.
+/// Those for a technology seen here come first.
 pub(super) fn available_rows(st: &State) -> Vec<&Available> {
     let q = st.catalog.available_query.trim().to_ascii_lowercase();
-    st.catalog
+    let mut rows: Vec<&Available> = st
+        .catalog
         .registry
         .iter()
         .filter(|a| st.plugins.find(&a.plugin.id).is_none())
@@ -385,7 +390,9 @@ pub(super) fn available_rows(st: &State) -> Vec<&Available> {
                 || p.summary.to_ascii_lowercase().contains(&q)
                 || p.suite.to_ascii_lowercase().contains(&q)
         })
-        .collect()
+        .collect();
+    rows.sort_by_key(|a| a.suggested.is_none());
+    rows
 }
 
 // ---- The rail -----------------------------------------------------------------------------
@@ -625,6 +632,7 @@ fn installed_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                     id,
                     name: &m.name,
                     summary: &m.summary,
+                    suggested: None,
                     version: &m.version,
                     kind: &r.kind,
                     tier: m.runtime.tier,
@@ -1003,6 +1011,8 @@ pub(super) fn view_available(app: &App, cx: &Cx) -> El<App> {
                     Tone::Danger,
                     f.message.clone(),
                 )
+            } else if a.suggested.is_some() {
+                StateCell::plain(cx.text("extensions.state.suggested").to_string())
             } else {
                 // Every row of this list is not installed: only what differs gets a tag.
                 StateCell::plain(String::new())
@@ -1080,6 +1090,7 @@ fn available_detail(app: &App, cx: &Cx, size: Size, a: &Available) -> El<App> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 }),
+            suggested: a.suggested.as_ref(),
             skill: None,
             on_path: Some(p.installed_on_path),
             capabilities: &p.capabilities,
@@ -1107,6 +1118,7 @@ struct Detail<'a> {
     class: LicenseClass,
     perms: &'a [Permission],
     needs: Option<String>,
+    suggested: Option<&'a suggest::Seen>,
     skill: Option<String>,
     /// Whether its tool is on `PATH`; only the registry knows.
     on_path: Option<bool>,
@@ -1263,7 +1275,24 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     };
     let licence_note = license_warning(d.class).unwrap_or_default();
 
-    let mut about = vec![
+    let suggested = d.suggested.map(|seen| {
+        form::row(
+            cx,
+            "extensions-detail-suggested",
+            size,
+            cx.text("extensions.detail.suggested"),
+            cx.text("extensions.detail.suggested_note"),
+            ui::form::value(
+                t,
+                cx.format(
+                    "extensions.detail.seen_on",
+                    &[("tech", &seen.tech), ("place", &seen.place)],
+                ),
+            ),
+        )
+    });
+    let mut about: Vec<El<App>> = suggested.into_iter().collect();
+    about.extend([
         form::row(
             cx,
             "extensions-detail-kind",
@@ -1305,7 +1334,7 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
                 )],
             ),
         ),
-    ];
+    ]);
     if !d.capabilities.is_empty() {
         about.push(form::row(
             cx,

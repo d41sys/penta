@@ -14,6 +14,21 @@ settle
 press settings-profile-delete-primary
 tick 500
 settle
+== alerts
+scroll-to-end settings-scroll
+tick 100
+focus settings-alert-name:input
+type Security team
+focus settings-alert-address:input
+type https://hooks.slack.com/services/T000/B000/XXXX
+tick 100
+press settings-alert-add
+tick 500
+settle
+scroll-to-end settings-scroll
+tick 100
+settle
+expect settings-alert-del-0 w > 0
 == appearance
 press settings-nav-appearance
 tick 100

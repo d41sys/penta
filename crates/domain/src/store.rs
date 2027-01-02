@@ -70,6 +70,8 @@ pub use organizer::{
     OrganizerItem, OrganizerStatus,
 };
 pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
+mod alerts;
+pub use alerts::{AlertDeliveryRecord, AlertOutcome, AlertPlan, WaitingAlert};
 mod code_review;
 mod finding_priority;
 mod identity;
@@ -851,6 +853,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0042_NAME, MIGRATION_0042_SQL),
     (MIGRATION_0044_NAME, MIGRATION_0044_SQL),
     (MIGRATION_0045_NAME, MIGRATION_0045_SQL),
+    (alerts::MIGRATION_NAME, alerts::MIGRATION_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -3239,6 +3242,14 @@ impl WorkspaceStore {
         )?)
     }
 
+    /// Whether `id` is the [`Self::workspace_id`] of this workspace, without giving it one.
+    ///
+    /// # Errors
+    /// When the settings cannot be read.
+    pub fn is_workspace(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.get_kv("workspace_id")?.is_some_and(|ours| ours == id))
+    }
+
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
         let (value, refused) = match self.refuse_over_inactive(key, value)? {
             Some((rest, refusal)) => (Cow::Owned(rest), Err(refusal)),
@@ -3653,62 +3664,6 @@ impl WorkspaceStore {
                 risk_reasons: reasons,
                 decision: row.get(5)?,
                 actor: row.get(6)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn record_alert_delivery(&self, rec: &AlertDeliveryRecord) -> Result<i64, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO alert_deliveries (channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                rec.channel_id,
-                rec.channel_name,
-                rec.timestamp_ms,
-                rec.status,
-                rec.http_status.map(i64::from),
-                rec.latency_ms,
-                rec.error_text,
-                rec.payload_json
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
-    }
-
-    pub fn list_alert_deliveries(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<AlertDeliveryRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
-        let mut stmt = conn.prepare(
-            "SELECT id, channel_id, channel_name, timestamp_ms, status, http_status, latency_ms, error_text, payload_json
-             FROM alert_deliveries ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![lim], |row| {
-            let status_code: Option<i64> = row.get(5)?;
-            Ok(AlertDeliveryRecord {
-                id: row.get(0)?,
-                channel_id: row.get(1)?,
-                channel_name: row.get(2)?,
-                timestamp_ms: row.get(3)?,
-                status: row.get(4)?,
-                http_status: status_code.and_then(|v| u16::try_from(v).ok()),
-                latency_ms: row.get(6)?,
-                error_text: row.get(7)?,
-                payload_json: row.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -5246,19 +5201,6 @@ pub struct CommandAuditRecord {
     pub risk_reasons: Vec<String>,
     pub decision: String,
     pub actor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlertDeliveryRecord {
-    pub id: i64,
-    pub channel_id: String,
-    pub channel_name: String,
-    pub timestamp_ms: i64,
-    pub status: String,
-    pub http_status: Option<u16>,
-    pub latency_ms: i64,
-    pub error_text: String,
-    pub payload_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

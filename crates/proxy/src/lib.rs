@@ -17,7 +17,6 @@ pub mod ca;
 mod ca_store;
 mod client_key;
 mod xml;
-pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;

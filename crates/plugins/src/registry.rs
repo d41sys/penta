@@ -430,6 +430,28 @@ impl PluginRegistry {
     }
 }
 
+/// Whether `seen`, a technology as a server or a scanner names it (`Nginx:1.18.0`,
+/// `Apache/2.4 (Ubuntu)`), is one of `tags` ([`RegistryEntry::suggest_tech`]). A word of it is
+/// the tag, or begins with one long enough not to be met by chance: `PostgreSQL` is `postgres`,
+/// and `Cloudflare` is not `c`.
+#[must_use]
+pub fn names_tech(seen: &str, tags: &[String]) -> bool {
+    const LONG_TAG: usize = 6;
+    // `Next.js` is `nextjs`.
+    let squeezed = |text: &str| {
+        let letters = text.chars().filter(|c| c.is_alphanumeric());
+        letters.collect::<String>().to_lowercase()
+    };
+    let tags: Vec<String> = tags.iter().map(|tag| squeezed(tag)).collect();
+    seen.split(|c: char| c.is_whitespace() || "/:;,()".contains(c))
+        .map(squeezed)
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            tags.iter()
+                .any(|tag| word == *tag || tag.len() >= LONG_TAG && word.starts_with(tag.as_str()))
+        })
+}
+
 fn is_safe_relative_manifest_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -599,6 +621,26 @@ mod tests {
                 artifact_digests: BTreeMap::new(),
                 ephemeral_supported: true,
             }],
+        }
+    }
+
+    #[test]
+    fn a_technology_is_known_by_the_names_servers_give_it_and_not_by_chance() {
+        let tags = |tags: &[&str]| tags.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (seen, tag) in [
+            ("Nginx:1.18.0", "nginx"),
+            ("nginx/1.27.0 (Ubuntu)", "nginx"),
+            ("PostgreSQL DB 9.6.0", "postgres"),
+            ("Next.js", "nextjs"),
+        ] {
+            assert!(names_tech(seen, &tags(&[tag])), "{seen}");
+        }
+        for (seen, tag) in [
+            ("Cloudflare", "c"),
+            ("Google Frontend", "go"),
+            ("", "nginx"),
+        ] {
+            assert!(!names_tech(seen, &tags(&[tag])), "{seen}");
         }
     }
 

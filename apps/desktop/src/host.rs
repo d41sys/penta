@@ -48,9 +48,11 @@ use crate::shell::account_browser::OpenBrowsers;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+mod alerts;
 mod enrich;
 mod traffic;
 
+pub(crate) use alerts::{AlertChange, AlertsView};
 pub(crate) use traffic::Traffic;
 
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
@@ -267,6 +269,8 @@ impl Host {
             runtime.handle(),
         );
         let enrich_stop = auto_enrich.off_at_stop();
+        // Ends with the runtime.
+        runtime.spawn(alerts::watch(store.clone(), Arc::clone(&scope)));
         let host = Host {
             _stop: stop,
             auto_enrich,

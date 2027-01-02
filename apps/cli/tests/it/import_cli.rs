@@ -133,6 +133,85 @@ fn ingest_accepts_all_eight_scanner_formats() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn an_alert_channel_hears_of_an_ingested_finding_once_and_is_shown_masked() -> TestResult {
+    let work = Work::new("alerts")?;
+    let webhook = TcpListener::bind("127.0.0.1:0")?;
+    let address = format!("http://{}/hook/S3CRET", webhook.local_addr()?);
+    let (send, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for sock in webhook.incoming() {
+            let Ok(mut sock) = sock else { break };
+            let (mut request, mut buf) = (Vec::new(), [0_u8; 4096]);
+            while !request.ends_with(b"}") {
+                match sock.read(&mut buf) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            // Before the answer: the command may end as soon as it has that.
+            let _ = send.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let added = crate::cli()
+        .args(["alerts", "add", "--workspace", &work.ws, "team"])
+        .args(["--kind", "webhook", "--address-env", "HOOK"])
+        .env("HOOK", &address)
+        .output()?;
+    assert!(added.status.success(), "{}", text(&added));
+    assert!(!text(&added).contains("S3CRET"), "{}", text(&added));
+
+    let scan = work.file(
+        "scan.jsonl",
+        r#"{"template-id":"t","info":{"name":"Open admin","severity":"high"},"host":"a.test","matched-at":"https://a.test/"}"#,
+    )?;
+    let ingest = [
+        "ingest",
+        "--workspace",
+        &work.ws,
+        "--format",
+        "nuclei",
+        "--input",
+        &scan,
+    ];
+    for _ in 0..2 {
+        let out = run(&ingest)?;
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    let heard: Vec<String> = got.try_iter().collect();
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("Open admin"), "{}", heard[0]);
+
+    // More than one pass takes: all of them are told of before the command ends.
+    let many: String = (0..501)
+        .map(|i| {
+            format!(
+                r#"{{"template-id":"t{i}","info":{{"name":"Issue {i}","severity":"high"}},"host":"a.test","matched-at":"https://a.test/{i}"}}"#
+            ) + "\n"
+        })
+        .collect();
+    let many = work.file("many.jsonl", &many)?;
+    let out = run(&[
+        "ingest",
+        "--workspace",
+        &work.ws,
+        "--format",
+        "nuclei",
+        "--input",
+        &many,
+    ])?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!work.store()?.finding_alerts_waiting()?);
+    assert!(got.try_iter().count() >= 2);
+
+    let list = run(&["alerts", "list", "--workspace", &work.ws, "--json"])?;
+    let shown: Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(shown["deliveries"][0]["status"], "sent");
+    assert!(!text(&list).contains("S3CRET"), "{}", text(&list));
+    Ok(())
+}
+
 const HAR_ENTRY: &str = r#"{"startedDateTime":"2024-01-02T03:04:05Z","request":{"method":"GET","url":"https://a.test/x"},"response":{"status":200,"content":{"text":"hi"}}}"#;
 
 #[test]

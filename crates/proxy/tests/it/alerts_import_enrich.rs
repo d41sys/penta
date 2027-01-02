@@ -1,194 +1,365 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use domain::{
-    AlertChannelConfig, AlertChannelKind, AlertSnapshot, AssetInterceptRuleRecord, AssetKind,
-    AssetNode, EventBus, WorkspaceStore,
+    AlertChannelKind, AlertOutcome, AssetInterceptRuleRecord, AssetKind, AssetNode, EventBus,
+    FindingRecord, VerdictSource, WorkspaceStore,
 };
-use policy::ScopePolicy;
+use policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 use proxy::ProxyPipelineControls;
-use proxy::alerts::{AlertRetryPolicy, deliver_alert_with_retry, retry_alert_delivery};
+use proxy::alerts::{
+    AlertRetryPolicy, NewAlertChannel, add_alert_channel, alert_channels, deliver_new_findings,
+    reset_alert_channels, send_test_alert, sync_alert_channels,
+};
 use proxy::api_import::{MAX_REPEATER_SEEDS, build_repeater_seeds_from_spec, import_api_schema};
 use proxy::enrich::{AutoEnricher, AutoEnricherConfig, enrich_asset_target};
+use proxy::secret_folder;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-fn sample_alert() -> AlertSnapshot {
-    AlertSnapshot {
-        title: "Confirmed SSRF".to_string(),
-        severity: "critical".to_string(),
-        vuln_class: "CWE-918".to_string(),
-        asset: "api.lab.local".to_string(),
-        summary: "Verified outbound metadata request blocked.".to_string(),
+/// A webhook that answers each request with the next of `statuses`, then 200, and keeps the
+/// bodies it was sent. It takes a message whose status is [`NO_ANSWER`] and says nothing.
+async fn webhook(
+    statuses: &[u16],
+) -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}/hook/S3CRET", listener.local_addr()?);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let (kept, statuses) = (Arc::clone(&got), statuses.to_vec());
+    tokio::spawn(async move {
+        let mut statuses = statuses.into_iter();
+        let mut silent = Vec::new();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = vec![0_u8; 4096];
+            // Headers and body may come apart; the body is one JSON object.
+            while !String::from_utf8_lossy(&request).trim_end().ends_with('}') {
+                match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let body = request.split_once("\r\n\r\n").map(|(_, body)| body);
+            if let Ok(mut kept) = kept.lock() {
+                kept.push(body.unwrap_or_default().to_string());
+            }
+            let status = statuses.next().unwrap_or(200);
+            if status == NO_ANSWER {
+                silent.push(sock);
+                continue;
+            }
+            let wait = if status == 429 {
+                "Retry-After: 1\r\n"
+            } else {
+                ""
+            };
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\nLocation: /elsewhere\r\n{wait}Content-Length: 2\r\n\
+                 Connection: close\r\n\r\nok"
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+        }
+    });
+    Ok((address, got))
+}
+
+fn hits(got: &Mutex<Vec<String>>) -> Vec<String> {
+    got.lock().map(|got| got.clone()).unwrap_or_default()
+}
+
+fn channel(address: &str) -> NewAlertChannel {
+    NewAlertChannel {
+        name: "team".to_string(),
+        kind: AlertChannelKind::Webhook,
+        address: address.to_string().into(),
+        min_severity: "high".to_string(),
+        only: Vec::new(),
+        except: Vec::new(),
     }
 }
 
-async fn spawn_sequence_http_server(
-    statuses: Vec<(u16, &'static str)>,
-) -> Result<(std::net::SocketAddr, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&hits);
+fn record(store: &WorkspaceStore, id: &str, severity: &str) -> Result<(), domain::StoreError> {
+    let finding = FindingRecord {
+        id: id.to_string(),
+        title: format!("Finding {id}"),
+        severity: severity.to_string(),
+        vuln_class: "CWE-918".to_string(),
+        status: "candidate".to_string(),
+        asset_id: Some("origin:shop.test".to_string()),
+        traffic_id: None,
+        summary: "the answer said hunter2".to_string(),
+        poc_script: None,
+        created_at_ms: 1,
+    };
+    store.upsert_finding(&finding, VerdictSource::Scan)?;
+    Ok(())
+}
 
-    tokio::spawn(async move {
-        for (status, reason) in statuses {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            hits_clone.fetch_add(1, Ordering::SeqCst);
-            let mut buf = vec![0_u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let resp = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
+fn lab() -> ScopePolicy {
+    ScopePolicy::new(vec![], vec![], true)
+}
+
+const FAST: AlertRetryPolicy = AlertRetryPolicy {
+    max_attempts: 3,
+    initial_backoff_ms: 5,
+    max_backoff_ms: 20,
+    answer_within_ms: 5_000,
+};
+const NO_ANSWER: u16 = 0;
+
+#[tokio::test]
+async fn a_finding_is_told_of_once_at_each_severity_from_the_chosen_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    // Recorded while nobody asked to be told.
+    record(&store, "before", "critical")?;
+    // It fails twice before it takes the message.
+    let (address, got) = webhook(&[503, 429]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "first", "high")?;
+    record(&store, "minor", "medium")?;
+    let started = std::time::Instant::now();
+    let sent = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the wait the service asked for was not kept"
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].status, AlertOutcome::Sent, "{}", sent[0].error_text);
+    let bodies = hits(&got);
+    assert_eq!(bodies.len(), 3, "two refusals and the one taken");
+    assert!(bodies[2].contains("Finding first") && bodies[2].contains("shop.test"));
+    assert!(!bodies[2].contains("hunter2"), "{}", bodies[2]);
+
+    // A second scan finds both again.
+    record(&store, "first", "high")?;
+    record(&store, "minor", "medium")?;
+    assert!(
+        deliver_new_findings(&store, &lab(), &FAST)
+            .await?
+            .is_empty()
+    );
+    // One turns out worse, and is found so again, also after a scan that thought less of it.
+    for severity in ["critical", "critical", "low", "critical"] {
+        record(&store, "minor", severity)?;
+        deliver_new_findings(&store, &lab(), &FAST).await?;
+    }
+    let bodies = hits(&got);
+    assert_eq!(bodies.len(), 4, "{bodies:?}");
+    assert!(bodies[3].contains("Finding minor") && bodies[3].contains("critical"));
+
+    // The address is in no file of the workspace, and no record of a delivery shows it.
+    for file in std::fs::read_dir(folder.path())? {
+        let file = file?.path();
+        if file.is_file() {
+            let held = std::fs::read(&file)?;
+            let held = held.windows(6).any(|part| part == b"S3CRET");
+            assert!(!held, "{}", file.display());
         }
-    });
-
-    Ok((addr, hits))
+    }
+    Ok(())
 }
 
 #[tokio::test]
-async fn alert_retry_succeeds_on_transient_503_and_429_and_never_retries_400_or_ssrf()
+async fn a_new_workspace_at_an_old_path_tells_nobody() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("ws");
+    std::fs::create_dir(&path)?;
+    let (address, got) = webhook(&[]).await?;
+    let store = WorkspaceStore::open(path.join("workspace.sqlite"))?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    drop(store);
+    std::fs::remove_dir_all(&path)?;
+    std::fs::create_dir(&path)?;
+
+    let store = WorkspaceStore::open(path.join("workspace.sqlite"))?;
+    assert!(alert_channels(&store)?.is_empty());
+    sync_alert_channels(&store)?;
+    record(&store, "other-client", "critical")?;
+    assert!(
+        deliver_new_findings(&store, &lab(), &FAST)
+            .await?
+            .is_empty()
+    );
+    assert!(hits(&got).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_that_may_have_arrived_or_was_redirected_is_not_sent_again()
 -> Result<(), Box<dyn std::error::Error>> {
-    let store = WorkspaceStore::open_in_memory()?;
-    let alert = sample_alert();
-    let fast_policy = AlertRetryPolicy {
-        max_attempts: 3,
-        initial_backoff_ms: 10,
-        max_backoff_ms: 50,
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[NO_ANSWER, 302]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "slow", "high")?;
+    let impatient = AlertRetryPolicy {
+        answer_within_ms: 500,
+        ..FAST
     };
+    let sent = deliver_new_findings(&store, &lab(), &impatient).await?;
+    assert_eq!(sent[0].status, AlertOutcome::Unsure);
+    assert_eq!(hits(&got).len(), 1);
 
-    // 1. Flaky receiver returning 503 twice then 200 -> succeeds on attempt 3
-    let (flaky_addr, flaky_hits) = spawn_sequence_http_server(vec![
-        (503, "Service Unavailable"),
-        (503, "Service Unavailable"),
-        (200, "OK"),
-    ])
-    .await?;
-    let flaky_channel = AlertChannelConfig {
-        id: "flaky-1".to_string(),
-        name: "Flaky Webhook".to_string(),
-        kind: AlertChannelKind::Webhook,
-        endpoint_url: format!("http://{flaky_addr}/hook"),
-        min_severity: "low".to_string(),
-        enabled: true,
-        vulnclass_include: Vec::new(),
-        vulnclass_exclude: Vec::new(),
+    record(&store, "redirected", "high")?;
+    let sent = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert_eq!(sent[0].status, AlertOutcome::Failed);
+    assert_eq!(sent[0].http_status, Some(302));
+    assert_eq!(hits(&got).len(), 2, "the redirect was followed");
+
+    // DingTalk says in the body whether it took the message, and this body says nothing.
+    let ding = NewAlertChannel {
+        name: "ding".to_string(),
+        kind: AlertChannelKind::DingTalk,
+        ..channel(&address)
     };
-    let report =
-        deliver_alert_with_retry(&flaky_channel, &alert, true, &fast_policy, Some(&store)).await;
-    assert!(report.delivered);
-    assert_eq!(report.attempts, 3);
-    assert_eq!(report.final_status, Some(200));
-    assert_eq!(report.last_error, None);
-    assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+    let channels = add_alert_channel(&store, &lab(), ding)?;
+    let test = send_test_alert(&store, &lab(), &channels[1].id).await?;
+    assert_eq!(test.status, AlertOutcome::Unsure);
+    Ok(())
+}
 
-    // 2. Receiver returning 429 then 204 -> retries and succeeds on attempt 2 via retry_alert_delivery
-    let (rl_addr, rl_hits) =
-        spawn_sequence_http_server(vec![(429, "Too Many Requests"), (204, "No Content")]).await?;
-    let rl_report = retry_alert_delivery(
-        &format!("http://{rl_addr}/hook"),
-        &json!({ "text": "rate-limited alert" }),
-        true,
-        &fast_policy,
-    )
-    .await;
-    assert!(rl_report.delivered);
-    assert_eq!(rl_report.attempts, 2);
-    assert_eq!(rl_report.final_status, Some(204));
-    assert_eq!(rl_hits.load(Ordering::SeqCst), 2);
+#[tokio::test]
+async fn messages_cut_off_are_listed_as_that_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[NO_ANSWER]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "first", "high")?;
+    record(&store, "second", "high")?;
+    let sending = store.clone();
+    let sending = tokio::spawn(async move { deliver_new_findings(&sending, &lab(), &FAST).await });
+    until("the first message", || hits(&got).len() == 1).await?;
+    sending.abort();
+    assert!(sending.await.is_err());
+    let listed = store.list_alert_deliveries(5)?;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|one| one.status == AlertOutcome::Unsure));
+    Ok(())
+}
 
-    // 3. Receiver returning 400 -> fails immediately on attempt 1 without retrying
-    let (bad_req_addr, bad_req_hits) =
-        spawn_sequence_http_server(vec![(400, "Bad Request"), (200, "OK")]).await?;
-    let bad_req_channel = AlertChannelConfig {
-        id: "bad-req-1".to_string(),
-        name: "Bad Request Webhook".to_string(),
-        kind: AlertChannelKind::Slack,
-        endpoint_url: format!("http://{bad_req_addr}/hook"),
-        min_severity: "low".to_string(),
-        enabled: true,
-        vulnclass_include: Vec::new(),
-        vulnclass_exclude: Vec::new(),
-    };
-    let bad_req_report =
-        deliver_alert_with_retry(&bad_req_channel, &alert, true, &fast_policy, Some(&store)).await;
-    assert!(!bad_req_report.delivered);
-    assert_eq!(bad_req_report.attempts, 1);
-    assert_eq!(bad_req_report.final_status, Some(400));
+#[test]
+fn a_damaged_channel_file_is_told_of_and_can_be_set_aside() -> Result<(), Box<dyn std::error::Error>>
+{
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let new = || channel("https://hooks.slack.com/services/S3CRET");
+    add_alert_channel(&store, &lab(), new())?;
+    assert!(reset_alert_channels(&store).is_err(), "nothing is damaged");
+    let kept = secret_folder(folder.path())
+        .ok_or("no secrets folder")?
+        .join(".penta-vault-alert-channels.json");
+    std::fs::write(&kept, "[{\"endpoint_url\": \"S3CRET")?;
+
+    let said = alert_channels(&store).err().ok_or("it was read")?;
     assert!(
-        bad_req_report
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("400"))
+        said.contains("damaged") && !said.contains("S3CRET"),
+        "{said}"
     );
-    assert_eq!(bad_req_hits.load(Ordering::SeqCst), 1);
+    assert!(add_alert_channel(&store, &lab(), new()).is_err());
+    let aside = reset_alert_channels(&store)?;
+    assert!(std::fs::read_to_string(aside)?.contains("S3CRET"));
+    assert!(alert_channels(&store)?.is_empty());
+    assert_eq!(add_alert_channel(&store, &lab(), new())?.len(), 1);
+    Ok(())
+}
 
-    // 4. Disallowed metadata/private SSRF URL -> blocked on attempt 1 without retrying
-    let ssrf_channel = AlertChannelConfig {
-        id: "ssrf-1".to_string(),
-        name: "Metadata SSRF".to_string(),
-        kind: AlertChannelKind::Webhook,
-        endpoint_url: "http://169.254.169.254/latest/meta-data/".to_string(),
-        min_severity: "low".to_string(),
-        enabled: true,
-        vulnclass_include: Vec::new(),
-        vulnclass_exclude: Vec::new(),
-    };
-    let ssrf_report =
-        deliver_alert_with_retry(&ssrf_channel, &alert, false, &fast_policy, Some(&store)).await;
-    assert!(!ssrf_report.delivered);
-    assert_eq!(ssrf_report.attempts, 1);
-    assert_eq!(ssrf_report.final_status, None);
-    assert!(
-        ssrf_report
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("SSRF"))
-    );
+#[tokio::test]
+async fn a_workspace_kept_local_sends_no_alert() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[]).await?;
+    let channels = add_alert_channel(&store, &lab(), channel(&address))?;
+    store.set_local_only(true)?;
+    record(&store, "first", "high")?;
+    let held = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert_eq!(held[0].status, AlertOutcome::Held);
+    let test = send_test_alert(&store, &lab(), &channels[0].id).await?;
+    assert_eq!(test.status, AlertOutcome::Held);
+    assert!(hits(&got).is_empty());
+    Ok(())
+}
 
-    // 5. Loopback blocked when allow_local_webhook = false -> blocked on attempt 1 without retrying
-    let local_blocked = retry_alert_delivery(
-        &format!("http://{bad_req_addr}/hook"),
-        &json!({ "text": "blocked" }),
-        false,
-        &fast_policy,
-    )
-    .await;
-    assert!(!local_blocked.delivered);
-    assert_eq!(local_blocked.attempts, 1);
-    assert!(
-        local_blocked
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("SSRF"))
-    );
-
-    // 6. Clamping prevents unbounded attempts or hang-inducing backoffs
-    let extreme = AlertRetryPolicy {
-        max_attempts: 99,
-        initial_backoff_ms: 60_000,
-        max_backoff_ms: 120_000,
+#[tokio::test]
+async fn an_alert_goes_to_no_private_or_metadata_address() -> Result<(), Box<dyn std::error::Error>>
+{
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[]).await?;
+    let outside = ScopePolicy::new(vec![], vec![], false);
+    for refused in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/hook",
+        "http://[::ffff:192.168.1.1]/hook",
+        "file:///etc/passwd",
+        "http://hooks.example.com/hook",
+        &address,
+    ] {
+        let added = add_alert_channel(&store, &outside, channel(refused));
+        assert!(added.is_err(), "{refused}");
     }
-    .clamped();
-    assert_eq!(extreme.max_attempts, 4);
-    assert_eq!(extreme.max_backoff_ms, 5_000);
-    assert_eq!(extreme.initial_backoff_ms, 5_000);
+    // A name tells only when it is looked up, at the send.
+    let named = address.replace("127.0.0.1", "localhost");
+    let channels = add_alert_channel(&store, &outside, channel(&named))?;
+    let test = send_test_alert(&store, &outside, &channels[0].id).await?;
+    assert_eq!(test.status, AlertOutcome::Failed);
+    assert!(!test.error_text.contains("S3CRET"), "{}", test.error_text);
+    // Nor one the workspace excludes or denies.
+    let exclude = ScopeRule::try_from(ScopeRuleSpec {
+        kind: ScopeRuleKind::Exclude,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "localhost".to_string(),
+        host_regex: false,
+        port: None,
+        path: "/hook".to_string(),
+    })?;
+    let excluding = lab().with_rules(vec![exclude]);
+    assert!(add_alert_channel(&store, &excluding, channel(&named)).is_err());
+    let test = send_test_alert(&store, &excluding, &channels[0].id).await?;
+    assert_eq!(test.status, AlertOutcome::Failed);
+    let denied = ScopePolicy::new(vec![], vec!["localhost".to_string()], true);
+    let test = send_test_alert(&store, &denied, &channels[0].id).await?;
+    assert_eq!(test.status, AlertOutcome::Failed);
+    assert!(hits(&got).is_empty());
+    Ok(())
+}
 
-    let zero_attempts = AlertRetryPolicy {
-        max_attempts: 0,
-        initial_backoff_ms: 0,
-        max_backoff_ms: 0,
-    }
-    .clamped();
-    assert_eq!(zero_attempts.max_attempts, 1);
+#[tokio::test]
+async fn stop_all_drops_the_retries_and_not_the_next_finding()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[503]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "first", "high")?;
+    record(&store, "second", "high")?;
+    let (sending, slow) = (
+        store.clone(),
+        AlertRetryPolicy {
+            initial_backoff_ms: 5_000,
+            max_backoff_ms: 5_000,
+            ..FAST
+        },
+    );
+    let sending = tokio::spawn(async move { deliver_new_findings(&sending, &lab(), &slow).await });
+    until("the first try", || hits(&got).len() == 1).await?;
+    policy::stop::stop_all(Duration::from_secs(3)).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(3), sending).await???;
+    assert!(
+        stopped
+            .iter()
+            .all(|sent| sent.status == AlertOutcome::Stopped)
+    );
+    assert_eq!((stopped.len(), hits(&got).len()), (2, 1));
 
-    // Recorded deliveries exist in store
-    assert_eq!(store.list_alert_deliveries(10)?.len(), 3);
+    record(&store, "third", "high")?;
+    let sent = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert_eq!(sent[0].status, AlertOutcome::Sent);
     Ok(())
 }
 

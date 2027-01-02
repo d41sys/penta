@@ -324,6 +324,17 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     }
     if case.ends_with("settings") {
         seed_profiles(&folder, &store);
+        seed_alerts(&store);
+    }
+    // A plugin of the registry is for it.
+    if case.ends_with("extensions") {
+        let host = domain::AssetNode {
+            id: "host:shop.example".to_string(),
+            kind: domain::AssetKind::Host,
+            label: "shop.example".to_string(),
+            metadata: serde_json::json!({ "server": "nginx/1.27.3" }),
+        };
+        store.upsert_asset(&host, T0).unwrap();
     }
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();
@@ -342,6 +353,31 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
+}
+
+/// How the last alerts went: one taken, one the service refused.
+fn seed_alerts(store: &WorkspaceStore) {
+    for (status, error_text) in [
+        (domain::AlertOutcome::Sent, ""),
+        (
+            domain::AlertOutcome::Failed,
+            "the service answered 404: no_service",
+        ),
+    ] {
+        store
+            .record_alert_delivery(&domain::AlertDeliveryRecord {
+                id: 0,
+                channel_id: "channel-1".to_string(),
+                channel_name: "Security team".to_string(),
+                timestamp_ms: T0,
+                status,
+                http_status: None,
+                latency_ms: 80,
+                error_text: error_text.to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .unwrap();
+    }
 }
 
 /// A host of the Site map's own, after every other: a page's inline script and a bundle that

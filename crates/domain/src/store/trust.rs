@@ -77,6 +77,7 @@ const NOT_GRANTING: &[&str] = &[
     "agent_chats_v1",
     "agent_run_limits_json",
     "agent_staged_lessons_v1",
+    "alert_channels",
     "app_log_prefs_v1",
     "assessment_identity_json",
     "authz_results",

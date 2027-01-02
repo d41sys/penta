@@ -4,6 +4,8 @@
 #[macro_use]
 mod out;
 
+mod alerts_cmd;
+mod archive_receipt;
 mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
@@ -227,6 +229,12 @@ enum Commands {
     HostRule {
         #[command(subcommand)]
         action: traffic_cmd::HostRuleAction,
+    },
+    /// Tell Slack, Discord, Telegram, DingTalk, Feishu, WeCom or a webhook of new findings.
+    /// Findings any command or the desktop app records are sent while it runs.
+    Alerts {
+        #[command(subcommand)]
+        action: alerts_cmd::AlertsAction,
     },
     /// Search and inspect zero-bloat JIT plugins from a registry without installing.
     Plugin {
@@ -1074,6 +1082,10 @@ enum ArchiveCommands {
         workspace: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Sign a receipt of the archive with the key in this file (a 32-byte hex seed) and
+        /// write it beside the archive, as `<out>.receipt.json`.
+        #[arg(long, value_name = "FILE")]
+        sign_key_file: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1082,6 +1094,13 @@ enum ArchiveCommands {
     Verify {
         #[arg(long)]
         archive: PathBuf,
+        /// Also check the signed receipt beside the archive against the signer's public key
+        /// (64 hex characters).
+        #[arg(long, value_name = "PUBLIC_KEY")]
+        key: Option<String>,
+        /// The receipt, when it is not `<archive>.receipt.json`.
+        #[arg(long, value_name = "FILE", requires = "key")]
+        receipt: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -2506,6 +2525,7 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
         ArchiveCommands::Export {
             workspace,
             out,
+            sign_key_file,
             json: as_json,
         } => {
             if !workspace.is_dir() {
@@ -2515,6 +2535,10 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                 ));
             }
             ensure_not_symlink_output_path(&out)?;
+            let key = sign_key_file
+                .as_deref()
+                .map(archive_receipt::signing_key)
+                .transpose()?;
             let export_target = match out.parent() {
                 Some(parent) if parent.as_os_str().is_empty() => Path::new(".").join(&out),
                 _ => out.clone(),
@@ -2523,15 +2547,30 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
             // a refused export leaves an earlier archive there as it was.
             let summary = export_workspace_archive(&workspace, &export_target, now_epoch_ms())
                 .map_err(|e| e.to_string())?;
+            let signed = match &key {
+                Some(key) => {
+                    let exported = &summary.archive_blake3;
+                    let receipt = archive_receipt::sign(&out, exported, key, now_epoch_ms())
+                        .map_err(|e| {
+                            format!("{} was exported, but not signed: {e}", out.display())
+                        })?;
+                    Some((receipt, key.public_key_hex()))
+                }
+                None => None,
+            };
 
             if as_json {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "exported": true,
                     "archive_path": out.display().to_string(),
                     "file_count": summary.file_count,
                     "total_bytes": summary.total_bytes,
                     "archive_blake3": summary.archive_blake3,
                 });
+                if let Some((receipt, public_key)) = &signed {
+                    payload["receipt_path"] = receipt.display().to_string().into();
+                    payload["public_key"] = public_key.as_str().into();
+                }
                 let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 println!("{text}");
             } else {
@@ -2542,25 +2581,46 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                     summary.total_bytes,
                     summary.archive_blake3
                 );
+                if let Some((receipt, public_key)) = &signed {
+                    println!("Signed receipt: {}", receipt.display());
+                    println!("Public key, to give to whoever checks it: {public_key}");
+                }
             }
             Ok(())
         }
         ArchiveCommands::Verify {
             archive,
+            key,
+            receipt,
             json: as_json,
         } => {
             ensure_archive_file_readable(&archive)?;
             // Read through without unpacking: the workspace may not fit the temporary disk.
             let report = verify_workspace_archive(&archive).map_err(|e| e.to_string())?;
+            let receipt = receipt.unwrap_or_else(|| archive_receipt::beside(&archive));
+            let signed = key
+                .as_deref()
+                .map(|key| archive_receipt::check(&archive, &receipt, key))
+                .transpose()?;
+            if signed.is_none() && receipt.is_file() {
+                eprintln!(
+                    "{} was not checked: give the signer's public key with --key.",
+                    receipt.display()
+                );
+            }
 
             if as_json {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "verified": true,
                     "archive_path": archive.display().to_string(),
                     "file_count": report.file_count,
                     "total_bytes": report.archive_bytes,
                     "archive_blake3": report.archive_blake3,
                 });
+                if let Some(signed) = &signed {
+                    payload["signature_verified"] = true.into();
+                    payload["signed_at_ms"] = signed.signed_at_ms.into();
+                }
                 let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 println!("{text}");
             } else {
@@ -2571,6 +2631,12 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                     report.archive_bytes,
                     report.archive_blake3
                 );
+                if let Some(signed) = &signed {
+                    println!(
+                        "Signature OK: signed with this key on {}, and not changed since",
+                        domain::format_epoch_ms_iso8601(signed.signed_at_ms)
+                    );
+                }
             }
             Ok(())
         }
@@ -3427,6 +3493,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         Commands::Script { action } => Some(Existing(action.workspace())),
         Commands::Scope { action } => action.writes().map(Existing),
         Commands::HostRule { action } => action.writes().map(Existing),
+        Commands::Alerts { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
             reject,
@@ -3510,6 +3577,30 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Docs { .. }
         // Writes only Penta's own record of what is trusted.
         | Commands::Trust { .. } => None,
+    }
+}
+
+/// The workspace `command` may record findings in, so alerts are sent while it runs. Not of a
+/// command that replaces the database, nor of one that only changes settings.
+fn records_findings(command: &Commands) -> Option<&Path> {
+    match command {
+        Commands::Proxy { .. }
+        | Commands::Retest { .. }
+        | Commands::Replay { .. }
+        | Commands::ImportHar { .. }
+        | Commands::ImportApi { .. }
+        | Commands::ImportBurp { .. }
+        | Commands::Agent { .. }
+        | Commands::Ingest { .. }
+        | Commands::IngestCapture { .. }
+        | Commands::Script { .. }
+        | Commands::Mcp { .. }
+        | Commands::Workflow { .. }
+        | Commands::Bench { .. } => match writer_workspace(command) {
+            Some(Writes::Existing(dir)) => Some(dir),
+            Some(Writes::Creates(_)) | None => None,
+        },
+        _ => None,
     }
 }
 
@@ -3680,12 +3771,7 @@ fn allow_blocked_skill(id: &str, workspace: &Path) -> Result<(), String> {
 /// `penta-cli plugin sign`: write `penta.sig` for the files an install of `bundle` publishes.
 fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<(), String> {
     let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
-    let seed = Zeroizing::new(
-        fs::read_to_string(key_file)
-            .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?,
-    );
-    let key = SigningKeyPair::from_seed_hex(&seed)
-        .map_err(|e| format!("{} is not a 32-byte hex seed: {e}", key_file.display()))?;
+    let key = archive_receipt::signing_key(key_file)?;
     plugins::provenance::sign_bundle(bundle, &manifest, key_id, &key).map_err(|e| e.to_string())?;
     println!(
         "Signed {} {} as '{key_id}' (public key {})",
@@ -3718,6 +3804,7 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Agent(_)
         | Commands::Script { .. }
         | Commands::Ingest { .. }
+        | Commands::Alerts { .. }
         | Commands::ImportApi { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
         Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
@@ -3916,7 +4003,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         // A folder that is not there is the command's own error.
         Some(Writes::Existing(_)) | None => None,
     };
-    let result: Result<(), String> = match cli.command {
+    let alerts =
+        records_findings(&cli.command).map(|dir| alerts_cmd::Sending::start(dir.to_path_buf()));
+    let result = Box::pin(run_command(cli.command)).await;
+    if let Some(alerts) = alerts {
+        alerts.finish().await;
+    }
+    result
+}
+
+async fn run_command(command: Commands) -> Result<ExitCode, String> {
+    let result: Result<(), String> = match command {
         Commands::Tries {
             workspace,
             host,
@@ -3988,6 +4085,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Hook { action } => traffic_cmd::hook(action),
         Commands::Script { action } => script_cmd::run(action).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
+        Commands::Alerts { action } => alerts_cmd::run(action).await,
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
         Commands::Scope { action } => scope_cmd::run(action),
         Commands::ModelLog {
@@ -5445,6 +5543,9 @@ enum Stoppable {
     Itself,
     /// It is dropped where it stands.
     Dropped,
+    /// It reads what it was given to the end; only the alerts it sends meanwhile end. A signal
+    /// ends it at once.
+    OnlyAlerts,
 }
 
 fn stoppable(command: &Commands) -> Stoppable {
@@ -5463,7 +5564,13 @@ fn stoppable(command: &Commands) -> Stoppable {
         | Commands::Retest { .. }
         | Commands::Workflow { .. }
         | Commands::Mcp { .. }
+        | Commands::Alerts { .. }
         | Commands::Bench { .. } => Stoppable::Dropped,
+        Commands::Ingest { .. }
+        | Commands::IngestCapture { .. }
+        | Commands::ImportHar { .. }
+        | Commands::ImportBurp { .. }
+        | Commands::ImportApi { .. } => Stoppable::OnlyAlerts,
         _ => Stoppable::No,
     }
 }
@@ -5488,9 +5595,15 @@ fn interrupted() -> Option<i32> {
     Some(SIGNAL.load(std::sync::atomic::Ordering::SeqCst)).filter(|signal| *signal != 0)
 }
 
+/// This process's entry among those `penta-cli stop` asks, while it has one.
+static STOP_ENTRY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// End the children and leave, as a process a signal ended.
 fn end_now(signal: i32) -> ! {
     policy::stop::end_children();
+    if let Some(file) = STOP_ENTRY.get() {
+        let _ = std::fs::remove_file(file);
+    }
     std::process::exit(128 + signal);
 }
 
@@ -5503,7 +5616,7 @@ fn heed_termination(how: Stoppable) -> std::io::Result<()> {
     policy::stop::on_termination(move |signal| {
         // Before anything ends: the command, returning because its work did, reads it.
         SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
-        if asked || how == Stoppable::No {
+        if asked || matches!(how, Stoppable::No | Stoppable::OnlyAlerts) {
             end_now(signal);
         }
         asked = true;
@@ -5544,6 +5657,9 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let endpoint = endpoint
         .inspect_err(|err| eprintln!("warning: `penta-cli stop` cannot reach this command: {err}"))
         .ok();
+    if let Some(endpoint) = &endpoint {
+        let _ = STOP_ENTRY.set(endpoint.file().to_path_buf());
+    }
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
         if STARTED.is_stopped() {
