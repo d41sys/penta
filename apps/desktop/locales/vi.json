@@ -7867,7 +7867,7 @@
   "blue_crypto.cov.forgotten": "Đã bỏ kết quả của {rule}.",
   "blue_crypto.cov.some_countermeasures": "Chỉ hiện tối đa ba biện pháp; D3FEND có thể có thêm.",
   "blue_crypto.cov.why_no_harmless_case": "Quy tắc bắt được sự kiện tấn công thử lúc {at}, nhưng chưa có phép thử vô hại nào cho thấy nó biết im lặng. Hãy thêm một phép thử.",
-  "blue_crypto.cov.why_case_not_run": "Một phép thử của quy tắc không chạy được lúc {at}, nên các phép thử chưa cho thấy điều gì.",
+  "blue_crypto.cov.why_case_not_run": "Quy tắc hoặc một phép thử của nó không chạy được lúc {at}, nên các phép thử chưa cho thấy điều gì.",
   "sessions.extractor.cookies": "Chỉ cookie (Set-Cookie)",
   "sessions.extractor.json": "JSON pointer",
   "sessions.extractor.delimiters": "Đoạn giữa hai dấu phân cách",

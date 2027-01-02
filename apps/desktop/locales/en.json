@@ -7834,7 +7834,7 @@
   "blue_crypto.cov.forgotten": "The result of {rule} is forgotten.",
   "blue_crypto.cov.some_countermeasures": "At most three countermeasures are shown; D3FEND may list more.",
   "blue_crypto.cov.why_no_harmless_case": "The rule caught its test attack on {at}, but no harmless test case shows that it can stay quiet. Add one.",
-  "blue_crypto.cov.why_case_not_run": "A test case of the rule could not run on {at}, so its tests show nothing.",
+  "blue_crypto.cov.why_case_not_run": "The rule, or a test case of it, could not run on {at}, so its tests show nothing.",
   "sessions.extractor.cookies": "Cookies only (Set-Cookie)",
   "sessions.extractor.json": "JSON pointer",
   "sessions.extractor.delimiters": "Text between delimiters",

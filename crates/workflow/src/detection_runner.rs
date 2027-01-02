@@ -185,6 +185,7 @@ pub fn run_detection_test_suite(
     }
 
     let compiled = compile_rule(rule)?;
+    compiled.as_its_tool_reads_it()?;
     let rule_name = compiled.name().to_string();
 
     let mut tp = 0usize;
@@ -272,6 +273,7 @@ pub fn export_detection_rule_pack(
 ) -> Result<DetectionRulePack, DetectionError> {
     validate_rule_bounds(&rule.source)?;
     let compiled = compile_rule(rule)?;
+    compiled.as_its_tool_reads_it()?;
 
     match compiled {
         CompiledRule::Sigma(sigma) => export_from_sigma(&sigma),
@@ -324,6 +326,19 @@ impl CompiledRule {
             Self::Yara(r) => &r.name,
             Self::Sigma(r) => &r.title,
             Self::Falco(r) => &r.name,
+        }
+    }
+
+    /// Refuses a rule that is readable, but that its own tool would run as another one.
+    fn as_its_tool_reads_it(&self) -> Result<(), DetectionError> {
+        match self {
+            Self::Yara(YaraRule {
+                refused: Some(why), ..
+            }) => Err(DetectionError::InvalidYara(why.clone())),
+            Self::Falco(FalcoRule {
+                refused: Some(why), ..
+            }) => Err(DetectionError::InvalidFalco(why.clone())),
+            _ => Ok(()),
         }
     }
 
@@ -426,6 +441,8 @@ struct YaraRule {
     description: Option<String>,
     strings: BTreeMap<String, YaraPattern>,
     condition: YaraCondExpr,
+    /// Why YARA would report no match of it, so that nothing is run with it.
+    refused: Option<String>,
 }
 
 impl YaraRule {
@@ -589,14 +606,12 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
     let rule_idx = trimmed
         .find("rule")
         .ok_or_else(|| DetectionError::InvalidYara("missing `rule <name>` header".to_string()))?;
-    if let Some(kind) = trimmed[..rule_idx]
+    let refused = trimmed[..rule_idx]
         .split_whitespace()
         .find(|word| matches!(*word, "private" | "global"))
-    {
-        return Err(DetectionError::InvalidYara(format!(
-            "a {kind} rule reports no match of its own, so a test of it shows nothing"
-        )));
-    }
+        .map(|kind| {
+            format!("a {kind} rule reports no match of its own, so a test of it shows nothing")
+        });
     let after_rule = trimmed[rule_idx + 4..].trim_start();
     let brace_open = after_rule
         .find('{')
@@ -643,6 +658,7 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
         description,
         strings,
         condition,
+        refused,
     })
 }
 
@@ -1947,6 +1963,8 @@ struct FalcoRule {
     desc: Option<String>,
     priority: Option<String>,
     condition: FalcoExpr,
+    /// Why Falco would read it as another rule, so that nothing is run with it.
+    refused: Option<String>,
 }
 
 impl FalcoRule {
@@ -1966,38 +1984,32 @@ fn is_set(map: &serde_yaml_ng::Mapping, key: &str) -> bool {
     }
 }
 
-fn not_read(what: &str) -> DetectionError {
-    DetectionError::InvalidFalco(format!(
-        "Penta does not read `{what}`, and it changes what Falco matches"
-    ))
+fn not_read(what: &str) -> String {
+    format!("Penta does not read `{what}`, and it changes what Falco matches")
 }
 
-/// Refuses a rule that Falco would read as another one: by a part of it that is not read here,
-/// or by a later entry for the same rule.
-fn unchanged_elsewhere(
-    doc: &YamlValue,
-    rule: &serde_yaml_ng::Mapping,
-) -> Result<(), DetectionError> {
-    if let Some(key) = ["exceptions", "append", "override"]
-        .into_iter()
-        .find(|key| is_set(rule, key))
-    {
-        return Err(not_read(key));
-    }
+/// Why Falco would read `rule` as another one than is read here: by a part of it that is not
+/// read, or by a later entry for the same rule.
+fn unlike_falco(doc: &YamlValue, rule: &serde_yaml_ng::Mapping) -> Option<String> {
     let entries = || doc.as_sequence().into_iter().flatten();
+    let appended = entries()
+        .filter_map(YamlValue::as_mapping)
+        .filter(|item| item.contains_key("list"))
+        .find_map(|item| ["append", "override"].into_iter().find(|k| is_set(item, k)));
+    let unread = ["exceptions", "append", "override"]
+        .into_iter()
+        .find(|key| is_set(rule, key));
+    if let Some(key) = unread.or(appended) {
+        return Some(not_read(key));
+    }
     let name = rule.get("rule");
-    let entries_of_it = entries().filter(|item| item.get("rule") == name).count();
-    if entries_of_it > 1 {
-        return Err(DetectionError::InvalidFalco(
+    if entries().filter(|item| item.get("rule") == name).count() > 1 {
+        return Some(
             "the file has more than one entry for this rule, and Falco joins them".to_string(),
-        ));
+        );
     }
-    if rule.get("enabled").and_then(YamlValue::as_bool) == Some(false) {
-        return Err(DetectionError::InvalidFalco(
-            "the rule is turned off (`enabled: false`), so Falco never fires it".to_string(),
-        ));
-    }
-    Ok(())
+    (rule.get("enabled").and_then(YamlValue::as_bool) == Some(false))
+        .then(|| "the rule is turned off (`enabled: false`), so Falco never fires it".to_string())
 }
 
 fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
@@ -2011,11 +2023,6 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
         let mut found = None;
         for item in seq {
             if let Some(m) = item.as_mapping() {
-                if m.contains_key("list")
-                    && let Some(key) = ["append", "override"].into_iter().find(|k| is_set(m, k))
-                {
-                    return Err(not_read(key));
-                }
                 if let Some(list_name) = yaml_map_str(m, "list")
                     && let Some(items) = m
                         .get(YamlValue::String("items".to_string()))
@@ -2041,8 +2048,6 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
             "Falco rule must be a YAML mapping or sequence of mappings".to_string(),
         ));
     };
-
-    unchanged_elsewhere(&doc, rule_map)?;
 
     let name = yaml_map_str(rule_map, "rule")
         .filter(|s| !s.trim().is_empty())
@@ -2082,6 +2087,7 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
         desc,
         priority,
         condition,
+        refused: unlike_falco(&doc, rule_map),
     })
 }
 

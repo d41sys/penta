@@ -1220,87 +1220,144 @@ items:
 
     #[test]
     fn an_account_of_five_thousand_users_and_two_hundred_policies_is_joined() {
-        let many = |n: usize, one: &dyn Fn(usize) -> Value| (0..n).map(one).collect::<Vec<_>>();
-        let arn = |what: &str, i: usize| format!("arn:aws:iam::123456789012:{what}{i}");
-        let all = "arn:aws:iam::aws:policy/AdministratorAccess";
-        // Everyone manages their own keys, as AWS's own example has it, and is in one of 40
-        // groups with five policies each; some are admins.
-        let own_keys = json!({ "Statement": [{
-            "Effect": "Allow", "Action": ["iam:*AccessKey*", "iam:*LoginProfile"],
-            "Resource": "arn:aws:iam::*:user/${aws:username}"
-        }] });
-        let users = many(5_000, &|i| {
-            let admin = if i < 50 {
-                json!([{ "PolicyArn": all }])
-            } else {
-                json!([])
+        for bounded in [false, true] {
+            let edge = "arn:aws:iam::123456789012:policy/edge";
+            let many = |n: usize, one: &dyn Fn(usize) -> Value| (0..n).map(one).collect::<Vec<_>>();
+            let arn = |what: &str, i: usize| format!("arn:aws:iam::123456789012:{what}{i}");
+            let all = "arn:aws:iam::aws:policy/AdministratorAccess";
+            // Everyone manages their own keys, as AWS's own example has it, and is in one of 40
+            // groups with five policies each; some are admins.
+            let own_keys = json!({ "Statement": [{
+                "Effect": "Allow", "Action": ["iam:*AccessKey*", "iam:*LoginProfile"],
+                "Resource": "arn:aws:iam::*:user/${aws:username}"
+            }] });
+            let users = many(5_000, &|i| {
+                let admin = if i < 50 {
+                    json!([{ "PolicyArn": all }])
+                } else {
+                    json!([])
+                };
+                let mut user = json!({
+                    "Arn": arn("user/u", i), "GroupList": [format!("g{}", i % 40)],
+                    "UserPolicyList": [{ "PolicyDocument": own_keys }],
+                    "AttachedManagedPolicies": admin
+                });
+                if bounded {
+                    user["PermissionsBoundary"] = json!({ "PermissionsBoundaryArn": edge });
+                }
+                user
+            });
+            let groups = many(40, &|g| {
+                let attached = many(5, &|p| json!({ "PolicyArn": arn("policy/p", g * 5 + p) }));
+                json!({ "Arn": arn("group/g", g), "AttachedManagedPolicies": attached })
+            });
+            let policies = many(200, &|i| {
+                let document = json!({ "Statement": [
+                    { "Effect": "Allow", "Action": "iam:PassRole", "Resource": arn("role/app-", i) },
+                    { "Effect": "Allow", "Action": "iam:CreateAccessKey",
+                      "Resource": format!("arn:aws:iam::*:user/u{i}?") },
+                    { "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+                      "Resource": format!("arn:aws:secretsmanager:*:*:secret:app-{i}/*") }
+                ] });
+                json!({
+                    "Arn": arn("policy/p", i),
+                    "PolicyVersionList": [{ "IsDefaultVersion": true, "Document": document }]
+                })
+            });
+            let wide = json!({ "Statement": [{
+                "Effect": "Allow", "Action": ["iam:*", "secretsmanager:*"], "Resource": "*"
+            }] });
+            let boundary = json!({
+                "Arn": edge, "PolicyVersionList": [{ "IsDefaultVersion": true, "Document": wide }]
+            });
+            let policies = [policies, vec![boundary]].concat();
+            let roles = many(200, &|i| json!({ "Arn": arn("role/app-", i) }));
+            let account = json!({
+                "UserDetailList": users, "GroupDetailList": groups,
+                "RoleDetailList": roles, "Policies": policies
+            });
+            let all = graph(vec![read(IdentityFormat::AwsIam, &account.to_string())]);
+            let way = |from: usize, to: &str| {
+                all.path(&format!("aws:iam:{}", arn("user/u", from)), to)
+                    .map(|hops| hops.len())
             };
-            json!({
-                "Arn": arn("user/u", i), "GroupList": [format!("g{}", i % 40)],
-                "UserPolicyList": [{ "PolicyDocument": own_keys }],
-                "AttachedManagedPolicies": admin
-            })
-        });
-        let groups = many(40, &|g| {
-            let attached = many(5, &|p| json!({ "PolicyArn": arn("policy/p", g * 5 + p) }));
-            json!({ "Arn": arn("group/g", g), "AttachedManagedPolicies": attached })
-        });
-        let policies = many(200, &|i| {
-            let document = json!({ "Statement": [
-                { "Effect": "Allow", "Action": "iam:PassRole", "Resource": arn("role/app-", i) },
-                { "Effect": "Allow", "Action": "iam:CreateAccessKey",
-                  "Resource": format!("arn:aws:iam::*:user/u{i}?") },
-                { "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
-                  "Resource": format!("arn:aws:secretsmanager:*:*:secret:app-{i}/*") }
-            ] });
-            json!({
-                "Arn": arn("policy/p", i),
-                "PolicyVersionList": [{ "IsDefaultVersion": true, "Document": document }]
-            })
-        });
-        let roles = many(200, &|i| json!({ "Arn": arn("role/app-", i) }));
-        let account = json!({
-            "UserDetailList": users, "GroupDetailList": groups,
-            "RoleDetailList": roles, "Policies": policies
-        });
-        let all = graph(vec![read(IdentityFormat::AwsIam, &account.to_string())]);
-        let way = |from: usize, to: &str| {
-            all.path(&format!("aws:iam:{}", arn("user/u", from)), to)
-                .map(|hops| hops.len())
+            let role = |i: usize| format!("aws:iam:{}", arn("role/app-", i));
+            // By its group; what another group may do only by taking over one of its users.
+            assert_eq!(way(101, &role(105)), Some(3));
+            assert_eq!(way(101, &role(150)), Some(5));
+            // An admin gets to all of it.
+            assert_eq!(way(7, &role(150)), Some(3));
+        }
+    }
+
+    #[test]
+    fn a_user_a_role_denies_by_name_does_not_reach_it_through_its_group() {
+        let user = "arn:aws:iam::123456789012:user/ann";
+        let way = |denied: &str, more: &str| {
+            let text = format!(
+                r#"{{"UserDetailList": [{{"Arn": "{user}", "GroupList": ["ops"]}}],
+                "GroupDetailList": [{{"Arn": "arn:aws:iam::123456789012:group/ops",
+                    "GroupPolicyList": [{{"PolicyDocument": {{"Statement": [
+                        {{"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "{ROLE}"}}]}}}}]}}],
+                "RoleDetailList": [{{"Arn": "{ROLE}", "AssumeRolePolicyDocument": {{"Statement": [
+                    {{"Effect": "Allow", "Action": "sts:AssumeRole",
+                      "Principal": {{"AWS": "arn:aws:iam::123456789012:root"}}}},
+                    {{"Effect": "Deny", "Action": "sts:AssumeRole",
+                      "Principal": {{"AWS": "arn:aws:iam::123456789012:user/{denied}"}}{more}}}]}}}}]}}"#
+            );
+            graph(vec![read(IdentityFormat::AwsIam, &text)])
+                .path(&format!("aws:iam:{user}"), &format!("aws:iam:{ROLE}"))
         };
-        let role = |i: usize| format!("aws:iam:{}", arn("role/app-", i));
-        // By its group; what another group may do only by taking over one of its users.
-        assert_eq!(way(101, &role(105)), Some(3));
-        assert_eq!(way(101, &role(150)), Some(5));
-        // An admin gets to all of it.
-        assert_eq!(way(7, &role(150)), Some(3));
+        assert!(way("bob", "").is_some());
+        assert_eq!(way("ann", ""), None);
+        assert_eq!(way("an*", ""), None);
+        let maybe = way("ann", r#", "Condition": {"Bool": {"x": "y"}}"#).unwrap_or_default();
+        assert!(
+            maybe.iter().any(|h| h.doubts.contains(&Doubt::Condition)),
+            "{maybe:?}"
+        );
     }
 
     #[test]
     fn a_denied_user_does_not_have_the_right_of_its_group() {
         let user = "arn:aws:iam::123456789012:user/ann";
-        let way = |own: &str| {
-            let text = format!(
-                r#"{{"UserDetailList": [{{"Arn": "{user}", "GroupList": ["ops"],
-                    "UserPolicyList": [{{"PolicyDocument": {{"Statement": [{own}]}}}}]}}],
+        // Alone, and with another user of the same rights.
+        for twin in [false, true] {
+            let way = |own: &str| {
+                let one = |arn: &str| {
+                    format!(
+                        r#"{{"Arn": "{arn}", "GroupList": ["ops"], "UserPolicyList": [
+                        {{"PolicyDocument": {{"Statement": [{own}]}}}}]}}"#
+                    )
+                };
+                let mut users = one(user);
+                if twin {
+                    users = format!("{users}, {}", one("arn:aws:iam::123456789012:user/bob"));
+                }
+                let text = format!(
+                    r#"{{"UserDetailList": [{users}],
                 "GroupDetailList": [{{"Arn": "arn:aws:iam::123456789012:group/ops",
                     "GroupPolicyList": [{{"PolicyDocument": {{"Statement": [
                         {{"Effect": "Allow", "Action": "iam:PassRole", "Resource": "{ROLE}"}}]}}}}]}}]}}"#
+                );
+                graph(vec![read(IdentityFormat::AwsIam, &text)])
+                    .path(&format!("aws:iam:{user}"), &format!("aws:iam:{ROLE}"))
+            };
+            let deny = r#""Effect": "Deny", "Action": "iam:PassRole", "Resource": "*""#;
+            assert!(way("").is_some());
+            assert_eq!(way(&format!("{{{deny}}}")), None);
+            // A Deny of something else takes nothing away.
+            let other = deny.replace("PassRole", "CreateAccessKey");
+            assert!(way(&format!("{{{other}}}")).is_some());
+            let maybe = way(&format!(
+                r#"{{{deny}, "Condition": {{"Bool": {{"x": "y"}}}}}}"#
+            ));
+            let maybe = maybe.unwrap_or_default();
+            assert!(
+                maybe.iter().any(|h| h.doubts.contains(&Doubt::Condition)),
+                "{maybe:?}"
             );
-            graph(vec![read(IdentityFormat::AwsIam, &text)])
-                .path(&format!("aws:iam:{user}"), &format!("aws:iam:{ROLE}"))
-        };
-        let deny = r#""Effect": "Deny", "Action": "iam:PassRole", "Resource": "*""#;
-        assert!(way("").is_some());
-        assert_eq!(way(&format!("{{{deny}}}")), None);
-        let maybe = way(&format!(
-            r#"{{{deny}, "Condition": {{"Bool": {{"x": "y"}}}}}}"#
-        ));
-        let maybe = maybe.unwrap_or_default();
-        assert!(
-            maybe.iter().any(|h| h.doubts.contains(&Doubt::Condition)),
-            "{maybe:?}"
-        );
+        }
     }
 
     #[test]

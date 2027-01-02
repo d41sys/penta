@@ -114,8 +114,8 @@ pub struct RuleProof {
 }
 
 impl RuleProof {
-    /// What a test of `rule` showed; `report` is none when a case could not be run. None when
-    /// the rule cannot be read.
+    /// What a test of `rule` showed; `report` is none when the rule or a case could not be
+    /// run. None when the rule cannot be read.
     #[must_use]
     pub fn of_test(
         rule: &DetectionRuleInput,
@@ -799,26 +799,32 @@ mod tests {
             shown(DetectionRuleKind::Yara, yara, &[case(true, "bash")]),
             Some((only, RuleResult::NoHarmlessCase))
         );
-        // Falco and YARA would read these as other rules than the test ran.
+        // Falco and YARA would read these as other rules, so nothing is run; each still says which
+        // rule it is, so that what it showed before goes.
+        let not_run = |technique: &str| Some((vec![technique.to_string()], RuleResult::CaseNotRun));
         let both = [attack, harmless];
         for more in [
             "  exceptions:\n  - {name: known, fields: [proc.name], values: [[bash]]}\n",
             "  enabled: false\n",
             "- rule: shell\n  append: true\n  condition: and proc.name != bash\n",
+            "- list: shells\n  append: true\n  items: [zsh]\n",
         ] {
             let source = falco.replacen("- rule: dump", &format!("{more}- rule: dump"), 1);
             assert_eq!(
                 shown(DetectionRuleKind::Falco, &source, &both),
-                None,
+                not_run("T1059"),
                 "{more}"
             );
         }
         let empty = falco.replacen("  tags", "  exceptions: []\n  tags", 1);
-        assert!(shown(DetectionRuleKind::Falco, &empty, &both).is_some());
+        assert_eq!(
+            shown(DetectionRuleKind::Falco, &empty, &both),
+            Some((vec!["T1059".to_string()], RuleResult::Caught))
+        );
         let private = yara.replace("rule shell", "private rule shell");
         assert_eq!(
             shown(DetectionRuleKind::Yara, &private, &[case(true, "bash")]),
-            None
+            not_run("T1059")
         );
     }
 
