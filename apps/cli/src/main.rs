@@ -1987,8 +1987,25 @@ fn resolve_vault_workspace_id(layout: &WorkspaceLayout) -> String {
         .to_string()
 }
 
+/// Say once which database is worked on when the folder holds two: the desktop app opens the
+/// same one.
+fn say_which_database(db: &Path) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(other) = domain::other_database(db) {
+        SAID.call_once(|| {
+            eprintln!(
+                "note: this workspace has two databases. Using {}, as the desktop app does. What \
+                 is only in {} is not shown.",
+                db.display(),
+                other.display()
+            );
+        });
+    }
+}
+
 /// [`open_store`] for a guest, which never creates or upgrades a database (see [`enter`]).
 fn open_guest_store(db: &Path) -> Result<WorkspaceStore, String> {
+    say_which_database(db);
     let store = WorkspaceStore::open_current(db).map_err(|e| e.to_string())?;
     move_secrets_out(&store);
     Ok(store)
@@ -1997,6 +2014,7 @@ fn open_guest_store(db: &Path) -> Result<WorkspaceStore, String> {
 /// Open the workspace database at `db` to work in it: secrets an older version left in the
 /// workspace folder are moved out first, before anything that reads the folder runs.
 fn open_store(db: &Path) -> Result<WorkspaceStore, String> {
+    say_which_database(db);
     let store = WorkspaceStore::open(db).map_err(|e| e.to_string())?;
     move_secrets_out(&store);
     move_mcp_headers_out(&store);
@@ -2388,6 +2406,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                 (None, true) => None,
             };
 
+            backup_cmd::require_database(&workspace)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
@@ -2412,8 +2431,11 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             }
 
             let backups = store.take_purge_notice().unwrap_or_default();
+            let other = domain::other_database(&layout.db_file).map(|db| db.display().to_string());
             if as_json {
                 let out = serde_json::json!({
+                    "database": layout.db_file.display().to_string(),
+                    "database_not_purged": other,
                     "backups_removed": backups.removed,
                     "backups_still_holding_it": backups.kept,
                     "backup_trouble": backups.trouble,
@@ -2428,8 +2450,11 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             } else {
                 println!(
                     "Purged {deleted_traffic} traffic record(s) (scope={scope_label}) from {}",
-                    layout.root.display()
+                    layout.db_file.display()
                 );
+                if let Some(other) = other {
+                    println!("Not purged: {other}, the other database in this folder.");
+                }
                 if sends_kept {
                     println!("{}", domain::MODEL_SENDS_KEPT);
                 }
@@ -2455,6 +2480,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             workspace,
             json: as_json,
         } => {
+            backup_cmd::require_database(&workspace)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
@@ -2611,6 +2637,7 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                     "file_count": summary.file_count,
                     "total_bytes": summary.total_bytes,
                     "archive_blake3": summary.archive_blake3,
+                    "replaced_databases": summary.replaced_databases,
                 });
                 let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 println!("{text}");
@@ -2623,6 +2650,9 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                     summary.total_bytes,
                     summary.archive_blake3
                 );
+                for replaced in &summary.replaced_databases {
+                    println!("The database it replaced is kept at {replaced}");
+                }
             }
             Ok(())
         }
@@ -3616,6 +3646,7 @@ async fn install_plugin_bundle(
         )
         .await
         .map_err(|e| e.to_string())?;
+        agent::claim_skill_folder(workspace, &manifest.id)?;
         installer::finalize_install(workspace, &incoming, &manifest, replace, check)
             .map_err(|e| e.to_string())
     }
@@ -3809,6 +3840,7 @@ fn enter(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
 /// Open the database for a command that only reads, beside whoever writes it. One that is
 /// missing or needs an upgrade is first upgraded alone.
 fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
+    say_which_database(&layout.db_file);
     if layout.db_file.is_file() {
         match WorkspaceStore::open_read_only(&layout.db_file) {
             Err(domain::StoreError::NeedsUpgrade) => {}

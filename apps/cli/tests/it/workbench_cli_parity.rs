@@ -791,3 +791,72 @@ fn storage_backs_up_lists_restores_and_salvages() -> Result<(), Box<dyn std::err
     assert!(salvaged.contains("Every row was read."), "{salvaged}");
     Ok(())
 }
+
+#[test]
+fn storage_clean_up_works_on_the_database_the_workspace_has()
+-> Result<(), Box<dyn std::error::Error>> {
+    // No database: an error, and none is made.
+    let empty_dir = unique_temp_dir("storage-no-database");
+    let empty = path_str(&empty_dir);
+    fs::create_dir_all(&empty_dir)?;
+    for args in [
+        vec!["storage", "gc", "--workspace", &empty],
+        vec!["storage", "purge", "--all", "--workspace", &empty],
+    ] {
+        let out = run_penta(&args)?;
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr_str(&out).contains("no workspace database"));
+        for name in domain::DATABASE_NAMES {
+            assert!(!empty_dir.join(name).exists(), "{args:?} made {name}");
+        }
+    }
+    let _ = fs::remove_dir_all(&empty_dir);
+
+    // An older workspace: its database is `workspace.db`.
+    let ws_dir = unique_temp_dir("storage-older-database");
+    let ws = path_str(&ws_dir);
+    let made = init_test_workspace(&ws_dir)?;
+    fs::rename(&made.db_file, ws_dir.join("workspace.db"))?;
+    let layout = WorkspaceLayout::from_root(&ws_dir);
+    let blobs = BlobStore::open(&layout.blobs_dir)?;
+    let hash = blobs.put(b"an old response body", &domain::blobs::pin())?;
+    let written = SystemTime::now() - 2 * domain::blobs::BLOB_REMOVAL_GRACE;
+    File::open(layout.blobs_dir.join(&hash[..2]).join(&hash))?.set_modified(written)?;
+    WorkspaceStore::open(ws_dir.join("workspace.db"))?.record_traffic_with_fts(
+        &TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: "old.lab.local".to_string(),
+            path: "/".to_string(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: Some(hash.clone()),
+            request_headers_json: "{}".to_string(),
+            response_headers_json: "{}".to_string(),
+            ..TrafficRecord::default()
+        },
+        "",
+        "",
+    )?;
+    let gc = run_penta(&["storage", "gc", "--workspace", &ws])?;
+    assert!(gc.status.success(), "{}", stderr_str(&gc));
+    assert_eq!(blobs.get(&hash)?, b"an old response body");
+    assert!(!ws_dir.join("workspace.sqlite").exists());
+
+    // With both, the one used is said, and the one not purged too.
+    drop(WorkspaceStore::open(ws_dir.join("workspace.sqlite"))?);
+    let purged = run_penta(&["storage", "purge", "--all", "--json", "--workspace", &ws])?;
+    assert!(purged.status.success(), "{}", stderr_str(&purged));
+    assert_eq!(stderr_str(&purged).matches("two databases").count(), 1);
+    let said: Value = serde_json::from_str(&stdout_str(&purged))?;
+    assert_eq!(said["deleted_traffic"], 1);
+    assert_eq!(said["database"], path_str(&ws_dir.join("workspace.db")));
+    assert_eq!(
+        said["database_not_purged"],
+        path_str(&ws_dir.join("workspace.sqlite"))
+    );
+
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}

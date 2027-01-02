@@ -57,6 +57,7 @@ impl WorkspaceStorageConfig {
 }
 
 /// Portable engagement folder layout (`penta.yaml`, `workspace.sqlite`, `blobs/`, `findings/`, `plugins/`, `notes.md`).
+/// The database is the one [`crate::workspace_database`] names when the layout is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceLayout {
     pub root: PathBuf,
@@ -74,7 +75,7 @@ impl WorkspaceLayout {
         let root = root.as_ref().to_path_buf();
         Self {
             config_file: root.join("penta.yaml"),
-            db_file: root.join("workspace.sqlite"),
+            db_file: crate::workspace_database(&root),
             notes_file: root.join("notes.md"),
             blobs_dir: root.join("blobs"),
             findings_dir: root.join("findings"),

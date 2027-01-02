@@ -9,7 +9,7 @@ use proxy::{LISTENER_SETTINGS_KEY, ListenerSettings};
 /// here count too.
 pub fn missing_secrets(dir: &Path) -> Result<Vec<String>, String> {
     let mut missing = Vec::new();
-    for name in ["workspace.sqlite", "workspace.db"] {
+    for name in domain::DATABASE_NAMES {
         let db = dir.join(name);
         if !db.is_file() {
             continue;

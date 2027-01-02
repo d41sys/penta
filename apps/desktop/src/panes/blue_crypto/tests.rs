@@ -166,6 +166,27 @@ mod ui_path {
     }
 
     #[test]
+    fn the_demo_rules_leave_the_saved_ones_as_they_are() {
+        const KEY: &str = "blue_crypto.detection.v1";
+        let saved = r#"{"sigma":"title: Mine","cases":[]}"#;
+        let mut w = window(|store, _| store.set_kv(KEY, saved, 1).unwrap());
+        w.press("blue-crypto-tabs:2");
+        assert_eq!(w.rt.state().blue_crypto.detection.sigma, "title: Mine");
+
+        w.press("blue-crypto-det-demo");
+        w.press("blue-crypto-det-run");
+        let app = w.rt.state();
+        assert!(
+            app.blue_crypto
+                .detection
+                .sigma
+                .contains("Scanner user agent")
+        );
+        let kept = app.host.as_ref().unwrap().store.get_kv(KEY).unwrap();
+        assert_eq!(kept.as_deref(), Some(saved));
+    }
+
+    #[test]
     fn assessing_a_server_exporting_the_cbom_and_running_a_rule_work_from_the_pane() {
         let port = tls_server();
         let mut hit = 0;

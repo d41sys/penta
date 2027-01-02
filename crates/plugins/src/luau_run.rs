@@ -29,7 +29,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::luau::{
-    Decoded, attach_header_list, sandboxed_lua, set_decoders, validate_lua_value_bounds,
+    Decoded, attach_header_list, load_script, sandboxed_lua, set_decoders,
+    validate_lua_value_bounds,
 };
 use crate::record::{Evidence, Ledger, Report, Reporter};
 
@@ -691,7 +692,7 @@ fn call(
     let lua = sandboxed_lua(run.limits.memory, |lua| add_run_functions(lua, run))?;
     let interrupted = Rc::clone(run);
     lua.set_interrupt(move |_| interrupted.interrupt());
-    lua.load(source).set_name("=script.luau").exec()?;
+    load_script(&lua, source, "=script.luau")?.exec()?;
     let LuaValue::Function(function) = lua.globals().get::<LuaValue>(entry)? else {
         return Err(lua_error(format!(
             "the script does not define function `{entry}`"

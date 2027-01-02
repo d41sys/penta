@@ -59,9 +59,10 @@ pub use traffic_values::{
 mod backup;
 pub use backup::{
     BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
-    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
-    restore_backup, salvage_workspace, workspace_database,
+    DATABASE_NAMES, PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups,
+    newest_good_backup, other_database, restore_backup, salvage_workspace, workspace_database,
 };
+pub(crate) use backup::{keep_replaced, refuse_unfinished_restore};
 pub use trust::{
     InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, TrustStamp, adopt_used_workspaces,
     new_workspaces_local_only, set_new_workspaces_local_only, trust_problem, trust_stamp,
@@ -1088,13 +1089,67 @@ fn proof_observations(
     Ok(out)
 }
 
+/// Before any row goes: an error when what the proofs or the workspace's other database keep
+/// cannot be known.
+fn check_kept_blobs(conn: &Connection, blobs: &crate::blobs::BlobStore) -> Result<(), StoreError> {
+    proof_observations(conn, blobs)?;
+    named_by_other_database(conn, blobs)?;
+    Ok(())
+}
+
+/// What the other database in the folder of the one behind `conn` names (an older workspace
+/// may have both): the two share `blobs/`.
+fn named_by_other_database(
+    conn: &Connection,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<HashSet<String>, StoreError> {
+    let Some(path) = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| other_database(Path::new(path)))
+    else {
+        return Ok(HashSet::new());
+    };
+    let named = || {
+        let other = backup::read_only(&path)?;
+        let empty: bool =
+            other.query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| {
+                r.get(0)
+            })?;
+        if empty {
+            return Ok(HashSet::new());
+        }
+        refuse_newer_schema(&other)?;
+        referenced_blob_hashes_in(&other, blobs)
+    };
+    named().map_err(|source: StoreError| StoreError::OtherDatabase {
+        path: path.display().to_string(),
+        source: Box::new(source),
+    })
+}
+
 /// The blobs the replay rows name.
 fn evidence_hashes(conn: &Connection) -> Result<Vec<String>, StoreError> {
-    let mut stmt = conn.prepare(&blob_reference_query(("poc_replays", "evidence_blob_hash")))?;
+    let reference = ("poc_replays", "evidence_blob_hash");
+    if not_there_yet(conn, reference)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&blob_reference_query(reference))?;
     let hashes = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
     Ok(hashes)
+}
+
+/// Whether the database has no `table.column` because its schema is older than that: an archive,
+/// an export and a clean-up read such a database as it is.
+fn not_there_yet(conn: &Connection, (table, column): (&str, &str)) -> Result<bool, StoreError> {
+    let there: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?;
+    Ok(!there && upgrade_pending(conn)?)
 }
 
 /// The query listing every hash `table.column` names.
@@ -1159,6 +1214,15 @@ pub enum StoreError {
         hash: String,
         finding: String,
         source: crate::blobs::BlobError,
+    },
+    #[error(
+        "this workspace has a second database, {path}, which cannot be read, so the stored \
+         bodies it names are unknown and nothing was removed: {source}. If you do not need it, \
+         move it out of the workspace folder"
+    )]
+    OtherDatabase {
+        path: String,
+        source: Box<StoreError>,
     },
 }
 
@@ -4684,8 +4748,7 @@ impl WorkspaceStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tx = conn.transaction()?;
-            // Before any row goes: what proofs keep must be known.
-            proof_observations(&tx, blobs)?;
+            check_kept_blobs(&tx, blobs)?;
             ensure_deletion_tables(&tx)?;
             tx.execute("DELETE FROM temp.doomed_traffic", [])?;
             choose(&tx)?;
@@ -4779,7 +4842,11 @@ impl WorkspaceStore {
                 stmt.query_map([], |row| row.get(0))?
                     .collect::<Result<_, _>>()?
             };
-            let orphaned = orphaned_blobs(&tx, blobs)?;
+            let mut orphaned = orphaned_blobs(&tx, blobs)?;
+            if !orphaned.is_empty() {
+                let elsewhere = named_by_other_database(&tx, blobs)?;
+                orphaned.retain(|hash| !elsewhere.contains(hash));
+            }
             // A hash a row names again needs no removal; the others leave the queue only once
             // their file is gone (below), so a crash or a failed removal retries them.
             let mut settle = tx.prepare("DELETE FROM blob_removal_retries WHERE hash = ?1")?;
@@ -4884,7 +4951,7 @@ impl WorkspaceStore {
     }
 
     /// Every blob the workspace still needs: those rows name and those their proof manifests
-    /// (read from `blobs`) name.
+    /// (read from `blobs`) name, in the workspace's other database too when it has one.
     pub fn referenced_blob_hashes(
         &self,
         blobs: &crate::blobs::BlobStore,
@@ -4893,7 +4960,9 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        referenced_blob_hashes_in(&conn, blobs)
+        let mut named = referenced_blob_hashes_in(&conn, blobs)?;
+        named.extend(named_by_other_database(&conn, blobs)?);
+        Ok(named)
     }
 
     pub fn compact_storage(&self) -> Result<(), StoreError> {
@@ -4939,9 +5008,7 @@ pub(crate) fn referenced_blob_hashes_in(
 ) -> Result<HashSet<String>, StoreError> {
     let mut set: HashSet<String> = proof_observations(conn, blobs)?.into_iter().collect();
     for reference in BLOB_REFERENCES {
-        // An archive or export reads a database an earlier version made as it is; a table that
-        // version did not have names no blob.
-        if reference.0 == "finding_attachments" && !table_exists(conn, reference.0)? {
+        if not_there_yet(conn, reference)? {
             continue;
         }
         let mut stmt = conn.prepare(&blob_reference_query(reference))?;
@@ -4951,14 +5018,6 @@ pub(crate) fn referenced_blob_hashes_in(
         }
     }
     Ok(set)
-}
-
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )
 }
 
 /// Milliseconds since the epoch, for the blob removal queue.

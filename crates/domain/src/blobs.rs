@@ -1,6 +1,6 @@
 //! Content-addressed BLAKE3 blob storage for raw HTTP bodies and tool outputs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -144,7 +144,29 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 }
 
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    regular_file_len(path).is_some()
+}
+
+/// The bytes the regular file at `path` takes; `None` when there is no such file.
+fn regular_file_len(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len())
+}
+
+/// Hand what was written to `file` to the disk, so that after a crash its name cannot stand
+/// for an empty or short file. On a Mac this stops short of emptying the disk's own cache,
+/// which takes milliseconds for each body captured.
+fn sync(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        rustix::fs::fsync(file).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
+    }
 }
 
 /// The name a blob is moved to while its removal decides: `<hash>.del.<pid>.<seq>`.
@@ -277,7 +299,13 @@ pub struct BlobStore {
     root: PathBuf,
     max_bytes: usize,
     quota: Option<Arc<Quota>>,
+    /// The files known to hold their body, by hash, and the bytes each takes on disk. Shared by
+    /// every clone of a store.
+    whole: Arc<Mutex<HashMap<String, u64>>>,
 }
+
+/// Most files [`BlobStore`] remembers as whole; past it, it starts again.
+const MAX_WHOLE: usize = 65_536;
 
 /// The bound on the bytes all blobs take, shared by every clone of a store.
 #[derive(Debug)]
@@ -301,7 +329,39 @@ impl BlobStore {
             root: root.as_ref().to_path_buf(),
             max_bytes: MAX_BODY_BYTES,
             quota: None,
+            whole: Arc::default(),
         }
+    }
+
+    /// Whether the file at `target` holds the body `hash`. A crash or a failing disk can leave
+    /// a short or changed one, and a body stored again is the chance to mend it: the file is
+    /// read once, and from then on its length tells.
+    fn is_whole(&self, hash: &str, target: &Path) -> bool {
+        let Some(on_disk) = regular_file_len(target) else {
+            return false;
+        };
+        let known = self
+            .whole
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(hash)
+            .copied();
+        if known == Some(on_disk) {
+            return true;
+        }
+        if self.get(hash).is_err() {
+            return false;
+        }
+        self.remember_whole(hash, on_disk);
+        true
+    }
+
+    fn remember_whole(&self, hash: &str, on_disk: u64) {
+        let mut whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
+        if whole.len() >= MAX_WHOLE {
+            whole.clear();
+        }
+        whole.insert(hash.to_string(), on_disk);
     }
 
     /// The blob store of the workspace, bounded as its `penta.yaml` says
@@ -359,7 +419,7 @@ impl BlobStore {
         let target = self.path_for_hash(&hash)?;
         // A deletion must see this blob as just written. The second look catches a removal
         // that moved the file aside before the refresh: the body is then written again.
-        if refresh(&target) && is_regular_file(&target) {
+        if refresh(&target) && self.is_whole(&hash, &target) {
             return Ok(hash);
         }
         let parent = target.parent().ok_or_else(|| {
@@ -377,20 +437,23 @@ impl BlobStore {
         // New bodies are admitted and written one at a time, so each stored file is counted
         // once however many writers bring it.
         let mut used = quota.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if refresh(&target) && is_regular_file(&target) {
+        if refresh(&target) && self.is_whole(&hash, &target) {
             return Ok(hash);
         }
         let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        // A damaged file makes room for the one that takes its place.
+        let replaced = regular_file_len(&target).unwrap_or(0);
+        let after = |now: u64| now.saturating_sub(replaced).saturating_add(size);
         let (mut now, counted) = match *used {
             Some(now) => (now, false),
             None => (bytes_on_disk(&self.root)?, true),
         };
-        if now.saturating_add(size) > quota.limit {
+        if after(now) > quota.limit {
             // Another process may have removed blobs since the count.
             if !counted {
                 now = bytes_on_disk(&self.root)?;
             }
-            if now.saturating_add(size) > quota.limit {
+            if after(now) > quota.limit {
                 *used = Some(now);
                 return Err(BlobError::StoreFull {
                     size: data.len(),
@@ -399,7 +462,7 @@ impl BlobStore {
             }
         }
         self.write_new(data, parent, &hash, &target)?;
-        *used = Some(now.saturating_add(size));
+        *used = Some(after(now));
         Ok(hash)
     }
 
@@ -416,7 +479,11 @@ impl BlobStore {
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp = parent.join(format!("{hash}.tmp.{pid}.{seq}"));
-        if let Err(err) = fs::write(&tmp, data) {
+        let written = fs::File::create(&tmp).and_then(|mut file| {
+            file.write_all(data)?;
+            sync(&file)
+        });
+        if let Err(err) = written {
             let _ = fs::remove_file(&tmp);
             return Err(BlobError::Io(err));
         }
@@ -427,6 +494,7 @@ impl BlobStore {
             }
             return Err(BlobError::Io(err));
         }
+        self.remember_whole(hash, u64::try_from(data.len()).unwrap_or(u64::MAX));
         Ok(())
     }
 
@@ -722,6 +790,34 @@ mod tests {
             .unwrap_or(0);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("penta-blobs-{label}-{nanos}-{seq}"))
+    }
+
+    #[test]
+    fn a_body_stored_again_mends_a_file_that_does_not_hold_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_tmp("mend");
+        let body = b"a body that a crash cut short";
+        let store = BlobStore::open(&dir)?;
+        let hash = store.put(body, &pin())?;
+        let file = store.path_for_hash(&hash)?;
+        // The same process sees another length, a new one reads the file it finds.
+        for store in [store.clone(), BlobStore::open(&dir)?.with_quota(64)] {
+            fs::write(&file, b"")?;
+            assert!(store.get(&hash).is_err());
+            assert_eq!(store.put(body, &pin())?, hash);
+            assert_eq!(store.get(&hash)?, body);
+        }
+        let changed = BlobStore::open(&dir)?;
+        fs::write(&file, b"A BODY THAT A CRASH CUT SHORT")?;
+        changed.put(body, &pin())?;
+        assert_eq!(changed.get(&hash)?, body);
+        // What is mended takes the room of what was there.
+        let full = BlobStore::open(&dir)?.with_quota(body.len() as u64);
+        fs::write(&file, b"A BODY THAT A CRASH CUT SHORT")?;
+        full.put(body, &pin())?;
+        assert_eq!(full.get(&hash)?, body);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

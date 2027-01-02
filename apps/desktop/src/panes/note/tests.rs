@@ -109,6 +109,55 @@ fn a_note_attached_to_a_request_opens_from_that_request() {
     assert_eq!(attached(&again, &Attach::Request(8)), 0);
 }
 
+/// A note asked for before the pane was ever opened joins the notes on disk.
+#[test]
+fn a_note_made_before_the_notes_were_read_leaves_the_others_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = workspace(tmp.path(), "a");
+    let ws = a.join(".penta/workspace");
+    let listed = Meta {
+        id: "n1".to_string(),
+        title: "Note on request #7".to_string(),
+        attach: Some(Attach::Request(7)),
+    };
+    store::save_index(&ws, &[listed]).unwrap();
+
+    let mut rt = weft::Runtime::new(App::new(&a, true), crate::view, (1280.0, 800.0), 1.0, false);
+    crate::setup(&mut rt, true);
+    rt.update(|app, act| {
+        assert!(!app.note.loaded(), "nothing has read the notes yet");
+        new_note(app, act);
+        open_for(app, act, Attach::Request(7));
+    });
+    for _ in 0..20 {
+        rt.run_proxied();
+        rt.frame();
+    }
+    let titles = |index: &[Meta]| index.iter().map(|m| m.title.clone()).collect::<Vec<_>>();
+    let expected = ["Note on request #7", "Untitled note"];
+    assert_eq!(titles(rt.state().note.index()), expected);
+    assert_eq!(titles(&store::load_all(&ws).unwrap().index), expected);
+}
+
+/// With a list that cannot be read no note is made, and the list stays as it is.
+#[test]
+fn no_note_is_made_while_the_list_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = workspace(tmp.path(), "a");
+    let ws = a.join(".penta/workspace");
+    write_confined_workspace_file(&ws, "notes/index.json", "[{ half").unwrap();
+    let mut app = open(&a);
+    new_note(&mut app, &mut Act::default());
+    open_for(&mut app, &mut Act::default(), Attach::Request(7));
+    assert!(app.note.index().is_empty());
+    assert_eq!(
+        read_confined_workspace_file(&ws, "notes/index.json")
+            .unwrap()
+            .as_deref(),
+        Some("[{ half")
+    );
+}
+
 /// A write that lands after a newer one never replaces it.
 #[test]
 fn a_late_write_cannot_replace_a_newer_one() {

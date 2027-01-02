@@ -51,6 +51,28 @@ fn map_luau_err(err: mlua::Error) -> LuauError {
     }
 }
 
+/// The script `source`, ready to run: every script is loaded here, and only as Luau text. One
+/// that begins with a control character is not text.
+pub(crate) fn load_script<'a>(
+    lua: &Lua,
+    source: &'a str,
+    name: &str,
+) -> Result<mlua::Chunk<'a>, mlua::Error> {
+    if source
+        .bytes()
+        .next()
+        .is_some_and(|first| first < b' ' && !matches!(first, b'\t' | b'\r' | b'\n'))
+    {
+        return Err(mlua::Error::RuntimeError(
+            "the script is not Luau text".to_string(),
+        ));
+    }
+    Ok(lua
+        .load(source)
+        .set_name(name)
+        .set_mode(mlua::ChunkMode::Text))
+}
+
 fn new_sandboxed_lua() -> Result<Lua, LuauError> {
     new_sandboxed_lua_until(DEFAULT_MAX_INTERRUPT_TICKS, None)
 }
@@ -436,8 +458,7 @@ pub fn run_output_parser(script: &str, output: &str) -> Result<Option<ParsedOutp
     }
     let deadline = std::time::Instant::now() + PARSER_DEADLINE;
     let lua = new_sandboxed_lua_until(PARSER_MAX_TICKS, Some(deadline))?;
-    lua.load(script)
-        .set_name("parser.luau")
+    load_script(&lua, script, "parser.luau")?
         .exec()
         .map_err(map_luau_err)?;
     let LuaValue::Function(parse_fn) = lua.globals().get("parse")? else {
@@ -471,8 +492,7 @@ pub fn run_output_parser(script: &str, output: &str) -> Result<Option<ParsedOutp
 /// to be a function, without running any of them against traffic.
 pub fn validate_luau_http_hook(script: &str, fn_names: &[&str]) -> Result<(), LuauError> {
     let lua = new_sandboxed_lua()?;
-    lua.load(script)
-        .set_name("rewrite_hook.luau")
+    load_script(&lua, script, "rewrite_hook.luau")?
         .exec()
         .map_err(map_luau_err)?;
     for name in fn_names {
@@ -491,8 +511,7 @@ pub fn run_luau_http_hook(
     payload: &JsonValue,
 ) -> Result<JsonValue, LuauError> {
     let lua = new_sandboxed_lua()?;
-    lua.load(script)
-        .set_name("rewrite_hook.luau")
+    load_script(&lua, script, "rewrite_hook.luau")?
         .exec()
         .map_err(map_luau_err)?;
     let hook_fn: mlua::Function = lua.globals().get(fn_name)?;
@@ -529,8 +548,7 @@ pub(crate) fn run_luau_view_hook(
 ) -> Result<Option<String>, LuauError> {
     let deadline = std::time::Instant::now() + VIEW_DEADLINE;
     let lua = new_sandboxed_lua_until(DEFAULT_MAX_INTERRUPT_TICKS, Some(deadline))?;
-    lua.load(script)
-        .set_name("view_hook.luau")
+    load_script(&lua, script, "view_hook.luau")?
         .exec()
         .map_err(map_luau_err)?;
     let hook_fn: mlua::Function = lua.globals().get("on_view")?;
@@ -790,6 +808,29 @@ end
         );
         assert_eq!(run_output_parser(parser, "")?, None);
         Ok(())
+    }
+
+    #[test]
+    fn only_text_is_loaded_as_a_script() {
+        let not_text = |refused: Option<LuauError>| {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|e| e.to_string().contains("not Luau text")),
+                "{refused:?}"
+            );
+        };
+        for first in ['\0', '\u{3}', '\u{1b}', '\u{1f}'] {
+            let script = format!("{first}function run(x) return x end");
+            not_text(run_output_parser(&script, "a").err());
+            not_text(validate_luau_http_hook(&script, &["run"]).err());
+            not_text(run_luau_http_hook(&script, "run", &json!({})).err());
+            not_text(run_luau_view_hook(&script, &json!({}), b"").err());
+        }
+        for first in ["\t", "\r\n", "\n", " ", "--!strict\n"] {
+            let script = format!("{first}function run(x) return x end");
+            assert!(validate_luau_http_hook(&script, &["run"]).is_ok());
+        }
     }
 
     #[test]

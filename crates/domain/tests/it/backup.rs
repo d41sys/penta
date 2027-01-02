@@ -673,3 +673,57 @@ fn abandoned_copies_go_and_a_replaced_database_can_be_put_back() -> Outcome {
     );
     Ok(())
 }
+
+#[test]
+fn a_restore_that_stopped_between_two_files_is_finished_by_running_it_again() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    for name in domain::DATABASE_NAMES {
+        let root = dir.path().join(format!("of-{name}"));
+        fs::create_dir(&root)?;
+        let db = root.join(name);
+        drop(WorkspaceStore::open(&db)?);
+        add(&db, 2)?;
+        let two = back_up(&db, 5)?;
+        add(&db, 1)?;
+        // Stopped with the database moved aside and the new one not in its place.
+        let aside = root.join("backups").join(format!("replaced-1-of-{name}"));
+        fs::rename(&db, &aside)?;
+        fs::write(root.join(format!("{name}.restoring")), b"half")?;
+
+        let opened = domain::workspace_database(&root);
+        assert_eq!(opened, db);
+        let refused = WorkspaceStore::open(&opened)
+            .map(drop)
+            .map_err(|e| e.to_string())
+            .err()
+            .ok_or("opened")?;
+        assert!(refused.contains("stopped half way"), "{refused}");
+        assert!(!db.exists(), "an empty database took its place");
+
+        restore_backup(&db, &two.path)?;
+        drop(WorkspaceStore::open(&db)?);
+        assert_eq!(count(&db)?, 2);
+        assert_eq!(count(&aside)?, 3);
+        assert!(!root.join(format!("{name}.restoring")).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn salvage_of_a_folder_with_two_databases_copies_only_the_one_in_use() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("old");
+    fs::create_dir(&root)?;
+    let [used, other] = domain::DATABASE_NAMES.map(|name| root.join(name));
+    drop(WorkspaceStore::open(&used)?);
+    add(&used, 2)?;
+    drop(WorkspaceStore::open(&other)?);
+    add(&other, 5)?;
+
+    let into = dir.path().join("new");
+    salvage_workspace(&root, &into)?;
+    assert_eq!(count(&domain::workspace_database(&into))?, 2);
+    assert_eq!(domain::other_database(&into.join("workspace.sqlite")), None);
+    assert_eq!(count(&other)?, 5);
+    Ok(())
+}

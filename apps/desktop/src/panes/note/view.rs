@@ -85,6 +85,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     if let Some(err) = &st.load_error {
         return ui::error_state(cx, "note-load-err", err, |s: &mut App, _| {
             s.note.load_error = None;
+            s.note.loaded = false;
             super::load(s);
         });
     }

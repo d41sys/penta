@@ -122,9 +122,9 @@ pub use skill_packages::{
     remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
-    InstalledSkillFolder, PlaybookSkill, ScreenedSkill, admission_records, install_skill_folder,
-    is_builtin_skill_id, list_playbook_skills, list_skill_files, read_skill_companion,
-    remove_skill_folder, save_playbook_skill, screen_playbook_skills,
+    InstalledSkillFolder, PlaybookSkill, ScreenedSkill, admission_records, claim_skill_folder,
+    install_skill_folder, is_builtin_skill_id, list_playbook_skills, list_skill_files,
+    read_skill_companion, remove_skill_folder, save_playbook_skill, screen_playbook_skills,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,

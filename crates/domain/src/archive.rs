@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::blobs::BlobStore;
+use crate::store::{DATABASE_NAMES, keep_replaced, refuse_unfinished_restore};
 
 /// Expected `manifest.json` schema identifier.
 pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
@@ -65,6 +66,15 @@ pub enum ArchiveError {
     DiskSpace { needed: u64, free: u64 },
     #[error("no archive was written, because it could not be restored: {0}")]
     NotRestorable(Box<ArchiveError>),
+    #[error(
+        "the restore failed ({failed}), and then not every file it had moved aside could be put \
+         back ({undo}). They are in {folder}: do not remove that folder"
+    )]
+    NotPutBack {
+        folder: String,
+        failed: Box<ArchiveError>,
+        undo: io::Error,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +90,9 @@ pub struct ArchiveSummary {
     pub file_count: usize,
     pub total_bytes: u64,
     pub archive_blake3: String,
+    /// Where the databases a restore replaced are kept; empty for an export.
+    #[serde(default)]
+    pub replaced_databases: Vec<String>,
 }
 
 /// Result of non-destructive in-memory verification of a `.tar.gz` workspace archive.
@@ -134,9 +147,9 @@ impl ArchiveLimits {
     }
 }
 
-/// Export workspace files (`workspace.sqlite`, legacy `workspace.db`, `notes.md`, `penta.yaml`,
-/// and `blobs/`) into a deterministic, portable `.tar.gz` archive containing a BLAKE3
-/// `manifest.json`.
+/// Export workspace files (`workspace.sqlite`, legacy `workspace.db`, `notes.md`, `notes/`,
+/// `penta.yaml`, `intercept-rules.json` and `blobs/`) into a deterministic, portable `.tar.gz`
+/// archive containing a BLAKE3 `manifest.json`.
 ///
 /// Files are archived in lexicographical path order with normalized tar headers (`mtime = 0`,
 /// `uid = 0`, `gid = 0`, mode `0o600`) and a normalized gzip header so identical workspace
@@ -174,24 +187,42 @@ fn export_with_limits(
     let blobs_dir = workspace_dir.join("blobs");
     let blobs = BlobStore::at(&blobs_dir);
 
-    for name in ["workspace.sqlite", "workspace.db", "notes.md", "penta.yaml"] {
+    let single_files = ["notes.md", "penta.yaml", "intercept-rules.json"];
+    for name in DATABASE_NAMES.into_iter().chain(single_files) {
         let full = workspace_dir.join(name);
         if is_regular_non_symlink_file(&full) {
-            let packed =
-                if matches!(name, "workspace.sqlite" | "workspace.db") && is_sqlite_file(&full) {
-                    // The database is packed as one snapshot, and its blob references are read
-                    // from that very snapshot, so they agree.
-                    let snapshot = snapshot_sqlite(&full, &mut snapshots)?;
-                    referenced
-                        .get_or_insert_with(HashSet::new)
-                        .extend(referenced_blobs(&snapshot, &blobs)?);
-                    snapshot
-                } else {
-                    full
-                };
+            let packed = if is_database(name) && is_sqlite_file(&full) {
+                // The database is packed as one snapshot, and its blob references are read
+                // from that very snapshot, so they agree.
+                let snapshot = snapshot_sqlite(&full, &mut snapshots)?;
+                referenced
+                    .get_or_insert_with(HashSet::new)
+                    .extend(referenced_blobs(&snapshot, &blobs)?);
+                snapshot
+            } else {
+                full
+            };
             let (size, digest) = hash_file_streaming(&packed)?;
             digests.insert(name.to_string(), digest);
             entries.insert(name.to_string(), (packed, size));
+        }
+    }
+
+    let notes_dir = workspace_dir.join("notes");
+    if is_real_non_symlink_dir(&notes_dir) {
+        for entry in fs::read_dir(&notes_dir)? {
+            let entry = entry?;
+            let full = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_note = name == "index.json" || name.ends_with(".md");
+            if !is_note || !is_regular_non_symlink_file(&full) {
+                continue;
+            }
+            let rel = format!("notes/{name}");
+            validate_archive_rel_path(Path::new(&rel), false)?;
+            let (size, digest) = hash_file_streaming(&full)?;
+            digests.insert(rel.clone(), digest);
+            entries.insert(rel, (full, size));
         }
     }
 
@@ -281,7 +312,12 @@ fn export_with_limits(
         file_count: entries.len(),
         total_bytes,
         archive_blake3,
+        replaced_databases: Vec::new(),
     })
+}
+
+fn is_database(rel: &str) -> bool {
+    DATABASE_NAMES.contains(&rel)
 }
 
 fn write_archive(
@@ -468,10 +504,11 @@ pub(crate) fn refuse_interrupted_restore(db: &Path) -> Result<(), crate::store::
     let Some(root) = db.parent() else {
         return Ok(());
     };
+    refuse_unfinished_restore(db)?;
     for work in newest_first(root) {
         let staged = work.join("new");
         let marker = work.join(MOVING);
-        let pending = ["workspace.sqlite", "workspace.db"]
+        let pending = DATABASE_NAMES
             .iter()
             .any(|name| staged.join(name).is_file());
         if !marker.is_file() || !pending {
@@ -716,7 +753,7 @@ fn unpack(
         // Forced to disk before it replaces anything: the database. Forcing every body would
         // take longer than the restore.
         if let Some(out) = out
-            && matches!(rel.as_str(), "workspace.sqlite" | "workspace.db")
+            && is_database(&rel)
         {
             out.sync_all()?;
         }
@@ -792,7 +829,9 @@ impl<R: Read> Read for BoundedStreamReader<R> {
 /// archive bombs, unknown schemas, and tampered file digests.
 ///
 /// The files are unpacked beside what `target_dir` holds and moved in only once the whole
-/// archive has checked out: a restore that fails leaves `target_dir` as it was.
+/// archive has checked out: a restore that fails leaves `target_dir` as it was. The database
+/// that was there is kept among the backups (see [`ArchiveSummary::replaced_databases`]), and
+/// its notes stay listed.
 pub fn restore_workspace_archive(
     archive_path: &Path,
     target_dir: &Path,
@@ -825,20 +864,41 @@ fn restore_with_limits(
                 create_private_file(&dest).map(Some)
             },
         )?;
+        keep_notes_listed(&staged, target_dir)?;
         File::create(work.join(MOVING))?.sync_all()?;
         move_into_place(&unpacked.manifest, &staged, &work.join("old"), target_dir)?;
         Ok::<_, ArchiveError>(unpacked)
     })();
-    let _ = fs::remove_dir_all(&work);
     let unpacked = match restored {
         Ok(unpacked) => unpacked,
+        // The folder holds what could not be put back.
+        Err(err @ ArchiveError::NotPutBack { .. }) => return Err(err),
         Err(err) => {
+            let _ = fs::remove_dir_all(&work);
             if created {
                 let _ = fs::remove_dir(target_dir);
             }
             return Err(err);
         }
     };
+    let old = work.join("old");
+    let mut replaced_databases = Vec::new();
+    let mut all_kept = true;
+    for name in DATABASE_NAMES {
+        let from = old.join(name);
+        if !is_regular_non_symlink_file(&from) {
+            continue;
+        }
+        // One that cannot go to the backups stays where it is.
+        let kept = keep_replaced(&from, &target_dir.join(name)).unwrap_or_else(|_| {
+            all_kept = false;
+            from
+        });
+        replaced_databases.push(kept.display().to_string());
+    }
+    if all_kept {
+        let _ = fs::remove_dir_all(&work);
+    }
     settle_interrupted_restores(target_dir);
     let (total_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
     Ok(ArchiveSummary {
@@ -846,22 +906,83 @@ fn restore_with_limits(
         file_count: unpacked.manifest.file_digests.len(),
         total_bytes,
         archive_blake3,
+        replaced_databases,
     })
 }
 
+/// Add to the list of notes under `staged` the ones only `target_dir` lists: their files stay,
+/// and a note is shown only while it is listed. A list that cannot be read adds nothing.
+fn keep_notes_listed(staged: &Path, target_dir: &Path) -> Result<(), ArchiveError> {
+    let list = "notes/index.json";
+    let read = |path: &Path| -> Option<Vec<serde_json::Value>> {
+        if !is_regular_non_symlink_file(path) {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    };
+    let incoming = staged.join(list);
+    let (Some(mut notes), Some(here)) = (read(&incoming), read(&target_dir.join(list))) else {
+        return Ok(());
+    };
+    let known = notes.len();
+    for note in here {
+        let id = note.get("id");
+        if id.is_some() && !notes[..known].iter().any(|n| n.get("id") == id) {
+            notes.push(note);
+        }
+    }
+    if notes.len() > known {
+        fs::write(&incoming, serde_json::to_vec_pretty(&notes)?)?;
+    }
+    Ok(())
+}
+
+/// Move `old`, a file of `target_dir`, to the same place under `replaced`, when it is there.
+fn set_file_aside(
+    old: PathBuf,
+    target_dir: &Path,
+    replaced: &Path,
+    set_aside: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), ArchiveError> {
+    if fs::symlink_metadata(&old).is_err() {
+        return Ok(());
+    }
+    let keep = replaced.join(old.strip_prefix(target_dir).unwrap_or(&old));
+    if let Some(parent) = keep.parent() {
+        private_folder().recursive(true).create(parent)?;
+    }
+    fs::rename(&old, &keep)?;
+    set_aside.push((old, keep));
+    Ok(())
+}
+
 /// Move the files under `staged` over those of `target_dir`, keeping what they replace under
-/// `replaced` until all have moved; a failure puts everything back.
+/// `replaced` until all have moved; a failure puts everything back. A database in the archive
+/// takes the place of every database that was there.
 fn move_into_place(
     manifest: &ArchiveManifest,
     staged: &Path,
     replaced: &Path,
     target_dir: &Path,
 ) -> Result<(), ArchiveError> {
-    let mut moved: Vec<PathBuf> = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut set_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut made_dirs: Vec<PathBuf> = Vec::new();
     let outcome = (|| {
         private_folder().create(replaced)?;
+        // Before any file of the archive arrives: a log left beside a replaced database would
+        // be read into the new one, and one of the other name could be opened in its place.
+        if manifest.file_digests.keys().any(|rel| is_database(rel)) {
+            for name in DATABASE_NAMES {
+                prepare_safe_destination(target_dir, name)?;
+            }
+            for name in DATABASE_NAMES {
+                for suffix in ["", "-wal", "-shm"] {
+                    let old = target_dir.join(format!("{name}{suffix}"));
+                    set_file_aside(old, target_dir, replaced, &mut set_aside)?;
+                }
+            }
+        }
         for rel in manifest.file_digests.keys() {
             let mut parent = target_dir.to_path_buf();
             for segment in rel
@@ -878,39 +999,40 @@ fn move_into_place(
                 }
             }
             let dest = prepare_safe_destination(target_dir, rel)?;
-            let mut displaced = vec![dest.clone()];
-            // A log left beside a replaced database would be replayed into the new one.
-            if matches!(rel.as_str(), "workspace.sqlite" | "workspace.db") {
-                displaced.push(target_dir.join(format!("{rel}-wal")));
-                displaced.push(target_dir.join(format!("{rel}-shm")));
-            }
-            for old in displaced {
-                if fs::symlink_metadata(&old).is_ok() {
-                    let keep = replaced.join(old.strip_prefix(target_dir).unwrap_or(&old));
-                    if let Some(parent) = keep.parent() {
-                        private_folder().recursive(true).create(parent)?;
-                    }
-                    fs::rename(&old, &keep)?;
-                    set_aside.push((old, keep));
-                }
-            }
-            fs::rename(staged.join(rel), &dest)?;
-            moved.push(dest);
+            set_file_aside(dest.clone(), target_dir, replaced, &mut set_aside)?;
+            let new = staged.join(rel);
+            fs::rename(&new, &dest)?;
+            moved.push((new, dest));
         }
         Ok::<_, ArchiveError>(())
     })();
-    if outcome.is_err() {
-        for dest in moved.iter().rev() {
+    let Err(failed) = outcome else {
+        return Ok(());
+    };
+    // Back to where they were unpacked, which is what says that a restore is unfinished should
+    // the files below not all go back.
+    for (new, dest) in moved.iter().rev() {
+        if fs::rename(dest, new).is_err() {
             let _ = fs::remove_file(dest);
         }
-        for (old, keep) in set_aside.iter().rev() {
-            let _ = fs::rename(keep, old);
-        }
-        for dir in made_dirs.iter().rev() {
-            let _ = fs::remove_dir(dir);
+    }
+    let mut not_back = None;
+    for (old, keep) in set_aside.iter().rev() {
+        if let Err(e) = fs::rename(keep, old) {
+            not_back = Some(e);
         }
     }
-    outcome
+    for dir in made_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    Err(match not_back {
+        None => failed,
+        Some(undo) => ArchiveError::NotPutBack {
+            folder: replaced.display().to_string(),
+            failed: Box::new(failed),
+            undo,
+        },
+    })
 }
 
 /// Create `path` exclusively, readable only by the owner on unix: an archive carries the whole
@@ -1563,6 +1685,58 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn an_archive_carries_the_notes_and_rules_and_the_notes_already_there_stay_listed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        for (root, id) in [(&src, "theirs"), (&dst, "mine")] {
+            fs::create_dir_all(root.join("notes"))?;
+            fs::write(root.join(format!("notes/{id}.md")), id)?;
+            fs::write(
+                root.join("notes/index.json"),
+                format!(r#"[{{"id":"{id}","title":"{id}","attach":null}}]"#),
+            )?;
+        }
+        fs::write(src.join("intercept-rules.json"), b"[]")?;
+        let tar_path = dir.path().join("a.tar.gz");
+        export_workspace_archive(&src, &tar_path, 1)?;
+        restore_workspace_archive(&tar_path, &dst)?;
+
+        let listed: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(dst.join("notes/index.json"))?)?;
+        let ids: Vec<_> = listed.iter().map(|note| note["id"].as_str()).collect();
+        assert_eq!(ids, [Some("theirs"), Some("mine")]);
+        for id in ["theirs", "mine"] {
+            assert_eq!(fs::read_to_string(dst.join(format!("notes/{id}.md")))?, id);
+        }
+        assert_eq!(fs::read(dst.join("intercept-rules.json"))?, b"[]");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_database_is_the_one_opened_and_the_ones_it_replaced_are_kept()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dst = dir.path().join("dst");
+        fs::create_dir(&dst)?;
+        fs::write(dst.join("workspace.db"), b"older")?;
+        fs::write(dst.join("workspace.sqlite"), b"mine")?;
+        let tar_path = dir.path().join("a.tar.gz");
+        let files: &[(&str, &[u8])] = &[("workspace.sqlite", b"theirs")];
+        archive_of(&tar_path, files, files)?;
+        let summary = restore_workspace_archive(&tar_path, &dst)?;
+
+        assert_eq!(fs::read(crate::workspace_database(&dst))?, b"theirs");
+        assert_eq!(summary.replaced_databases.len(), 2);
+        for (kept, bytes) in summary.replaced_databases.iter().zip(["older", "mine"]) {
+            assert!(Path::new(kept).starts_with(dst.join(crate::BACKUPS_DIR)));
+            assert_eq!(fs::read_to_string(kept)?, bytes);
+        }
+        assert!(newest_first(&dst).is_empty(), "a work folder was left");
         Ok(())
     }
 

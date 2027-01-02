@@ -2,7 +2,7 @@
 //! inspired by ARTEX (`skills/*/SKILL.md`).
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use plugins::{AdmissionError, AdmissionRecords, admit, screen_skill_markdown, skill_digest};
 use policy::WorkspaceRoot;
@@ -280,6 +280,11 @@ pub fn save_playbook_skill(
     let rel = format!("skills/{clean_id}/SKILL.md");
     root.write_bytes(&rel, markdown.as_bytes())
         .map_err(|e| e.to_string())?;
+    // What a person wrote is theirs, wherever the folder came from.
+    match std::fs::remove_file(skills_dir.join(&clean_id).join(OWNER_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
 
     let title = markdown
         .lines()
@@ -306,6 +311,10 @@ pub const MAX_SKILL_DEPTH: usize = 8;
 pub const SKILL_FILE_EXTENSIONS: &[&str] = &[
     "md", "txt", "json", "yml", "yaml", "toml", "csv", "js", "cjs", "mjs", "py",
 ];
+
+/// The file in `skills/<id>` that says an installed plugin put the folder there; it holds the
+/// plugin's id. Without it the folder is the person's own.
+const OWNER_FILE: &str = ".penta-plugin";
 
 /// What [`install_skill_folder`] copied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,30 +344,20 @@ pub(crate) fn safe_rel_component(part: &str) -> bool {
             .any(|c| c.is_control() || c == '\\' || c == ':')
 }
 
-/// Copy a whole skill folder (its `SKILL.md` and companion files) into
-/// `<workspace>/skills/<id>/` through [`WorkspaceRoot`], replacing an earlier copy.
-///
-/// Refused: a symlink anywhere, more than [`MAX_SKILL_FILES`] files or
-/// [`MAX_SKILL_TOTAL_BYTES`] bytes, a file over [`MAX_SKILL_FILE_BYTES`], deeper than
-/// [`MAX_SKILL_DEPTH`], or no `SKILL.md`. Hidden files and other extensions are skipped.
-pub fn install_skill_folder(
-    workspace_dir: &Path,
-    id: &str,
-    source_dir: &Path,
-) -> Result<InstalledSkillFolder, String> {
-    if !is_safe_skill_id(id) {
-        return Err(format!("'{id}' is not a valid skill id"));
-    }
-    if is_builtin_skill_id(id) {
-        return Err(format!(
-            "'{id}' is a built-in playbook; an installed skill cannot replace it"
-        ));
-    }
+/// The files of a skill folder that [`install_skill_folder`] copies.
+struct SkillFolderFiles {
+    /// Each with its path inside the folder.
+    files: Vec<(String, PathBuf)>,
+    skipped: Vec<String>,
+    total: u64,
+}
+
+fn skill_folder_files(source_dir: &Path) -> Result<SkillFolderFiles, String> {
     let meta = std::fs::symlink_metadata(source_dir).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("the skill folder must be a directory, not a symlink".to_string());
     }
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped = Vec::new();
     let mut total: u64 = 0;
     let mut stack = vec![(source_dir.to_path_buf(), String::new(), 0usize)];
@@ -425,6 +424,106 @@ pub fn install_skill_folder(
     if !files.iter().any(|(rel, _)| rel == "SKILL.md") {
         return Err("the skill folder has no SKILL.md".to_string());
     }
+    Ok(SkillFolderFiles {
+        files,
+        skipped,
+        total,
+    })
+}
+
+fn is_plugin_folder(target: &Path, id: &str) -> bool {
+    let file = target.join(OWNER_FILE);
+    std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() == id.len() as u64)
+        && std::fs::read(&file).is_ok_and(|owner| owner == id.as_bytes())
+}
+
+/// Whether the folder `target` holds the very files `shipped` lists, and no other.
+fn holds_exactly(target: &Path, shipped: &SkillFolderFiles) -> bool {
+    let Ok(mut here) = skill_folder_files(target) else {
+        return false;
+    };
+    let mut shipped: Vec<_> = shipped.files.iter().collect();
+    shipped.sort();
+    here.files.sort();
+    here.skipped.is_empty()
+        && here.files.len() == shipped.len()
+        && here
+            .files
+            .iter()
+            .zip(shipped)
+            .all(|((rel, file), (shipped_rel, shipped_file))| {
+                rel == shipped_rel
+                    && matches!(
+                        (std::fs::read(file), std::fs::read(shipped_file)),
+                        (Ok(a), Ok(b)) if a == b
+                    )
+            })
+}
+
+/// Mark `skills/<id>` as the installed plugin's when it holds exactly what that plugin ships:
+/// earlier versions copied the folder without the mark. To call while the plugin's files are
+/// still there, before they are replaced or removed.
+pub fn claim_skill_folder(workspace_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_safe_skill_id(id) {
+        return Ok(());
+    }
+    let target = workspace_dir.join("skills").join(id);
+    if !target.is_dir() || is_plugin_folder(&target, id) {
+        return Ok(());
+    }
+    let plugin_dir = workspace_dir.join("plugins").join(id);
+    // A plugin that cannot be read says nothing about the folder.
+    let Some(shipped) = plugins::PluginManifest::load_from_dir(&plugin_dir)
+        .ok()
+        .and_then(|(manifest, _)| manifest.skill_folder(&plugin_dir))
+        .and_then(|folder| skill_folder_files(&folder).ok())
+    else {
+        return Ok(());
+    };
+    if !holds_exactly(&target, &shipped) {
+        return Ok(());
+    }
+    WorkspaceRoot::open(workspace_dir)
+        .and_then(|root| root.write_bytes(format!("skills/{id}/{OWNER_FILE}"), id.as_bytes()))
+        .map_err(|e| e.to_string())
+}
+
+/// Copy a whole skill folder (its `SKILL.md` and companion files) into
+/// `<workspace>/skills/<id>/` through [`WorkspaceRoot`], replacing an earlier copy.
+///
+/// Refused: a symlink anywhere, more than [`MAX_SKILL_FILES`] files or
+/// [`MAX_SKILL_TOTAL_BYTES`] bytes, a file over [`MAX_SKILL_FILE_BYTES`], deeper than
+/// [`MAX_SKILL_DEPTH`], no `SKILL.md`, or a folder of that name no plugin put there. Hidden
+/// files and other extensions are skipped.
+pub fn install_skill_folder(
+    workspace_dir: &Path,
+    id: &str,
+    source_dir: &Path,
+) -> Result<InstalledSkillFolder, String> {
+    if !is_safe_skill_id(id) {
+        return Err(format!("'{id}' is not a valid skill id"));
+    }
+    if is_builtin_skill_id(id) {
+        return Err(format!(
+            "'{id}' is a built-in playbook; an installed skill cannot replace it"
+        ));
+    }
+    let source = skill_folder_files(source_dir)?;
+    let own = workspace_dir.join("skills").join(id);
+    if std::fs::symlink_metadata(&own).is_ok()
+        && !is_plugin_folder(&own, id)
+        && !holds_exactly(&own, &source)
+    {
+        return Err(format!(
+            "skills/{id} is your own playbook, or was changed since a plugin put it there. \
+             Rename or remove that folder, then try again"
+        ));
+    }
+    let SkillFolderFiles {
+        files,
+        skipped,
+        total,
+    } = source;
 
     let root = WorkspaceRoot::open(workspace_dir).map_err(|e| e.to_string())?;
     let canon_ws = std::fs::canonicalize(workspace_dir).map_err(|e| e.to_string())?;
@@ -441,6 +540,8 @@ pub fn install_skill_folder(
         root.write_bytes(format!("{staging_rel}/{rel}"), &bytes)
             .map_err(|e| e.to_string())?;
     }
+    root.write_bytes(format!("{staging_rel}/{OWNER_FILE}"), id.as_bytes())
+        .map_err(|e| e.to_string())?;
     let target = canon_ws.join("skills").join(id);
     if std::fs::symlink_metadata(&target).is_ok() {
         remove_confined_dir(&canon_ws, &target)?;
@@ -454,7 +555,8 @@ pub fn install_skill_folder(
     })
 }
 
-/// Remove the skill folder `skills/<id>` an installed plugin copied there; no folder is fine.
+/// Remove the skill folder `skills/<id>` an installed plugin copied there; no folder is fine,
+/// and one that is the person's own stays (see [`claim_skill_folder`]).
 /// An id no skill can have (install refuses it) has no folder to remove.
 pub fn remove_skill_folder(workspace_dir: &Path, id: &str) -> Result<(), String> {
     if !is_safe_skill_id(id) {
@@ -463,6 +565,7 @@ pub fn remove_skill_folder(workspace_dir: &Path, id: &str) -> Result<(), String>
     let canon_ws = std::fs::canonicalize(workspace_dir).map_err(|e| e.to_string())?;
     let target = canon_ws.join("skills").join(id);
     match std::fs::symlink_metadata(&target) {
+        Ok(_) if !is_plugin_folder(&target, id) => Ok(()),
         Ok(_) => remove_confined_dir(&canon_ws, &target),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -711,6 +814,61 @@ mod tests {
         remove_skill_folder(&ws, "foo_bar")?;
         remove_skill_folder(&ws, "../keep")?;
         assert!(ws.join("skills/keep").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_playbook_of_the_persons_own_stays_when_a_plugin_has_its_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path();
+        let src = skill_source("own-src")?;
+        save_playbook_skill(ws, "security-audit", "# Mine")?;
+        assert!(
+            install_skill_folder(ws, "security-audit", &src)
+                .is_err_and(|e| e.contains("your own playbook"))
+        );
+        remove_skill_folder(ws, "security-audit")?;
+        let own = ws.join("skills/security-audit/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&own)?, "# Mine");
+
+        // What a person wrote into a plugin's folder is theirs too.
+        install_skill_folder(ws, "other-audit", &src)?;
+        save_playbook_skill(ws, "other-audit", "# Changed")?;
+        assert!(install_skill_folder(ws, "other-audit", &src).is_err());
+        remove_skill_folder(ws, "other-audit")?;
+        assert!(ws.join("skills/other-audit/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&src);
+        Ok(())
+    }
+
+    /// Earlier versions copied a plugin's folder without saying whose it is.
+    #[test]
+    fn an_unmarked_folder_is_the_plugins_only_while_it_equals_what_the_plugin_ships()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path();
+        let plugin = ws.join("plugins/audit-kit");
+        std::fs::create_dir_all(plugin.join("skill"))?;
+        std::fs::write(
+            plugin.join("plugin.yaml"),
+            "apiVersion: penta/v1\nid: audit-kit\nname: Kit\nversion: 1.0.0\nsummary: s\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 3\n  network: none\n  skill:\n    dir: skill\nactions: []\n",
+        )?;
+        std::fs::write(plugin.join("GUIDE.md"), "# Guide\n")?;
+        std::fs::write(plugin.join("skill/SKILL.md"), "# Audit\n")?;
+        plugins::PluginManifest::load_from_dir(&plugin)?;
+        let copied = ws.join("skills/audit-kit");
+        std::fs::create_dir_all(&copied)?;
+
+        std::fs::write(copied.join("SKILL.md"), "# Audit, as I do it\n")?;
+        claim_skill_folder(ws, "audit-kit")?;
+        remove_skill_folder(ws, "audit-kit")?;
+        assert!(copied.join("SKILL.md").is_file());
+
+        std::fs::write(copied.join("SKILL.md"), "# Audit\n")?;
+        claim_skill_folder(ws, "audit-kit")?;
+        remove_skill_folder(ws, "audit-kit")?;
+        assert!(!copied.exists());
         Ok(())
     }
 

@@ -18,6 +18,11 @@ use crate::disk;
 
 /// The folder of the backups, beside the database.
 pub const BACKUPS_DIR: &str = "backups";
+/// The names the database of a workspace may have, the one older workspaces have first. A
+/// folder can hold both: then the first is the workspace's.
+pub const DATABASE_NAMES: [&str; 2] = ["workspace.db", "workspace.sqlite"];
+/// Added to a database's name for the copy a restore is about to put in its place.
+const RESTORING: &str = ".restoring";
 /// The workspace key the periodic backup's settings are saved under.
 pub const BACKUP_SETTINGS_KEY: &str = "backup_settings";
 /// Backups taken before an upgrade that are kept.
@@ -196,15 +201,100 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The database of the workspace in `root`: `workspace.sqlite`, or the `workspace.db` an
-/// older one has.
+/// older one has. Everything that opens a workspace asks here.
 #[must_use]
 pub fn workspace_database(root: &Path) -> PathBuf {
-    let legacy = root.join("workspace.db");
-    if legacy.is_file() {
+    let [legacy, current] = DATABASE_NAMES.map(|name| root.join(name));
+    // A restore that stopped half way may have moved the older one aside: it is still the one.
+    if legacy.is_file() || with_suffix(&legacy, RESTORING).is_file() {
         legacy
     } else {
-        crate::WorkspaceLayout::from_root(root).db_file
+        current
     }
+}
+
+/// The other database in the folder of `db`, when it holds both (see [`DATABASE_NAMES`]).
+#[must_use]
+pub fn other_database(db: &Path) -> Option<PathBuf> {
+    Some(other_name(db)?).filter(|other| other.is_file())
+}
+
+fn other_name(db: &Path) -> Option<PathBuf> {
+    let name = db.file_name()?.to_str()?;
+    let [legacy, current] = DATABASE_NAMES;
+    let other = if name == current {
+        legacy
+    } else if name == legacy {
+        current
+    } else {
+        return None;
+    };
+    Some(db.with_file_name(other))
+}
+
+/// Where the database `db` is kept once another takes its place.
+fn replaced_path(db: &Path) -> PathBuf {
+    backups_dir(db).join(format!(
+        "{}-{}{OF}{}",
+        BackupKind::Replaced.prefix(),
+        now_ms(),
+        database_name(db)
+    ))
+}
+
+/// Move the database at `from`, which was in the place of `db` until a restore, to the backups
+/// of `db`, with its log. Its new path is returned.
+pub(crate) fn keep_replaced(from: &Path, db: &Path) -> Result<PathBuf, StoreError> {
+    private_dir(&backups_dir(db))?;
+    let aside = replaced_path(db);
+    rename_all(&database_files(from, &aside))?;
+    Ok(aside)
+}
+
+/// The files of the database `from` that exist, the database itself first, each with its name
+/// beside `to`.
+fn database_files(from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+    ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| (with_suffix(from, suffix), with_suffix(to, suffix)))
+        .filter(|(from, _)| from.exists())
+        .collect()
+}
+
+/// Give each file its second name; when one cannot have it, the ones before get theirs back.
+fn rename_all(files: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    for (at, (from, to)) in files.iter().enumerate() {
+        let Err(failed) = fs::rename(from, to) else {
+            continue;
+        };
+        for (from, to) in files[..at].iter().rev() {
+            fs::rename(to, from).map_err(|e| {
+                std::io::Error::other(format!(
+                    "{failed}; then {} could not be moved back to {}: {e}",
+                    to.display(),
+                    from.display()
+                ))
+            })?;
+        }
+        return Err(failed);
+    }
+    Ok(())
+}
+
+/// Refuse to open `db` while it is missing and a restore that stopped half way still holds
+/// what it meant to put there: an open would make an empty one.
+pub(crate) fn refuse_unfinished_restore(db: &Path) -> Result<(), StoreError> {
+    let incoming = with_suffix(db, RESTORING);
+    if db.exists() || !incoming.is_file() {
+        return Ok(());
+    }
+    Err(StoreError::Backup(format!(
+        "restoring {} stopped half way. To finish it, run the same `penta-cli storage restore` \
+         again. The database it was replacing is in {}, in the newest file whose name starts \
+         with `replaced-`",
+        db.display(),
+        backups_dir(db).display()
+    )))
 }
 
 /// The backups of the database `db`, newest first.
@@ -312,9 +402,16 @@ fn renew_after_purge(db: &Path) -> PurgedBackups {
         return done;
     }
     let held = lock_backups(db);
-    let (replaced, older): (Vec<Backup>, Vec<Backup>) = list_backups(db)
+    let (mut replaced, older): (Vec<Backup>, Vec<Backup>) = list_backups(db)
         .into_iter()
         .partition(|b| b.kind == BackupKind::Replaced);
+    // An archive may have put this database in the place of one of the other name.
+    replaced.extend(
+        other_name(db)
+            .iter()
+            .flat_map(|other| list_backups(other))
+            .filter(|b| b.kind == BackupKind::Replaced),
+    );
     let names = |backups: &[Backup]| {
         backups
             .iter()
@@ -618,7 +715,7 @@ pub(super) fn after_upgrade(db: &Path) -> Result<(), StoreError> {
     prune(db, BackupKind::Upgrade, UPGRADES_KEPT)
 }
 
-fn read_only(path: &Path) -> Result<Connection, StoreError> {
+pub(super) fn read_only(path: &Path) -> Result<Connection, StoreError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -730,6 +827,7 @@ fn refuse_in_use(db: &Path) -> Result<(), StoreError> {
 
 /// Put the backup `from` in place of the database `db`. The database that was there is moved
 /// into the backups folder, not deleted; its new path is returned. The workspace must be closed.
+/// A restore that stopped half way is finished by running it again.
 pub fn restore_backup(db: &Path, from: &Path) -> Result<PathBuf, StoreError> {
     let name = database_name(from);
     if let Some(of) = database_of(&name)
@@ -742,38 +840,49 @@ pub fn restore_backup(db: &Path, from: &Path) -> Result<PathBuf, StoreError> {
     }
     verify(from)
         .map_err(|e| StoreError::Backup(format!("{} cannot be restored: {e}", from.display())))?;
-    refuse_in_use(db)?;
-    let dir = backups_dir(db);
-    private_dir(&dir)?;
-    let incoming = with_suffix(db, ".restoring");
-    let _ = fs::remove_file(&incoming);
-    let mut copy = private_file(&incoming)?;
-    std::io::copy(&mut fs::File::open(from)?, &mut copy)?;
-    copy.sync_all()?;
-    // A replaced database may have left a log beside it, which is part of it.
-    let log = with_suffix(from, "-wal");
-    let incoming_log = with_suffix(db, ".restoring-wal");
-    let _ = fs::remove_file(&incoming_log);
-    if log.exists() {
-        fs::copy(&log, &incoming_log)?;
+    let incoming = with_suffix(db, RESTORING);
+    // There is a database to lose: here, or moved aside by a restore that stopped.
+    let replaces = db.exists() || incoming.is_file();
+    // Looking would make an empty one.
+    if db.exists() {
+        refuse_in_use(db)?;
     }
-    let aside = dir.join(format!("replaced-{}{OF}{}", now_ms(), database_name(db)));
-    // The log belongs to the old database: left in place, it would be read into the new one.
-    for suffix in ["-wal", "-shm", ""] {
-        let old = with_suffix(db, suffix);
-        if old.exists() {
-            fs::rename(&old, with_suffix(&aside, suffix))?;
+    private_dir(&backups_dir(db))?;
+    let incoming_log = with_suffix(&incoming, "-wal");
+    let aside = replaced_path(db);
+    let put = (|| {
+        let _ = fs::remove_file(&incoming);
+        let mut copy = private_file(&incoming)?;
+        std::io::copy(&mut fs::File::open(from)?, &mut copy)?;
+        copy.sync_all()?;
+        // A replaced database may have left a log beside it, which is part of it.
+        let log = with_suffix(from, "-wal");
+        let _ = fs::remove_file(&incoming_log);
+        if log.exists() {
+            fs::copy(&log, &incoming_log)?;
         }
+        // The database goes first: from then until the new one is there, nothing opens the
+        // workspace (see [`refuse_unfinished_restore`]). Its log goes with it: left in place,
+        // it would be read into the new one.
+        let mut files = database_files(db, &aside);
+        if incoming_log.exists() {
+            files.push((incoming_log.clone(), with_suffix(db, "-wal")));
+        }
+        files.push((incoming.clone(), db.to_path_buf()));
+        rename_all(&files)
+    })();
+    // While a database that was moved aside is not back, the copy is what says so.
+    if put.is_err() && (db.exists() || !replaces) {
+        let _ = fs::remove_file(&incoming);
+        let _ = fs::remove_file(&incoming_log);
     }
-    if incoming_log.exists() {
-        fs::rename(&incoming_log, with_suffix(db, "-wal"))?;
-    }
-    fs::rename(&incoming, db)?;
+    put?;
     Ok(aside)
 }
 
 /// Copy what can still be read of the workspace in `root` into a new workspace in `into`,
-/// which must be empty or not exist. The damaged database is only read, from a copy of it.
+/// which must be empty or not exist. The damaged database is only read, from a copy of it. In a
+/// folder with two databases, that is the workspace's; the other is not copied.
 pub fn salvage_workspace(root: &Path, into: &Path) -> Result<SalvageReport, StoreError> {
     if fs::read_dir(into).is_ok_and(|mut d| d.next().is_some()) {
         return Err(StoreError::Backup(format!(
@@ -782,7 +891,7 @@ pub fn salvage_workspace(root: &Path, into: &Path) -> Result<SalvageReport, Stor
         )));
     }
     let db = workspace_database(root);
-    let new_db = crate::WorkspaceLayout::from_root(into).db_file;
+    let new_db = workspace_database(into);
     let name = db
         .file_name()
         .ok_or_else(|| StoreError::Backup("no database to salvage".to_string()))?;
@@ -806,7 +915,7 @@ pub fn salvage_workspace(root: &Path, into: &Path) -> Result<SalvageReport, Stor
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(into, fs::Permissions::from_mode(0o700))?;
     }
-    copy_files(root, into, &db)?;
+    copy_files(root, into)?;
     let work = into.join(".salvage");
     private_dir(&work)?;
     let copy = work.join(name);
@@ -837,9 +946,9 @@ fn applied_migrations_of(conn: &Connection) -> Result<Vec<String>, StoreError> {
         .map_err(StoreError::from)
 }
 
-/// Everything of the workspace `root` but its database and backups, into `into`. Bodies never
+/// Everything of the workspace `root` but its databases and backups, into `into`. Bodies never
 /// change, so they are linked rather than copied where the disk allows it.
-fn copy_files(root: &Path, into: &Path, db: &Path) -> Result<(), StoreError> {
+fn copy_files(root: &Path, into: &Path) -> Result<(), StoreError> {
     let mut pending = vec![PathBuf::new()];
     while let Some(rel) = pending.pop() {
         for entry in fs::read_dir(root.join(&rel))? {
@@ -847,9 +956,12 @@ fn copy_files(root: &Path, into: &Path, db: &Path) -> Result<(), StoreError> {
             let from = entry.path();
             let rel = rel.join(entry.file_name());
             let kind = entry.file_type()?;
-            let database = ["", "-wal", "-shm"]
-                .iter()
-                .any(|s| from == with_suffix(db, s));
+            // What starts with its name is a part of it, or what a stopped restore left.
+            let database = DATABASE_NAMES.iter().any(|name| {
+                rel.to_str()
+                    .and_then(|rel| rel.strip_prefix(name))
+                    .is_some_and(|rest| ["", "-wal", "-shm", RESTORING].contains(&rest))
+            });
             // The new folder may lie inside the old one.
             let leftover = entry
                 .file_name()
