@@ -209,11 +209,21 @@ impl WsFrameDecoder {
     }
 
     pub fn push_and_drain(&mut self, bytes: &[u8]) -> Result<Vec<ParsedWsFrame>, WsDecodeError> {
+        let mut frames = Vec::new();
+        self.drain_into(bytes, &mut frames)?;
+        Ok(frames)
+    }
+
+    /// [`Self::push_and_drain`] into `frames`, which on an error has those that came before it.
+    pub(crate) fn drain_into(
+        &mut self,
+        bytes: &[u8],
+        frames: &mut Vec<ParsedWsFrame>,
+    ) -> Result<(), WsDecodeError> {
         if self.poisoned {
             return Err(WsDecodeError::Poisoned);
         }
 
-        let mut frames = Vec::new();
         let mut remaining = bytes;
 
         loop {
@@ -257,7 +267,7 @@ impl WsFrameDecoder {
             }
         }
 
-        Ok(frames)
+        Ok(())
     }
 
     /// Feed one already-parsed wire frame: control frames come straight back, fragments are
@@ -1183,6 +1193,34 @@ struct PumpState<'a> {
     receiver_gone: &'a Notify,
 }
 
+/// Puts the fragments of one direction's messages together.
+#[derive(Default)]
+struct Fragments {
+    assembler: WsFrameDecoder,
+    /// What comes is the rest of a message that could not be put together.
+    skipping: bool,
+}
+
+impl Fragments {
+    /// As [`WsFrameDecoder::assemble`], but an error is only for the message `frame` belongs to.
+    fn put(&mut self, frame: ParsedWsFrame) -> Result<Option<ParsedWsFrame>, WsDecodeError> {
+        let (fin, opcode) = (frame.fin, frame.opcode);
+        if self.skipping && opcode == 0x0 {
+            self.skipping = !fin;
+            return Ok(None);
+        }
+        if opcode < 0x8 {
+            self.skipping = false;
+        }
+        let put = self.assembler.assemble(frame);
+        if put.is_err() {
+            self.assembler = WsFrameDecoder::new();
+            self.skipping = !fin;
+        }
+        put
+    }
+}
+
 enum FrameOutcome {
     Original,
     Replaced(Vec<u8>),
@@ -1330,7 +1368,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut assembler = WsFrameDecoder::new();
+    let mut fragments = Fragments::default();
     // Cleared once the stream stops parsing as RFC 6455 (or a frame exceeds the bound); the
     // rest of the connection is then copied byte for byte.
     let mut framing = true;
@@ -1342,8 +1380,9 @@ where
                     Ok(Some(frame)) => {
                         let wire_len = frame.wire_len;
                         let decided = {
-                            let mut deciding = std::pin::pin!(state.process(frame, &mut assembler));
+                            let mut deciding = std::pin::pin!(state.process(frame, &mut fragments));
                             let mut sender_open = true;
+                            let mut flushed = false;
                             loop {
                                 // Only a held message waits here. It goes when its receiver
                                 // closes, and can still be forwarded when only its sender has.
@@ -1351,6 +1390,13 @@ where
                                     biased;
                                     outcome = deciding.as_mut() => break Some(outcome),
                                     () = state.receiver_gone.notified() => break None,
+                                    // What went before it does not wait with it.
+                                    sent = writer.flush(), if !flushed => {
+                                        if sent.is_err() {
+                                            break None;
+                                        }
+                                        flushed = true;
+                                    }
                                     read = reader.read(&mut chunk),
                                         if sender_open
                                             && buf.len() < wire_len + MAX_BEHIND_HELD_BYTES =>
@@ -1394,6 +1440,10 @@ where
                 }
                 buf = Vec::new();
             }
+        }
+        // TLS may still hold the end of what it took, and nothing else may come to push it out.
+        if writer.flush().await.is_err() {
+            return false;
         }
         let n = match reader.read(&mut chunk).await {
             Ok(0) => break,
@@ -1450,7 +1500,7 @@ impl PumpState<'_> {
         self.ctx.notice(self.owner, self.direction, text);
     }
 
-    async fn process(&self, frame: WireWsFrame, assembler: &mut WsFrameDecoder) -> FrameOutcome {
+    async fn process(&self, frame: WireWsFrame, fragments: &mut Fragments) -> FrameOutcome {
         // Only whole, uncompressed text/binary messages can be rewritten or held; fragments,
         // compressed (RSV1) and control frames pass through untouched and are still recorded.
         let opcode = WsOpcode::from_raw(frame.opcode)
@@ -1463,10 +1513,15 @@ impl PumpState<'_> {
                 compressed: frame.is_compressed(),
                 payload: frame.payload,
             };
-            if !assembler.is_poisoned()
-                && let Ok(Some(message)) = assembler.assemble(parsed)
-            {
-                self.record(message.opcode, &message.payload, false);
+            match fragments.put(parsed) {
+                Ok(Some(message)) => self.record(message.opcode, &message.payload, false),
+                Ok(None) => {}
+                Err(err) if self.ctx.record => self.notice(&format!(
+                    "Penta did not record a {} message on {}: {err}. It was passed on unchanged.",
+                    self.direction.as_str(),
+                    self.ctx.url
+                )),
+                Err(_) => {}
             }
             return FrameOutcome::Original;
         };
@@ -1738,6 +1793,99 @@ mod tests {
             })
             .await?;
         }
+        Ok(())
+    }
+
+    /// As over TLS, where what is written may stay behind until it is flushed.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_arrives_whole_while_nothing_follows_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
+            let ctx = unrecorded(dir.path())?;
+            let control = ctx.control.clone();
+            control.set_intercept(direction, true);
+            let (client, client_end) = tokio::io::duplex(1024);
+            let (upstream, upstream_end) = tokio::io::duplex(1024);
+            let open = || None;
+            let relay = relay_ws_connection(
+                tokio::io::BufStream::new(client),
+                tokio::io::BufStream::new(upstream),
+                TargetTimeouts::default(),
+                Vec::new(),
+                ctx,
+                &open,
+                std::future::pending(),
+            );
+            let watched = async {
+                let (mut sender, mut receiver) = match direction {
+                    WsDirection::ClientToServer => (client_end, upstream_end),
+                    WsDirection::ServerToClient => (upstream_end, client_end),
+                };
+                // A ping is never held; the message right behind it is.
+                let mut sent = encode_frame(true, 0x9, None, b"ping");
+                let ping = sent.len();
+                sent.extend(encode_frame(true, 0x1, None, b"held"));
+                sender.write_all(&sent).await?;
+                let mut got = vec![0_u8; sent.len()];
+                receiver.read_exact(&mut got[..ping]).await?;
+                until_held(&control, 1).await;
+                assert!(control.forward(control.held()[0].id, None));
+                receiver.read_exact(&mut got[ping..]).await?;
+                assert_eq!(got, sent);
+                Ok::<_, std::io::Error>(())
+            };
+            let long = std::time::Duration::from_secs(10);
+            tokio::select! {
+                () = relay => return Err("the relay ended".into()),
+                done = tokio::time::timeout(long, watched) => done??,
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_too_large_to_put_together_is_told_and_later_ones_are_recorded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ctx = WsRelayContext {
+            record: true,
+            ..unrecorded(dir.path())?
+        };
+        let store = ctx.store.clone();
+        let part = vec![b'a'; DEFAULT_MAX_WS_FRAME_BYTES];
+        let mut wire = encode_frame(false, 0x1, None, &part);
+        for _ in 1..DEFAULT_MAX_WS_MESSAGE_BYTES / DEFAULT_MAX_WS_FRAME_BYTES {
+            wire.extend(encode_frame(false, 0x0, None, &part));
+        }
+        wire.extend(encode_frame(false, 0x0, None, b"one too many"));
+        wire.extend(encode_frame(true, 0x0, None, b"its end"));
+        wire.extend(encode_frame(false, 0x1, None, b"hel"));
+        wire.extend(encode_frame(true, 0x0, None, b"lo"));
+        wire.extend(encode_frame(true, 0x9, None, b"ping"));
+        relayed(ctx, async |mut client, mut server| {
+            let mut got = Vec::new();
+            let send = async {
+                client.write_all(&wire).await?;
+                client.shutdown().await
+            };
+            let (sent, read) = tokio::join!(send, server.read_to_end(&mut got));
+            sent?;
+            read?;
+            assert!(got == wire, "{} of {} bytes", got.len(), wire.len());
+            Ok(())
+        })
+        .await?;
+        let connection = store.list_ws_connections(10)?[0].id;
+        let frames = store.list_ws_connection_frames(connection, None, 10)?;
+        let listed: Vec<(&str, &str)> = frames
+            .iter()
+            .map(|f| (f.opcode.as_str(), f.payload_preview.as_str()))
+            .collect();
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        assert_eq!(listed[0].0, WS_NOTICE_OPCODE);
+        assert!(listed[0].1.contains("exceeds limit"), "{listed:?}");
+        assert_eq!(listed[1..], [("text", "hello"), ("ping", "ping")]);
         Ok(())
     }
 

@@ -522,7 +522,7 @@ fn the_number_of_connections_follows_the_descriptor_limit() {
 }
 
 #[tokio::test]
-async fn paired_devices_leave_places_for_a_new_phone_and_silent_connections_end() -> TestResult {
+async fn paired_devices_leave_places_for_a_new_phone() -> TestResult {
     let dir = tempfile::tempdir()?;
     let proxy = running(
         ScopePolicy::default(),
@@ -532,7 +532,6 @@ async fn paired_devices_leave_places_for_a_new_phone_and_silent_connections_end(
     .await?;
     let mut options = PhoneOptions::new("127.0.0.1".parse()?, 0);
     options.open_files = 256;
-    options.connection_idle = Duration::from_secs(5);
     let capture = proxy.phone_listener(options).await?;
     let at = capture.addr();
     paired(&capture, "127.0.0.1".parse()?, "Phone").ok_or("not paired")?;
@@ -550,27 +549,36 @@ async fn paired_devices_leave_places_for_a_new_phone_and_silent_connections_end(
     };
     let open = || capture.shared.inner().connections.len();
     let mut held = Vec::new();
-    let mut hold = async |count: usize| -> std::io::Result<usize> {
+    let mut hold = async || -> std::io::Result<usize> {
+        let before = open();
+        let mut new = Vec::new();
         for _ in 0..60 {
-            held.push(TcpStream::connect(at).await?);
+            new.push(TcpStream::connect(at).await?);
         }
-        // Each is taken or turned away as the port gets to it.
-        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            while open() < count {
-                tokio::task::yield_now().await;
+        // The port is through with them once all it did not take are closed.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                new.retain(|stream| {
+                    let read = stream.try_read(&mut [0_u8; 1]);
+                    read.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                });
+                if before + new.len() == open() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        .await?;
+        held.append(&mut new);
         Ok(open())
     };
     // One phone holds all it is let, which is not all there is.
-    assert_eq!(hold(30).await?, 30);
+    assert_eq!(hold().await?, 30);
     assert!(capture.status().full);
     moved(0, 9);
     // A second one gets what paired devices are left: eight places stay for a new phone.
     paired(&capture, "127.0.0.1".parse()?, "Second").ok_or("not paired")?;
-    assert_eq!(hold(40).await?, 40);
+    assert_eq!(hold().await?, 40);
     moved(1, 10);
     capture.new_code()?;
     let code = capture
@@ -587,14 +595,26 @@ async fn paired_devices_leave_places_for_a_new_phone_and_silent_connections_end(
     )
     .await?;
     assert!(page.starts_with("HTTP/1.1 303"), "{page}");
+    proxy.shutdown().await;
+    Ok(())
+}
 
-    // Nothing goes over the others: they end.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while open() > 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
+#[tokio::test]
+async fn a_silent_connection_ends() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let proxy = running(
+        ScopePolicy::default(),
+        ProxyStartOptions::default(),
+        dir.path(),
+    )
     .await?;
+    let mut options = PhoneOptions::new("127.0.0.1".parse()?, 0);
+    options.connection_idle = Duration::ZERO;
+    let capture = proxy.phone_listener(options).await?;
+    let mut silent = TcpStream::connect(capture.addr()).await?;
+    // Less than the time a request's headers may take, which ends it too.
+    let read = tokio::time::timeout(HEAD_TIMEOUT / 2, silent.read(&mut [0_u8; 1])).await?;
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     proxy.shutdown().await;
     Ok(())
 }

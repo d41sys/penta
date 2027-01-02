@@ -50,6 +50,12 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
 - A WebSocket message held in Intercept leaves the list when the side it is for closes the connection; it stayed there, and Forward sent it nowhere. When only the side that sent it has closed, it stays, and Forward still delivers it.
+- The end of a WebSocket message over TLS no longer waits in Penta for the next message.
+- A WebSocket message too large to record no longer stops the recording of those after it, and the message list says it was left out.
+- A Repeater WebSocket connection that ends on a message that is too large, or is lost, says why and keeps the messages before it.
+- When one connection of an HTTP/1.1 race breaks, the answers to the other requests are still shown and recorded. A race over HTTP/2 also keeps an answer whose body did not end.
+- The SOCKS5 listener keeps running after a connection it could not accept.
+- A routing rule for an IPv6 address applies however the address is written, and one with a mistyped port is refused.
 - When the scope closes a Repeater WebSocket connection, a notice and its message list say why.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front. Outside agents, such as Claude Code and Codex, now notify too, when a turn ends and when they wait for your permission. The mark on the Dock icon goes away when you come back. If macOS blocks the notifications, Settings says so beside the switches.

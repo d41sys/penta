@@ -224,6 +224,59 @@ async fn last_byte_race_releases_every_request_together() -> TestResult {
     Ok(())
 }
 
+/// Answers each request it gets whole, and resets the connection of one to `/reset` before that.
+async fn resets_one() -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !got.ends_with(b"code=GIFT") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                    }
+                    if got.starts_with(b"POST /reset") {
+                        let _ = stream.set_zero_linger();
+                        return;
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn a_race_keeps_the_answers_of_the_others_when_one_connection_fails() -> TestResult {
+    let addr = resets_one().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let store = WorkspaceStore::open_in_memory()?;
+    let requests = ["/first", "/reset", "/third"].map(|p| request(addr, "POST", p, "code=GIFT"));
+    let report = run_last_byte_race(
+        &requests,
+        &policy,
+        &store,
+        &proxy::ReplayOptions::default(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let got: Vec<_> = report
+        .outcomes
+        .iter()
+        .map(|o| (o.status_code, o.traffic_id.is_some(), o.error.is_some()))
+        .collect();
+    let answered = (Some(200), true, false);
+    assert_eq!(got, [answered, (None, false, true), answered], "{report:?}");
+    assert_eq!(store.list_traffic(5)?.len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn last_byte_race_refuses_out_of_scope_targets() -> TestResult {
     let (addr, _) = start(Framing::Honest).await?;

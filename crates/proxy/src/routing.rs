@@ -29,6 +29,8 @@ pub struct HostPattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostMatch {
     Any,
+    /// An address, which has several spellings.
+    Address(IpAddr),
     Exact(String),
     /// Stored with the leading dot, e.g. `.example.com`.
     Suffix(String),
@@ -38,9 +40,8 @@ impl std::fmt::Display for HostPattern {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.host {
             HostMatch::Any => f.write_str("*")?,
-            HostMatch::Exact(host) if self.port.is_some() && host.contains(':') => {
-                write!(f, "[{host}]")?;
-            }
+            HostMatch::Address(IpAddr::V6(ip)) if self.port.is_some() => write!(f, "[{ip}]")?,
+            HostMatch::Address(ip) => write!(f, "{ip}")?,
             HostMatch::Exact(host) => f.write_str(host)?,
             HostMatch::Suffix(suffix) => write!(f, "*{suffix}")?,
         }
@@ -66,6 +67,8 @@ impl HostPattern {
         } else if let Some(rest) = host.strip_prefix("*.") {
             check_host_chars(raw, rest)?;
             HostMatch::Suffix(format!(".{rest}"))
+        } else if let Ok(ip) = host.parse() {
+            HostMatch::Address(ip)
         } else {
             check_host_chars(raw, host)?;
             HostMatch::Exact(host.to_string())
@@ -76,7 +79,7 @@ impl HostPattern {
     /// What sorts a more exact pattern before a wider one.
     pub(crate) fn breadth(&self) -> impl Ord + use<> {
         let domain = match &self.host {
-            HostMatch::Exact(_) => (0, 0),
+            HostMatch::Address(_) | HostMatch::Exact(_) => (0, 0),
             HostMatch::Suffix(suffix) => (1, usize::MAX - suffix.len()),
             HostMatch::Any => (2, 0),
         };
@@ -86,7 +89,7 @@ impl HostPattern {
     /// Whether it names hosts: not `*`, and not an address in any spelling.
     pub(crate) fn is_for_names(&self) -> bool {
         match &self.host {
-            HostMatch::Any => false,
+            HostMatch::Any | HostMatch::Address(_) => false,
             HostMatch::Exact(host) => {
                 !host.contains(':') && matches!(url::Host::parse(host), Ok(url::Host::Domain(_)))
             }
@@ -102,6 +105,7 @@ impl HostPattern {
         let host = host.trim_matches(['[', ']']).trim_end_matches('.');
         match &self.host {
             HostMatch::Any => true,
+            HostMatch::Address(want) => host.parse::<IpAddr>() == Ok(*want),
             HostMatch::Exact(want) => host.eq_ignore_ascii_case(want),
             HostMatch::Suffix(suffix) => {
                 host.len() > suffix.len()
@@ -118,7 +122,13 @@ fn split_port(pattern: &str) -> Result<(&str, Option<u16>), String> {
         let Some((inner, tail)) = rest.split_once(']') else {
             return Err(format!("host pattern '{pattern}' has an unclosed '['"));
         };
-        (inner, tail.strip_prefix(':'))
+        let port = tail.strip_prefix(':');
+        if port.is_none() && !tail.is_empty() {
+            return Err(format!(
+                "host pattern '{pattern}' has something other than a ':port' after the ']'"
+            ));
+        }
+        (inner, port)
     } else if pattern.matches(':').count() == 1 {
         let (host, port) = pattern.split_once(':').unwrap_or((pattern, ""));
         (host, Some(port))
@@ -669,6 +679,14 @@ mod tests {
         assert!(!ported.matches("a.example.com", 443));
 
         assert!(HostPattern::parse("[::1]:8080")?.matches("[::1]", 8080));
+        assert!(HostPattern::parse("[::1]8080").is_err());
+        for spelling in ["2001:0db8:0::1", "[2001:DB8::0:1]", "[2001:db8::1]:443"] {
+            let address = HostPattern::parse(spelling)?;
+            assert!(address.matches("[2001:db8::1]", 443), "{spelling}");
+            assert!(address.matches("2001:db8:0:0::1", 443), "{spelling}");
+            assert!(!address.matches("[2001:db8::2]", 443), "{spelling}");
+            assert_eq!(HostPattern::parse(&address.to_string())?, address);
+        }
         assert!(HostPattern::parse("*")?.matches("anything.test", 1));
         assert!(HostPattern::parse("exa mple.com").is_err());
         assert!(HostPattern::parse("host:0").is_err());

@@ -16,6 +16,7 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use domain::CUT_BODY_REASON;
 use futures_util::FutureExt as _;
 use h2::client::{ResponseFuture, SendRequest};
 use h2::{Ping, PingPong, SendStream};
@@ -371,33 +372,44 @@ async fn written(s: &mut Stream, watch: &Watch, prefix: usize) {
     .await;
 }
 
-/// The response on `s`, its body cut at [`MAX_RAW_RESPONSE_BYTES`].
+/// The response on `s`, its body cut at [`MAX_RAW_RESPONSE_BYTES`]. Once the head is in, a body
+/// that breaks off or does not end in time is kept as far as it came, with the reason in
+/// [`RawResponse::cut`].
 async fn read(s: Stream, head_only: bool, by: AnswerBy) -> Result<RawResponse, String> {
-    let late = |_| "no response before the timeout".to_string();
     let response = match s.early {
         Some(early) => early,
         None => tokio::time::timeout(by.head().next_read(), s.response)
             .await
-            .map_err(late)?,
+            .map_err(|_| "no response before the timeout".to_string())?,
     }
     .map_err(|e| said(&e))?;
     let (parts, mut body) = response.into_parts();
     let by = by.body();
     let mut bytes = Vec::new();
-    while !head_only
-        && let Some(chunk) = tokio::time::timeout(by.next_read(), body.data())
-            .await
-            .map_err(late)?
-    {
-        let chunk = chunk.map_err(|e| said(&e))?;
-        let room = MAX_RAW_RESPONSE_BYTES - bytes.len();
-        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        if chunk.len() >= room {
-            break;
+    let cut = loop {
+        if head_only {
+            break None;
         }
-        // Fails only on a stream that is over, which the next read says.
-        let _ = body.flow_control().release_capacity(chunk.len());
-    }
+        let why = match tokio::time::timeout(by.next_read(), body.data()).await {
+            Ok(None) => break None,
+            Ok(Some(Ok(chunk))) => {
+                let room = MAX_RAW_RESPONSE_BYTES - bytes.len();
+                bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() >= room {
+                    break None;
+                }
+                // Fails only on a stream that is over, which the next read says.
+                let _ = body.flow_control().release_capacity(chunk.len());
+                continue;
+            }
+            Ok(Some(Err(e))) => said(&e),
+            Err(_) => "the server neither sent more nor ended the answer in time".to_string(),
+        };
+        break Some(format!(
+            "{CUT_BODY_REASON} after {} bytes: {why}",
+            bytes.len()
+        ));
+    };
     Ok(RawResponse {
         status: parts.status.as_u16(),
         headers: crate::capture_headers(&parts.headers),
@@ -406,7 +418,7 @@ async fn read(s: Stream, head_only: bool, by: AnswerBy) -> Result<RawResponse, S
         remote_ip: String::new(),
         reusable: false,
         version: HttpVersion::Http2,
-        cut: None,
+        cut,
     })
 }
 

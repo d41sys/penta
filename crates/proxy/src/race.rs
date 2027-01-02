@@ -676,28 +676,34 @@ async fn release_last_bytes(
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut released = Vec::with_capacity(conns.len());
     for (conn, (_, bytes)) in conns.iter_mut().zip(prepared) {
-        conn.write(&bytes[bytes.len() - 1..]).await?;
-        released.push(Instant::now());
+        // The requests released so far are on their way: one that fails does not end the race.
+        let sent = conn.write(&bytes[bytes.len() - 1..]).await;
+        released.push((Instant::now(), sent));
     }
-    let spread_us = released
-        .last()
-        .zip(released.first())
-        .map_or(0, |(last, first)| {
-            u64::try_from(last.duration_since(*first).as_micros()).unwrap_or(u64::MAX)
-        });
+    let mut times = released
+        .iter()
+        .filter(|(_, sent)| sent.is_ok())
+        .map(|(at, _)| *at);
+    let spread_us = times.next().map_or(0, |first| {
+        let last = times.next_back().unwrap_or(first);
+        u64::try_from(last.duration_since(first).as_micros()).unwrap_or(u64::MAX)
+    });
 
     let responses =
-        futures_util::future::join_all(conns.iter_mut().zip(&released).zip(requests).map(
-            |((conn, at), req)| async move {
+        futures_util::future::join_all(conns.iter_mut().zip(released).zip(requests).map(
+            |((conn, (at, sent)), req)| async move {
                 let head_only = req.method.eq_ignore_ascii_case("HEAD");
-                let resp = conn
-                    .read_answer(timeout, head_only)
-                    .await
-                    .map_err(|err| match err {
-                        RawReadError::Timeout => "no response before the timeout".into(),
-                        RawReadError::Closed => "connection closed without a response".into(),
-                        RawReadError::Invalid(e) => e,
-                    });
+                let resp = match sent {
+                    Ok(()) => conn
+                        .read_answer(timeout, head_only)
+                        .await
+                        .map_err(|err| match err {
+                            RawReadError::Timeout => "no response before the timeout".into(),
+                            RawReadError::Closed => "connection closed without a response".into(),
+                            RawReadError::Invalid(e) => e,
+                        }),
+                    Err(err) => Err(err.to_string()),
+                };
                 (
                     resp,
                     u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
