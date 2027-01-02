@@ -13,6 +13,7 @@ mod js_cmd;
 mod local_cmd;
 pub mod openapi_cmd;
 pub mod proof_verifier;
+mod re_cmd;
 mod recording_notes;
 mod restore_notes;
 mod review_cmd;
@@ -444,6 +445,11 @@ enum Commands {
         /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Read a binary, app package or script without running it, or compare two versions of one.
+    Re {
+        #[command(subcommand)]
+        command: re_cmd::ReCommands,
     },
     /// Run a byte-offset-grounded paged binary RE query (`sections`, `strings`, or `slice`) with BLAKE3 slice proofs.
     ReQuery {
@@ -3509,6 +3515,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Doctor { .. }
         | Commands::Gate(_)
         | Commands::Describe { .. }
+        | Commands::Re { .. }
         | Commands::ReQuery { .. }
         | Commands::ExportOpenapi { .. }
         | Commands::Version
@@ -4988,6 +4995,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Gate(args) => return run_gate(args),
         Commands::Describe { json } => describe_cmd::run_describe(json),
+        Commands::Re { command } => re_cmd::run(&command),
         Commands::ReQuery {
             binary,
             kind,

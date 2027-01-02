@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::re::{
-    Binary, Control, ListingLine, Project, Section, Segment, Stage, Summary, XrefInfo,
+    Binary, BinaryPlace, Control, ListingLine, Project, Section, Segment, Stage, Summary, XrefInfo,
 };
 use domain::static_re::PagedReQuery;
 use plugins::{ReEdit, save_re_edit};
@@ -139,6 +139,8 @@ enum Load {
     Failed {
         path: PathBuf,
         slice: Option<usize>,
+        /// The place a finding asked to see in the file.
+        cited: Option<BinaryPlace>,
         message: String,
     },
 }
@@ -147,6 +149,7 @@ enum Load {
 /// rows: made when the search changes, never per frame.
 struct Doc {
     path: PathBuf,
+    asked_slice: Option<usize>,
     bin: Arc<Binary>,
     project: Project,
     summary: Summary,
@@ -343,9 +346,62 @@ fn on_drop(app: &mut App, paths: &[PathBuf]) {
     }
 }
 
+/// Shows the address a finding cites, in this pane. The file's path is relative to the
+/// workspace's data folder, which the agent reads binaries from. Of a universal file it is an
+/// address of the default slice, the one the finding was checked against.
+pub fn open_cited(app: &mut App, act: &mut Act, place: BinaryPlace) {
+    let Some(path) = workspace_dir(app).map(|dir| dir.join(&place.file)) else {
+        return;
+    };
+    app.open_pane(act, super::Pane::Reverse);
+    let shown = app.reverse.doc.as_ref().is_some_and(|doc| {
+        doc.path == path && doc.asked_slice.is_none() && doc.bin.blake3() == place.blake3
+    });
+    if shown {
+        show_cited(app, &place);
+    } else {
+        open_at(app, path, None, Some(place));
+    }
+}
+
+/// Puts the open binary's view on the address `place` cites: the listing for code, the bytes for
+/// data.
+fn show_cited(app: &mut App, place: &BinaryPlace) {
+    let Some(doc) = &app.reverse.doc else { return };
+    if doc.bin.blake3() != place.blake3 {
+        let words = app.format("reverse.cited.changed", &[("file", &place.file)]);
+        app.toast(Tone::Warning, words);
+        return;
+    }
+    let addr = place.address;
+    if doc.bin.function_of(addr).is_some() {
+        go_to_listing(app, addr);
+        return;
+    }
+    let strings = doc.bin.string_table();
+    let len = strings
+        .binary_search_by_key(&addr, |s| s.addr)
+        .ok()
+        .and_then(|i| strings.get(i))
+        .map_or(1, |s| s.len);
+    match doc.bin.file_offset_of(addr) {
+        Some(offset) => show_bytes(app, offset, len),
+        None => {
+            let address = format!("{addr:#x}");
+            let words = app.format("reverse.cited.not_in_file", &[("address", &address)]);
+            app.toast(Tone::Warning, words);
+        }
+    }
+}
+
 /// Read `path` and analyse it off the UI thread (slice `slice` of a universal file, or the
 /// default one). What was open stays open until the new one is ready.
 fn open(app: &mut App, path: PathBuf, slice: Option<usize>) {
+    open_at(app, path, slice, None);
+}
+
+/// [`open`], then show the place a finding cites in it.
+fn open_at(app: &mut App, path: PathBuf, slice: Option<usize>, cited: Option<BinaryPlace>) {
     let Some(dir) = workspace_dir(app) else {
         return;
     };
@@ -378,11 +434,15 @@ fn open(app: &mut App, path: PathBuf, slice: Option<usize>) {
                 Ok(loaded) => {
                     app.reverse.load = Load::Idle;
                     install(app, loaded);
+                    if let Some(place) = &cited {
+                        show_cited(app, place);
+                    }
                 }
                 Err(message) => {
                     app.reverse.load = Load::Failed {
                         path,
                         slice,
+                        cited,
                         message,
                     }
                 }
@@ -415,9 +475,12 @@ fn poll_progress(app: &mut App, act: &mut Act) {
 }
 
 fn retry(app: &mut App) {
-    if let Load::Failed { path, slice, .. } = &app.reverse.load {
-        let (path, slice) = (path.clone(), *slice);
-        open(app, path, slice);
+    if let Load::Failed {
+        path, slice, cited, ..
+    } = &app.reverse.load
+    {
+        let (path, slice, cited) = (path.clone(), *slice, cited.clone());
+        open_at(app, path, slice, cited);
     }
 }
 
@@ -440,6 +503,7 @@ fn into_doc(l: Loaded) -> (Doc, Option<u64>) {
         .or_else(|| l.functions.first().map(|f| f.addr));
     let doc = Doc {
         path: l.path,
+        asked_slice: l.asked_slice,
         summary: l.summary,
         bin: l.bin,
         project: l.project,

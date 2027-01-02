@@ -476,8 +476,9 @@ impl ConfinedRepo {
 
 /// Whether `rel` under `root`, followed through links, is a file in which Penta keeps secrets
 /// (passwords of logins and proxies, client certificates, signing keys, the agent's keys, the
-/// proxy's private key), or a lock, temporary or backup copy of one. A workspace is often inside
-/// the source folder, so whatever reads files for an agent asks this first.
+/// proxy's private key), the database of a workspace, which holds the traffic and the tokens in
+/// it, or a lock, temporary or backup copy of one. A workspace is often inside the source folder,
+/// so whatever reads files for an agent asks this first.
 #[must_use]
 pub fn holds_penta_secrets(root: &Path, rel: &Path) -> bool {
     names_penta_secrets(rel)
@@ -497,7 +498,10 @@ fn names_penta_secrets(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         // A case-insensitive disk opens the file under any spelling of its name.
         let name = name.to_string_lossy().to_ascii_lowercase();
-        name.contains(".penta-vault") || name.contains("penta-proxy-ca.key")
+        name.contains(".penta-vault")
+            || name.contains("penta-proxy-ca.key")
+            || name.contains("workspace.sqlite")
+            || name.starts_with("workspace.db")
     })
 }
 

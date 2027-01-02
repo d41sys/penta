@@ -287,10 +287,21 @@ pub fn compute_source_fingerprint(vuln_class: &str, file: &str, line: usize) -> 
         .to_string()
 }
 
+/// Fingerprint of a finding at an address of a binary. The place is the file's content and the
+/// address, so a renamed copy is the same place and a rebuilt file is another.
+#[must_use]
+pub fn compute_binary_fingerprint(vuln_class: &str, blake3: &str, address: u64) -> String {
+    let class_norm = normalize_vuln_class(vuln_class);
+    blake3::hash(format!("{class_norm}|binary|{blake3}|{address:#x}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
 /// Whether `asset` says where on a host it is, by a path or a query. A bare host does not, and
-/// neither does a file, which needs a line.
+/// neither does a file, which needs a line or an address.
 pub(crate) fn names_a_place(asset: &str) -> bool {
-    if asset.trim_start().starts_with("file:") {
+    let asset_kind = asset.trim_start();
+    if asset_kind.starts_with("file:") || asset_kind.starts_with("binary:") {
         return false;
     }
     let (_, path, params) = canonicalize_target(asset, asset);

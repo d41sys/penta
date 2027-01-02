@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::masked::{Mask, Masked};
+use crate::re::Control;
+
 /// Maximum accepted binary AXML payload size (8 MiB).
 pub const MAX_AXML_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of AXML chunks processed in a single document.
@@ -25,6 +28,8 @@ pub const MAX_AXML_STRINGS: usize = 65_536;
 pub const MAX_AXML_ATTRS_PER_ELEM: usize = 256;
 /// Maximum XML element nesting depth.
 pub const MAX_AXML_DEPTH: usize = 64;
+/// Most bytes kept of one string. Names are far shorter.
+const MAX_AXML_NAME_BYTES: usize = 1_024;
 
 /// Minimum `minSdkVersion` considered baseline-safe (Android 6.0 / API 23 runtime permissions).
 pub const MIN_SAFE_SDK_VERSION: u32 = 23;
@@ -126,6 +131,9 @@ pub enum AxmlError {
     /// String pool metadata, offsets, lengths, or total decoded bytes were invalid.
     #[error("malformed AXML string pool: {detail}")]
     MalformedStringPool { detail: String },
+    /// The reading was stopped.
+    #[error("reading the manifest was stopped")]
+    Cancelled,
 }
 
 /// Exported Android component discovered in `AndroidManifest.xml`.
@@ -176,6 +184,16 @@ pub fn is_dangerous_android_permission(permission: &str) -> bool {
 /// Parse an Android Binary XML (`AXML`) `AndroidManifest.xml` payload and evaluate OWASP MASVS
 /// security checks.
 pub fn parse_apk_manifest_axml(bytes: &[u8]) -> Result<ApkManifestReport, AxmlError> {
+    parse_apk_manifest_masked(bytes, &Control::default(), &str::to_string)
+}
+
+/// [`parse_apk_manifest_axml`], stopped through `control`, for a reader that may not see every
+/// secret: `mask` is given each string whole before it is cut. The report is to be masked as well.
+pub fn parse_apk_manifest_masked(
+    bytes: &[u8],
+    control: &Control,
+    mask: Mask<'_>,
+) -> Result<ApkManifestReport, AxmlError> {
     if bytes.len() > MAX_AXML_BYTES {
         return Err(AxmlError::InputTooLarge {
             actual: bytes.len(),
@@ -221,6 +239,8 @@ pub fn parse_apk_manifest_axml(bytes: &[u8]) -> Result<ApkManifestReport, AxmlEr
     }
 
     let mut string_pool: Vec<String> = Vec::new();
+    // Over every pool of the document, so that many pools do not each take the whole of it.
+    let mut decoded_bytes = 0usize;
     let mut resource_map: Vec<u32> = Vec::new();
     let mut state = ManifestExtractor::default();
 
@@ -228,6 +248,9 @@ pub fn parse_apk_manifest_axml(bytes: &[u8]) -> Result<ApkManifestReport, AxmlEr
     let mut chunks_seen = 0usize;
 
     while offset < xml_end {
+        if control.is_cancelled() {
+            return Err(AxmlError::Cancelled);
+        }
         if chunks_seen >= MAX_AXML_CHUNKS {
             return Err(AxmlError::TooManyChunks {
                 max: MAX_AXML_CHUNKS,
@@ -282,7 +305,7 @@ pub fn parse_apk_manifest_axml(bytes: &[u8]) -> Result<ApkManifestReport, AxmlEr
 
         match chunk_type {
             RES_STRING_POOL_TYPE => {
-                string_pool = parse_string_pool(chunk, hdr_len)?;
+                string_pool = parse_string_pool(chunk, hdr_len, &mut decoded_bytes, control, mask)?;
             }
             RES_XML_RESOURCE_MAP_TYPE => {
                 resource_map = parse_resource_map(chunk, hdr_len)?;
@@ -322,7 +345,13 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn parse_string_pool(chunk: &[u8], header_size: usize) -> Result<Vec<String>, AxmlError> {
+fn parse_string_pool(
+    chunk: &[u8],
+    header_size: usize,
+    total_decoded_bytes: &mut usize,
+    control: &Control,
+    mask: Mask<'_>,
+) -> Result<Vec<String>, AxmlError> {
     if header_size < 28 || chunk.len() < 28 {
         return Err(AxmlError::MalformedStringPool {
             detail: "string pool header requires at least 28 bytes".to_string(),
@@ -398,9 +427,11 @@ fn parse_string_pool(chunk: &[u8], header_size: usize) -> Result<Vec<String>, Ax
 
     let is_utf8 = (flags & UTF8_FLAG) != 0;
     let mut strings = Vec::with_capacity(string_count.min(1_024));
-    let mut total_decoded_bytes = 0usize;
 
     for idx in 0..string_count {
+        if control.is_cancelled() {
+            return Err(AxmlError::Cancelled);
+        }
         let entry_pos = header_size + idx * 4;
         let rel_off_u32 =
             read_u32_le(chunk, entry_pos).ok_or_else(|| AxmlError::MalformedStringPool {
@@ -430,15 +461,21 @@ fn parse_string_pool(chunk: &[u8], header_size: usize) -> Result<Vec<String>, Ax
             decode_utf16_pool_string(chunk, str_pos)?
         };
 
-        total_decoded_bytes = total_decoded_bytes.saturating_add(decoded.len());
-        if total_decoded_bytes > MAX_AXML_TOTAL_STRING_BYTES {
+        *total_decoded_bytes = total_decoded_bytes.saturating_add(decoded.len());
+        if *total_decoded_bytes > MAX_AXML_TOTAL_STRING_BYTES {
             return Err(AxmlError::MalformedStringPool {
                 detail: format!(
                     "decoded string pool exceeds total byte budget of {MAX_AXML_TOTAL_STRING_BYTES}"
                 ),
             });
         }
-        strings.push(decoded);
+        strings.push(if decoded.len() > MAX_AXML_NAME_BYTES {
+            Masked::new(&decoded, mask)
+                .cut(MAX_AXML_NAME_BYTES)
+                .to_string()
+        } else {
+            decoded
+        });
     }
 
     Ok(strings)
@@ -552,40 +589,48 @@ fn parse_resource_map(chunk: &[u8], header_size: usize) -> Result<Vec<u32>, Axml
     Ok(ids)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AxmlValue {
-    String(String),
+/// The value of an attribute. Its text stays in the string pool, which any number of attributes
+/// may point into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxmlValue<'a> {
+    String(&'a str),
     Int(u32),
     Bool(bool),
     Other,
 }
 
-impl AxmlValue {
-    fn as_string(&self) -> Option<String> {
+impl AxmlValue<'_> {
+    fn is_str(self, text: &str) -> bool {
+        matches!(self, Self::String(s) if s == text)
+    }
+
+    fn as_string(self) -> Option<String> {
         match self {
-            Self::String(s) => Some(s.clone()),
+            Self::String(s) => Some(s.to_string()),
             Self::Int(v) => Some(v.to_string()),
             Self::Bool(b) => Some(b.to_string()),
             Self::Other => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    fn as_bool(self) -> Option<bool> {
         match self {
-            Self::Bool(b) => Some(*b),
-            Self::Int(v) => Some(*v != 0),
-            Self::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
+            Self::Bool(b) => Some(b),
+            Self::Int(v) => Some(v != 0),
+            Self::String(s) => match s.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                s if s.eq_ignore_ascii_case("true") => Some(true),
+                s if s.eq_ignore_ascii_case("false") => Some(false),
                 _ => None,
             },
             Self::Other => None,
         }
     }
 
-    fn as_u32(&self) -> Option<u32> {
+    fn as_u32(self) -> Option<u32> {
         match self {
-            Self::Int(v) => Some(*v),
+            Self::Int(v) => Some(v),
             Self::String(s) => {
                 let trimmed = s.trim();
                 if let Some(hex) = trimmed
@@ -603,9 +648,9 @@ impl AxmlValue {
 }
 
 #[derive(Debug)]
-struct ParsedAttr {
-    name: String,
-    value: AxmlValue,
+struct ParsedAttr<'a> {
+    name: &'a str,
+    value: AxmlValue<'a>,
 }
 
 fn known_android_attr_name(res_id: u32) -> Option<&'static str> {
@@ -632,7 +677,7 @@ fn resolve_pool_string(pool: &[String], idx: u32) -> Option<&str> {
     pool.get(i).map(String::as_str)
 }
 
-fn resolve_attr_name(pool: &[String], resource_map: &[u32], idx: u32) -> Option<String> {
+fn resolve_attr_name<'a>(pool: &'a [String], resource_map: &[u32], idx: u32) -> Option<&'a str> {
     if idx == NO_INDEX {
         return None;
     }
@@ -640,9 +685,9 @@ fn resolve_attr_name(pool: &[String], resource_map: &[u32], idx: u32) -> Option<
     if let Some(&res_id) = resource_map.get(i)
         && let Some(canonical) = known_android_attr_name(res_id)
     {
-        return Some(canonical.to_string());
+        return Some(canonical);
     }
-    pool.get(i).filter(|s| !s.is_empty()).cloned()
+    pool.get(i).map(String::as_str).filter(|s| !s.is_empty())
 }
 
 fn parse_start_element(
@@ -738,13 +783,11 @@ fn parse_start_element(
             let value = match data_type {
                 TYPE_STRING => resolve_pool_string(string_pool, data)
                     .or_else(|| resolve_pool_string(string_pool, raw_value_idx))
-                    .map(|s| AxmlValue::String(s.to_string()))
-                    .unwrap_or(AxmlValue::Other),
+                    .map_or(AxmlValue::Other, AxmlValue::String),
                 TYPE_INT_DEC | TYPE_INT_HEX => AxmlValue::Int(data),
                 TYPE_INT_BOOLEAN => AxmlValue::Bool(data != 0),
                 _ => resolve_pool_string(string_pool, raw_value_idx)
-                    .map(|s| AxmlValue::String(s.to_string()))
-                    .unwrap_or(AxmlValue::Other),
+                    .map_or(AxmlValue::Other, AxmlValue::String),
             };
 
             if let Some(name) = resolve_attr_name(string_pool, resource_map, attr_name_idx) {
@@ -753,9 +796,7 @@ fn parse_start_element(
         }
     }
 
-    let tag = resolve_pool_string(string_pool, name_idx)
-        .unwrap_or_default()
-        .to_string();
+    let tag = resolve_pool_string(string_pool, name_idx).unwrap_or_default();
     state.on_start_element(tag, &attrs);
     Ok(())
 }
@@ -807,7 +848,8 @@ struct RecordedComponent {
 
 #[derive(Debug, Default)]
 struct ManifestExtractor {
-    stack: Vec<String>,
+    /// Whether each open element is the `application`.
+    stack: Vec<bool>,
     package: Option<String>,
     min_sdk: Option<u32>,
     target_sdk: Option<u32>,
@@ -822,12 +864,12 @@ struct ManifestExtractor {
 }
 
 impl ManifestExtractor {
-    fn on_start_element(&mut self, tag: String, attrs: &[ParsedAttr]) {
-        let parent_is_app_or_root = self.stack.last().is_none_or(|p| p == "application");
-        self.stack.push(tag.clone());
+    fn on_start_element(&mut self, tag: &str, attrs: &[ParsedAttr<'_>]) {
+        let parent_is_app_or_root = self.stack.last().is_none_or(|is_app| *is_app);
+        self.stack.push(tag == "application");
         let depth = self.stack.len();
 
-        match tag.as_str() {
+        match tag {
             "manifest" => {
                 if let Some(pkg) = find_attr(attrs, "package").and_then(AxmlValue::as_string)
                     && !pkg.is_empty()
@@ -889,7 +931,7 @@ impl ManifestExtractor {
 
                 self.active_component = Some(PendingComponent {
                     depth,
-                    kind: tag,
+                    kind: tag.to_string(),
                     name,
                     exported,
                     permission,
@@ -913,18 +955,19 @@ impl ManifestExtractor {
             "action" => {
                 if let Some(filter) = self.active_intent_filter.as_mut()
                     && filter.action_count < MAX_FILTER_ENTRIES
-                    && let Some(action) = find_attr(attrs, "name").and_then(AxmlValue::as_string)
+                    && let Some(action) = find_attr(attrs, "name")
+                    && action != AxmlValue::Other
                 {
                     filter.action_count += 1;
-                    if action == "android.intent.action.MAIN" {
+                    if action.is_str("android.intent.action.MAIN") {
                         filter.has_main_action = true;
                     }
                 }
             }
             "category" => {
                 if let Some(filter) = self.active_intent_filter.as_mut()
-                    && let Some(cat) = find_attr(attrs, "name").and_then(AxmlValue::as_string)
-                    && cat == "android.intent.category.LAUNCHER"
+                    && let Some(category) = find_attr(attrs, "name")
+                    && category.is_str("android.intent.category.LAUNCHER")
                 {
                     filter.has_launcher_category = true;
                 }
@@ -1131,9 +1174,9 @@ impl ManifestExtractor {
     }
 }
 
-fn find_attr<'a>(attrs: &'a [ParsedAttr], name: &str) -> Option<&'a AxmlValue> {
+fn find_attr<'a>(attrs: &[ParsedAttr<'a>], name: &str) -> Option<AxmlValue<'a>> {
     attrs
         .iter()
         .find(|attr| attr.name == name)
-        .map(|attr| &attr.value)
+        .map(|attr| attr.value)
 }

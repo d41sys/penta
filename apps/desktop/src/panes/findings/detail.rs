@@ -266,9 +266,29 @@ fn location(cx: &Cx, issue: &IssueRow) -> El<App> {
         cx,
         "findings-sec-where",
         cx.text("findings.detail.where"),
-        Vec::new(),
+        open_in_reverse(cx, issue),
         body,
     )
+}
+
+/// Opens the binary a finding is in at its address.
+fn open_in_reverse(cx: &Cx, issue: &IssueRow) -> Vec<El<App>> {
+    issue
+        .binary_place()
+        .map(|place| {
+            ui::button(
+                cx,
+                "findings-open-reverse",
+                cx.text("findings.action.open_reverse"),
+                Kind::Quiet,
+            )
+            .on_press(move |app: &mut App, act| {
+                crate::panes::reverse::open_cited(app, act, place.clone());
+            })
+            .build(cx)
+        })
+        .into_iter()
+        .collect()
 }
 
 /// The class of the OWASP Top 10 a finding falls in, in words.

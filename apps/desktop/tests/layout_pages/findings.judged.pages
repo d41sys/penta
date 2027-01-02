@@ -44,3 +44,7 @@ tick 100
 press findings-keep-mine
 tick 400
 settle
+== in-binary
+press findings-row-F-binary
+tick 300
+settle
