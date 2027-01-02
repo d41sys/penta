@@ -1027,7 +1027,7 @@ fn re_wasm(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResu
     let a = Args::new("re_wasm", args, &["path", "offset", "limit"])?;
     let page = a.page()?;
     let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
-    let report = re_files::wasm(&bytes, &guard.masker()?).map_err(invalid)?;
+    let report = re_files::wasm(&bytes, &guard.control, &guard.masker()?).map_err(invalid)?;
     respond(&unrecorded(&report, page)?)
 }
 
@@ -1045,7 +1045,8 @@ fn re_compare(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolR
     let page = a.page()?;
     let (old, _) = s.read(guard, a.str_req("old", MAX_RE_PATH_BYTES)?)?;
     let (new, _) = s.read(guard, a.str_req("new", MAX_RE_PATH_BYTES)?)?;
-    let report = re_files::compare(&old, &new, &guard.masker()?).map_err(invalid)?;
+    let report =
+        re_files::compare(&old, &new, &guard.control, &guard.masker()?).map_err(invalid)?;
     respond(&paged_lists(&report, page)?)
 }
 
@@ -1703,6 +1704,27 @@ mod tests {
             for line in &lines {
                 assert!(!answer.contains(&line[..16]), "{tool}: {answer}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_password_after_a_tab_is_hidden_with_the_name_before_it() -> TestResult {
+        let mut h = Harness::new("tab")?;
+        let password = "hunter2".repeat(3);
+        let text = format!("\0DB_PASSWORD=\t{password}\0");
+        std::fs::write(h.dir.join("app.wasm"), wasm_with(text.as_bytes())?)?;
+        std::fs::write(
+            h.dir.join("bin/new"),
+            [&tiny_elf()[..], text.as_bytes()].concat(),
+        )?;
+        for (tool, args) in [
+            ("re_wasm", json!({ "path": "app.wasm" })),
+            ("re_compare", json!({ "old": "bin/tiny", "new": "bin/new" })),
+        ] {
+            let answer = h.call(tool, args)?.to_string();
+            assert!(answer.contains("REDACTED"), "{tool}: {answer}");
+            assert!(!answer.contains("hunter2"), "{tool}: {answer}");
         }
         Ok(())
     }

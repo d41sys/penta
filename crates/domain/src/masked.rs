@@ -6,6 +6,10 @@ use std::ops::{Deref, Range};
 /// Hides the secrets of a text. It has to be given a text whole.
 pub type Mask<'a> = &'a dyn Fn(&str) -> String;
 
+/// What [`lines`] splits a text at, and so what a text must not hold to stay unmasked. A tab ends
+/// a line too, as it does in the lists of a file's strings.
+const LINE_ENDS: [char; 3] = ['\n', '\r', '\t'];
+
 /// A text whose secrets were hidden while it was whole, so any part of it can be shown.
 #[derive(Debug, Clone)]
 pub struct Masked(String);
@@ -20,7 +24,7 @@ impl Masked {
     /// neither split nor cut, so it stays as it is, for whoever shows it to mask.
     #[must_use]
     pub fn before_cut(uncut: usize, text: &str, mask: Mask<'_>) -> Self {
-        if text.len() <= uncut && !text.contains(['\n', '\r']) {
+        if text.len() <= uncut && !text.contains(LINE_ENDS) {
             Self(text.to_string())
         } else {
             Self::new(text, mask)
@@ -58,11 +62,10 @@ pub(crate) fn text_runs(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_
     })
 }
 
-/// The lines of `text` and where each starts in it. A tab ends one too, as it does in the lists
-/// of a file's strings.
+/// The lines of `text` and where each starts in it.
 pub(crate) fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
-    text.split(['\n', '\r', '\t']).map(move |line| {
+    text.split(LINE_ENDS).map(move |line| {
         let start = at;
         at += line.len() + 1;
         (start, line)

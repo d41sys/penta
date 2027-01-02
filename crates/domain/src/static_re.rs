@@ -79,6 +79,9 @@ pub enum StaticReError {
     /// Hex pattern supplied to YARA-X generator is malformed or unsafe.
     #[error("invalid YARA-X hex pattern: {0}")]
     InvalidHexPattern(String),
+    /// The reading was stopped through its [`Control`].
+    #[error("reading the binary was stopped")]
+    Cancelled,
 }
 
 /// Supported executable and bytecode container formats.
@@ -402,12 +405,13 @@ pub fn triage_binary(bytes: &[u8]) -> Result<StaticTriageReport, StaticReError> 
 
 /// [`triage_binary`] for a reader that may not see every secret: `mask` is given each text of the
 /// file whole, before it is split into lines or cut. What it is not given is short and uncut, and
-/// is to be masked with the rest of what is shown.
+/// is to be masked with the rest of what is shown. `control` stops it.
 pub fn triage_binary_masked(
     bytes: &[u8],
+    control: &Control,
     mask: Mask<'_>,
 ) -> Result<StaticTriageReport, StaticReError> {
-    triage(bytes, None, mask)
+    triage(bytes, None, control, mask)
 }
 
 /// Run the full static binary triage pipeline, optionally scoring strings against `corpus`.
@@ -415,12 +419,13 @@ pub fn triage_binary_with_corpus(
     bytes: &[u8],
     corpus: Option<&ChaffCorpus>,
 ) -> Result<StaticTriageReport, StaticReError> {
-    triage(bytes, corpus, &str::to_string)
+    triage(bytes, corpus, &Control::default(), &str::to_string)
 }
 
 fn triage(
     bytes: &[u8],
     corpus: Option<&ChaffCorpus>,
+    control: &Control,
     mask: Mask<'_>,
 ) -> Result<StaticTriageReport, StaticReError> {
     if bytes.len() > MAX_FILE_BYTES {
@@ -450,10 +455,10 @@ fn triage(
         format,
         BinaryFormat::Elf | BinaryFormat::Pe | BinaryFormat::MachO | BinaryFormat::MachOFat
     ) {
-        read_native_symbols(bytes, &mut parsed, mask);
+        read_native_symbols(bytes, &mut parsed, control, mask);
     }
 
-    let mut strings = extract_strings_masked(bytes, MAX_STRINGS, mask);
+    let mut strings = extract_strings_masked(bytes, MAX_STRINGS, control, mask)?;
     if let Some(chaff) = corpus {
         for s in &mut strings {
             s.prevalence = Some(chaff.lookup(&s.value));
@@ -683,12 +688,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// with exact file offsets.
 #[must_use]
 pub fn extract_strings(bytes: &[u8], max_strings: usize) -> Vec<ExtractedString> {
-    extract_strings_masked(bytes, max_strings, &str::to_string)
+    // Nothing stops a control of its own.
+    extract_strings_masked(bytes, max_strings, &Control::default(), &str::to_string)
+        .unwrap_or_default()
 }
 
 /// The strings in `run`, a text of the file that may run over several lines, which starts at byte
 /// `start` and has characters of `width` bytes. Where `mask` changes the length of the run, the
-/// offset of a string after the change is off by as much.
+/// offset of a string after the change is off by as much. A run without a line long enough to be
+/// listed is not masked: a file may hold millions of them.
 fn push_lines(
     results: &mut Vec<ExtractedString>,
     cap: usize,
@@ -696,6 +704,9 @@ fn push_lines(
     (start, width, encoding): (usize, usize, StringEncoding),
     mask: Mask<'_>,
 ) {
+    if lines(run).all(|(_, line)| line.len() < MIN_STRING_LEN) {
+        return;
+    }
     for (at, line) in lines(&Masked::before_cut(MAX_STRING_LEN, run, mask)) {
         if results.len() >= cap {
             break;
@@ -716,17 +727,21 @@ fn push_lines(
 fn extract_strings_masked(
     bytes: &[u8],
     max_strings: usize,
+    control: &Control,
     mask: Mask<'_>,
-) -> Vec<ExtractedString> {
+) -> Result<Vec<ExtractedString>, StaticReError> {
     let cap = max_strings.min(MAX_STRINGS);
     if cap == 0 || bytes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut results = Vec::new();
 
     // 1. ASCII pass
     for run in text_runs(bytes) {
+        if control.is_cancelled() {
+            return Err(StaticReError::Cancelled);
+        }
         if results.len() >= cap {
             break;
         }
@@ -744,6 +759,9 @@ fn extract_strings_masked(
     while j + 1 < bytes.len() && results.len() < cap {
         let preceded_by_ascii = j > 0 && is_printable_ascii(bytes[j - 1]);
         if !preceded_by_ascii && is_printable_ascii(bytes[j]) && bytes[j + 1] == 0x00 {
+            if control.is_cancelled() {
+                return Err(StaticReError::Cancelled);
+            }
             let start = j;
             let mut run = String::new();
             while j + 1 < bytes.len() && is_text(bytes[j]) && bytes[j + 1] == 0x00 {
@@ -762,7 +780,7 @@ fn extract_strings_masked(
     }
 
     results.sort_by_key(|s| (s.offset, matches!(s.encoding, StringEncoding::Utf16Le)));
-    results
+    Ok(results)
 }
 
 /// Bounded single-byte XOR (`0x01..=0xff`) indicator scan over up to [`MAX_XOR_SCAN_BYTES`].
@@ -2318,8 +2336,8 @@ fn skip_wasm_limits(payload: &[u8], off: &mut usize) -> Option<()> {
 /// Import and export names of a native binary, read by the reverse-engineering loader. A PE
 /// import is `library!name`. The loader refuses a damaged file whole; triage then keeps what
 /// the headers gave and says the names are missing.
-fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer, mask: Mask<'_>) {
-    let image = match loader::load(bytes, &Control::default(), mask) {
+fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer, control: &Control, mask: Mask<'_>) {
+    let image = match loader::load(bytes, control, mask) {
         Ok(image) => image,
         Err(err) => {
             out.push_truncated(format!("imports and exports not read: {err}"));

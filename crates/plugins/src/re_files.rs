@@ -37,7 +37,8 @@ pub enum Inspection {
 pub fn inspect(bytes: Vec<u8>) -> Result<Inspection, String> {
     match detect_format(&bytes) {
         BinaryFormat::Wasm => {
-            return wasm(&bytes, &str::to_string).map(|report| Inspection::Wasm(Box::new(report)));
+            return wasm(&bytes, &Control::default(), &str::to_string)
+                .map(|report| Inspection::Wasm(Box::new(report)));
         }
         BinaryFormat::Elf | BinaryFormat::Pe | BinaryFormat::MachO | BinaryFormat::MachOFat => {
             return Binary::analyze(bytes, &Control::with_budget(MAX_INSPECT_BYTES))
@@ -69,9 +70,10 @@ fn text(bytes: &[u8]) -> Option<&str> {
 /// the report is to be masked as a whole as well.
 ///
 /// # Errors
-/// The bytes are not a WebAssembly module, or are malformed or too large.
-pub fn wasm(bytes: &[u8], mask: Mask<'_>) -> Result<WasmSecurityReport, String> {
-    analyze_wasm_masked(bytes, mask).map_err(|e| e.to_string())
+/// The bytes are not a WebAssembly module, or are malformed or too large, or the reading was
+/// stopped through `control`.
+pub fn wasm(bytes: &[u8], control: &Control, mask: Mask<'_>) -> Result<WasmSecurityReport, String> {
+    analyze_wasm_masked(bytes, control, mask).map_err(|e| e.to_string())
 }
 
 /// JavaScript, or the inline scripts of an HTML page, with its obfuscation undone. Everything in
@@ -164,11 +166,17 @@ pub struct Comparison {
 /// Two versions of an executable. `mask` works as in [`wasm`].
 ///
 /// # Errors
-/// A file is not an executable this reads, or is too large.
-pub fn compare(old: &[u8], new: &[u8], mask: Mask<'_>) -> Result<Comparison, String> {
+/// A file is not an executable this reads, or is too large, or the reading was stopped through
+/// `control`.
+pub fn compare(
+    old: &[u8],
+    new: &[u8],
+    control: &Control,
+    mask: Mask<'_>,
+) -> Result<Comparison, String> {
     let read = |which: &str, bytes: &[u8]| {
-        let report =
-            triage_binary_masked(bytes, mask).map_err(|e| format!("the {which} file: {e}"))?;
+        let report = triage_binary_masked(bytes, control, mask)
+            .map_err(|e| format!("the {which} file: {e}"))?;
         if report.format == BinaryFormat::Unknown {
             return Err(format!(
                 "the {which} file is not ELF, PE, Mach-O, WebAssembly or DEX"

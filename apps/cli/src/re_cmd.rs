@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use domain::re::MAX_RE_BINARY_BYTES;
+use domain::re::{Control, MAX_RE_BINARY_BYTES};
 use plugins::re_files::{compare, inspect};
 use serde_json::{Value, to_value};
 
@@ -39,7 +39,12 @@ pub(crate) fn run(command: &ReCommands) -> Result<(), String> {
             (to_value(report), *json)
         }
         ReCommands::Compare { old, new, json } => (
-            to_value(compare(&read(old)?, &read(new)?, &str::to_string)?),
+            to_value(compare(
+                &read(old)?,
+                &read(new)?,
+                &Control::default(),
+                &str::to_string,
+            )?),
             *json,
         ),
     };

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::masked::{Mask, Masked, lines, text_runs};
+use crate::re::Control;
 use crate::static_re::{sha256_hex, shannon_entropy};
 
 /// Maximum accepted WebAssembly binary size (16 MiB).
@@ -103,6 +104,9 @@ pub enum WasmReError {
     /// Section payload violated WebAssembly binary grammar or safety caps.
     #[error("malformed Wasm section: {0}")]
     MalformedSection(&'static str),
+    /// The reading was stopped through its [`Control`].
+    #[error("reading the Wasm module was stopped")]
+    Cancelled,
 }
 
 /// Summary of a single WebAssembly section in file order.
@@ -593,14 +597,15 @@ fn read_wasm_name(data: &[u8], offset: &mut usize) -> Result<String, WasmReError
 /// exposure, high-entropy data blobs, embedded endpoints/credentials (redacted), and
 /// `LlmInjectionText` prompt-injection strings.
 pub fn analyze_wasm_binary(bytes: &[u8]) -> Result<WasmSecurityReport, WasmReError> {
-    analyze_wasm_masked(bytes, &str::to_string)
+    analyze_wasm_masked(bytes, &Control::default(), &str::to_string)
 }
 
 /// [`analyze_wasm_binary`] for a reader that may not see every secret: `mask` is given each text
 /// of the module whole, before it is split into lines or cut. What it is not given is short and
-/// uncut, and is to be masked with the rest of what is shown.
+/// uncut, and is to be masked with the rest of what is shown. `control` stops it.
 pub fn analyze_wasm_masked(
     bytes: &[u8],
+    control: &Control,
     mask: Mask<'_>,
 ) -> Result<WasmSecurityReport, WasmReError> {
     if bytes.len() > MAX_WASM_BYTES {
@@ -636,6 +641,9 @@ pub fn analyze_wasm_masked(
     let mut off = 8usize;
 
     while off < bytes.len() {
+        if control.is_cancelled() {
+            return Err(WasmReError::Cancelled);
+        }
         if state.sections.len() >= MAX_WASM_SECTIONS {
             return Err(WasmReError::SectionLimitExceeded);
         }
@@ -671,7 +679,7 @@ pub fn analyze_wasm_masked(
             8 => parse_start_section(payload, &mut state)?,
             9 => parse_element_section(payload, &mut state)?,
             10 => parse_code_section(payload, &mut state)?,
-            11 => parse_data_section(payload, &mut state, mask)?,
+            11 => parse_data_section(payload, &mut state, control, mask)?,
             12 => parse_data_count_section(payload, &mut state)?,
             other => return Err(WasmReError::InvalidSectionId(other)),
         }
@@ -1456,6 +1464,7 @@ fn parse_data_count_section(payload: &[u8], state: &mut ParseState) -> Result<()
 fn parse_data_section(
     payload: &[u8],
     state: &mut ParseState,
+    control: &Control,
     mask: Mask<'_>,
 ) -> Result<(), WasmReError> {
     let mut pos = 0usize;
@@ -1510,7 +1519,10 @@ fn parse_data_section(
         let entropy = shannon_entropy(scan_slice);
         let is_high_entropy = entropy >= WASM_HIGH_ENTROPY_THRESHOLD;
 
-        scan_data_segment_bytes(seg_index, data, scan_len, state, mask);
+        scan_data_segment_bytes(seg_index, data, scan_len, state, control, mask);
+        if control.is_cancelled() {
+            return Err(WasmReError::Cancelled);
+        }
 
         state.data_segments.push(WasmDataSegmentSummary {
             index: seg_index,
@@ -1536,16 +1548,17 @@ fn parse_data_section(
 
 /// Scans the texts in the first `limit` bytes of `data`. Credentials are looked for in the file's
 /// own bytes, and only their redacted previews are kept; all else is taken from what `mask`
-/// leaves of each text.
+/// leaves of each text. It ends early when `control` is cancelled, which the caller looks at.
 fn scan_data_segment_bytes(
     seg_index: u32,
     data: &[u8],
     limit: usize,
     state: &mut ParseState,
+    control: &Control,
     mask: Mask<'_>,
 ) {
     for run in text_runs(data) {
-        if run.start >= limit {
+        if run.start >= limit || control.is_cancelled() {
             break;
         }
         if run.len() < MIN_DATA_STRING_LEN {
@@ -1556,12 +1569,16 @@ fn scan_data_segment_bytes(
         let Ok(text) = std::str::from_utf8(&data[run]) else {
             continue;
         };
+        // Not masked for nothing: a module may hold millions of texts of short lines.
+        if strings_in(text).next().is_none() {
+            continue;
+        }
         for line in strings_in(&text[..kept]) {
-            scan_credentials(seg_index, line, state);
+            scan_credentials(seg_index, line, state, control);
         }
         let shown = Masked::before_cut(MAX_INJECTION_PREVIEW_CHARS, text, mask);
         for line in strings_in(shown.cut(kept)) {
-            scan_text(seg_index, line, state);
+            scan_text(seg_index, line, state, control);
         }
     }
 }
@@ -1588,8 +1605,11 @@ fn window_starts(len: usize) -> impl Iterator<Item = usize> {
         .map(|i| i * DATA_SCAN_WINDOW_STRIDE)
 }
 
-fn scan_credentials(seg_index: u32, line: &str, state: &mut ParseState) {
+fn scan_credentials(seg_index: u32, line: &str, state: &mut ParseState, control: &Control) {
     for start in window_starts(line.len()) {
+        if control.is_cancelled() {
+            return;
+        }
         let window = part(line, start, start + DATA_SCAN_WINDOW_LEN);
         for (indicator_type, redacted_preview) in &detect_credential_indicators(window) {
             if state.credential_indicators.len() < MAX_CREDENTIAL_INDICATORS {
@@ -1615,10 +1635,13 @@ fn scan_credentials(seg_index: u32, line: &str, state: &mut ParseState) {
     }
 }
 
-fn scan_text(seg_index: u32, run_text: &str, state: &mut ParseState) {
+fn scan_text(seg_index: u32, run_text: &str, state: &mut ParseState, control: &Control) {
     let total_len = run_text.len();
 
     for win_start in window_starts(total_len) {
+        if control.is_cancelled() {
+            return;
+        }
         let win_end = win_start + DATA_SCAN_WINDOW_LEN;
         let is_final_window = win_end >= total_len;
         let window = part(run_text, win_start, win_end);
