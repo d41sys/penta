@@ -32,8 +32,8 @@ mod ws_history;
 pub use logins::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
 pub use oast::{
-    MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastCount, OastHit, OastPayload,
-    OastRun, OastWritten,
+    COLLABORATOR_SETTINGS_KEY, MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt,
+    OastCount, OastHit, OastPayload, OastRun, OastWritten,
 };
 pub use verdicts::{
     FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,

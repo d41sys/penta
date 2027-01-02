@@ -121,7 +121,9 @@ pub(crate) fn caught(
     more: Value,
 ) {
     let written = store.record_oast_callback(record);
-    if store.note_oast_callback(written.is_ok()) {
+    // One that is only counted says nothing of whether the workspace takes any.
+    let tried = !matches!(written, Ok(OastWritten::Dropped { .. }));
+    if tried && store.note_oast_callback(written.is_ok()) {
         bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficExchangeCaptured,
@@ -131,20 +133,22 @@ pub(crate) fn caught(
     }
     match written {
         Ok(OastWritten::New(id)) => tell(store, bus, id, summary, more),
-        Ok(OastWritten::Dropped { noted: true }) => tell_dropped(bus),
-        _ => {}
+        Ok(OastWritten::Dropped { noted, after_quiet }) => tell_dropped(bus, noted, after_quiet),
+        Ok(OastWritten::Repeat) | Err(_) => {}
     }
 }
 
-/// A payload was called more often than is kept: whoever shows how often looks again. Told when
-/// the count is written down, not for each.
-fn tell_dropped(bus: &EventBus) {
-    bus.publish_with_payload(
-        Actor::System,
-        EventKind::TrafficExchangeCaptured,
-        "A payload was called more often than is kept".to_string(),
-        json!({ "oast": true }),
-    );
+/// A payload was called more often than is kept: whoever shows how often looks again when the
+/// count is written down, and the person hears of a call `after_quiet`. Nothing is told of each.
+fn tell_dropped(bus: &EventBus, noted: bool, after_quiet: bool) {
+    if noted || after_quiet {
+        bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeCaptured,
+            "A payload was called more often than is kept".to_string(),
+            json!({ "oast": true, "only_counted": after_quiet }),
+        );
+    }
 }
 
 /// What a callback is told of as, when its listener says nothing more of it.
@@ -169,8 +173,8 @@ pub(crate) fn keep(
     let written = store.record_oast_callback_once(record, seen_key)?;
     match written {
         OastWritten::New(id) => tell(store, bus, id, &summary_of(record), json!({})),
-        OastWritten::Dropped { noted: true } => tell_dropped(bus),
-        OastWritten::Dropped { noted: false } | OastWritten::Repeat => {}
+        OastWritten::Dropped { noted, after_quiet } => tell_dropped(bus, noted, after_quiet),
+        OastWritten::Repeat => {}
     }
     Ok(written.id().is_some())
 }

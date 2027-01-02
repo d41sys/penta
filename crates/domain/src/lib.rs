@@ -252,6 +252,10 @@ pub use store::{
     restore_backup, salvage_workspace, workspace_database,
 };
 pub use store::{
+    COLLABORATOR_SETTINGS_KEY, MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt,
+    OastCount, OastHit, OastPayload, OastRun, OastWritten,
+};
+pub use store::{
     Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
     ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
 };
@@ -265,10 +269,6 @@ pub use store::{
     set_new_workspaces_local_only, trust_problem,
 };
 pub use store::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
-pub use store::{
-    MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastCount, OastHit, OastPayload,
-    OastRun, OastWritten,
-};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use store::{TrustStamp, trust_stamp};
 pub use triage::{

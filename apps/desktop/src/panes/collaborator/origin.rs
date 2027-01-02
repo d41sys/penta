@@ -35,8 +35,8 @@ pub(super) struct Sender {
     test: Option<CallbackTest>,
     /// Its callbacks come from a callback server, which has a clock of its own.
     of_server: bool,
-    /// Callbacks to it that were counted and not kept.
-    pub(super) dropped: u64,
+    /// Callbacks to it since the list was cleared that were counted and not kept.
+    dropped: u64,
 }
 
 impl Sender {
@@ -84,7 +84,7 @@ pub(super) fn senders(
                 attempts: Vec::new(),
                 test,
                 of_server,
-                dropped: counts.get(*id).map_or(0, |count| count.dropped),
+                dropped: counts.get(*id).map_or(0, |count| count.dropped_since_clear),
             },
         );
     }
@@ -313,8 +313,9 @@ fn request_fact(cx: &Cx, name: &str, sent: &OastAttempt) -> El<App> {
         )
 }
 
-/// A callback nobody waits for any more came, written as `id`.
-pub(super) fn tell_late(app: &mut App, id: i64) {
+/// A callback nobody waits for any more came, written as `id`; `None` for one that was only
+/// counted.
+pub(super) fn tell_late(app: &mut App, id: Option<i64>) {
     app.collaborator.late.push(id);
     if app.collaborator.late.len() > 1 {
         return;
@@ -329,6 +330,11 @@ pub(super) fn tell_late(app: &mut App, id: i64) {
                     came.len() as f64,
                     &[("n", &came.len())],
                 );
+                app.toast(Tone::Warning, words);
+                return;
+            };
+            let Some(id) = id else {
+                let words = app.text("collaborator.toast.only_counted");
                 app.toast(Tone::Warning, words);
                 return;
             };

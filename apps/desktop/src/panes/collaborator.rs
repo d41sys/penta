@@ -37,7 +37,7 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{self, Half, Pair};
 use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
-const SETTINGS_KV: &str = "collaborator_settings";
+const SETTINGS_KV: &str = domain::COLLABORATOR_SETTINGS_KEY;
 /// The operator's comment per interaction, by callback id.
 const COMMENTS_KV: &str = "collaborator_comments";
 /// Longest comment kept, in characters.
@@ -174,17 +174,12 @@ pub struct CollaboratorSnapshot {
     pub interactions: Vec<CollaboratorInteraction>,
     /// Interactions before the listed ones, which are the newest.
     pub older: usize,
+    /// Callbacks since the list was cleared that were counted and not kept.
+    pub dropped: u64,
     /// The comments of the interactions that have one, by callback id.
     pub comments: BTreeMap<i64, String>,
     /// Who sent the payloads of the listed interactions, by payload id.
     senders: HashMap<String, origin::Sender>,
-}
-
-impl CollaboratorSnapshot {
-    /// Callbacks to the payloads of the listed interactions that were counted and not kept.
-    fn dropped(&self) -> u64 {
-        self.senders.values().map(|sender| sender.dropped).sum()
-    }
 }
 
 /// `comments` with `id`'s comment set to `text` (trimmed, one line, cut long), or removed when
@@ -691,6 +686,9 @@ fn build_snapshot(
         identifiers,
         interactions,
         older,
+        dropped: store
+            .oast_dropped_since_clear()
+            .map_err(|e| e.to_string())?,
         comments,
         senders,
     })
@@ -1050,6 +1048,7 @@ impl Host {
             let mut settings = load_settings(&store);
             settings.cleared_through_id = newest;
             save_json(&store, SETTINGS_KV, &settings)?;
+            store.clear_oast_drops().map_err(|e| e.to_string())?;
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
@@ -1097,7 +1096,7 @@ pub struct State {
     /// The answer being written for a payload.
     answer: Option<answer::Form>,
     /// Late callbacks not told of yet.
-    late: Vec<i64>,
+    late: Vec<Option<i64>>,
     /// Where the payload of the shown interaction was in its request.
     place: Option<origin::Place>,
     // Payload generator & interactions
@@ -1242,7 +1241,10 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     if ev.payload["late"] == true
         && let Some(id) = ev.payload["callback"].as_i64()
     {
-        origin::tell_late(app, id);
+        origin::tell_late(app, Some(id));
+    }
+    if ev.payload["only_counted"] == true {
+        origin::tell_late(app, None);
     }
     if ev.payload["unwritten"] == true {
         app.toast(
@@ -1761,7 +1763,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 &[("n", &shown), ("total", &all.len())],
             )
         };
-        let dropped = s.snapshot.as_ref().map_or(0, CollaboratorSnapshot::dropped);
+        let dropped = s.snapshot.as_ref().map_or(0, |sn| sn.dropped);
         let count = if dropped > 0 {
             cx.format(
                 "collaborator.count.not_kept",
@@ -3531,20 +3533,7 @@ mod tests {
     #[test]
     fn a_failed_restart_shows_the_http_catcher_stopped() {
         use std::net::TcpListener;
-        use weft::Runtime;
-
-        use crate::backend::workspace_catalog::create_workspace_dir;
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut rt = Runtime::new(
-            App::new(&dir, true),
-            crate::view,
-            (1280.0, 800.0),
-            1.0,
-            false,
-        );
-        crate::setup(&mut rt, true);
+        let (_temp, mut rt) = window();
         let running = |app: &App| {
             app.collaborator
                 .snapshot
@@ -3716,7 +3705,7 @@ mod tests {
         assert_eq!(snapshot.interactions.len(), 50);
         // The 200 of the one and the callback to the other, without those listed.
         assert_eq!(snapshot.older, domain::MAX_OAST_KEPT + 1 - 50);
-        assert_eq!(snapshot.dropped(), 7);
+        assert_eq!(snapshot.dropped, 7);
         let hits: Vec<(&str, u64)> = snapshot
             .identifiers
             .iter()
@@ -3725,15 +3714,58 @@ mod tests {
         assert_eq!(hits, [(quiet, 1), (flooded, 207)]);
     }
 
+    /// What is cleared from the list takes no place in it: a payload that had all it is given is
+    /// not one that nobody calls.
     #[test]
-    fn a_late_callback_is_told_in_a_toast_even_when_the_list_does_not_follow() {
-        use weft::Runtime;
+    fn a_full_payload_is_seen_again_once_the_list_is_cleared() {
+        let (_temp, mut rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let store = &host.store;
+        let id = "aaaaaaaaaaaaaaaaaaa1";
+        called_back(store, &[(id, &[])]);
+        let call = hit(0, "", &format!("/cb/{id}")).record;
+        for _ in 0..domain::MAX_OAST_KEPT + 6 {
+            store.record_oast_callback(&call).unwrap();
+        }
+        let cleared = host
+            .runtime()
+            .block_on(host.collaborator_clear_view())
+            .unwrap();
+        assert!(cleared.interactions.is_empty());
+        assert_eq!((cleared.older, cleared.dropped), (0, 0));
 
-        use crate::backend::workspace_catalog::create_workspace_dir;
+        store.record_oast_callback(&call).unwrap();
+        let called = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
+        assert_eq!((called.interactions.len(), called.dropped), (1, 0));
+        assert_eq!(called.identifiers[0].hits, 208);
 
+        // Full, and called again after a while.
+        rt.proxy().send(|app: &mut App, act| {
+            app.collaborator.auto_poll = false;
+            let ev = WorkspaceEvent {
+                id: 1,
+                timestamp_ms: 1,
+                actor: domain::Actor::System,
+                kind: EventKind::TrafficExchangeCaptured,
+                summary: "Callback".to_string(),
+                payload: serde_json::json!({ "oast": true, "only_counted": true }),
+            };
+            on_event(app, act, &ev);
+        });
+        for _ in 0..4 {
+            rt.run_proxied();
+        }
+        let words = crate::i18n::text("collaborator.toast.only_counted");
+        let told = rt.state().shell.notes.iter().filter(|n| n.text == words);
+        assert_eq!(told.count(), 1);
+    }
+
+    fn window() -> (tempfile::TempDir, weft::Runtime<App>) {
         let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut rt = Runtime::new(
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
             App::new(&dir, true),
             crate::view,
             (1280.0, 800.0),
@@ -3741,6 +3773,12 @@ mod tests {
             false,
         );
         crate::setup(&mut rt, true);
+        (temp, rt)
+    }
+
+    #[test]
+    fn a_late_callback_is_told_in_a_toast_even_when_the_list_does_not_follow() {
+        let (_temp, mut rt) = window();
         let store = rt.state().host.as_ref().unwrap().store.clone();
         called_back(
             &store,

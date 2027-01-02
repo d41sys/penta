@@ -128,7 +128,10 @@ pub enum ServerTrouble {
     Unreachable(String),
     #[error("the server did not take the token")]
     Token,
-    #[error("the server's name leads to an address it was not at when it was set")]
+    #[error(
+        "the server's name leads to a reserved address, or not to the kind of address it was set \
+         with"
+    )]
     Private,
     #[error("sending to it is not allowed here: {0}")]
     Refused(String),
@@ -486,8 +489,8 @@ const fn lost_behind_gateway(status: u16) -> bool {
     matches!(status, 502 | 504 | 520 | 524)
 }
 
-/// The scope a callback server is judged by: it is the one destination, and what the workspace
-/// excludes stays excluded.
+/// The scope a callback server is judged by: it is the one destination [`ask`] has, and what the
+/// workspace excludes stays excluded.
 fn scope_for(session: &Session, scope: &ScopePolicy) -> ScopePolicy {
     let excludes = scope
         .rules()
@@ -495,17 +498,15 @@ fn scope_for(session: &Session, scope: &ScopePolicy) -> ScopePolicy {
         .filter(|rule| rule.spec().kind == policy::ScopeRuleKind::Exclude)
         .cloned()
         .collect();
-    let own = ScopePolicy::new(
-        vec![session.zone.host.clone()],
-        scope.deny_hosts().to_vec(),
-        false,
-    )
-    .with_rules(excludes);
+    let own = |allowed| {
+        ScopePolicy::new(allowed, scope.deny_hosts().to_vec(), false).with_rules(excludes)
+    };
     if session.place == Place::Public {
-        own
+        own(vec![session.zone.host.clone()])
     } else {
-        // Opens every private address: `ask` holds it to the place it was at.
-        own.for_operator()
+        // Opens every private address, by itself too: a host override names one. `ask` holds the
+        // server to the place it was at.
+        own(Vec::new()).for_operator()
     }
 }
 
@@ -513,12 +514,22 @@ async fn ask(inner: &Inner, session: &Session, what: Ask<'_>) -> Result<Answered
     let mut url = Url::parse(&session.url).map_err(|_| ServerTrouble::Address)?;
     let host = session.zone.host.as_str();
     let port = url.port_or_known_default().ok_or(ServerTrouble::Address)?;
+    let unencrypted = url.scheme() == "http";
+    if unencrypted && session.place != Place::ThisComputer {
+        return Err(ServerTrouble::Private);
+    }
     let (scope, controls) = (inner.egress)().await.map_err(ServerTrouble::Refused)?;
     let store = inner.store.clone();
     let upstream = tokio::task::spawn_blocking(move || Upstream::load(&store))
         .await
         .map_err(|e| ServerTrouble::Refused(e.to_string()))?
         .map_err(ServerTrouble::Refused)?;
+    let overridden = upstream
+        .host_override(host, port)
+        .map_err(|why| ServerTrouble::Refused(why.to_string()))?;
+    if session.place == Place::Public && overridden.and_then(Place::of).is_some() {
+        return Err(ServerTrouble::Private);
+    }
     let resolver =
         PinnedResolver::from_system().map_err(|e| ServerTrouble::Unreachable(e.to_string()))?;
     let route = dial::route(
@@ -555,10 +566,18 @@ async fn ask(inner: &Inner, session: &Session, what: Ask<'_>) -> Result<Answered
             .iter()
             .all(|addr| Place::of(addr.ip()) == Some(session.place))
         {
-            return Err(ServerTrouble::Private);
+            return Err(if unencrypted {
+                ServerTrouble::Refused(format!(
+                    "http:// is only for a server on this computer, and {host} leads elsewhere"
+                ))
+            } else {
+                ServerTrouble::Private
+            });
         }
     }
     let polls = matches!(what, Ask::Poll);
+    // Its own limits, not those the person set for targets: a poll given up early loses what the
+    // server hands over with it.
     let client = route
         .http_client()
         .map_err(ServerTrouble::Refused)?

@@ -41,6 +41,8 @@ enum Answers {
     Cfb,
     /// Takes its time to answer a poll.
     Slow,
+    /// Longer than the shortest limit a person can set for targets.
+    VerySlow,
     /// Sealed with a key that is not the one it names.
     WrongKey,
     NotJson,
@@ -147,11 +149,13 @@ async fn serve(
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         let polled = path == "/poll";
         state.polls += usize::from(polled);
-        polled && state.answers == Answers::Slow
+        match state.answers {
+            Answers::Slow if polled => 400,
+            Answers::VerySlow if polled => 1_300,
+            _ => 0,
+        }
     };
-    if slow {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(slow)).await;
     let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
     if token != state.token {
         return Ok(said(401, "\n"));
@@ -812,9 +816,16 @@ async fn a_flood_of_one_payload_is_counted_past_the_first_ones() -> TestResult {
         .filter(|event| event.payload["callback"].is_i64())
         .count();
     assert!(told <= domain::MAX_OAST_KEPT, "{told}");
+    // Called here too, by fewer than are written down at once.
+    let mut call = kept.callback;
+    call.path = format!("/cb/{id}");
+    for _ in 0..5 {
+        first.record_oast_callback(&call)?;
+    }
+    let reader = store(dir.path())?;
+    assert_eq!(dropped(&reader), Some(500), "written before its time");
     before.shutdown().await;
-    drop((before, first));
-    assert_eq!(dropped(&store(dir.path())?), Some(500), "after a restart");
+    assert_eq!(dropped(&reader), Some(505), "what a restart finds");
     Ok(())
 }
 
@@ -1387,6 +1398,140 @@ async fn stopping_everything_ends_a_removal_and_pauses_the_server() -> TestResul
         assert_eq!(fake.state().sessions.len(), 1, "the server was told");
         fake.answer(Answers::Ctr);
     }
+    Ok(())
+}
+
+fn overrides(store: &WorkspaceStore, hosts: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+    proxy::ListenerSettings {
+        host_overrides: hosts
+            .iter()
+            .enumerate()
+            .map(|(at, (host, address))| proxy::HostOverrideSetting {
+                id: format!("o{at}"),
+                enabled: true,
+                host: (*host).to_string(),
+                address: (*address).to_string(),
+            })
+            .collect(),
+        ..proxy::ListenerSettings::default()
+    }
+    .save(store, proxy::SecretChanges::default())?;
+    Ok(())
+}
+
+/// The workspace sends the server's name to an address of its own: one on this computer or a
+/// private network is a place like any other, and the secret never goes unencrypted elsewhere.
+#[tokio::test]
+async fn a_server_with_a_host_override_is_asked_at_the_place_it_leads_to() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let server = server(&store, &EventBus::new());
+    let port = fake.addr.port();
+    overrides(
+        &store,
+        &[("own.test", "127.0.0.1"), ("cloud.test", "169.254.169.254")],
+    )?;
+    // This one speaks no TLS, but it was asked.
+    let own = server
+        .connect(&format!("https://own.test:{port}"), "")
+        .await;
+    assert!(matches!(own, Err(ServerTrouble::Unreachable(_))), "{own:?}");
+    let asked = fake.state().connections;
+    assert!(asked > 0, "it was not asked");
+    let cloud = server
+        .connect(&format!("https://cloud.test:{port}"), "")
+        .await;
+    assert!(
+        matches!(&cloud, Err(ServerTrouble::Refused(why)) if why.contains("metadata")),
+        "{cloud:?}"
+    );
+
+    overrides(&store, &[("localhost", "8.8.8.8")])?;
+    let elsewhere = |trouble: &ServerTrouble| matches!(trouble, ServerTrouble::Refused(why) if why.contains("leads elsewhere"));
+    let refused = server.connect(&fake.url(), "").await;
+    assert!(refused.as_ref().is_err_and(elsewhere), "{refused:?}");
+    assert_eq!(fake.state().connections, asked);
+
+    // Set while its name led here; the override came later.
+    overrides(&store, &[])?;
+    server.connect(&fake.url(), "").await?;
+    until("listening", || {
+        standing(&server) == Some(ServerStanding::Listening)
+    })
+    .await?;
+    overrides(&store, &[("localhost", "8.8.8.8")])?;
+    let polls = fake.state().polls;
+    server.ask_now();
+    until("the refusal", || {
+        trouble(&server).is_some_and(|t| elsewhere(&t))
+    })
+    .await?;
+    assert_eq!(fake.state().polls, polls);
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_limits_for_targets_do_not_break_a_poll_off() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    proxy::ListenerSettings {
+        timeouts: proxy::TargetTimeouts {
+            connect: Some(1),
+            first_byte: Some(1),
+            idle: Some(1),
+        },
+        ..proxy::ListenerSettings::default()
+    }
+    .save(&store, proxy::SecretChanges::default())?;
+    let bus = EventBus::new();
+    let server = server(&store, &bus);
+    server.connect(&fake.url(), "").await?;
+    let id = hand_out(&store, &server)?;
+    until("listening", || {
+        standing(&server) == Some(ServerStanding::Listening)
+    })
+    .await?;
+    fake.answer(Answers::VerySlow);
+    fake.called(&id, http("/late"));
+    server.ask_now();
+    until("the callback", || hits(&store) == 1).await?;
+    assert!(
+        bus.snapshot()
+            .iter()
+            .all(|event| event.payload["lost"] != true)
+    );
+    Ok(())
+}
+
+/// The override came with a workspace from elsewhere: nothing goes to its name, and the person
+/// reads where to allow it.
+#[tokio::test]
+async fn a_server_whose_host_override_waits_to_be_allowed_is_sent_nothing() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let json = json!({ "host_overrides": [{
+        "id": "o0", "enabled": true, "host": "localhost", "address": "127.0.0.1",
+    }]});
+    // As another person's Penta wrote it.
+    rusqlite::Connection::open(dir.path().join("workspace.sqlite"))?.execute(
+        "INSERT OR REPLACE INTO workspace_kv (key, value, updated_at_ms)
+         VALUES ('proxy_listener_json', ?1, 1)",
+        [json.to_string()],
+    )?;
+    let server = server(&store, &EventBus::new());
+    let refused = server.connect(&fake.url(), "").await;
+    assert!(
+        matches!(&refused, Err(ServerTrouble::Refused(why)) if why.contains("allow it in")),
+        "{refused:?}"
+    );
+    assert_eq!(fake.state().connections, 0);
+    for grant in store.inactive_grants()? {
+        store.accept_grant(&grant.digest)?;
+    }
+    server.connect(&fake.url(), "").await?;
     Ok(())
 }
 

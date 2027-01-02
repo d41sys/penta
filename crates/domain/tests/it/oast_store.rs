@@ -1,8 +1,8 @@
 //! Payloads handed out, the requests that carried them and the callbacks they caused.
 
 use domain::{
-    MAX_OAST_KEPT, OastCallbackRecord, OastPayload, OastWritten, TrafficRecord, TrafficTool,
-    WorkspaceStore,
+    MAX_OAST_KEPT, OastCallbackRecord, OastCount, OastPayload, OastWritten, TrafficRecord,
+    TrafficTool, WorkspaceStore,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -188,9 +188,6 @@ fn a_flood_costs_few_rows_and_writes_and_not_the_callback_that_proves() -> TestR
          CREATE TRIGGER counted AFTER UPDATE OF dropped ON oast_payloads
          BEGIN INSERT INTO writes VALUES (1); END;",
     )?;
-    let count = |store: &WorkspaceStore| -> Result<domain::OastCount, Box<dyn std::error::Error>> {
-        Ok(*store.oast_counts(&[FIRST])?.get(FIRST).ok_or("gone")?)
-    };
 
     // It only repeats the id, as often as it likes.
     let mut mention = callback("x", "/other");
@@ -237,6 +234,127 @@ fn a_flood_costs_few_rows_and_writes_and_not_the_callback_that_proves() -> TestR
     assert!(!store.write_oast_drops()?, "nothing is left to write");
     drop(store);
     assert_eq!(count(&WorkspaceStore::open(&path)?)?, all);
+    Ok(())
+}
+
+/// Fill what is kept of FIRST with callbacks of time 9.
+fn fill(store: &WorkspaceStore) -> TestResult {
+    store.add_oast_payloads(&[payload(FIRST, "")])?;
+    for _ in 0..MAX_OAST_KEPT {
+        store.record_oast_callback(&callback(FIRST, "/"))?;
+    }
+    Ok(())
+}
+
+fn count(store: &WorkspaceStore) -> Result<OastCount, Box<dyn std::error::Error>> {
+    Ok(*store.oast_counts(&[FIRST])?.get(FIRST).ok_or("gone")?)
+}
+
+#[test]
+fn clearing_the_list_gives_a_payload_its_room_again() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    fill(&store)?;
+    let first = store.first_oast_hit(FIRST)?;
+    for _ in 0..3 {
+        store.record_oast_callback(&callback(FIRST, "/"))?;
+    }
+    assert_eq!(store.oast_dropped_since_clear()?, 3);
+    let newest = store.list_oast_hits(0, 1)?[0].callback.id;
+    store.set_kv(
+        domain::COLLABORATOR_SETTINGS_KEY,
+        &format!(r#"{{"cleared_through_id":{newest}}}"#),
+        1,
+    )?;
+    store.clear_oast_drops()?;
+    for _ in 0..MAX_OAST_KEPT {
+        let written = store.record_oast_callback(&callback(FIRST, "/"))?;
+        assert!(written.id().is_some_and(|id| id > newest), "{written:?}");
+    }
+    assert_eq!(store.oast_dropped_since_clear()?, 0);
+    store.record_oast_callback(&callback(FIRST, "/"))?;
+    assert_eq!(store.oast_dropped_since_clear()?, 1);
+    let all = count(&store)?;
+    assert_eq!(
+        (all.kept, all.dropped, all.dropped_since_clear),
+        (400, 4, 1)
+    );
+    assert_eq!(store.first_oast_hit(FIRST)?, first, "what proves is kept");
+    Ok(())
+}
+
+#[test]
+fn a_full_payload_called_after_a_quiet_time_is_told_of_once() -> TestResult {
+    const HOUR: i64 = 60 * 60 * 1000;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite3");
+    let store = WorkspaceStore::open(&path)?;
+    fill(&store)?;
+    let told = |store: &WorkspaceStore, at| -> Result<bool, domain::StoreError> {
+        let mut call = callback(FIRST, "/");
+        call.timestamp_ms = 9 + at;
+        Ok(matches!(
+            store.record_oast_callback(&call)?,
+            OastWritten::Dropped {
+                after_quiet: true,
+                ..
+            }
+        ))
+    };
+    assert!(!told(&store, HOUR - 1)?, "the last was within the hour");
+    assert!(told(&store, 2 * HOUR)?);
+    assert!(!told(&store, 2 * HOUR + 1)?);
+    drop(store);
+    // Nothing was written at the end, as after a crash.
+    let again = WorkspaceStore::open(&path)?;
+    assert!(!told(&again, 2 * HOUR + 2)?, "told before");
+    assert!(told(&again, 3 * HOUR + 2)?);
+    Ok(())
+}
+
+#[test]
+fn a_count_that_cannot_be_written_is_kept_until_it_can() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite3");
+    let store = WorkspaceStore::open(&path)?;
+    fill(&store)?;
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE OF dropped ON oast_payloads
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )?;
+    let call = callback(FIRST, "/");
+    for _ in 0..3 {
+        assert!(matches!(
+            store.record_oast_callback(&call)?,
+            OastWritten::Dropped { noted: false, .. }
+        ));
+    }
+    assert!(store.write_oast_drops().is_err());
+    assert_eq!(count(&store)?.dropped, 3);
+    db.execute_batch("DROP TRIGGER full")?;
+    assert!(store.write_oast_drops()?);
+    let stored: i64 = db.query_row("SELECT dropped FROM oast_payloads", [], |row| row.get(0))?;
+    assert_eq!(stored, 3);
+    Ok(())
+}
+
+#[test]
+fn two_that_count_in_one_workspace_add_up() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite3");
+    let (one, other) = (WorkspaceStore::open(&path)?, WorkspaceStore::open(&path)?);
+    fill(&one)?;
+    let call = callback(FIRST, "/");
+    for _ in 0..50 {
+        one.record_oast_callback(&call)?;
+        other.record_oast_callback(&call)?;
+    }
+    one.write_oast_drops()?;
+    other.write_oast_drops()?;
+    for store in [&one, &other] {
+        let all = count(store)?;
+        assert_eq!((all.kept, all.dropped), (200, 100));
+    }
     Ok(())
 }
 

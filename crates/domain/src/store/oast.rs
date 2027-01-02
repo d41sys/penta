@@ -27,8 +27,11 @@ CREATE TABLE oast_payloads (
     probe_json TEXT NOT NULL DEFAULT '',
     settled INTEGER NOT NULL DEFAULT 0,
     dropped INTEGER NOT NULL DEFAULT 0,
+    dropped_cleared INTEGER NOT NULL DEFAULT 0,
     dropped_at_ms INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_oast_payloads_dropped ON oast_payloads(dropped, dropped_cleared)
+    WHERE dropped > dropped_cleared;
 CREATE INDEX idx_oast_payloads_run ON oast_payloads(run) WHERE run <> '';
 CREATE TABLE oast_attempts (
     payload_id TEXT NOT NULL REFERENCES oast_payloads(id) ON DELETE CASCADE,
@@ -64,9 +67,42 @@ UPDATE oast_callbacks SET caused = 1
     WHERE payload_id <> '' AND instr(lower(token || ' ' || path), payload_id) > 0;
 "#;
 
-/// Callbacks kept of one payload, the first ones: as many that it caused, and as many that only
-/// repeat its id. Whoever has a payload can call it without end.
+/// Callbacks kept of one payload, the first ones since the person last cleared the list: as many
+/// that it caused, and as many that only repeat its id. Whoever has a payload can call it
+/// without end.
 pub const MAX_OAST_KEPT: usize = 200;
+/// A payload that is called again and again is told of once in this time.
+const TOLD_FOR_MS: i64 = 60 * 60 * 1000;
+/// What the person set in Collaborator. Callbacks up to its `cleared_through_id` are cleared
+/// from the list, and not deleted.
+pub const COLLABORATOR_SETTINGS_KEY: &str = "collaborator_settings";
+
+fn cleared_through(conn: &Connection) -> rusqlite::Result<i64> {
+    let id = conn
+        .prepare_cached(
+            "SELECT CASE WHEN json_valid(value)
+                         THEN CAST(json_extract(value, '$.cleared_through_id') AS INTEGER) END
+             FROM workspace_kv WHERE key = ?1",
+        )?
+        .query_row([COLLABORATOR_SETTINGS_KEY], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .optional()?;
+    Ok(id.flatten().unwrap_or_default())
+}
+
+/// When the payload `id` was last called, as far as it is written down.
+fn last_called(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT MAX(dropped_at_ms,
+             COALESCE((SELECT MAX(timestamp_ms) FROM oast_callbacks
+                       WHERE payload_id = ?1 AND caused = 0), 0),
+             COALESCE((SELECT MAX(timestamp_ms) FROM oast_callbacks
+                       WHERE payload_id = ?1 AND caused = 1), 0))
+         FROM oast_payloads WHERE id = ?1",
+    )?
+    .query_row([id], |row| row.get(0))
+}
 
 /// How long an id of this computer's own listeners is.
 pub const OAST_ID_LEN: usize = 20;
@@ -167,6 +203,8 @@ pub enum OastWritten {
     Dropped {
         /// The count was written down with it, which it is not each time.
         noted: bool,
+        /// Nobody had called the payload for so long that the person is to hear of it.
+        after_quiet: bool,
     },
 }
 
@@ -187,6 +225,8 @@ pub struct OastCount {
     pub kept: u64,
     /// Those after them, which are only counted.
     pub dropped: u64,
+    /// The ones of `dropped` since the person last cleared the list.
+    pub dropped_since_clear: u64,
     /// When the last of either came.
     pub last_ms: Option<i64>,
 }
@@ -556,27 +596,33 @@ impl WorkspaceStore {
                 return Ok(OastWritten::Repeat);
             }
             let most = clamp_query_limit(MAX_OAST_KEPT);
+            let cleared = cleared_through(&tx)?;
             let kept: i64 = tx
                 .prepare_cached(
                     "SELECT COUNT(*) FROM (SELECT 1 FROM oast_callbacks
-                     WHERE payload_id = ?1 AND caused = ?2 LIMIT ?3)",
+                     WHERE payload_id = ?1 AND caused = ?2 AND id > ?3 LIMIT ?4)",
                 )?
-                .query_row(params![payload_id, caused, most], |row| row.get(0))?;
+                .query_row(params![payload_id, caused, cleared, most], |row| row.get(0))?;
             if kept >= most {
+                let last = last_called(&tx, &payload_id)?;
                 drop(tx);
                 let mut drops = self
                     .oast_drops
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let count = drops.entry(payload_id.clone()).or_default();
+                let quiet = cb.timestamp_ms.saturating_sub(last.max(count.last_ms));
+                let after_quiet = quiet >= TOLD_FOR_MS;
                 count.unwritten += 1;
                 count.last_ms = count.last_ms.max(cb.timestamp_ms);
-                // One that cannot be written is counted here and tried again with the next.
-                let noted = count.is_due() && count.write(&conn, &payload_id).is_ok();
+                // One that cannot be written is counted here and tried again with the next. What
+                // is told of is written: it is not to be told again after a crash.
+                let noted =
+                    (after_quiet || count.is_due()) && count.write(&conn, &payload_id).is_ok();
                 if noted {
                     count.is_written();
                 }
-                return Ok(OastWritten::Dropped { noted });
+                return Ok(OastWritten::Dropped { noted, after_quiet });
             }
         }
         let written = tx.execute(
@@ -609,28 +655,46 @@ impl WorkspaceStore {
 
     /// Write down what was counted and not yet written; whether there was any.
     pub fn write_oast_drops(&self) -> Result<bool, StoreError> {
+        self.write_drops(false)
+    }
+
+    /// The person cleared the list: what was counted up to now is no news any more.
+    pub fn clear_oast_drops(&self) -> Result<(), StoreError> {
+        self.write_drops(true).map(drop)
+    }
+
+    fn write_drops(&self, clear: bool) -> Result<bool, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut drops = self
             .oast_drops
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if drops.values().all(|count| count.unwritten == 0) {
+        let any = drops.values().any(|count| count.unwritten > 0);
+        if !any && !clear {
             return Ok(false);
         }
         let tx = conn.transaction()?;
         for (id, count) in drops.iter().filter(|(_, count)| count.unwritten > 0) {
             count.write(&tx, id)?;
         }
+        if clear {
+            tx.execute(
+                "UPDATE oast_payloads SET dropped_cleared = dropped
+                 WHERE dropped > dropped_cleared",
+                [],
+            )?;
+        }
         tx.commit()?;
         drops.values_mut().for_each(Dropped::is_written);
-        Ok(true)
+        Ok(any)
     }
 
     /// How often each of the payloads `ids` was called.
     pub fn oast_counts(&self, ids: &[&str]) -> Result<HashMap<String, OastCount>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT p.id, COUNT(c.id), p.dropped, MAX(c.timestamp_ms), p.dropped_at_ms
+            "SELECT p.id, COUNT(c.id), p.dropped, MAX(c.timestamp_ms), p.dropped_at_ms,
+                    p.dropped_cleared
              FROM oast_payloads AS p LEFT JOIN oast_callbacks AS c ON c.payload_id = p.id
              WHERE p.id IN (SELECT value FROM json_each(?1)) GROUP BY p.id",
         )?;
@@ -648,6 +712,7 @@ impl WorkspaceStore {
             let count = OastCount {
                 kept: row.get::<_, i64>(1)?.unsigned_abs(),
                 dropped: dropped.unsigned_abs(),
+                dropped_since_clear: (dropped - row.get::<_, i64>(5)?).unsigned_abs(),
                 last_ms: row
                     .get::<_, Option<i64>>(3)?
                     .max((dropped > 0).then_some(last_dropped)),
@@ -655,6 +720,23 @@ impl WorkspaceStore {
             Ok((id, count))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Callbacks that were only counted since the person last cleared the list.
+    pub fn oast_dropped_since_clear(&self) -> Result<u64, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let written: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(dropped - dropped_cleared), 0) FROM oast_payloads
+             WHERE dropped > dropped_cleared",
+            [],
+            |row| row.get(0),
+        )?;
+        let drops = self
+            .oast_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let unwritten: i64 = drops.values().map(|count| count.unwritten).sum();
+        Ok((written + unwritten).unsigned_abs())
     }
 
     /// Callbacks written after the one with id `after`.
@@ -700,13 +782,12 @@ impl WorkspaceStore {
     }
 
     /// Whether a callback to the payload `payload_id`, written before the one with id `before`,
-    /// came less than `within_ms` from `at_ms`.
+    /// came so near to `at_ms` that the person was told of it then.
     pub fn was_oast_called_near(
         &self,
         payload_id: &str,
         before: i64,
         at_ms: i64,
-        within_ms: i64,
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut near = conn.prepare_cached(
@@ -716,8 +797,8 @@ impl WorkspaceStore {
         )?;
         Ok(near.exists(named_params! {
             ":payload": payload_id,
-            ":from": at_ms.saturating_sub(within_ms),
-            ":to": at_ms.saturating_add(within_ms),
+            ":from": at_ms.saturating_sub(TOLD_FOR_MS),
+            ":to": at_ms.saturating_add(TOLD_FOR_MS),
             ":before": before,
         })?)
     }

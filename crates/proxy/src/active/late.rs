@@ -20,8 +20,6 @@ use crate::traffic_schema::RequestSubject;
 
 /// A callback this long after its payload was last sent is told of: nobody waits for it any more.
 const LATE_AFTER_MS: i64 = 2 * 60 * 1000;
-/// A payload that is called again and again is told of once in this time.
-const TOLD_FOR_MS: i64 = 60 * 60 * 1000;
 /// Inputs of one request looked through for a payload.
 const MAX_INPUTS: usize = 10_000;
 /// How far the clock of a callback server may be from this computer's.
@@ -199,7 +197,7 @@ pub(crate) fn callback_came(store: &WorkspaceStore, bus: &EventBus, id: i64) -> 
     // By when they came, not when they were read: several may be fetched together.
     let came = hit.callback.timestamp_ms;
     let told = store
-        .was_oast_called_near(&payload.id, id, came, TOLD_FOR_MS)
+        .was_oast_called_near(&payload.id, id, came)
         .unwrap_or_default();
     let sent = store
         .oast_last_sent_ms(&payload.id)
