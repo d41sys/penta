@@ -662,6 +662,8 @@ pub struct PluginManifest {
     pub suggest_when: SuggestTriggers,
     pub risk: ActionRisk,
     pub runtime: PluginRuntime,
+    /// A Luau file of the bundle whose `parse(output)` turns what an action printed into the
+    /// result its run shows ([`crate::luau::run_output_parser`]).
     #[serde(default)]
     pub parser: Option<String>,
     #[serde(default)]
@@ -1206,13 +1208,20 @@ impl PluginManifest {
             .collect()
     }
 
+    /// The files an install copies besides the manifest and the guide.
+    pub fn extra_files(&self) -> impl Iterator<Item = &String> {
+        self.files
+            .iter()
+            .chain(self.parser.iter().filter(|p| !self.files.contains(p)))
+    }
+
     /// Checks of the tier 3, env, outputs, typed-parameter and source fields.
     fn validate_extensions(&self) -> Result<(), String> {
         if self.files.len() > MAX_BUNDLE_FILES {
             return Err(format!("files lists more than {MAX_BUNDLE_FILES} files"));
         }
-        for file in &self.files {
-            validate_strict_relative_path(file, "files")?;
+        for file in self.extra_files() {
+            validate_strict_relative_path(file, "files and parser")?;
             // Names an install writes itself. The macOS disk ignores letter case.
             let top = file.split('/').next().unwrap_or_default();
             if top.starts_with('.')

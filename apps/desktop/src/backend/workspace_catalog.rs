@@ -267,8 +267,9 @@ pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateEr
         });
     }
     require_empty_dir(path).map_err(CreateError::path)?;
-    init_workspace(path, name, &[])
+    let layout = init_workspace(path, name, &[])
         .map_err(|err| CreateError::path(format!("Cannot create workspace: {err}")))?;
+    host::forget_deleted_workspace(&layout);
     path.canonicalize()
         .map_err(|err| CreateError::path(err.to_string()))
 }

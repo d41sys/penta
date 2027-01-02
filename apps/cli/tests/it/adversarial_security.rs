@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{HeaderList, WorkspaceStore};
-use plugins::{LuauError, run_sandboxed_parser};
+use plugins::{LuauError, run_output_parser};
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy, evaluate_shell_command};
 
 #[test]
@@ -276,7 +276,7 @@ fn adversarial_bash_ast_evasions_v2_are_blocked() {
 fn adversarial_luau_top_level_budget_and_stdlib_caps_enforced() {
     // 1. Top-level infinite loop must map to BudgetExceeded (not generic Runtime)
     assert!(matches!(
-        run_sandboxed_parser("while true do end function parse(x) return x end", "a"),
+        run_output_parser("while true do end function parse(x) return x end", "a"),
         Err(LuauError::BudgetExceeded)
     ));
 
@@ -288,14 +288,14 @@ fn adversarial_luau_top_level_budget_and_stdlib_caps_enforced() {
         "function parse(x) return loadstring('return 1')() end",
     ] {
         assert!(
-            run_sandboxed_parser(script, "a").is_err(),
+            run_output_parser(script, "a").is_err(),
             "expected Luau sandbox to block: {script}"
         );
     }
 
     // 3. OOM via Lua allocation blocked
     assert!(
-        run_sandboxed_parser(
+        run_output_parser(
             "function parse(x) local s = string.rep('A', 1024 * 1024); local t = {}; for i = 1, 32 do t[i] = s .. tostring(i) end return t end",
             "a"
         )
@@ -305,7 +305,7 @@ fn adversarial_luau_top_level_budget_and_stdlib_caps_enforced() {
 
     // 4. Rust stdlib heap-bypass blocked (oversized input to penta.url_encode / hex_encode)
     assert!(
-        run_sandboxed_parser(
+        run_output_parser(
             "function parse(x) local big = string.rep('!', 600 * 1024); return penta.url_encode(big) end",
             "a"
         )
