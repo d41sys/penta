@@ -46,6 +46,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Agents in a bench run can prove a finding: `verify_poc` was refused there, and had no recorded pages to read. It stays on the case's own address.
 - The switch that records out-of-scope traffic no longer flips back when the scope is read again while it changes.
 - **A sandboxed tool could read folders it is kept out of when a link leads to them.** On macOS this was so for Penta's own folder until it was first made, and for a credential folder such as `~/.ssh` that is itself a link, by the name of the folder it points at. Both are refused now.
+- Credentials and Penta's own folder stay out of reach of a sandboxed tool also when they lie in the folder it works in, and of custom tools, plugin downloads and Opengrep with a moved `PENTA_HOME`.
 
 ## 0.1.1 - 2027-01-01
 
