@@ -3,7 +3,7 @@
 # `brew install just cargo-nextest cargo-deny` gives the tools.
 #
 # `lint`, `test` and `live` cover the packages changed since origin/main (`PENTA_BASE` names
-# another base), or those named with `-p`, and never the whole workspace (`cargo xtask changed`).
+# another base), or those named with `-p` (`cargo xtask changed`); `just full` covers them all.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -39,6 +39,23 @@ live *args:
         scripts/test-tmp --check cargo nextest run $pkgs --profile ci --no-tests=pass -E '{{live_tests}}' {{args}}
     pkgs="$(cargo xtask changed --only penta {{args}})"; [ -z "$pkgs" ] || \
         LAYOUT_LINT_LOCALE=vi scripts/test-tmp --check cargo nextest run $pkgs --profile ci --test layout_lint
+
+# The whole workspace, changed or not: what a release rests on. CI runs it in parts (`full.yml`)
+full: fmt spec deny full-crates full-app
+
+# Every crate and the CLI: clippy, all tests, doctests
+full-crates:
+    cargo clippy --workspace --exclude penta --all-targets -- -D warnings
+    scripts/test-tmp --check cargo nextest run --workspace --exclude penta --profile ci -E 'not ({{live_tests}})'
+    scripts/test-tmp --check cargo nextest run -p pty -p proxy --profile ci -E '{{live_tests}}'
+    cargo test --workspace --exclude penta --doc
+
+# The desktop app: clippy, all tests, the layout lint in both languages
+full-app:
+    cargo clippy -p penta --all-targets -- -D warnings
+    scripts/test-tmp --check cargo nextest run -p penta --profile ci -E 'not ({{live_tests}})'
+    scripts/test-tmp --check cargo nextest run -p penta --profile ci -E '{{live_tests}}'
+    LAYOUT_LINT_LOCALE=vi scripts/test-tmp --check cargo nextest run -p penta --profile ci --test layout_lint
 
 # Crate layers; plugins, guides and the registry agree
 spec:
