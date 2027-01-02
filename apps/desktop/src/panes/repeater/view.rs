@@ -205,6 +205,7 @@ fn made(draft: Draft<'_>) -> Result<Message, String> {
     let text = format!("{head}\r\n\r\n{}", String::from_utf8_lossy(body));
     let mut msg = Message::from_raw(&prepared.request.url, text, None, "Repeater");
     msg.request_body = Some(body.to_vec());
+    msg.remade = prepared.varies.is_some();
     Ok(msg)
 }
 

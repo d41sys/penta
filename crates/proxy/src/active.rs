@@ -3102,8 +3102,8 @@ where
         let mut silent: Vec<&OastToken> = Vec::new();
         for expected in &oast.tokens {
             let token = &expected.token;
-            let found = late::called(ctx.store, token).and_then(|hit| {
-                let Some(hit) = hit else {
+            let found = ctx.store.first_oast_hit(token).and_then(|hit| {
+                let Some(hit) = hit.map(|hit| hit.callback) else {
                     return Ok(None);
                 };
                 let proof = late::proof(ctx.store, token, &hit, !server.is_empty())?;

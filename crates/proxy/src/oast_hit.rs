@@ -1,7 +1,9 @@
 //! What is done with every callback, whichever listener or server it came to: canaries are
 //! looked for and masked, it is written down, and a late one is told of.
 
-use domain::{Actor, EventBus, EventKind, OastCallbackRecord, StoreError, WorkspaceStore};
+use domain::{
+    Actor, EventBus, EventKind, OastCallbackRecord, OastWritten, StoreError, WorkspaceStore,
+};
 use protect::StoredHoneytokens;
 use serde_json::{Value, json};
 
@@ -127,9 +129,22 @@ pub(crate) fn caught(
             json!({ "oast": true, "unwritten": true }),
         );
     }
-    if let Ok(id) = written {
-        tell(store, bus, id, summary, more);
+    match written {
+        Ok(OastWritten::New(id)) => tell(store, bus, id, summary, more),
+        Ok(OastWritten::Dropped { noted: true }) => tell_dropped(bus),
+        _ => {}
     }
+}
+
+/// A payload was called more often than is kept: whoever shows how often looks again. Told when
+/// the count is written down, not for each.
+fn tell_dropped(bus: &EventBus) {
+    bus.publish_with_payload(
+        Actor::System,
+        EventKind::TrafficExchangeCaptured,
+        "A payload was called more often than is kept".to_string(),
+        json!({ "oast": true }),
+    );
 }
 
 /// What a callback is told of as, when its listener says nothing more of it.
@@ -141,7 +156,7 @@ pub(crate) fn summary_of(record: &OastCallbackRecord) -> String {
 }
 
 /// Write down a callback a server handed over, and tell of it. `seen_key` is what makes two
-/// reports of one callback the same. `false` when it was a repeat.
+/// reports of one callback the same. `false` when it was a repeat, or one more than is kept.
 ///
 /// # Errors
 /// It could not be written, and is to be kept until it can.
@@ -151,11 +166,13 @@ pub(crate) fn keep(
     record: &OastCallbackRecord,
     seen_key: &str,
 ) -> Result<bool, StoreError> {
-    let Some(id) = store.record_oast_callback_once(record, seen_key)? else {
-        return Ok(false);
-    };
-    tell(store, bus, id, &summary_of(record), json!({}));
-    Ok(true)
+    let written = store.record_oast_callback_once(record, seen_key)?;
+    match written {
+        OastWritten::New(id) => tell(store, bus, id, &summary_of(record), json!({})),
+        OastWritten::Dropped { noted: true } => tell_dropped(bus),
+        OastWritten::Dropped { noted: false } | OastWritten::Repeat => {}
+    }
+    Ok(written.id().is_some())
 }
 
 /// Publish the callback just written as `id`, after making the issue it proves when its scan is

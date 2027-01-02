@@ -24,7 +24,7 @@ use domain::{
     Actor, EventBus, EventKind, HeaderList, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastCallbackRecord,
     WorkspaceStore,
 };
-use policy::stop::WorkKind;
+use policy::stop::{Ticket, WorkKind};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy};
 use protect::StoredHoneytokens;
 use serde::{Deserialize, Serialize};
@@ -283,11 +283,26 @@ struct Inner {
     live: Mutex<Live>,
     /// Held by the one poll under way.
     asking: tokio::sync::Mutex<()>,
-    /// Callbacks the workspace did not take, with what makes each known again. While there are
-    /// any no more are fetched, so there are never more than one answer holds.
-    unwritten: Mutex<Vec<(OastCallbackRecord, String)>>,
+    /// What is still to be written down of an answer. While there is any no more is fetched, so
+    /// there is never more than one answer holds.
+    left: Mutex<Left>,
     /// Changes when a poll ends or the session stands otherwise.
     turned: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct Left {
+    /// Callbacks the workspace did not take, with what makes each known again.
+    records: Vec<(OastCallbackRecord, String)>,
+    /// What a stop left unopened.
+    sealed: Option<Sealed>,
+}
+
+/// Callbacks as a session's server handed them over, with the key that opens them.
+struct Sealed {
+    zone: ServerZone,
+    key: Zeroizing<[u8; 32]>,
+    items: std::vec::IntoIter<Item>,
 }
 
 /// The callback server of one workspace. Cloning shares it.
@@ -905,14 +920,29 @@ impl Inner {
         });
     }
 
-    /// Write down what the workspace did not take before. How many it still does not.
-    fn write_again(&self) -> usize {
-        let mut unwritten = self
-            .unwritten
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        unwritten.retain(|(record, seen)| keep(&self.store, &self.bus, record, seen).is_err());
-        unwritten.len()
+    fn left(&self) -> MutexGuard<'_, Left> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write down what is left of an earlier answer, until a stop after `since`.
+    ///
+    /// # Errors
+    /// Some is still left.
+    fn write_left(&self, since: Ticket) -> Result<(), ServerTrouble> {
+        let sealed = {
+            let mut left = self.left();
+            left.records.retain(|(record, seen)| {
+                since.is_stopped() || keep(&self.store, &self.bus, record, seen).is_err()
+            });
+            if since.is_stopped() {
+                return Err(ServerTrouble::Stopped);
+            }
+            if !left.records.is_empty() {
+                return Err(ServerTrouble::Unwritten(left.records.len()));
+            }
+            left.sealed.take()
+        };
+        sealed.map_or(Ok(()), |sealed| self.write_down(sealed, since).map(drop))
     }
 
     /// Ask once for what came. The server forgets what it hands over, so one poll ends before
@@ -955,10 +985,9 @@ impl Inner {
 
     async fn ask_for_callbacks(&self, session: &Session) -> Result<Round, Failed> {
         let plain = |trouble| (trouble, None);
-        let left = self.write_again();
-        if left > 0 {
-            return Err(plain(ServerTrouble::Unwritten(left)));
-        }
+        // Writing down sends nothing: only a stop of everything ends it.
+        let since = Ticket::for_switch();
+        self.write_left(since).map_err(plain)?;
         // Before the server hands over what only this opens.
         let private = session
             .private_key()
@@ -976,18 +1005,18 @@ impl Inner {
         let Some(handed) = answer.handed else {
             return Err((answer.trouble(), answer.retry_after));
         };
-        self.take_in(session, &private, handed)
+        self.take_in(session, &private, handed, since)
             .map(Round::Told)
             .map_err(plain)
     }
 
-    /// Write down every callback handed over; how many are new. One that cannot be written is
-    /// kept until it can.
+    /// Open what was handed over and [`Self::write_down`] every callback in it.
     fn take_in(
         &self,
         session: &Session,
         private: &OaepPrivateDecryptingKey,
         handed: Handed,
+        since: Ticket,
     ) -> Result<usize, ServerTrouble> {
         if handed.dropped > 0 {
             self.lose(Loss::BrokenOff, handed.dropped);
@@ -1009,14 +1038,28 @@ impl Inner {
             self.lose(Loss::Unreadable, handed.items.len());
             return Ok(0);
         };
+        let sealed = Sealed {
+            zone: session.zone.clone(),
+            key,
+            items: handed.items.into_iter(),
+        };
+        self.write_down(sealed, since)
+    }
+
+    /// Write down every callback of `sealed`; how many are new. One that cannot be written is
+    /// kept until it can, and so is what a stop after `since` leaves: the server has forgotten
+    /// them.
+    fn write_down(&self, mut sealed: Sealed, since: Ticket) -> Result<usize, ServerTrouble> {
         let (mut new, mut unreadable) = (0, 0);
         let mut left = Vec::new();
-        for item in handed.items {
-            let Some(told) = open_item(&key, &item) else {
+        while !since.is_stopped()
+            && let Some(item) = sealed.items.next()
+        {
+            let Some(told) = open_item(&sealed.key, &item) else {
                 unreadable += 1;
                 continue;
             };
-            let (arrived, seen) = arrived(&session.zone, told, item.cut);
+            let (arrived, seen) = arrived(&sealed.zone, told, item.cut);
             let record = record_of(&self.store, &self.canaries, arrived);
             match keep(&self.store, &self.bus, &record, &seen) {
                 Ok(is_new) => new += usize::from(is_new),
@@ -1026,15 +1069,25 @@ impl Inner {
         if unreadable > 0 {
             self.lose(Loss::Unreadable, unreadable);
         }
-        if left.is_empty() {
-            return Ok(new);
+        // What cannot be written now is counted in memory, and written with the next.
+        if self.store.write_oast_drops().unwrap_or_default() {
+            self.tell(json!({}));
         }
-        let count = left.len();
-        self.unwritten
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(left);
-        Err(ServerTrouble::Unwritten(count))
+        let (unwritten, stopped) = (left.len(), sealed.items.len() > 0);
+        {
+            let mut kept = self.left();
+            kept.records.extend(left);
+            if stopped {
+                kept.sealed = Some(sealed);
+            }
+        }
+        if stopped {
+            Err(ServerTrouble::Stopped)
+        } else if unwritten > 0 {
+            Err(ServerTrouble::Unwritten(unwritten))
+        } else {
+            Ok(new)
+        }
     }
 
     /// Ask for as long as the session lasts, less often when nothing comes.
@@ -1151,7 +1204,7 @@ impl CallbackServer {
                     loss: None,
                 }),
                 asking: tokio::sync::Mutex::new(()),
-                unwritten: Mutex::new(Vec::new()),
+                left: Mutex::default(),
                 turned: watch::Sender::new(()),
             }),
         }
@@ -1503,6 +1556,8 @@ impl CallbackServer {
         if let (Err(_), Some(running)) = (taken_in, running) {
             running.task.abort();
         }
-        self.inner.write_again();
+        // What is still left is lost with this process.
+        let _ = self.inner.write_left(Ticket::for_switch());
+        let _ = self.inner.store.write_oast_drops();
     }
 }

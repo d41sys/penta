@@ -265,7 +265,10 @@ pub use store::{
     set_new_workspaces_local_only, trust_problem,
 };
 pub use store::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
-pub use store::{OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastHit, OastPayload, OastRun};
+pub use store::{
+    MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastCount, OastHit, OastPayload,
+    OastRun, OastWritten,
+};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use store::{TrustStamp, trust_stamp};
 pub use triage::{

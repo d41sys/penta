@@ -126,7 +126,7 @@ async fn a_callback_after_the_scan_and_a_restart_makes_its_issue() -> TestResult
     // An id that was never handed out proves nothing.
     let stranger = format!("{}z", &id[..19]);
     lookup(dns.listen_addr, &format!("{stranger}.{ZONE}")).await;
-    assert_eq!(store.all_oast_hits()?[0].payload_id, None);
+    assert_eq!(store.list_oast_hits(0, 1)?[0].payload_id, None);
     assert!(proven(&store)?.is_empty());
 
     lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
@@ -156,6 +156,103 @@ async fn a_callback_after_the_scan_and_a_restart_makes_its_issue() -> TestResult
         .filter(|event| event.kind == EventKind::FindingCandidate)
         .count();
     assert_eq!(told, 1);
+    Ok(())
+}
+
+/// The input's issue is proven by the first callback its payload caused, whatever came before
+/// and after.
+#[tokio::test]
+async fn a_flood_neither_hides_nor_repeats_the_issue() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (id, carrier) = scanned(dir.path()).await?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.sqlite"))?;
+    let bus = EventBus::new();
+    let dns = start_dns_catcher(
+        "127.0.0.1:0",
+        false,
+        ZONE,
+        Ipv4Addr::LOCALHOST,
+        store.clone(),
+        bus.clone(),
+    )
+    .await?;
+    let mut call = OastCallbackRecord {
+        id: 0,
+        token: "x".to_string(),
+        label: String::new(),
+        method: "POST".to_string(),
+        path: "/cb/x".to_string(),
+        headers_json: "[]".to_string(),
+        body_preview: format!("seen {id}"),
+        remote_addr: String::new(),
+        timestamp_ms: 1,
+    };
+    for _ in 0..=domain::MAX_OAST_KEPT {
+        store.record_oast_callback(&call)?;
+    }
+    settle_callbacks(&store, Some(&bus));
+    assert!(proven(&store)?.is_empty(), "nothing was caused by it yet");
+
+    lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
+    assert_eq!(proven(&store)?, [vec![carrier]]);
+    call.token.clone_from(&id);
+    for _ in 0..=domain::MAX_OAST_KEPT {
+        store.record_oast_callback(&call)?;
+    }
+    // One that is not kept any more.
+    let events = bus.snapshot().len();
+    lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
+    assert!(bus.snapshot().len() <= events + 1);
+    assert!(
+        bus.snapshot()
+            .iter()
+            .skip(events)
+            .all(|event| event.payload["callback"].is_null())
+    );
+    settle_callbacks(&store, Some(&bus));
+    assert_eq!(proven(&store)?, [vec![carrier]]);
+    assert_eq!(store.oast_counts(&[&id])?[&id].dropped, 4);
+    Ok(())
+}
+
+/// What is stored of a payload can be much, and is not read for each new callback: here it
+/// cannot even be.
+#[tokio::test]
+async fn a_callback_is_seen_to_without_reading_the_ones_before() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite");
+    let store = WorkspaceStore::open(&path)?;
+    let id = "aaaaaaaaaaaaaaaaaaa1";
+    store.add_oast_payloads(&[domain::OastPayload {
+        id: id.to_string(),
+        created_at_ms: 1,
+        server: String::new(),
+        run: String::new(),
+        probe_json: String::new(),
+        settled: false,
+    }])?;
+    let bus = EventBus::new();
+    let dns = start_dns_catcher(
+        "127.0.0.1:0",
+        false,
+        ZONE,
+        Ipv4Addr::LOCALHOST,
+        store.clone(),
+        bus.clone(),
+    )
+    .await?;
+    lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
+    rusqlite::Connection::open(&path)?
+        .execute("UPDATE oast_callbacks SET body_preview = x'ff'", [])?;
+    assert!(store.list_oast_hits(0, 1).is_err(), "it can be read");
+    lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
+    let late: Vec<bool> = bus
+        .snapshot()
+        .iter()
+        .filter(|event| event.payload["oast"] == true)
+        .map(|event| event.payload["late"] == true)
+        .collect();
+    assert_eq!(late, [true, false], "told once in an hour");
     Ok(())
 }
 

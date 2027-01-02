@@ -7,7 +7,7 @@ mod answer;
 mod origin;
 mod server;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -154,7 +154,8 @@ pub struct CollaboratorIdentifierRow {
     pub server: String,
     /// What the HTTP catcher answers it with, where the person set that.
     pub answer: Option<proxy::Answer>,
-    pub hits: usize,
+    /// The ones that are only counted included.
+    pub hits: u64,
     pub last_hit_ms: Option<i64>,
 }
 
@@ -177,6 +178,13 @@ pub struct CollaboratorSnapshot {
     pub comments: BTreeMap<i64, String>,
     /// Who sent the payloads of the listed interactions, by payload id.
     senders: HashMap<String, origin::Sender>,
+}
+
+impl CollaboratorSnapshot {
+    /// Callbacks to the payloads of the listed interactions that were counted and not kept.
+    fn dropped(&self) -> u64 {
+        self.senders.values().map(|sender| sender.dropped).sum()
+    }
 }
 
 /// `comments` with `id`'s comment set to `text` (trimmed, one line, cut long), or removed when
@@ -631,39 +639,38 @@ fn build_snapshot(
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
     let status = status_of(store, on);
-    let callbacks = store.all_oast_hits().map_err(|e| e.to_string())?;
-    let mut hits: HashMap<String, (usize, i64)> = HashMap::new();
-    let mut interactions = Vec::new();
-    let shown = limit.clamp(1, MAX_INTERACTIONS);
-    let mut older = 0;
-    for hit in callbacks {
-        let (record, matched) = (hit.callback, hit.payload_id);
-        if let Some(id) = &matched {
-            let entry = hits.entry(id.clone()).or_insert((0, record.timestamp_ms));
-            entry.0 += 1;
-            entry.1 = entry.1.max(record.timestamp_ms);
-        }
-        if record.id > status.settings.cleared_through_id {
-            if interactions.len() >= shown {
-                older += 1;
-                continue;
-            }
-            interactions.push(CollaboratorInteraction {
-                matched_identifier: matched,
-                smtp: SmtpConversation::of(&record),
-                record,
-            });
-        }
-    }
+    let cleared = status.settings.cleared_through_id;
+    let interactions: Vec<CollaboratorInteraction> = store
+        .list_oast_hits(cleared, limit.clamp(1, MAX_INTERACTIONS))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|hit| CollaboratorInteraction {
+            matched_identifier: hit.payload_id,
+            smtp: SmtpConversation::of(&hit.callback),
+            record: hit.callback,
+        })
+        .collect();
+    let older = store
+        .count_oast_callbacks(cleared)
+        .map_err(|e| e.to_string())?
+        .saturating_sub(interactions.len());
     let payloads = store
         .list_oast_payloads(MAX_LISTED)
+        .map_err(|e| e.to_string())?;
+    let called: HashSet<&str> = interactions
+        .iter()
+        .filter_map(|hit| hit.matched_identifier.as_deref())
+        .chain(payloads.iter().map(|payload| payload.id.as_str()))
+        .collect();
+    let counts = store
+        .oast_counts(&called.into_iter().collect::<Vec<_>>())
         .map_err(|e| e.to_string())?;
     let mut answers = proxy::answers(store);
     let identifiers = payloads
         .iter()
         .map(|payload| {
             let named = addresses(&status.settings, &status.payload_base, on.smtp, payload);
-            let (count, last) = hits.get(&payload.id).copied().unzip();
+            let count = counts.get(&payload.id).copied().unwrap_or_default();
             CollaboratorIdentifierRow {
                 url: named.url,
                 dns_host: named.dns_host,
@@ -671,12 +678,12 @@ fn build_snapshot(
                 server: payload.server.clone(),
                 answer: answers.remove(&payload.id),
                 identifier: named.identifier,
-                hits: count.unwrap_or(0),
-                last_hit_ms: last,
+                hits: count.kept + count.dropped,
+                last_hit_ms: count.last_ms,
             }
         })
         .collect();
-    let senders = origin::senders(store, &interactions, &payloads)?;
+    let senders = origin::senders(store, &interactions, &payloads, &counts)?;
     let mut comments: BTreeMap<i64, String> = load_json(store, COMMENTS_KV);
     comments.retain(|id, _| *id > status.settings.cleared_through_id);
     Ok(CollaboratorSnapshot {
@@ -1753,6 +1760,15 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 "collaborator.count.of",
                 &[("n", &shown), ("total", &all.len())],
             )
+        };
+        let dropped = s.snapshot.as_ref().map_or(0, CollaboratorSnapshot::dropped);
+        let count = if dropped > 0 {
+            cx.format(
+                "collaborator.count.not_kept",
+                &[("count", &count), ("n", &dropped)],
+            )
+        } else {
+            count
         };
         let panel = (s.panel == Panel::Filter).then(|| kinds_panel(app, cx));
         bar = bar
@@ -3688,6 +3704,28 @@ mod tests {
     }
 
     #[test]
+    fn callbacks_past_what_is_kept_are_said_and_the_list_is_a_page() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let (flooded, quiet) = ("aaaaaaaaaaaaaaaaaaa1", "bbbbbbbbbbbbbbbbbbb2");
+        called_back(&store, &[(flooded, &[]), (quiet, &[])]);
+        let call = hit(0, "", &format!("/cb/{flooded}")).record;
+        for _ in 0..domain::MAX_OAST_KEPT + 6 {
+            store.record_oast_callback(&call).unwrap();
+        }
+        let snapshot = build_snapshot(&store, Listeners::default(), 50).unwrap();
+        assert_eq!(snapshot.interactions.len(), 50);
+        // The 200 of the one and the callback to the other, without those listed.
+        assert_eq!(snapshot.older, domain::MAX_OAST_KEPT + 1 - 50);
+        assert_eq!(snapshot.dropped(), 7);
+        let hits: Vec<(&str, u64)> = snapshot
+            .identifiers
+            .iter()
+            .map(|row| (row.identifier.as_str(), row.hits))
+            .collect();
+        assert_eq!(hits, [(quiet, 1), (flooded, 207)]);
+    }
+
+    #[test]
     fn a_late_callback_is_told_in_a_toast_even_when_the_list_does_not_follow() {
         use weft::Runtime;
 
@@ -3708,7 +3746,7 @@ mod tests {
             &store,
             &[("aaaaaaaaaaaaaaaaaaa1", &[domain::TrafficTool::Repeater])],
         );
-        let id = store.all_oast_hits().unwrap()[0].callback.id;
+        let id = store.list_oast_hits(0, 1).unwrap()[0].callback.id;
         rt.proxy().send(move |app: &mut App, act| {
             app.collaborator.auto_poll = false;
             let mut ev = WorkspaceEvent {

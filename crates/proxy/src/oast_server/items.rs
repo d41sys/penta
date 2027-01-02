@@ -6,6 +6,8 @@ use super::ServerTrouble;
 /// What is kept of one item, in base64: whole groups of four.
 const MAX_ITEM: usize = 512 * 1024;
 const MAX_ITEMS: usize = 32 * 1024 * 1024;
+/// Items kept of one answer, however short: each is opened and written down by itself.
+const MAX_COUNT: usize = 10_000;
 const MAX_KEY: usize = 4096;
 /// A longer name is none this reads.
 const MAX_NAME: usize = 32;
@@ -160,6 +162,7 @@ impl Reader {
             Text::Key => self.handed.key = text,
             // No room was left for all that is kept of an item.
             Text::Item if cut && text.len() < MAX_ITEM => self.handed.dropped += 1,
+            Text::Item if self.handed.items.len() == MAX_COUNT => self.handed.dropped += 1,
             Text::Item => {
                 self.kept += text.len();
                 self.handed.items.push(Item { sealed: text, cut });
@@ -281,6 +284,15 @@ mod tests {
         assert_eq!(handed.items[0].sealed, b"small");
         assert!(handed.items[1].cut && handed.items[1].sealed.len() == MAX_ITEM);
         assert_eq!((handed.dropped, handed.key.as_slice()), (2, &b"key"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn items_past_the_most_are_counted_however_short() -> Result<(), ServerTrouble> {
+        let items = vec![""; MAX_COUNT + 3];
+        let answer = serde_json::json!({ "data": items, "aes_key": "key" }).to_string();
+        let handed = read(&answer, 64 * 1024)?;
+        assert_eq!((handed.items.len(), handed.dropped), (MAX_COUNT, 3));
         Ok(())
     }
 

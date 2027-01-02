@@ -345,7 +345,7 @@ fn trouble(server: &CallbackServer) -> Option<ServerTrouble> {
 }
 
 fn hits(store: &WorkspaceStore) -> usize {
-    store.all_oast_hits().map_or(0, |hits| hits.len())
+    store.count_oast_callbacks(0).unwrap_or_default()
 }
 
 fn http(path: &str) -> Value {
@@ -379,7 +379,7 @@ async fn a_session_goes_on_over_a_restart_until_it_is_removed() -> TestResult {
     let after = server(&again, &bus);
     after.listen();
     until("the later request", || hits(&again) == 2).await?;
-    let found = again.all_oast_hits()?;
+    let found = again.list_oast_hits(0, 10)?;
     assert!(
         found
             .iter()
@@ -478,7 +478,7 @@ async fn repeats_strangers_and_hostile_text_are_taken_for_what_they_are() -> Tes
     server.ask_now();
     until("four callbacks", || hits(&store) == 4).await?;
 
-    let found = store.all_oast_hits()?;
+    let found = store.list_oast_hits(0, 10)?;
     let at = |path: &str| {
         found
             .iter()
@@ -744,6 +744,80 @@ async fn stopping_everything_pauses_the_callback_server_until_it_is_resumed() ->
     Ok(())
 }
 
+/// A target can have more handed over in one answer than anyone waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_the_writing_of_an_answer_and_loses_nothing_of_it() -> TestResult {
+    const CALLS: usize = 4_000;
+    if !alone()? {
+        return Ok(());
+    }
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let bus = EventBus::new();
+    let server = server(&store, &bus);
+    let _hook = server.pause_at_stop();
+    server.connect(&fake.url(), "").await?;
+    until("listening", || {
+        standing(&server) == Some(ServerStanding::Listening)
+    })
+    .await?;
+    // Never handed out: of these any number is kept.
+    let stranger = server.zone_for_new().ok_or("no zone")?.payload_id();
+    for call in 0..CALLS {
+        fake.called(&stranger, http(&format!("/{call}")));
+    }
+    server.ask_now();
+    until("the first", || hits(&store) > 0).await?;
+    policy::stop::stop_all(Duration::from_secs(2)).await;
+    // The one it was at may still be written.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let written = hits(&store);
+    assert!(written < CALLS, "the stop changed nothing");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hits(&store), written, "written after the stop");
+    assert_eq!(standing(&server), Some(ServerStanding::Paused));
+
+    server.set_paused(false)?;
+    until("the rest", || hits(&store) == CALLS).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_flood_of_one_payload_is_counted_past_the_first_ones() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let first = store(dir.path())?;
+    let bus = EventBus::new();
+    let before = server(&first, &bus);
+    before.connect(&fake.url(), "").await?;
+    let id = hand_out(&first, &before)?;
+    for call in 0..domain::MAX_OAST_KEPT + 500 {
+        fake.called(&id, http(&format!("/{call}")));
+    }
+    before.ask_now();
+    let dropped = |store: &WorkspaceStore| {
+        store
+            .oast_counts(&[&id])
+            .ok()
+            .and_then(|counts| Some(counts.get(&id)?.dropped))
+    };
+    until("the flood", || dropped(&first) == Some(500)).await?;
+    assert_eq!(hits(&first), domain::MAX_OAST_KEPT);
+    let kept = first.first_oast_hit(&id)?.ok_or("the first is gone")?;
+    assert_eq!(kept.callback.path, "/0");
+    let told = bus
+        .snapshot()
+        .iter()
+        .filter(|event| event.payload["callback"].is_i64())
+        .count();
+    assert!(told <= domain::MAX_OAST_KEPT, "{told}");
+    before.shutdown().await;
+    drop((before, first));
+    assert_eq!(dropped(&store(dir.path())?), Some(500), "after a restart");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_huge_callback_is_cut_and_the_small_one_beside_it_kept() -> TestResult {
     let fake = Fake::start("").await?;
@@ -759,7 +833,7 @@ async fn a_huge_callback_is_cut_and_the_small_one_beside_it_kept() -> TestResult
     fake.called(&id, http("/small"));
     server.ask_now();
     until("both", || hits(&store) == 2).await?;
-    let found = store.all_oast_hits()?;
+    let found = store.list_oast_hits(0, 10)?;
     assert_eq!(found[0].callback.path, "/small");
     let huge = &found[1];
     assert!(huge.callback.path.starts_with("/huge?xxx"));

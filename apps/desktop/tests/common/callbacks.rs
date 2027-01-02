@@ -8,7 +8,7 @@ use domain::{OastCallbackRecord, OastPayload, WorkspaceStore};
 use crate::common::T0;
 
 /// Callback 1 over HTTP, caused by a scan's payload that more requests carried than are named;
-/// 2, a DNS lookup of the same payload; 3, a mail to it.
+/// 2, a DNS lookup of the same payload; 3, a mail to it. Many more came and were only counted.
 pub fn seed_callbacks(folder: &Path) {
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
@@ -101,4 +101,7 @@ pub fn seed_callbacks(folder: &Path) {
         .to_string(),
         "Subject: Your receipt\r\n\r\nThank you.\r\n",
     );
+    rusqlite::Connection::open(&layout.db_file)
+        .and_then(|db| db.execute("UPDATE oast_payloads SET dropped = 4812", []))
+        .unwrap();
 }

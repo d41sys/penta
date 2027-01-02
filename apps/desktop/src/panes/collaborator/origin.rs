@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use domain::{OastAttempt, OastCallbackRecord, OastPayload, WorkspaceStore};
+use domain::{OastAttempt, OastCallbackRecord, OastCount, OastPayload, WorkspaceStore};
 use proxy::active::{CallbackTest, callback_test, payload_place, possible_attempts};
 use proxy::shown_received;
 use weft::kit::Tone;
@@ -35,6 +35,8 @@ pub(super) struct Sender {
     test: Option<CallbackTest>,
     /// Its callbacks come from a callback server, which has a clock of its own.
     of_server: bool,
+    /// Callbacks to it that were counted and not kept.
+    pub(super) dropped: u64,
 }
 
 impl Sender {
@@ -55,6 +57,7 @@ pub(super) fn senders(
     store: &WorkspaceStore,
     interactions: &[CollaboratorInteraction],
     listed: &[OastPayload],
+    counts: &HashMap<String, OastCount>,
 ) -> Result<HashMap<String, Sender>, String> {
     let ids: HashSet<&str> = interactions
         .iter()
@@ -81,6 +84,7 @@ pub(super) fn senders(
                 attempts: Vec::new(),
                 test,
                 of_server,
+                dropped: counts.get(*id).map_or(0, |count| count.dropped),
             },
         );
     }
@@ -191,9 +195,19 @@ pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<(f
         .as_ref()
         .zip(hit.matched_identifier.as_ref())
         .and_then(|(snapshot, id)| snapshot.senders.get(id));
+    let not_kept = sender.filter(|sender| sender.dropped > 0).map(|sender| {
+        let words = cx.plural(
+            "collaborator.not_kept",
+            sender.dropped as f64,
+            &[("n", &sender.dropped)],
+        );
+        let name = cx.text("collaborator.fact.not_kept");
+        (plain_h, fact(cx, "collaborator-d-not-kept", name, &words))
+    });
     let Some(sender) = sender.filter(|sender| !sender.attempts.is_empty()) else {
         let words = sent_by(cx.strings(), s.snapshot.as_ref(), hit);
-        return vec![(plain_h, fact(cx, "collaborator-d-sent", name, &words))];
+        let sent = (plain_h, fact(cx, "collaborator-d-sent", name, &words));
+        return std::iter::once(sent).chain(not_kept).collect();
     };
     let possible = sender.possible(&hit.record);
     let only = match possible[..] {
@@ -254,6 +268,7 @@ pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<(f
             ),
         ));
     }
+    rows.extend(not_kept);
     rows
 }
 

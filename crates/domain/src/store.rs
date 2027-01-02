@@ -31,7 +31,10 @@ mod verdicts;
 mod ws_history;
 pub use logins::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
-pub use oast::{OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastHit, OastPayload, OastRun};
+pub use oast::{
+    MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt, OastCount, OastHit, OastPayload,
+    OastRun, OastWritten,
+};
 pub use verdicts::{
     FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,
     VerdictStanding, finding_verdict_label,
@@ -1521,6 +1524,8 @@ pub struct WorkspaceStore {
     oast_runs: oast::Runs,
     /// Callbacks to this computer that could not be written down.
     oast_misses: Arc<oast::Misses>,
+    /// Callbacks past what is kept of their payload.
+    oast_drops: oast::Drops,
     /// Shared by every clone: what recording has lost.
     health: Arc<recording::Health>,
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
@@ -1673,6 +1678,7 @@ impl WorkspaceStore {
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
             oast_misses: Arc::default(),
+            oast_drops: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1705,6 +1711,7 @@ impl WorkspaceStore {
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
             oast_misses: Arc::default(),
+            oast_drops: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1798,6 +1805,7 @@ impl WorkspaceStore {
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
             oast_misses: Arc::default(),
+            oast_drops: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),

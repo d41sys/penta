@@ -1,6 +1,9 @@
 //! Payloads handed out, the requests that carried them and the callbacks they caused.
 
-use domain::{OastCallbackRecord, OastPayload, TrafficRecord, TrafficTool, WorkspaceStore};
+use domain::{
+    MAX_OAST_KEPT, OastCallbackRecord, OastPayload, OastWritten, TrafficRecord, TrafficTool,
+    WorkspaceStore,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -109,7 +112,10 @@ fn a_callback_is_tied_to_every_request_that_carried_its_payload() -> TestResult 
     );
     assert_eq!(carried(SECOND)?, [(in_body, TrafficTool::Scanner)]);
 
-    let id = store.record_oast_callback(&callback("x", &format!("/cb/{SECOND}/a")))?;
+    let id = store
+        .record_oast_callback(&callback("x", &format!("/cb/{SECOND}/a")))?
+        .id()
+        .ok_or("not kept")?;
     assert_eq!(
         store
             .oast_hit(id)?
@@ -126,11 +132,17 @@ fn a_callback_with_an_id_nobody_was_given_is_unknown() -> TestResult {
     store.add_oast_payloads(&[payload(FIRST, "")])?;
     // One character off a payload's id.
     let near = format!("{}9", &FIRST[..19]);
-    let id = store.record_oast_callback(&callback(&near, &format!("/cb/{near}")))?;
+    let id = store
+        .record_oast_callback(&callback(&near, &format!("/cb/{near}")))?
+        .id()
+        .ok_or("not kept")?;
     assert_eq!(store.oast_hit(id)?.ok_or("gone")?.payload_id, None);
 
     store.forget_oast_payloads()?;
-    let id = store.record_oast_callback(&callback(FIRST, "/"))?;
+    let id = store
+        .record_oast_callback(&callback(FIRST, "/"))?
+        .id()
+        .ok_or("not kept")?;
     assert_eq!(store.oast_hit(id)?.ok_or("gone")?.payload_id, None);
     Ok(())
 }
@@ -139,13 +151,92 @@ fn a_callback_with_an_id_nobody_was_given_is_unknown() -> TestResult {
 fn a_callback_told_twice_is_kept_once() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let told = callback(FIRST, "/");
-    assert!(store.record_oast_callback_once(&told, "one")?.is_some());
-    assert_eq!(store.record_oast_callback_once(&told, "one")?, None);
-    assert!(store.record_oast_callback_once(&told, "two")?.is_some());
+    assert!(
+        store
+            .record_oast_callback_once(&told, "one")?
+            .id()
+            .is_some()
+    );
+    assert_eq!(
+        store.record_oast_callback_once(&told, "one")?,
+        OastWritten::Repeat
+    );
+    assert!(
+        store
+            .record_oast_callback_once(&told, "two")?
+            .id()
+            .is_some()
+    );
     // This computer's listeners saw each of theirs themselves.
     store.record_oast_callback(&told)?;
     store.record_oast_callback(&told)?;
-    assert_eq!(store.all_oast_hits()?.len(), 4);
+    assert_eq!(store.count_oast_callbacks(0)?, 4);
+    Ok(())
+}
+
+/// Whoever has a payload can call it without end.
+#[test]
+fn a_flood_costs_few_rows_and_writes_and_not_the_callback_that_proves() -> TestResult {
+    const PAST: usize = 2_000;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite3");
+    let store = WorkspaceStore::open(&path)?;
+    store.add_oast_payloads(&[payload(FIRST, ""), payload(SECOND, "")])?;
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TABLE writes (n INTEGER);
+         CREATE TRIGGER counted AFTER UPDATE OF dropped ON oast_payloads
+         BEGIN INSERT INTO writes VALUES (1); END;",
+    )?;
+    let count = |store: &WorkspaceStore| -> Result<domain::OastCount, Box<dyn std::error::Error>> {
+        Ok(*store.oast_counts(&[FIRST])?.get(FIRST).ok_or("gone")?)
+    };
+
+    // It only repeats the id, as often as it likes.
+    let mut mention = callback("x", "/other");
+    mention.body_preview = format!("seen: {FIRST}");
+    for _ in 0..MAX_OAST_KEPT + 50 {
+        store.record_oast_callback(&mention)?;
+    }
+    assert_eq!(store.first_oast_hit(FIRST)?, None);
+    let proof = store
+        .record_oast_callback(&callback(FIRST, "/first"))?
+        .id()
+        .ok_or("the first is not kept")?;
+
+    for at in 0..PAST + MAX_OAST_KEPT - 51 {
+        let mut call = callback(FIRST, "/again");
+        call.timestamp_ms = 10 + i64::try_from(at)?;
+        store.record_oast_callback_once(&call, &format!("call {at}"))?;
+    }
+    let first = store.first_oast_hit(FIRST)?.ok_or("the first is gone")?;
+    assert_eq!(first.callback.id, proof);
+    assert_eq!(store.count_oast_callbacks(0)?, 2 * MAX_OAST_KEPT);
+    let all = count(&store)?;
+    assert_eq!((all.kept, all.dropped), (400, 2_000));
+    assert_eq!(all.last_ms, Some(10 + 2_148), "one that is not kept counts");
+    let writes: i64 = db.query_row("SELECT COUNT(*) FROM writes", [], |row| row.get(0))?;
+    assert!(writes < 80, "{writes} writes");
+    // One that is kept and told again is no other callback.
+    assert_eq!(
+        store.record_oast_callback_once(&callback(FIRST, "/again"), "call 0")?,
+        OastWritten::Repeat
+    );
+    // The other payload has room of its own.
+    assert!(
+        store
+            .record_oast_callback(&callback(SECOND, "/"))?
+            .id()
+            .is_some()
+    );
+
+    db.execute_batch("DROP TRIGGER counted; DROP TABLE writes;")?;
+    let after_a_crash = count(&WorkspaceStore::open(&path)?)?.dropped;
+    assert!((1_700..=2_000).contains(&after_a_crash), "{after_a_crash}");
+    store.write_oast_drops()?;
+    assert!(!store.write_oast_drops()?, "nothing is left to write");
+    drop(store);
+    assert_eq!(count(&WorkspaceStore::open(&path)?)?, all);
     Ok(())
 }
 
@@ -189,7 +280,7 @@ fn payloads_of_an_older_workspace_keep_their_callbacks() -> TestResult {
         .map(|p| (p.id, p.created_at_ms))
         .collect();
     assert_eq!(ids, [(SECOND.to_string(), 8), (FIRST.to_string(), 7)]);
-    assert_eq!(store.oast_hits_of(FIRST)?.len(), 1);
+    assert!(store.first_oast_hit(FIRST)?.is_some());
     // A damaged list is lost, not the workspace.
     assert!(open("damaged", "[{")?.list_oast_payloads(10)?.is_empty());
     Ok(())

@@ -21,7 +21,7 @@ use crate::traffic_schema::RequestSubject;
 /// A callback this long after its payload was last sent is told of: nobody waits for it any more.
 const LATE_AFTER_MS: i64 = 2 * 60 * 1000;
 /// A payload that is called again and again is told of once in this time.
-const TOLD_FOR_MS: u64 = 60 * 60 * 1000;
+const TOLD_FOR_MS: i64 = 60 * 60 * 1000;
 /// Inputs of one request looked through for a payload.
 const MAX_INPUTS: usize = 10_000;
 /// How far the clock of a callback server may be from this computer's.
@@ -70,22 +70,6 @@ impl From<TestedAs> for Role {
             TestedAs::Named(name) => Self::Named(name),
         }
     }
-}
-
-/// The first callback the payload `id` caused. One that only repeats the id in what it says was
-/// not caused by it.
-pub(super) fn called(
-    store: &WorkspaceStore,
-    id: &str,
-) -> Result<Option<OastCallbackRecord>, StoreError> {
-    Ok(store
-        .oast_hits_of(id)?
-        .into_iter()
-        .rev()
-        .map(|hit| hit.callback)
-        .find(|hit| {
-            hit.token.eq_ignore_ascii_case(id) || hit.path.to_ascii_lowercase().contains(id)
-        }))
 }
 
 /// What an issue says of the callback that proves it. `server` is the callback server it came
@@ -138,7 +122,7 @@ fn settle(store: &WorkspaceStore, payload: &OastPayload) -> Option<String> {
     if payload.settled {
         return None;
     }
-    let hit = called(store, &payload.id).ok()??;
+    let hit = store.first_oast_hit(&payload.id).ok()??.callback;
     let tested: Tested = serde_json::from_str(&payload.probe_json).ok()?;
     let mut issue = tested.issue;
     issue.exchanges = proof(store, &payload.id, &hit, !payload.server.is_empty()).ok()?;
@@ -192,7 +176,8 @@ pub fn settle_callbacks(store: &WorkspaceStore, bus: Option<&EventBus>) {
 }
 
 /// See to the callback just written as `id`: an issue of a scan that is over is made now.
-/// `true` when the callback is late and the person is to be told.
+/// `true` when the callback is late and the person is to be told. A target can cause callbacks
+/// without end, so nothing here reads the ones before.
 pub(crate) fn callback_came(store: &WorkspaceStore, bus: &EventBus, id: i64) -> bool {
     let Ok(Some(hit)) = store.oast_hit(id) else {
         return false;
@@ -213,15 +198,13 @@ pub(crate) fn callback_came(store: &WorkspaceStore, bus: &EventBus, id: i64) -> 
     }
     // By when they came, not when they were read: several may be fetched together.
     let came = hit.callback.timestamp_ms;
-    let told = store.oast_hits_of(&payload.id).is_ok_and(|hits| {
-        hits.iter().any(|earlier| {
-            earlier.callback.id < id && came.abs_diff(earlier.callback.timestamp_ms) < TOLD_FOR_MS
-        })
-    });
+    let told = store
+        .was_oast_called_near(&payload.id, id, came, TOLD_FOR_MS)
+        .unwrap_or_default();
     let sent = store
-        .oast_attempts(&[&payload.id])
+        .oast_last_sent_ms(&payload.id)
         .ok()
-        .and_then(|attempts| attempts.first().map(|sent| sent.sent_ms))
+        .flatten()
         .unwrap_or(payload.created_at_ms);
     !told && (!payload.run.is_empty() || crate::now_ms() - sent > LATE_AFTER_MS)
 }

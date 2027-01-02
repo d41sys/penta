@@ -280,7 +280,7 @@ mod tests {
             assert_eq!((last.as_str(), asked), ("gopher://127.0.0.1:6379/_x", 3));
         }
         // Each step is a callback of the payload.
-        assert_eq!(store.oast_hits_of(chain)?.len(), 6);
+        assert_eq!(store.oast_counts(&[chain])?[chain].kept, 6);
 
         // Any other is answered as before.
         let other = client.get(catcher.callback_url("nobody")).send().await?;

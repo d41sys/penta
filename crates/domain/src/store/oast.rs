@@ -4,11 +4,11 @@
 //! it. Every request written to History is searched for the ids handed out: who sent a payload,
 //! and when, is known however late the callback comes.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 
 use super::{
     OastCallbackRecord, StoreError, TrafficRecord, TrafficTool, WorkspaceStore, clamp_query_limit,
@@ -25,7 +25,9 @@ CREATE TABLE oast_payloads (
     server TEXT NOT NULL DEFAULT '',
     run TEXT NOT NULL DEFAULT '',
     probe_json TEXT NOT NULL DEFAULT '',
-    settled INTEGER NOT NULL DEFAULT 0
+    settled INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0,
+    dropped_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_oast_payloads_run ON oast_payloads(run) WHERE run <> '';
 CREATE TABLE oast_attempts (
@@ -35,8 +37,9 @@ CREATE TABLE oast_attempts (
 ) WITHOUT ROWID;
 CREATE INDEX idx_oast_attempts_traffic ON oast_attempts(traffic_id);
 ALTER TABLE oast_callbacks ADD COLUMN payload_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE oast_callbacks ADD COLUMN caused INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE oast_callbacks ADD COLUMN seen_key TEXT NOT NULL DEFAULT '';
-CREATE INDEX idx_oast_callbacks_payload ON oast_callbacks(payload_id) WHERE payload_id <> '';
+CREATE INDEX idx_oast_callbacks_payload ON oast_callbacks(payload_id, caused, timestamp_ms);
 CREATE UNIQUE INDEX idx_oast_callbacks_seen ON oast_callbacks(seen_key) WHERE seen_key <> '';
 INSERT OR IGNORE INTO oast_payloads (id, created_at_ms)
     SELECT lower(id), at FROM (
@@ -57,7 +60,13 @@ UPDATE oast_callbacks SET payload_id = COALESCE((
     WHERE instr(lower(oast_callbacks.token || ' ' || oast_callbacks.path || ' '
                 || oast_callbacks.headers_json || ' ' || oast_callbacks.body_preview), p.id) > 0
     LIMIT 1), '');
+UPDATE oast_callbacks SET caused = 1
+    WHERE payload_id <> '' AND instr(lower(token || ' ' || path), payload_id) > 0;
 "#;
+
+/// Callbacks kept of one payload, the first ones: as many that it caused, and as many that only
+/// repeat its id. Whoever has a payload can call it without end.
+pub const MAX_OAST_KEPT: usize = 200;
 
 /// How long an id of this computer's own listeners is.
 pub const OAST_ID_LEN: usize = 20;
@@ -146,6 +155,73 @@ pub struct OastAttempt {
     pub host: String,
     pub path: String,
 }
+
+/// What became of a callback that was to be written down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OastWritten {
+    /// It was, with this id.
+    New(i64),
+    /// It was before.
+    Repeat,
+    /// [`MAX_OAST_KEPT`] of its payload are kept already: it is counted.
+    Dropped {
+        /// The count was written down with it, which it is not each time.
+        noted: bool,
+    },
+}
+
+impl OastWritten {
+    #[must_use]
+    pub const fn id(self) -> Option<i64> {
+        match self {
+            Self::New(id) => Some(id),
+            Self::Repeat | Self::Dropped { .. } => None,
+        }
+    }
+}
+
+/// How often a payload was called.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OastCount {
+    /// The callbacks that are kept.
+    pub kept: u64,
+    /// Those after them, which are only counted.
+    pub dropped: u64,
+    /// When the last of either came.
+    pub last_ms: Option<i64>,
+}
+
+/// The callbacks to one payload that were counted and not kept since the workspace was opened.
+#[derive(Debug, Default)]
+pub(super) struct Dropped {
+    written: i64,
+    unwritten: i64,
+    last_ms: i64,
+}
+
+impl Dropped {
+    /// Whether the count is to be written down now: at first, then each time it grew by an
+    /// eighth. A flood costs few writes, and a crash little of the count.
+    const fn is_due(&self) -> bool {
+        self.unwritten > self.written / 8
+    }
+
+    fn write(&self, conn: &Connection, id: &str) -> rusqlite::Result<usize> {
+        conn.prepare_cached(
+            "UPDATE oast_payloads
+             SET dropped = dropped + ?2, dropped_at_ms = MAX(dropped_at_ms, ?3) WHERE id = ?1",
+        )?
+        .execute(params![id, self.unwritten, self.last_ms])
+    }
+
+    const fn is_written(&mut self) {
+        self.written += self.unwritten;
+        self.unwritten = 0;
+    }
+}
+
+/// By payload.
+pub(super) type Drops = Arc<Mutex<HashMap<String, Dropped>>>;
 
 /// A callback and the payload that caused it; `None` when it names none that was handed out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,27 +494,33 @@ impl WorkspaceStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Write down a callback and tie it to the payload it names, if that was handed out.
-    pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<i64, StoreError> {
-        // Without a key nothing is taken for a repeat.
-        Ok(self.insert_oast_callback(cb, "")?.unwrap_or_default())
+    /// When the payload `id` was last sent, as far as History knows.
+    pub fn oast_last_sent_ms(&self, id: &str) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT timestamp_ms - COALESCE(duration_ms, 0) FROM traffic_exchanges
+                 WHERE id = (SELECT MAX(traffic_id) FROM oast_attempts WHERE payload_id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
-    /// [`Self::record_oast_callback`] for one that may be told twice; `None` when `seen_key`
-    /// was written before.
+    /// Write down a callback and tie it to the payload it names, if that was handed out. Past
+    /// [`MAX_OAST_KEPT`] of a payload it is only counted.
+    pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<OastWritten, StoreError> {
+        // Without a key nothing is taken for a repeat.
+        self.record_oast_callback_once(cb, "")
+    }
+
+    /// [`Self::record_oast_callback`] for one that may be told twice: with a `seen_key` that
+    /// was written before it is a repeat.
     pub fn record_oast_callback_once(
         &self,
         cb: &OastCallbackRecord,
         seen_key: &str,
-    ) -> Result<Option<i64>, StoreError> {
-        self.insert_oast_callback(cb, seen_key)
-    }
-
-    fn insert_oast_callback(
-        &self,
-        cb: &OastCallbackRecord,
-        seen_key: &str,
-    ) -> Result<Option<i64>, StoreError> {
+    ) -> Result<OastWritten, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction()?;
         let payload_id = {
@@ -459,10 +541,48 @@ impl WorkspaceStore {
             }
             payload
         };
+        // One that only repeats the id proves nothing, and must not take the place of one that
+        // does.
+        let caused = !payload_id.is_empty()
+            && [&cb.token, &cb.path]
+                .iter()
+                .any(|text| text.to_ascii_lowercase().contains(&payload_id));
+        if !payload_id.is_empty() {
+            let repeat = !seen_key.is_empty()
+                && tx
+                    .prepare_cached("SELECT 1 FROM oast_callbacks WHERE seen_key = ?1")?
+                    .exists([seen_key])?;
+            if repeat {
+                return Ok(OastWritten::Repeat);
+            }
+            let most = clamp_query_limit(MAX_OAST_KEPT);
+            let kept: i64 = tx
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM oast_callbacks
+                     WHERE payload_id = ?1 AND caused = ?2 LIMIT ?3)",
+                )?
+                .query_row(params![payload_id, caused, most], |row| row.get(0))?;
+            if kept >= most {
+                drop(tx);
+                let mut drops = self
+                    .oast_drops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let count = drops.entry(payload_id.clone()).or_default();
+                count.unwritten += 1;
+                count.last_ms = count.last_ms.max(cb.timestamp_ms);
+                // One that cannot be written is counted here and tried again with the next.
+                let noted = count.is_due() && count.write(&conn, &payload_id).is_ok();
+                if noted {
+                    count.is_written();
+                }
+                return Ok(OastWritten::Dropped { noted });
+            }
+        }
         let written = tx.execute(
             "INSERT INTO oast_callbacks (token, label, method, path, headers_json, body_preview,
-                                         remote_addr, timestamp_ms, payload_id, seen_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                         remote_addr, timestamp_ms, payload_id, seen_key, caused)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT DO NOTHING",
             params![
                 cb.token,
@@ -475,11 +595,78 @@ impl WorkspaceStore {
                 cb.timestamp_ms,
                 payload_id,
                 seen_key,
+                caused,
             ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
-        Ok((written > 0).then_some(id))
+        Ok(if written > 0 {
+            OastWritten::New(id)
+        } else {
+            OastWritten::Repeat
+        })
+    }
+
+    /// Write down what was counted and not yet written; whether there was any.
+    pub fn write_oast_drops(&self) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut drops = self
+            .oast_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if drops.values().all(|count| count.unwritten == 0) {
+            return Ok(false);
+        }
+        let tx = conn.transaction()?;
+        for (id, count) in drops.iter().filter(|(_, count)| count.unwritten > 0) {
+            count.write(&tx, id)?;
+        }
+        tx.commit()?;
+        drops.values_mut().for_each(Dropped::is_written);
+        Ok(true)
+    }
+
+    /// How often each of the payloads `ids` was called.
+    pub fn oast_counts(&self, ids: &[&str]) -> Result<HashMap<String, OastCount>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT p.id, COUNT(c.id), p.dropped, MAX(c.timestamp_ms), p.dropped_at_ms
+             FROM oast_payloads AS p LEFT JOIN oast_callbacks AS c ON c.payload_id = p.id
+             WHERE p.id IN (SELECT value FROM json_each(?1)) GROUP BY p.id",
+        )?;
+        let drops = self
+            .oast_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rows = stmt.query_map([serde_json::to_string(ids)?], |row| {
+            let id: String = row.get(0)?;
+            let here = drops.get(&id);
+            let dropped = row.get::<_, i64>(2)? + here.map_or(0, |count| count.unwritten);
+            let last_dropped = row
+                .get::<_, i64>(4)?
+                .max(here.map_or(0, |count| count.last_ms));
+            let count = OastCount {
+                kept: row.get::<_, i64>(1)?.unsigned_abs(),
+                dropped: dropped.unsigned_abs(),
+                last_ms: row
+                    .get::<_, Option<i64>>(3)?
+                    .max((dropped > 0).then_some(last_dropped)),
+            };
+            Ok((id, count))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Callbacks written after the one with id `after`.
+    pub fn count_oast_callbacks(&self, after: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        // `+id`: over the index, which has no bodies in it.
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM oast_callbacks WHERE +id > ?1",
+            [after],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
     }
 
     pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
@@ -491,9 +678,12 @@ impl WorkspaceStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Every callback, newest first: what hits are counted over.
-    pub fn all_oast_hits(&self) -> Result<Vec<OastHit>, StoreError> {
-        self.oast_hits("1", [])
+    /// The newest `limit` callbacks written after the one with id `after`, newest first.
+    pub fn list_oast_hits(&self, after: i64, limit: usize) -> Result<Vec<OastHit>, StoreError> {
+        self.oast_hits(
+            "id > ?1 ORDER BY id DESC LIMIT ?2",
+            params![after, clamp_query_limit(limit)],
+        )
     }
 
     /// The callback with `id`.
@@ -501,9 +691,35 @@ impl WorkspaceStore {
         Ok(self.oast_hits("id = ?1", [id])?.pop())
     }
 
-    /// The callbacks to the payload `id`, newest first.
-    pub fn oast_hits_of(&self, id: &str) -> Result<Vec<OastHit>, StoreError> {
-        self.oast_hits("payload_id = ?1", [id])
+    /// The first callback the payload `id` caused. One that only repeats the id in what it says
+    /// was not caused by it.
+    pub fn first_oast_hit(&self, id: &str) -> Result<Option<OastHit>, StoreError> {
+        let first =
+            "id = (SELECT MIN(id) FROM oast_callbacks WHERE payload_id = ?1 AND caused = 1)";
+        Ok(self.oast_hits(first, [id])?.pop())
+    }
+
+    /// Whether a callback to the payload `payload_id`, written before the one with id `before`,
+    /// came less than `within_ms` from `at_ms`.
+    pub fn was_oast_called_near(
+        &self,
+        payload_id: &str,
+        before: i64,
+        at_ms: i64,
+        within_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut near = conn.prepare_cached(
+            "SELECT 1 FROM oast_callbacks
+             WHERE payload_id = :payload AND caused IN (0, 1)
+               AND timestamp_ms > :from AND timestamp_ms < :to AND id < :before",
+        )?;
+        Ok(near.exists(named_params! {
+            ":payload": payload_id,
+            ":from": at_ms.saturating_sub(within_ms),
+            ":to": at_ms.saturating_add(within_ms),
+            ":before": before,
+        })?)
     }
 
     fn oast_hits(
@@ -513,8 +729,7 @@ impl WorkspaceStore {
     ) -> Result<Vec<OastHit>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare(&format!(
-            "SELECT {CALLBACK_COLUMNS}, payload_id FROM oast_callbacks
-             WHERE {which} ORDER BY id DESC"
+            "SELECT {CALLBACK_COLUMNS}, payload_id FROM oast_callbacks WHERE {which}"
         ))?;
         let rows = stmt.query_map(params, |row| {
             Ok(OastHit {

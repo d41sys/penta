@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(exfil.status().as_u16(), 200);
         client.get(catcher.callback_url(&ids[0])).send().await?;
 
-        let hits = store.all_oast_hits()?;
+        let hits = store.list_oast_hits(0, 10)?;
         assert_eq!(hits.len(), 3);
         let attributed: Vec<Option<&str>> = hits
             .iter()
