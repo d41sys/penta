@@ -309,14 +309,18 @@ fn note(app: &mut App, id: ChatId, text: String, error: bool) {
 
 /// Ends the running turn of chat `id`, with how it ended.
 fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
-    with_chat(app, id, |t| {
-        t.running = false;
+    let ran = with_chat(app, id, |t| {
         t.push(AgentEntry::Finished {
             at_ms: now_ms(),
             reason,
             detail,
         });
+        std::mem::replace(&mut t.running, false)
     });
+    // An agent that leaves between turns ends none.
+    if ran == Some(true) {
+        super::autonomous::tell_turn_ended(app, reason);
+    }
     sync(app);
     persist(app, id);
 }
@@ -386,6 +390,7 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
                 respond_permission(app, perm.key, None);
             } else {
                 app.agent.acp.permissions.push(*perm);
+                super::autonomous::tell_it_waits(app);
                 sync(app);
             }
         }
@@ -408,10 +413,8 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
             acp.chat_id = None;
             let stopped = acp.started.is_stopped();
             if let Some(id) = chat {
-                let (had_turn, ended) = with_chat(app, id, |t| {
-                    (std::mem::replace(&mut t.running, false), ending(&t.entries))
-                })
-                .unwrap_or_default();
+                let (had_turn, ended) =
+                    with_chat(app, id, |t| (t.running, ending(&t.entries))).unwrap_or_default();
                 if stopped {
                     // Between turns the toast of the stop says it all.
                     if had_turn {

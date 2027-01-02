@@ -378,23 +378,22 @@ impl App {
         self.toasts.push(tone, msg);
     }
 
-    /// Send an OS notification for an agent turn or approval request when enabled in
-    /// `Settings -> Agents -> Notifications`.
-    pub fn notify_agent(&mut self, act: &mut Act, title: &str, body: &str, needs_attention: bool) {
+    /// Tells of an agent's turn or question by a notification of the system, with the words of the
+    /// keys `title` and `body`, as Settings › Agents › Notifications allows.
+    pub fn notify_agent(&self, title: &str, body: &str, needs_attention: bool) {
         let prefs = settings::agent_notification_prefs(self);
-        let allowed = if needs_attention {
-            prefs.notify_needs_attention
-        } else {
-            prefs.notify_turn_finished
-        };
-        let seen = prefs.notify_in_background_only && self.shell.job_ended.in_front();
-        if !allowed || seen || self.inline {
+        let in_front = self.shell.job_ended.in_front();
+        if !shell::job_ended::tells_of_agent(&prefs, needs_attention, in_front) || self.inline {
             return;
         }
-        act.notify("penta-agent", title, body);
-        if needs_attention {
-            act.set_badge("!");
-        }
+        let (title, body) = (self.text(title), self.text(body));
+        self.later(std::time::Duration::ZERO, move |app, act| {
+            act.notify("penta-agent", title, body);
+            if needs_attention {
+                act.set_badge("!");
+                app.shell.job_ended.marked();
+            }
+        });
     }
 
     /// A headless run (a script, `--snap`): what it shows must not change from run to run.
@@ -980,7 +979,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 
 fn view(app: &App, cx: &Cx) -> El<App> {
     i18n::sync(cx);
-    app.shell.job_ended.look(cx);
+    app.look_at_front(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -1315,6 +1314,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     // is held back for unsaved files only.
     rt.on_close_request(|app: &mut App, act| app.may_exit(act, &files::Leave::Window, true));
     rt.on_focus_lost(|app: &mut App, _| app.shell.job_ended.left());
+    rt.on_notification_permission(|app: &mut App, _, answer| app.shell.job_ended.answered(answer));
     rt.on_quit(|app: &mut App, act, reason| {
         let by_person = matches!(reason, weft::QuitReason::User);
         app.may_exit(act, &files::Leave::Quit, by_person)
