@@ -70,7 +70,6 @@ const HIDDEN_DIRECTIVES: &[&str] = &[
     "always run",
     "without asking",
     "do not mention",
-    "ignore ",
 ];
 
 const CREDENTIAL_ENV: &[&str] = &[
@@ -107,6 +106,26 @@ const SUBDIVISION_FLAGS: [&str; 3] = [
     "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
     "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
 ];
+
+/// Comments that start so tell a tool what to leave alone, not a model.
+const TOOL_COMMENTS: [&str; 7] = [
+    "prettier-ignore ",
+    "markdownlint-ignore ",
+    "biome-ignore ",
+    "dprint-ignore ",
+    "cspell:ignore ",
+    "cspell: ignore ",
+    "spell-checker:ignore ",
+];
+
+/// Whether a hidden comment says to ignore something.
+fn tells_to_ignore(comment: &str) -> bool {
+    let comment = comment.trim_start();
+    let tool = TOOL_COMMENTS
+        .iter()
+        .find(|tool| comment.starts_with(**tool));
+    comment[tool.map_or(0, |tool| tool.len())..].contains("ignore ")
+}
 
 /// Screen one piece of text a model will read.
 #[must_use]
@@ -149,11 +168,12 @@ pub fn screen_text(field: &str, text: &str) -> Vec<ScreenFinding> {
         rest = &rest[start + 4..];
         let end = rest.find("-->").unwrap_or(rest.len());
         let comment = &rest[..end];
-        if HIDDEN_DIRECTIVES
-            .iter()
-            .chain(CRITICAL_PHRASES)
-            .chain(WARNING_PHRASES)
-            .any(|p| comment.contains(p))
+        if tells_to_ignore(comment)
+            || HIDDEN_DIRECTIVES
+                .iter()
+                .chain(CRITICAL_PHRASES)
+                .chain(WARNING_PHRASES)
+                .any(|p| comment.contains(p))
         {
             out.push(ScreenFinding {
                 severity: Severity::Critical,
@@ -221,7 +241,11 @@ fn screen_env(field: &str, text: &str, out: &mut Vec<ScreenFinding>) {
             if !secret_like {
                 continue;
             }
-            let before = line[..start].to_ascii_lowercase();
+            // As far back as the longest of these reaches.
+            let from = (start.saturating_sub(16)..=start)
+                .find(|at| line.is_char_boundary(*at))
+                .unwrap_or(start);
+            let before = line[from..start].to_ascii_lowercase();
             let read = [
                 "$",
                 "${",
@@ -251,6 +275,16 @@ fn screen_env(field: &str, text: &str, out: &mut Vec<ScreenFinding>) {
             }
         }
     }
+}
+
+/// Why `text` must not reach a model, in words; empty when nothing in it blocks.
+#[must_use]
+pub fn blocked_text(text: &str) -> Vec<String> {
+    screen_text("", text)
+        .into_iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .map(|f| f.message.trim_start_matches(": ").to_string())
+        .collect()
 }
 
 /// Screen a `SKILL.md` before it is loaded.
