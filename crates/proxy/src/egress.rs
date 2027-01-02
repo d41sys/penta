@@ -481,6 +481,8 @@ pub struct SseCaptureResult {
     pub bytes: Vec<u8>,
     pub truncated_by_bytes: bool,
     pub truncated_by_timeout: bool,
+    /// Why the stream broke off after `bytes`, when it did.
+    pub broke_off: Option<String>,
 }
 
 /// Return `true` if `headers` contains a `Content-Type` header matching `text/event-stream`.
@@ -508,6 +510,7 @@ where
     let mut out = Vec::new();
     let mut truncated_by_bytes = false;
     let mut truncated_by_timeout = false;
+    let mut broke_off = None;
 
     loop {
         match tokio::time::timeout_at(deadline, body.frame()).await {
@@ -538,6 +541,7 @@ where
                 if out.is_empty() {
                     return Err(err.to_string());
                 }
+                broke_off = Some(err.to_string());
                 break;
             }
             Ok(None) => break,
@@ -552,6 +556,7 @@ where
         bytes: out,
         truncated_by_bytes,
         truncated_by_timeout,
+        broke_off,
     })
 }
 

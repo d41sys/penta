@@ -422,6 +422,7 @@ fn response_half<'a>(
         Shown::Live(hop) => {
             let (view, rev) = views(app, hop, tab.unpack);
             let half = Half::read(&view, Which::Response, rev, words)
+                .foot(hop.cut.as_deref().map(|why| cut_note(cx, why)))
                 .marks(crate::shell::find::marks(app, Pane::Repeater, 1))
                 .on_selection(cx.text("repeater.prove.selection"), prove::from_selection);
             let get: fn(&mut App) -> &mut ContextMenuModel = |s| &mut s.repeater.response_menu;
@@ -507,6 +508,20 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         );
     }
     pane
+}
+
+/// Under an answer of which only the start came: that, and why.
+fn cut_note(cx: &Cx, why: &str) -> El<App> {
+    let t = cx.theme();
+    col()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .child(ui::form::warning(
+            t,
+            "repeater-cut",
+            &cx.format("repeater.response.cut", &[("why", &why)]),
+        ))
 }
 
 /// The redirect chain of the shown send: one button per hop, the shown one selected.
@@ -602,6 +617,7 @@ mod tests {
             duration_ms: 1,
             version: None,
             reused: None,
+            cut: None,
             restored: Restored::Live,
         };
         let exact = Some(vec![0x00, 0xff, 0xfe]);
@@ -639,6 +655,7 @@ mod tests {
             duration_ms: 12,
             version: Some(HttpVersion::Http11),
             reused: Some(false),
+            cut: None,
             restored: Restored::Live,
         };
         let tab = &mut app.repeater.tabs[0];
