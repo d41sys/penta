@@ -316,10 +316,15 @@ fn why(cx: &Cx, row: &TechniqueCoverage) -> String {
 // ---- View ---------------------------------------------------------------------------------
 
 fn cols<'a>(cx: &'a Cx) -> [Col<'a>; 5] {
+    // As wide as its longest word: the tags are shown whole.
+    let outcome = OUTCOMES
+        .map(|o| ui::control_w(cx.theme(), cx.text(outcome_key(o)), false))
+        .into_iter()
+        .fold(92.0, f32::max);
     [
         Col::text(cx.text("blue_crypto.cov.technique"), 104.0),
         Col::fill(cx.text("blue_crypto.cov.name"), 140.0),
-        Col::text(cx.text("blue_crypto.cov.outcome"), 92.0),
+        Col::text(cx.text("blue_crypto.cov.outcome"), outcome),
         Col::fill(cx.text("blue_crypto.cov.decided_by"), 120.0).drops(1),
         Col::fill("D3FEND", 140.0).drops(2),
     ]
@@ -607,7 +612,7 @@ pub(super) fn header_tools(
         .primary(
             "blue-crypto-cov-save-all",
             cx.text("blue_crypto.cov.save_all"),
-            None,
+            Some(Builtin::Save),
             st.blind_spots().next().is_none(),
             |app, _| save_all(app),
         )

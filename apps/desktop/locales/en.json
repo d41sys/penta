@@ -4489,7 +4489,7 @@
   "graph.group.endpoint": "Endpoint",
   "graph.group.parameter": "Parameter",
   "graph.group.technology": "Technology",
-  "graph.group.secret": "Secret",
+  "graph.group.secret": "Secret or identity",
   "graph.group.code": "Code and build",
   "graph.group.other": "Other",
   "graph.group.goal": "Goal",

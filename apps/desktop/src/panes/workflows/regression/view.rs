@@ -12,6 +12,7 @@ use super::{
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, form, grid, space};
+use workflow::BenchmarkCheckResult;
 
 /// Under this width the case's expected and actual stack: side by side each gets too little.
 const SIDE_BY_SIDE_MIN_W: f32 = 480.0;
@@ -248,6 +249,18 @@ fn run_detail(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
     .h(0.0)
 }
 
+/// How the case went: passed, worse than the baseline though it passed, or failed.
+fn result_tag(cx: &Cx, st: &super::State, case: &BenchmarkCheckResult) -> El<App> {
+    let (words, tone) = if !case.passed {
+        ("workflows.bench.fail", Tone::Danger)
+    } else if st.regressions.iter().any(|r| r.check_id == case.id) {
+        ("workflows.bench.worse", Tone::Danger)
+    } else {
+        ("workflows.bench.pass", Tone::Success)
+    };
+    ui::tag(cx, cx.text(words), tone)
+}
+
 fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
@@ -261,19 +274,12 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
         .iter()
         .map(|case| {
             let id = case.id.clone();
-            let (tag, tone) = if !case.passed {
-                (cx.text("workflows.bench.fail"), Tone::Danger)
-            } else if st.regressions.iter().any(|r| r.check_id == case.id) {
-                (cx.text("workflows.bench.worse"), Tone::Danger)
-            } else {
-                (cx.text("workflows.bench.pass"), Tone::Success)
-            };
             table
                 .row(
                     st.chosen_case.as_deref() == Some(case.id.as_str()),
                     [
                         Some(grid::words(&ink, case.name.as_str(), ink.strong)),
-                        Some(ui::tag(cx, tag, tone)),
+                        Some(result_tag(cx, st, case)),
                         Some(grid::figure(&ink, format!("{} ms", case.duration_ms))),
                     ],
                 )
@@ -403,19 +409,26 @@ fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
         .w_full()
         .shrink(0.0)
         .pad_xy(tk.inset, tk.gap)
-        .gap(tk.inset);
+        .gap(tk.inset)
+        .line_gap(tk.gap);
     for (key, label, value, ink) in figures {
+        let value = if matches!(key, "f1" | "time") {
+            ui::text::figure(t, value)
+        } else {
+            ui::text::label(t, value)
+        };
+        // In a narrow part the sentence about the baseline goes under its name.
+        let figure = if key == "baseline" {
+            wrap_row()
+        } else {
+            row().shrink(0.0)
+        };
         line = line.child(
-            row()
+            figure
                 .gap(space::XS)
                 .align(Align::Center)
-                .shrink(0.0)
                 .child(ui::text::label(t, label).color(t.colors.text_muted))
-                .child(
-                    ui::text::figure(t, value)
-                        .key(format!("workflows-bench-sum-{key}"))
-                        .color(ink),
-                ),
+                .child(value.key(format!("workflows-bench-sum-{key}")).color(ink)),
         );
     }
     line
@@ -439,11 +452,6 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(t);
     };
 
-    let (tag, tone) = if case.passed {
-        (cx.text("workflows.bench.pass"), Tone::Success)
-    } else {
-        (cx.text("workflows.bench.fail"), Tone::Danger)
-    };
     let mut head = col()
         .key("workflows-bench-detail-head")
         .w_full()
@@ -461,7 +469,7 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         .grow(1.0)
                         .tooltip(case.id.clone()),
                 )
-                .child(ui::tag(cx, tag, tone)),
+                .child(result_tag(cx, st, case)),
         );
     // With metrics the detail is the suite's own key=value line, which the figures below say.
     if case.metrics.is_none() {
@@ -475,9 +483,13 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let notes = case_notes(case);
     if !notes.is_empty() {
         head = head.child(
-            ui::text::label(t, notes.join(", "))
+            ui::text::body(t, notes.join(", "))
                 .key("workflows-bench-notes")
-                .color(t.colors.danger)
+                .color(if case.passed {
+                    t.colors.text_muted
+                } else {
+                    t.colors.danger
+                })
                 .w_full(),
         );
     }
@@ -489,7 +501,7 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .collect();
     if !worse.is_empty() {
         head = head.child(
-            ui::text::label(
+            ui::text::body(
                 t,
                 cx.format("workflows.bench.worse_list", &[("list", &worse.join(", "))]),
             )
@@ -526,9 +538,10 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         t.colors.danger
     };
     head = head.child(
-        ui::text::label(t, words)
+        ui::text::body(t, words)
             .key("workflows-bench-differs")
-            .color(ink),
+            .color(ink)
+            .w_full(),
     );
     if let Some(m) = &case.metrics {
         let line = format!(

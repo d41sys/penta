@@ -113,6 +113,38 @@ settle
 tick 10000
 settle
 expect-missing workflows-bench-worse
+== bench-baseline-other-limits
+press workflows-bench-budgets
+tick 100
+settle
+focus workflows-bench-budget-context:input
+key a cmd
+type 1
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+press workflows-bench-run
+tick 300
+settle
+tick 10000
+settle
+expect workflows-bench-sum-baseline w > 100
+== bench-baseline-part
+press workflows-bench-budgets
+tick 100
+settle
+focus workflows-bench-budget-context:input
+key a cmd
+type 3000
+press workflows-bench-budgets-dialog-primary
+tick 100
+settle
+press workflows-bench-rerun
+tick 300
+settle
+tick 10000
+settle
+expect workflows-bench-sum-baseline w > 100
 == cbom
 press workflows-tabs:3
 tick 100

@@ -4592,7 +4592,7 @@
   "graph.group.endpoint": "Endpoint",
   "graph.group.parameter": "Tham số",
   "graph.group.technology": "Công nghệ",
-  "graph.group.secret": "Bí mật",
+  "graph.group.secret": "Bí mật hoặc danh tính",
   "graph.group.code": "Mã và bản dựng",
   "graph.group.other": "Khác",
   "graph.group.goal": "Mục tiêu",
