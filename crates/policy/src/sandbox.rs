@@ -408,7 +408,7 @@ pub fn render_macos_seatbelt_proxy_only_profile(
 fn seatbelt_profile(working_dir: &Path, net_rule: &str, home_dir: Option<&Path>) -> String {
     let escaped_wd = escape_seatbelt_string(working_dir);
     let deny_rules = credential_deny_rules(&home_dir.map_or_else(Vec::new, |home| {
-        names_beside(&sensitive_credential_paths(home), home, working_dir)
+        names_beside(&sensitive_credential_paths(home), home)
     }));
     let denied_exec: String = SEATBELT_DENIED_EXEC
         .iter()
@@ -441,7 +441,7 @@ fn seatbelt_profile(working_dir: &Path, net_rule: &str, home_dir: Option<&Path>)
 
 /// The Seatbelt rule denying reads of the credential stores: by name under any home, and
 /// `names`, those of the current home.
-fn credential_deny_rules(names: &[PathBuf]) -> String {
+fn credential_deny_rules(names: &[impl AsRef<Path>]) -> String {
     let extra = credential_extra_regex();
     let mut deny_rules = format!(
         "(deny file-read* file-read-metadata\n\
@@ -451,7 +451,7 @@ fn credential_deny_rules(names: &[PathBuf]) -> String {
          \x20\x20(regex #\"^/(Users|home)/[^/]+/({extra})(/|$)\")\n"
     );
     for name in names {
-        let esc = escape_seatbelt_string(name);
+        let esc = escape_seatbelt_string(name.as_ref());
         deny_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
     }
     deny_rules.push_str(")\n");
@@ -460,35 +460,34 @@ fn credential_deny_rules(names: &[PathBuf]) -> String {
 
 /// The credential stores of `home` by every name, with what the links inside them lead to (GNU
 /// Stow keeps `~/.ssh/id_ed25519` in `~/dotfiles`).
-fn credential_names(home: &Path, working_dir: &Path) -> Vec<PathBuf> {
+fn credential_names(home: &Path) -> Vec<PathBuf> {
     let stores = sensitive_credential_paths(home);
     // Apps keep the stores in `Library`; looking into some makes macOS ask for permission.
     let library = home.join("Library");
     // Nor into a store that is a link to, say, `/`: its links are no credentials.
     let inside = |store: &&PathBuf| {
         !store.starts_with(&library)
-            && std::fs::canonicalize(store).is_ok_and(|real| !holds(&real, home, working_dir))
+            && std::fs::canonicalize(store).is_ok_and(|real| !holds(&real, home))
     };
     let links: Vec<PathBuf> = (stores.iter().filter(inside))
         .flat_map(|store| links_inside(store))
         .collect();
-    let mut names = names_beside(&stores, home, working_dir);
-    names.extend(names_beside(&links, home, working_dir));
+    let mut names = names_beside(&stores, home);
+    names.extend(names_beside(&links, home));
     names
 }
 
-/// [`with_real_names`] without the folders a link leads to that hold the home or the working
-/// folder: denying one would leave the run nothing to work with.
-fn names_beside(paths: &[PathBuf], home: &Path, working_dir: &Path) -> Vec<PathBuf> {
+/// [`with_real_names`] without the folders a link leads to that hold the home folder: denying
+/// one would leave the run nothing to work with.
+fn names_beside(paths: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let mut names = with_real_names(paths);
-    names.retain(|name| paths.contains(name) || !holds(name, home, working_dir));
+    names.retain(|name| paths.contains(name) || !holds(name, home));
     names
 }
 
-/// Whether the home or the working folder is `folder` or lies in it.
-fn holds(folder: &Path, home: &Path, working_dir: &Path) -> bool {
-    working_dir.starts_with(folder)
-        || home.starts_with(folder)
+/// Whether the home folder is `folder` or lies in it.
+fn holds(folder: &Path, home: &Path) -> bool {
+    home.starts_with(folder)
         || std::fs::canonicalize(home).is_ok_and(|home| home.starts_with(folder))
 }
 
@@ -592,7 +591,8 @@ fn with_real_names(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// Seatbelt rules appended after a profile: `deny` folders become unreadable, `allow` folders
 /// and the working folder stay readable, and where they nest the inner folder's rule holds
 /// (`~/.penta` stays unreadable when the workspace is the home folder). Then the credential
-/// stores are denied again, so an allowed folder that holds one does not make it readable. The
+/// stores are denied again, so an allowed folder that holds one does not make it readable. Of a
+/// store around the working folder, as a link may make it, only that folder is readable. The
 /// denied folders above an allowed one can be looked at but not listed: `realpath`, which
 /// Python and pip start with, asks for each.
 fn seatbelt_read_rules(
@@ -607,10 +607,14 @@ fn seatbelt_read_rules(
             .map(|p| format!(" ({matcher} \"{}\")", escape_seatbelt_string(p)))
             .collect()
     }
-    let denied = with_real_names(deny);
+    let (around, credentials): (Vec<&PathBuf>, Vec<&PathBuf>) = (credentials.iter())
+        .partition(|store| working_dir != store.as_path() && working_dir.starts_with(store));
+    let mut denied = with_real_names(deny);
+    denied.extend(around.iter().copied().cloned());
     let mut allowed = allow.to_vec();
     allowed.push(working_dir.to_path_buf());
-    let allowed = with_real_names(&allowed);
+    let mut allowed = with_real_names(&allowed);
+    allowed.retain(|path| !around.contains(&path));
     let above: BTreeSet<&Path> = allowed
         .iter()
         .flat_map(|p| p.ancestors().skip(1))
@@ -630,10 +634,12 @@ fn seatbelt_read_rules(
         .into_iter()
         .map(|(path, readable)| {
             let verb = if readable { "allow" } else { "deny" };
-            format!("({verb} file-read*{})\n", rules("subpath", [path]))
+            // Both named: a rule for `file-read*` does not undo one for `file-read-metadata`.
+            let path = rules("subpath", [path]);
+            format!("({verb} file-read* file-read-metadata{path})\n")
         })
         .collect();
-    format!("{nested}{above}{}", credential_deny_rules(credentials))
+    format!("{nested}{above}{}", credential_deny_rules(&credentials))
 }
 
 /// The owner-only folder holding the run tag files (`~/.penta/run-tags`), which no run can
@@ -1330,9 +1336,7 @@ fn build_command_on(
                     home.as_deref(),
                 )
             };
-            let mut denied = home
-                .as_deref()
-                .map_or_else(Vec::new, |home| credential_names(home, &canonical_wd));
+            let mut denied = home.as_deref().map_or_else(Vec::new, credential_names);
             let mut sb =
                 sb + &seatbelt_read_rules(&deny_read, &profile.allow_read, &canonical_wd, &denied);
             // The last word on reading: no allowed folder opens the run tags again.
@@ -1352,9 +1356,7 @@ fn build_command_on(
             c
         }
         SandboxBackend::LinuxBubblewrap => {
-            let names = home
-                .as_deref()
-                .map_or_else(Vec::new, |home| credential_names(home, &canonical_wd));
+            let names = home.as_deref().map_or_else(Vec::new, credential_names);
             // Each once, by its real name, a folder before what lies in it.
             let real: BTreeSet<PathBuf> = (names.iter())
                 .filter_map(|name| std::fs::canonicalize(name).ok())
@@ -2142,6 +2144,54 @@ mod tests {
                 worked.stderr
             );
             assert_ne!(run(&inside, "cat ../../settings").await?.exit_code, 0);
+            Ok(())
+        }
+
+        /// Live on macOS: `~/.ssh` is a link to a folder that is the working folder, holds it or
+        /// lies in it. The keys stay unreadable, and what the run may work with does not.
+        #[tokio::test]
+        async fn a_run_beside_the_target_of_a_credential_link_cannot_read_it()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "a_run_beside_the_target_of_a_credential_link_cannot_read_it";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?);
+            let keys = home.join("dotfiles/ssh");
+            let inside = keys.join("work");
+            std::fs::create_dir_all(inside.join("data"))?;
+            for file in [keys.join("id"), inside.join("data/store"), inside.join("a")] {
+                std::fs::write(file, "x")?;
+            }
+            std::os::unix::fs::symlink(&keys, home.join(".ssh"))?;
+            for (folder, script, works) in [
+                (&keys, "cat id", false),
+                (&keys, "mv id work/id; cat work/id", false),
+                (&inside, "cat ../id", false),
+                (&inside, "cat data/store", false),
+                (
+                    &inside,
+                    "realpath . && cat a && echo x >f && mv f g && cat g",
+                    true,
+                ),
+                (&home, "cat dotfiles/ssh/id", false),
+                (&home, "echo x >f && cat f", true),
+            ] {
+                let mut prof = profile(folder, 20, 4096);
+                prof.use_os_sandbox = true;
+                prof.deny_read = vec![inside.join("data")];
+                let ran = run_sandboxed_command("/bin/sh", &sh(script), &prof).await?;
+                let shown = folder.display();
+                assert_eq!(
+                    ran.exit_code == 0,
+                    works,
+                    "{shown}: {script}: {}",
+                    ran.stderr
+                );
+            }
             Ok(())
         }
 
