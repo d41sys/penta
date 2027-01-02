@@ -433,11 +433,16 @@ pub(super) fn only_bar(app: &App, cx: &Cx) -> Option<El<App>> {
     if count == 0 {
         return None;
     }
-    let mut words = cx.plural("authz.only.count", count as f64, &[("count", &count)]);
-    if !s.saved.config.include_unsafe_methods {
-        words.push(' ');
-        words.push_str(cx.text("authz.only.safe"));
-    }
+    let checked = s.only_checked();
+    let words = if checked < count {
+        cx.plural(
+            "authz.only.part",
+            count as f64,
+            &[("count", &count), ("checked", &checked)],
+        )
+    } else {
+        cx.plural("authz.only.count", count as f64, &[("count", &count)])
+    };
     Some(
         row()
             .key("authz-only")

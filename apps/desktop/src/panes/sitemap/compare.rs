@@ -159,10 +159,12 @@ struct Place {
     method: String,
     /// As the map names it.
     origin: String,
-    /// The path with `{id}` and the like for its numbers and ids, without the query.
+    /// As [`shape`] gives it.
     path: String,
     left: Option<Seen>,
     right: Option<Seen>,
+    /// The request to check access with: one that was answered with success.
+    check: Option<authz::Picked>,
 }
 
 impl Place {
@@ -183,9 +185,11 @@ impl Place {
 struct Compared {
     /// By [`Group`], each in the order of the map.
     groups: [Vec<Place>; 3],
+    /// How many places of each group the map's filter hides.
+    hidden: [usize; 3],
     /// The places both sides saw with the same answer.
     same: usize,
-    /// How many exchanges each side has.
+    /// How many exchanges each side has, whatever the filter hides.
     left: usize,
     right: usize,
     /// The places are of one origin.
@@ -206,36 +210,57 @@ fn best<'a>(rows: impl IntoIterator<Item = &'a SiteMapRow>) -> Option<&'a SiteMa
     rows.into_iter().max_by_key(|row| (says(row), row.id))
 }
 
-/// The exchanges that stand for a place both sides saw: of one address when they share one, so
-/// that `/orders/1` is held against `/orders/1` and not against `/orders/2`.
-fn pair<'a>(
+/// The pairs of one place that answered differently. Every address both sides asked for is held
+/// against itself, so that `/orders/1` refused to one of them is not covered by an `/orders/2`
+/// both may read; the newest of any address are compared when they share none.
+fn differing<'a>(
     left: &[&'a SiteMapRow],
     right: &[&'a SiteMapRow],
-) -> Option<(&'a SiteMapRow, &'a SiteMapRow)> {
-    let (l, r) = (best(left.iter().copied())?, best(right.iter().copied())?);
-    if l.path == r.path {
-        return Some((l, r));
+) -> Vec<(&'a SiteMapRow, &'a SiteMapRow)> {
+    fn by_address<'a>(rows: &[&'a SiteMapRow]) -> HashMap<&'a str, &'a SiteMapRow> {
+        let mut held: HashMap<&str, &SiteMapRow> = HashMap::new();
+        for row in rows.iter().copied() {
+            held.entry(row.path.as_str())
+                .and_modify(|best| {
+                    if (says(row), row.id) > (says(best), best.id) {
+                        *best = row;
+                    }
+                })
+                .or_insert(row);
+        }
+        held
     }
-    let mut by_path: HashMap<&str, &SiteMapRow> = HashMap::new();
-    for row in right.iter().copied() {
-        by_path
-            .entry(row.path.as_str())
-            .and_modify(|held| {
-                if (says(row), row.id) > (says(held), held.id) {
-                    *held = row;
-                }
-            })
-            .or_insert(row);
+    let other = by_address(right);
+    let mut pairs: Vec<_> = by_address(left)
+        .into_iter()
+        .filter_map(|(path, l)| Some((l, *other.get(path)?)))
+        .collect();
+    if pairs.is_empty() {
+        pairs.extend(best(left.iter().copied()).zip(best(right.iter().copied())));
     }
-    let shared = best(
-        left.iter()
-            .copied()
-            .filter(|row| by_path.contains_key(row.path.as_str())),
-    );
-    Some(match shared {
-        Some(l) => (l, by_path[l.path.as_str()]),
-        None => (l, r),
-    })
+    pairs.retain(|(l, r)| differ(l, r));
+    pairs
+}
+
+/// What a place is named by: its path with `{id}` and the like for numbers and ids, and the
+/// names of its parameters, as `/index.php?action=a` may be another page than `/index.php`.
+fn shape(address: &str) -> String {
+    let address = address.split('#').next().unwrap_or_default();
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    let mut shape = domain::fold_path_template(path).template;
+    // A parameter without a name is a value: a number that keeps a file from being cached.
+    let mut names: Vec<&str> = query
+        .split('&')
+        .filter_map(|part| part.split_once('='))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for (at, name) in names.into_iter().enumerate() {
+        shape.push(if at == 0 { '?' } else { '&' });
+        shape.push_str(name);
+    }
+    shape
 }
 
 fn differ(l: &SiteMapRow, r: &SiteMapRow) -> bool {
@@ -265,19 +290,17 @@ fn compare(rows: &[SiteMapRow], ask: &Question) -> Compared {
         // What a rule of Penta's answered says nothing of the site.
         if row.answered_by_penta
             || !(left || right)
-            || !keeps(row, &ask.filter, &needle)
             || ask.branch.as_ref().is_some_and(|b| !b.holds(row))
         {
             continue;
         }
         out.left += usize::from(left);
         out.right += usize::from(right);
-        let path = row.path.split(['?', '#']).next().unwrap_or_default();
         let key = (
             row.scheme,
             row.host.as_str(),
             row.method.as_str(),
-            domain::fold_path_template(path).template,
+            shape(&row.path),
         );
         let sides = places.entry(key).or_default();
         if left {
@@ -296,22 +319,48 @@ fn compare(rows: &[SiteMapRow], ask: &Question) -> Compared {
         status: row.status_code,
         size: row.size,
     };
+    // Only now: an answer the filter hides was still a visit.
+    let passes = |row: &SiteMapRow| keeps(row, &ask.filter, &needle);
+    let succeeded = |row: &&SiteMapRow| (200..300).contains(&row.status_code);
     for ((scheme, host, method, path), [left, right]) in places {
-        let (group, l, r) = match pair(&left, &right) {
-            Some((l, r)) if differ(l, r) => (Group::Different, Some(l), Some(r)),
-            Some(_) => {
-                out.same += 1;
+        let (group, shown) = if right.is_empty() {
+            let row = best(left.iter().copied().filter(|row| passes(row)));
+            (Group::OnlyLeft, row.map(|l| (Some(l), None)))
+        } else if left.is_empty() {
+            let row = best(right.iter().copied().filter(|row| passes(row)));
+            (Group::OnlyRight, row.map(|r| (None, Some(r))))
+        } else {
+            let pairs = differing(&left, &right);
+            if pairs.is_empty() {
+                out.same += usize::from(left.iter().chain(&right).any(|row| passes(row)));
                 continue;
             }
-            None if right.is_empty() => (Group::OnlyLeft, best(left), None),
-            None => (Group::OnlyRight, None, best(right)),
+            let pair = pairs
+                .into_iter()
+                .filter(|(l, r)| passes(l) || passes(r))
+                .max_by_key(|(l, r)| (says(l).min(says(r)), l.id));
+            (Group::Different, pair.map(|(l, r)| (Some(l), Some(r))))
         };
+        let Some((l, r)) = shown else {
+            out.hidden[group.index()] += 1;
+            continue;
+        };
+        let check = [l, r]
+            .into_iter()
+            .flatten()
+            .find(succeeded)
+            .or_else(|| best(left.iter().chain(&right).copied().filter(succeeded)));
         out.groups[group.index()].push(Place {
             method: method.to_string(),
             origin: origin_label(scheme, host),
             path,
             left: l.map(seen),
             right: r.map(seen),
+            check: check.map(|row| authz::Picked {
+                id: row.id,
+                method: row.method.clone(),
+                host: row.host.clone(),
+            }),
         });
     }
     for group in &mut out.groups {
@@ -332,7 +381,7 @@ struct Chosen {
 pub(super) struct State {
     left: Side,
     right: Side,
-    /// The sides were given their first values.
+    /// The sides have their first values, or what the person chose before those came.
     begun: bool,
     /// The account list that is open: the left side's or the right one's.
     open: Option<bool>,
@@ -356,6 +405,18 @@ impl State {
             .map_or(&[], |r| &r.groups[self.group.index()])
     }
 
+    /// The requests of the lines shown that access can be checked with.
+    fn to_check(&self) -> impl Iterator<Item = &authz::Picked> {
+        self.shown().iter().filter_map(|place| place.check.as_ref())
+    }
+
+    /// How many places of the shown group the map's filter hides.
+    fn hidden(&self) -> usize {
+        self.result
+            .as_ref()
+            .map_or(0, |r| r.hidden[self.group.index()])
+    }
+
     fn chosen_place(&self) -> Option<&Place> {
         self.shown().get(self.chosen?.at)
     }
@@ -370,20 +431,6 @@ impl State {
         self.chosen = None;
     }
 
-    /// The first values: the first two accounts, or this week against all before it.
-    fn begin(&mut self, now_ms: i64) {
-        self.begun = true;
-        if let [left, right, ..] = self.accounts.as_slice() {
-            self.left.who = Who::Account(left.clone());
-            self.right.who = Who::Account(right.clone());
-            return;
-        }
-        let today = Date::from_ms(now_ms);
-        self.left.to = iso(today.add_days(-7));
-        self.right.from = iso(today.add_days(-6));
-        self.group = Group::OnlyRight;
-    }
-
     fn take(&mut self, result: Compared) {
         let was = self.chosen_place().cloned();
         self.result = Some(Rc::new(result));
@@ -392,6 +439,21 @@ impl State {
             Some(Chosen { at, ..chosen })
         });
     }
+}
+
+/// The sides and the group to begin with: the first two accounts, or this week against all
+/// before it.
+fn first_sides(accounts: &[String], now_ms: i64) -> (Side, Side, Group) {
+    let (mut left, mut right) = (Side::default(), Side::default());
+    if let [first, second, ..] = accounts {
+        left.who = Who::Account(first.clone());
+        right.who = Who::Account(second.clone());
+        return (left, right, Group::OnlyLeft);
+    }
+    let today = Date::from_ms(now_ms);
+    left.to = iso(today.add_days(-7));
+    right.from = iso(today.add_days(-6));
+    (left, right, Group::OnlyRight)
 }
 
 fn iso(d: Date) -> String {
@@ -405,6 +467,7 @@ fn side_mut(app: &mut App, left: bool) -> &mut Side {
 
 fn edit(app: &mut App, left: bool, f: impl FnOnce(&mut Side)) {
     f(side_mut(app, left));
+    app.sitemap.compare.begun = true;
     refresh(app);
 }
 
@@ -421,10 +484,6 @@ pub(super) fn refresh(app: &mut App) {
     });
     let filter = app.sitemap.filter.clone();
     let s = &mut app.sitemap.compare;
-    s.accounts = accounts(&rows);
-    if !s.begun && !rows.is_empty() {
-        s.begin(crate::host::now_ms());
-    }
     // The fields say which date is wrong; the last result stays until it is right.
     let (Ok(left), Ok(right)) = (s.left.span(), s.right.span()) else {
         return;
@@ -435,18 +494,34 @@ pub(super) fn refresh(app: &mut App) {
     }
     s.loading = true;
     s.stale = false;
-    let ask = Question {
+    let begin = (!s.begun && !rows.is_empty()).then(crate::host::now_ms);
+    let mut ask = Question {
         left,
         right,
         branch,
         filter,
     };
-    let work = async move { tokio::task::spawn_blocking(move || compare(&rows, &ask)).await };
+    let compared = move || {
+        let accounts = accounts(&rows);
+        let first = begin.map(|now_ms| first_sides(&accounts, now_ms));
+        if let Some((left, right, _)) = &first
+            && let (Ok(left), Ok(right)) = (left.span(), right.span())
+        {
+            (ask.left, ask.right) = (left, right);
+        }
+        (accounts, first, compare(&rows, &ask))
+    };
+    let work = async move { tokio::task::spawn_blocking(compared).await };
     app.spawn(work, |app, _, result| {
         let s = &mut app.sitemap.compare;
         s.loading = false;
         s.failed = result.is_err();
-        if let Ok(result) = result {
+        if let Ok((accounts, first, result)) = result {
+            s.accounts = accounts;
+            if let Some((left, right, group)) = first.filter(|_| !s.begun) {
+                (s.left, s.right, s.group) = (left, right, group);
+                s.begun = true;
+            }
             s.take(result);
         }
         load_chosen(app);
@@ -519,17 +594,10 @@ fn open_in_comparer(app: &mut App) {
     });
 }
 
-/// Give Authorization one request of every line shown.
+/// Give Authorization one request of every line shown that has one answered with success.
 fn check_shown(app: &mut App, act: &mut Act) {
-    let ids = app
-        .sitemap
-        .compare
-        .shown()
-        .iter()
-        .filter_map(|p| p.left.as_ref().or(p.right.as_ref()))
-        .map(|seen| seen.id)
-        .collect();
-    authz::take_requests(app, act, ids);
+    let picked = app.sitemap.compare.to_check().cloned().collect();
+    authz::take_requests(app, act, picked);
 }
 
 // ---- View --------------------------------------------------------------------------------
@@ -756,11 +824,18 @@ fn places_list(s: &State, cx: &Cx, result: &Rc<Compared>, width: f32) -> El<App>
         )
 }
 
+fn hidden_words(s: &State, cx: &Cx) -> String {
+    let n = s.hidden();
+    cx.plural("sitemap.compare.hidden", n as f64, &[("count", &n)])
+        .to_string()
+}
+
 /// What is shown in place of the list, when there is nothing to list.
 fn nothing(s: &State, cx: &Cx) -> Option<El<App>> {
     let words = match &s.result {
         _ if s.failed => cx.text("sitemap.compare.failed").to_string(),
         None => cx.text("sitemap.compare.comparing").to_string(),
+        Some(_) if s.shown().is_empty() && s.hidden() > 0 => hidden_words(s, cx),
         Some(r) if r.left == 0 && r.right == 0 => cx.text("sitemap.compare.both_empty").to_string(),
         Some(r) if r.left == 0 => cx.text("sitemap.compare.left_empty").to_string(),
         Some(r) if r.right == 0 => cx.text("sitemap.compare.right_empty").to_string(),
@@ -800,8 +875,13 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx),
         );
     }
-    if count > 0 {
-        let words = cx.plural("sitemap.compare.check", count as f64, &[("count", &count)]);
+    let to_check = s.to_check().count();
+    if to_check > 0 {
+        let words = cx.plural(
+            "sitemap.compare.check",
+            to_check as f64,
+            &[("count", &to_check)],
+        );
         actions.push(
             ui::button(cx, "sitemap-compare-check", &words, Kind::Quiet)
                 .on_press(check_shown)
@@ -839,6 +919,10 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         note.push(' ');
         note.push_str(&cx.plural("sitemap.compare.same", r.same as f64, &[("count", &r.same)]));
     }
+    if count > 0 && s.hidden() > 0 {
+        note.push(' ');
+        note.push_str(&hidden_words(s, cx));
+    }
     let choice = col()
         .w_full()
         .shrink(0.0)
@@ -850,7 +934,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .gap(space::SM)
         .child(row().w_full().child(groups))
-        .child(ui::text::caption(t, note).color(t.colors.text_muted));
+        .child(ui::text::caption(t, note).wrap(true).max_lines(4));
     let body = match (nothing(s, cx), &s.result) {
         (Some(words), _) => words,
         (None, Some(result)) => places_list(s, cx, result, width.max(240.0)),

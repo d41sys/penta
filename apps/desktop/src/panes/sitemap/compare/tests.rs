@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
 
-use super::super::{Mime, Section, select_node, show_section};
+use super::super::{Mime, Section, StatusClass, select_node, show_section};
 use super::*;
 use crate::panes::Pane;
 
@@ -53,7 +53,7 @@ fn a_place_is_in_the_group_of_who_visited_it_and_ids_are_one_place() {
     let rows = [
         seen(1, "admin", "/admin/users?page=2", 200),
         seen(2, "admin", "/orders/1", 200),
-        seen(3, "user", "/orders/2?x=1", 200),
+        seen(3, "user", "/orders/2", 200),
         seen(4, "user", "/help", 200),
         seen(5, "admin", "/me", 200),
         seen(6, "user", "/me", 403),
@@ -64,7 +64,7 @@ fn a_place_is_in_the_group_of_who_visited_it_and_ids_are_one_place() {
         },
     ];
     let result = compare(&rows, &two_accounts());
-    assert_eq!(paths(&result, Group::OnlyLeft), ["/admin/users"]);
+    assert_eq!(paths(&result, Group::OnlyLeft), ["/admin/users?page"]);
     assert_eq!(paths(&result, Group::OnlyRight), ["/help"]);
     assert_eq!(paths(&result, Group::Different), ["/me"]);
     assert_eq!(result.same, 1, "/orders/1 and /orders/2 are one line");
@@ -87,6 +87,9 @@ fn the_exchanges_held_against_each_other_are_of_one_address_when_there_is_one() 
         seen(2, "user", "/orders/1", 404),
         seen(3, "admin", "/orders/2", 200),
         seen(4, "user", "/orders/3", 200),
+        // Both may read this one, which says nothing of the first.
+        seen(5, "admin", "/orders/4", 200),
+        seen(6, "user", "/orders/4", 200),
     ];
     let result = compare(&rows, &two_accounts());
     let place = &result.groups[Group::Different.index()][0];
@@ -97,6 +100,48 @@ fn the_exchanges_held_against_each_other_are_of_one_address_when_there_is_one() 
         ),
         (1, 2)
     );
+}
+
+#[test]
+fn a_place_is_told_apart_by_its_parameters_names() {
+    for (address, shaped) in [
+        ("/index.php?b=2&a=1&b=3#top", "/index.php?a&b"),
+        ("/app.js?1699999", "/app.js"),
+        ("/orders/7?", "/orders/{id}"),
+    ] {
+        assert_eq!(shape(address), shaped);
+    }
+}
+
+#[test]
+fn what_the_filter_hides_was_still_visited() {
+    let rows = [
+        seen(1, "admin", "/admin", 200),
+        seen(2, "user", "/admin", 403),
+        seen(3, "admin", "/gone", 404),
+    ];
+    let mut ask = two_accounts();
+    ask.filter.hidden_status.push(StatusClass::ClientError);
+    let result = compare(&rows, &ask);
+    assert_eq!(paths(&result, Group::OnlyLeft), [""; 0]);
+    assert_eq!(result.hidden, [1, 0, 0]);
+    assert_eq!(paths(&result, Group::Different), ["/admin"]);
+}
+
+#[test]
+fn access_is_checked_with_a_request_that_succeeded() {
+    let rows = [
+        seen(1, "admin", "/a", 403),
+        seen(2, "user", "/a", 200),
+        seen(3, "admin", "/b", 500),
+        seen(4, "user", "/b", 404),
+    ];
+    let result = compare(&rows, &two_accounts());
+    let checks: Vec<_> = result.groups[Group::Different.index()]
+        .iter()
+        .map(|place| place.check.as_ref().map(|picked| picked.id))
+        .collect();
+    assert_eq!(checks, [Some(2), None]);
 }
 
 #[test]
