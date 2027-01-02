@@ -227,8 +227,8 @@ impl Raw {
     }
 
     /// The length the body is sent with when an edit changed it: what its tags make, with the
-    /// line breaks of a request sent as it is typed. `None` when it did not change, and when a
-    /// tag cannot run, so that no length is known.
+    /// line breaks of a request sent as it is typed. `None` when that length did not change, so
+    /// that one written wrong on purpose stays, and when a tag cannot run, so that it is unknown.
     fn new_length(&self) -> Option<usize> {
         let Some(parsed) = &self.parsed else {
             return (self.body.len() != self.parsed_len).then_some(self.body.len());
@@ -236,9 +236,12 @@ impl Raw {
         if **parsed == *self.body {
             return None;
         }
-        let body = crlf_body(&self.body);
-        let made = tags::expand(&[Piece::Text(&body)], Place::Body).ok()?;
-        Some(made.bytes.len())
+        let sent = |body: &str| {
+            let made = tags::expand(&[Piece::Text(&crlf_body(body))], Place::Body).ok()?;
+            Some(made.bytes.len())
+        };
+        let new = sent(&self.body)?;
+        (sent(parsed) != Some(new)).then_some(new)
     }
 
     /// The message as text: the head lines as they are and, when the body's length changed
@@ -2062,6 +2065,12 @@ mod tests {
         // A request sent as it is typed has its line breaks written as CRLF.
         let (_, length) = edited("a=x\ny&n=1", 1, "12");
         assert_eq!(length, "a=x\r\ny&n=12".len());
+        // A length that was wrong on purpose stays while the body is sent as long as before.
+        let text = with_body("/", "application/x-www-form-urlencoded", "a=1&n=1")
+            .replace("Content-Length: 7", "Content-Length: 5");
+        let raw = Raw::with_tags(&text, true);
+        let out = set_body_param(&raw, 1, Field::Value, "2").unwrap();
+        assert_eq!(cl(&out.to_text()), 5);
         // A tag that cannot run gives no length to write.
         let (before, length) = edited("a=<@base64_decode>!</@base64_decode>&n=1", 1, "12");
         assert_eq!(length, before);
