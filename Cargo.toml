@@ -44,7 +44,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 blake3 = "1.8"
 petgraph = "0.8"
 hickory-resolver = "0.26"
