@@ -6,6 +6,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- **Pick a model for small jobs and one for plans and code review.** Settings › Agents has both, next to the default provider; until you choose, the chat's own model does them. `penta-cli agent` takes `--small-model`.
+- **Fork a chat.** Type `/fork` (with or without the next message), press Fork from here under a reply, or use the chat's menu: a new chat starts with the messages so far and the original stays as it was.
+- **Save a terminal's transcript.** More › Save transcript as text or as JSON writes what the terminal still holds to the workspace's `exports` folder, readable by you only, without escape sequences. Known secrets and what looks like a credential are masked; check the file before you share it.
 - **Callbacks from the Internet, and late ones.** Collaborator can fetch callbacks from a callback server you set, your own or one you trust (off by default). Each interaction names the request, input and sender its payload came from, with a way to open it; one that comes hours later or after a restart is told in a toast, and makes a finding when a scan sent its payload. A scan that cannot fetch its callbacks ends incomplete and says why. A payload that is called without end keeps its first 200 callbacks and counts the rest, until you clear the list, and so do all callbacks together whose id nobody was given; a toast says when one that is only counted comes after a quiet hour. The HTTP listener can answer a payload with your own status, headers, body or a chain of redirects.
 - Narrowing the scope now also closes what is already open to a host it no longer allows: tunnels and WebSockets through the proxy, SOCKS5 connections and Repeater's WebSocket connections. A running SOCKS5 listener follows changes to the scope without a restart.
 - **Say where a host name goes, how long to wait and which TLS to offer.** Settings › Proxy and TLS sends a name, or every name under a domain, to an address you give, for what Penta sends to targets; the Host header, SNI and certificate check keep the name, and History shows the address. A tool that cannot keep to that address behind a proxy refuses to send. The scope still decides on the name, a private or loopback address must be in scope too unless your scope is empty, and an override that came with someone else's workspace, or with your own after you moved it, waits until you allow it: until then nothing is sent to its name. A name can have one address at a time. The same page limits the wait for a connection, for an answer and for silence, and keeps targets to TLS 1.2 or TLS 1.3.
@@ -38,12 +41,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
 - A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
+- CSV files exported from History and Logger are readable by you only.
 - The plugin list, in the app and in `penta-cli plugin list`, `plugin search` and `suite list`, says whether it is signed, says why when it cannot be read, and leaves out a plugin whose files differ from the list.
 - **The same flaw on two ports of one host is two findings.** `:3000` and `:8080` are two applications; before, the second was merged into the first. A finding you already have keeps its verdict, notes and evidence on the port it was found on. A code host that reads Penta's SARIF may reopen the alert of such a finding once, and an alert you dismissed there for an old finding on another port may cover the new finding on the default port. An older Penta cannot open a workspace this version has opened.
 - **A range in Code review is what the head changed since it left the base.** Commits the base got meanwhile no longer show up backwards, as checks your branch removed. Leave Head empty to review the files as they are now, new ones included.
 
 ### Fixed
 
+- A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.

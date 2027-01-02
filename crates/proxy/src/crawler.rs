@@ -1134,7 +1134,7 @@ impl<'a> CrawlState<'a> {
 
         let mut req_builder = client.get(url.as_str());
         for (k, v) in req_headers {
-            req_builder = req_builder.header(k, v);
+            req_builder = req_builder.header(k, v.as_bytes());
         }
 
         let limits = route.timeouts();

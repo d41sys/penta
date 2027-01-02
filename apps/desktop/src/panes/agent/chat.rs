@@ -9,7 +9,8 @@ use weft::kit::{Disclosure, Spinner, Tone};
 use weft::md::Markdown;
 use weft::{Align, Builtin, Cx, El, Justify, TextAlign, col, el, icon, row};
 
-use super::model::ToolStatus;
+use super::autonomous;
+use super::model::{ChatId, ToolStatus};
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, color, space, text};
 
@@ -187,13 +188,27 @@ pub fn assistant_turn(cx: &Cx, md: &MdCache, key: &str, source: &str) -> El<App>
         .child(md.view(cx, &format!("{key}-md"), source))
 }
 
-/// A Copy under a finished reply.
-pub fn copy_reply(cx: &Cx, key: &str, words: &str) -> El<App> {
+/// What can be done with a finished reply, under it: Copy, and Fork from here. The reply is the
+/// one at `at_ms` in `chat`.
+pub fn reply_tools(cx: &Cx, key: &str, words: &str, chat: ChatId, at_ms: i64) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let out_by = -(tk.control_h - tk.icon) / 2.0;
-    row()
-        .w_full()
-        .child(copy_message(cx, key, words, "agent.chat.copy_reply").margin_start(out_by))
+    let fork = cx.text("agent.fork.from_here");
+    let fork = ui::icon_button(cx, &format!("{key}-fork"), fork, Builtin::GitFork)
+        .on_press(move |app: &mut App, _| {
+            autonomous::fork_chat(app, chat, Some(at_ms));
+        })
+        .build(cx);
+    row().w_full().child(
+        ui::controls(
+            cx,
+            [
+                copy_message(cx, &format!("{key}-copy"), words, "agent.chat.copy_reply"),
+                fork,
+            ],
+        )
+        .margin_start(out_by),
+    )
 }
 
 fn copy_message(cx: &Cx, key: &str, words: &str, tip_key: &'static str) -> El<App> {

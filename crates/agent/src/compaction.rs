@@ -241,6 +241,7 @@ fn fit_ends(text: String, max_bytes: usize) -> String {
 }
 
 /// What one compaction needs.
+#[derive(Clone, Copy)]
 pub(crate) struct CompactionJob<'a> {
     pub backend: &'a dyn LlmBackend,
     pub limits: ModelLimits,
