@@ -1861,12 +1861,11 @@ fn kinds_panel(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// What the payload part's strip and its one row of controls need.
-fn payload_h(tk: &Tokens) -> f32 {
-    2.0 * tk.control_h + 2.0 * space::XS
+fn payload_h(t: &weft::Theme) -> f32 {
+    ui::part::strip_h(t) + Tokens::of(t).control_h + 2.0 * space::SM
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
     let (width, height) =
         crate::shell::pane_body_size(app, cx, Pane::Collaborator).unwrap_or((0.0, 0.0));
     let size = Size::of(width);
@@ -1882,7 +1881,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         // The payload and its controls over what called back or what was handed out; the
         // first starts at the height its controls need, which it keeps at least, and the
         // divider moves the share.
-        let top = payload_h(&tk);
+        let top = payload_h(cx.theme());
         let split = ui::split(
             "collaborator-top-split",
             cx.text("collaborator.split.top"),
@@ -2999,8 +2998,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     if size == Size::Compact
         && let Some(hit) = selected
     {
-        let below = (span.1 - Tokens::of(t).control_h - 2.0 * space::SM).max(0.0);
-        return region(interaction_detail(app, cx, hit, size, (span.0, below)));
+        return region(interaction_detail(app, cx, hit, size, span));
     }
 
     let ink = grid::Ink::of(t);
@@ -3102,8 +3100,9 @@ fn interaction_detail(
     let tk = Tokens::of(t);
     let proto = Proto::of(hit);
     let plain = |key: &str, name: &str, value: &str| (tk.row_h, fact(cx, key, name, value));
-    // Each fact with its height.
-    let mut facts = vec![
+    // Each fact with its height. Who sent it comes first: the table has the rest.
+    let mut facts = origin::facts(app, cx, hit);
+    facts.extend([
         plain(
             "collaborator-d-time",
             cx.text("collaborator.col.time"),
@@ -3118,7 +3117,7 @@ fn interaction_detail(
             }),
             &hit.record.remote_addr,
         ),
-    ];
+    ]);
     if let Some(id) = &hit.matched_identifier {
         facts.push(plain(
             "collaborator-d-id",
@@ -3126,7 +3125,6 @@ fn interaction_detail(
             id,
         ));
     }
-    facts.extend(origin::facts(app, cx, hit));
     let conv = hit.smtp.as_ref().filter(|_| proto == Proto::Smtp);
     if let Some(conv) = conv {
         let sender = if conv.mail_from.is_empty() {
@@ -3196,7 +3194,7 @@ fn interaction_detail(
         span,
     )
     .stack(size == Size::Compact)
-    .initial(0.35)
+    .initial(if size == Size::Compact { 0.45 } else { 0.35 })
     .min(280.0, 320.0);
     let side_h = if proto == Proto::Dns {
         span.1

@@ -82,6 +82,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/callbacks.rs"]
+mod callbacks;
 mod common;
 #[path = "common/fill.rs"]
 mod fill;
@@ -464,6 +466,9 @@ fn run(
     if case.ends_with(".judged") {
         verdicts::seed_verdicts(&folder);
     }
+    if case.ends_with(".called") {
+        callbacks::seed_callbacks(&folder);
+    }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
@@ -657,7 +662,8 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
 /// chrome's own menus, palette and tab strip) and lints them for what `id` draws. A pane with a
 /// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
 /// not parse, for the notices only that state shows; one with a `<id>.judged.pages` file over
-/// findings a person judged and a newer result disagrees on.
+/// findings a person judged and a newer result disagrees on; one with a `<id>.called.pages` file
+/// over callbacks of every kind.
 fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
     // Settings opens from its shortcut; a pane from the command palette.
     let setup = if id == "settings" {
@@ -679,6 +685,7 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
             (id.to_string(), false),
             (format!("{id}.unreadable"), true),
             (format!("{id}.judged"), false),
+            (format!("{id}.called"), false),
         ] {
             let pages = pane_pages(&name);
             if name != id && pages.len() == 1 {
