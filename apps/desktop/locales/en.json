@@ -1976,6 +1976,7 @@
   "agent.fork.not_sent": "Your message is not sent yet: the external agent is still working in another chat. Send it when that is done.",
   "agent.side.small": "Your model for small jobs answers here. The request goes to {model} with each question you send, until you remove it or change the chat or model.",
   "agent.side.loading": "Penta is still reading which model answers here. Press Ask in a moment.",
+  "agent.side.unread": "The agent settings could not be read, so it is not known which model answers here and nothing is sent. Reload models from the More menu, then press Ask.",
   "crash.title": "Penta hit an error last time",
   "crash.body": "A crash report was saved on this computer. Nothing was sent anywhere.",
   "crash.show": "Show file",

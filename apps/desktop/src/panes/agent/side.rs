@@ -183,9 +183,21 @@ pub fn follow_chat(app: &mut App) {
     }
 }
 
+/// Why a question with an attachment cannot be sent yet: which model answers is not known.
+fn model_unknown(app: &App) -> Option<&'static str> {
+    let linked = &app.agent.linked;
+    (!linked.loaded).then_some(if linked.failed {
+        "agent.side.unread"
+    } else {
+        "agent.side.loading"
+    })
+}
+
 fn ask_typed(app: &mut App) {
-    if app.agent.side.attached.is_some() && !app.agent.linked.loaded {
-        app.toast(Tone::Neutral, app.text("agent.side.loading"));
+    if app.agent.side.attached.is_some()
+        && let Some(why) = model_unknown(app)
+    {
+        app.toast(Tone::Neutral, app.text(why));
         return;
     }
     let question = std::mem::take(&mut app.agent.side.input);
@@ -454,9 +466,9 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     };
     let outside = outside_model(app);
     let attached = side.attached.as_ref().map(|a| {
-        let goes = match &outside {
-            Some(_) if !app.agent.linked.loaded => cx.text("agent.side.loading").to_string(),
-            Some(model) => {
+        let goes = match (model_unknown(app), &outside) {
+            (Some(why), _) => cx.text(why).to_string(),
+            (None, Some(model)) => {
                 let key = if a.backend.as_ref().is_some_and(Backend::is_acp) {
                     "agent.side.outside"
                 } else {
@@ -464,7 +476,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 };
                 cx.format(key, &[("model", model)])
             }
-            None => cx.text("agent.side.attached").to_string(),
+            (None, None) => cx.text("agent.side.attached").to_string(),
         };
         col()
             .key("agent-side-attached")

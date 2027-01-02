@@ -2094,6 +2094,7 @@
   "agent.fork.not_sent": "Tin nhắn chưa được gửi: agent bên ngoài vẫn đang làm việc trong một cuộc trò chuyện khác. Hãy gửi khi nó làm xong.",
   "agent.side.small": "Model cho việc nhỏ trả lời ở đây. Request được gửi tới {model} cùng mỗi câu hỏi bạn gửi, đến khi bạn bỏ đi hoặc đổi cuộc trò chuyện hay model.",
   "agent.side.loading": "Penta vẫn đang đọc xem model nào trả lời ở đây. Hãy nhấn Hỏi sau giây lát.",
+  "agent.side.unread": "Không đọc được cài đặt agent nên chưa biết model nào trả lời ở đây, và chưa có gì được gửi. Hãy tải lại mô hình từ menu Thêm rồi nhấn Hỏi.",
   "crash.title": "Lần trước Penta đã gặp lỗi",
   "crash.body": "Một báo cáo sự cố đã được lưu trên máy này. Không có gì được gửi đi đâu.",
   "crash.show": "Hiện tệp",

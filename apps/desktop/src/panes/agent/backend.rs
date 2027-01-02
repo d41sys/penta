@@ -31,6 +31,8 @@ impl ProviderView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Linked {
     pub loaded: bool,
+    /// The last read failed.
+    pub failed: bool,
     pub providers: Vec<ProviderView>,
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
@@ -42,6 +44,7 @@ impl Linked {
     pub fn from_view(view: &AgentSettingsView) -> Self {
         Self {
             loaded: true,
+            failed: false,
             providers: view
                 .settings
                 .providers
