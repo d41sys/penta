@@ -119,6 +119,7 @@ use relay::{ProxyBody, full};
 
 use crate::asked_host::AskedHosts;
 use crate::in_flight::{ExchangeStart, InFlightSlot};
+use crate::listener_task::{STOPPED, Stopped};
 
 pub use abuse_control::{
     ACE_RECEIPT_DOMAIN, AceConfig, AceError, AceProbeObservation, AceReport, AceScenarioKind,
@@ -475,6 +476,7 @@ struct ProxyState {
     from_crawler: bool,
     /// Set when the connections are a paired device's ([`phone`]): what they may use.
     device: Option<dial::Grant>,
+    stopped: Stopped,
 }
 
 impl ProxyState {
@@ -530,22 +532,33 @@ impl ProxyState {
         )
     }
 
-    /// Resolves with the reason once the scope in force no longer allows the open connection
-    /// `opened`: the scope was changed, or the dates of a signed one are over.
+    /// Why the open connection `opened` may not go on now: the proxy has stopped, or the scope
+    /// in force no longer allows it.
+    fn refusal(&self, opened: &dial::OpenTo) -> Option<String> {
+        if self.stopped.is_now() {
+            return Some(STOPPED.to_string());
+        }
+        opened.no_longer_allowed(&self.scope_snapshot(), self.passthrough_out_of_scope)
+    }
+
+    /// Resolves with the reason once [`Self::refusal`] has one: the proxy was stopped, the scope
+    /// was changed, or the dates of a signed one are over.
     async fn no_longer_allowed(&self, opened: &dial::OpenTo) -> String {
-        policy::until_refused(|| {
-            opened.no_longer_allowed(&self.scope_snapshot(), self.passthrough_out_of_scope)
-        })
-        .await
+        tokio::select! {
+            reason = policy::until_refused(|| self.refusal(opened)) => reason,
+            () = self.stopped.wait() => STOPPED.to_string(),
+        }
     }
 
     /// Relay a tunnel byte for byte until either side ends it, the workspace's limit on silence
-    /// does or the scope no longer allows it. The last two are said on the bus.
+    /// does, the scope no longer allows it or the proxy stops. All but the first is said on the
+    /// bus.
     async fn relay_tunnel<C, U>(&self, client: &mut C, upstream: &mut U, opened: &dial::OpenTo)
     where
         C: AsyncRead + AsyncWrite + Unpin,
         U: AsyncRead + AsyncWrite + Unpin,
     {
+        let _relay = self.stopped.relay();
         let reason = tokio::select! {
             copied = tokio::io::copy_bidirectional(client, upstream) => {
                 let late = copied
@@ -614,7 +627,7 @@ pub struct RunningProxy {
     upstream: Arc<RwLock<Arc<Upstream>>>,
     tls_refusals: Arc<tls_refusals::TlsRefusals>,
     state: Arc<ProxyState>,
-    /// Every listener of this proxy stops when it is dropped.
+    /// Every listener of this proxy stops when it is dropped, and what is open through them ends.
     running: watch::Sender<()>,
     /// Owns the socket of `addr`, which is closed when it ends.
     accepting: tokio::task::JoinHandle<()>,
@@ -774,23 +787,25 @@ impl RunningProxy {
         port: dial::OwnPort,
         state: ProxyState,
     ) -> LoopbackListener {
-        let running = self.running.subscribe();
         LoopbackListener {
             addr,
             accepting: tokio::spawn(async move {
                 // Held until the listener has closed.
                 let _port = port;
-                accept_connections(listener, Arc::new(state), running).await;
+                accept_connections(listener, Arc::new(state)).await;
             }),
         }
     }
 
     /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    /// Tunnels and WebSockets end, as no change of the scope would reach them any more, and a
+    /// WebSocket message that is held is not sent. A request in hand is still answered, and its
+    /// connection takes no other.
     pub async fn shutdown(self) {
         self.intercept.set_enabled(false);
-        self.ws.disable();
         drop(self.running);
         let _ = self.accepting.await;
+        self.state.stopped.relays_ended().await;
     }
 }
 
@@ -928,6 +943,7 @@ pub async fn start_proxy_with_options(
     let upstream = Arc::new(RwLock::new(Arc::new(upstream)));
 
     let tls_refusals = Arc::new(tls_refusals::TlsRefusals::default());
+    let (running, stopped) = Stopped::new();
     let state = Arc::new(ProxyState {
         config,
         policy: Arc::clone(&policy),
@@ -948,6 +964,7 @@ pub async fn start_proxy_with_options(
         tls_refusals: Arc::clone(&tls_refusals),
         from_crawler: false,
         device: None,
+        stopped,
     });
 
     let announced = options.announce_in.and_then(|workspace| {
@@ -961,13 +978,12 @@ pub async fn start_proxy_with_options(
             })
             .ok()
     });
-    let (running, stopped) = watch::channel(());
     let port = dial::OwnPort::proxy(addr);
     let serving = Arc::clone(&state);
     let accepting = tokio::spawn(async move {
         // Held until the listener has closed.
         let _port = port;
-        accept_connections(listener, serving, stopped).await;
+        accept_connections(listener, serving).await;
     });
 
     Ok(RunningProxy {
@@ -996,15 +1012,11 @@ pub(crate) const fn traffic_tool(from_crawler: bool) -> TrafficTool {
     }
 }
 
-/// Serve the connections of `listener` until the proxy that holds the sender of `stopped` is gone.
-async fn accept_connections(
-    listener: TcpListener,
-    state: Arc<ProxyState>,
-    mut stopped: watch::Receiver<()>,
-) {
+/// Serve the connections of `listener` until its proxy stops.
+async fn accept_connections(listener: TcpListener, state: Arc<ProxyState>) {
     loop {
         tokio::select! {
-            _ = stopped.changed() => break,
+            () = state.stopped.wait() => break,
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else {
                     // Out of descriptors, most likely: it fails again until some are closed.
@@ -1023,10 +1035,15 @@ const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// One accepted listener connection. A client that opens with a TLS ClientHello (no CONNECT)
 /// is proxied invisibly; anything else is HTTP/1 proxy traffic (absolute-form, CONNECT, or
-/// origin-form with a `Host` header).
+/// origin-form with a `Host` header). When the proxy stops it ends after the request in hand.
 async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: Arc<ProxyState>) {
+    let stopped = state.stopped.clone();
     let mut first = [0_u8; 1];
-    match stream.peek(&mut first).await {
+    let peeked = tokio::select! {
+        peeked = stream.peek(&mut first) => peeked,
+        () = stopped.wait() => return,
+    };
+    match peeked {
         Ok(0) | Err(_) => return,
         Ok(_) if first[0] == TLS_HANDSHAKE_RECORD => {
             serve_invisible_tls(stream, peer, state).await;
@@ -1040,11 +1057,23 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
         let pool = Arc::clone(&pool);
         async move { handle_proxy_request(req, state, pool, peer).await }
     });
-    let _ = http1::Builder::new()
+    let conn = http1::Builder::new()
         .preserve_header_case(true)
         .serve_connection(TokioIo::new(stream), svc)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    let mut conn = std::pin::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        () = stopped.wait() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.as_mut().await;
+        }
+    }
+}
+
+/// To a request that came just as the proxy stopped: no change of the scope reaches it.
+fn stopped_response() -> Response<ProxyBody> {
+    error_response(StatusCode::SERVICE_UNAVAILABLE, STOPPED)
 }
 
 async fn handle_proxy_request(
@@ -1053,6 +1082,9 @@ async fn handle_proxy_request(
     pool: Arc<pool::Pool>,
     peer: SocketAddr,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    if state.stopped.is_now() {
+        return Ok(stopped_response());
+    }
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, peer).await);
     }
@@ -1088,6 +1120,9 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
             "the ClientHello has no SNI host name, so the target is unknown",
         );
     };
+    if state.stopped.is_now() {
+        return;
+    }
     let port = state.upstream_snapshot().invisible_tls_port();
     match plan_tls_target(&state, &host, port).await {
         Ok(TlsPlan::Tunnel(upstream, timeouts, opened)) => {
@@ -2816,12 +2851,17 @@ where
         };
         let relaying = Arc::clone(&state);
         tokio::spawn(async move {
+            let _relay = relaying.stopped.relay();
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
             let client = TokioIo::new(upgraded);
+            let refusal = || relaying.refusal(&opened);
             let refused = relaying.no_longer_allowed(&opened);
-            relay_ws_connection(client, upstream, timeouts, trailing, relay, refused).await;
+            relay_ws_connection(
+                client, upstream, timeouts, trailing, relay, &refusal, refused,
+            )
+            .await;
         });
     }
 
@@ -2976,7 +3016,8 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
 
 /// Decrypt a client connection with `server_cfg` (ALPN `h2` and `http/1.1`) and serve every
 /// request inside through [`forward_http_request`], HTTP/1.1 or HTTP/2 as the client chose.
-/// HTTP/1 upgrades (WebSocket) work; extended CONNECT is not offered on HTTP/2.
+/// HTTP/1 upgrades (WebSocket) work; extended CONNECT is not offered on HTTP/2. When the proxy
+/// stops it ends after the requests in hand.
 async fn serve_mitm<S>(
     client: S,
     server_cfg: Arc<rustls::ServerConfig>,
@@ -2999,6 +3040,7 @@ async fn serve_mitm<S>(
         }
     };
     state.tls_refusals.accepted(bare, port, &client_name);
+    let stopped = state.stopped.clone();
     let pool = Arc::new(pool::Pool::default());
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let state = Arc::clone(&state);
@@ -3009,14 +3051,23 @@ async fn serve_mitm<S>(
             req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         }
         async move {
+            if state.stopped.is_now() {
+                return Ok(stopped_response());
+            }
             let resp = forward_http_request(req, state, &pool, Some(target), true, has_key).await;
             Ok::<_, hyper::Error>(resp)
         }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    let _ = builder
-        .serve_connection_with_upgrades(TokioIo::new(tls), svc)
-        .await;
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc);
+    let mut conn = std::pin::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        () = stopped.wait() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.as_mut().await;
+        }
+    }
 }
 
 /// Dial a target whose bytes are relayed untouched: a host outside the scope, or a TLS

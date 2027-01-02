@@ -1631,6 +1631,143 @@ fn name_denied() -> ScopePolicy {
     ScopePolicy::new(hosts, vec![NAME.to_string()], true).for_operator()
 }
 
+/// A tunnel, an invisible TLS connection that is passed through and a WebSocket to `authority`,
+/// open through the proxy at `at`. The workspace passes the name's TLS through.
+async fn open_relays(at: SocketAddr, authority: &str) -> Result<Vec<TcpStream>, Box<dyn Error>> {
+    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    // The server answers the blank line after it, so the tunnel is known to be open.
+    let mut invisible = client_hello(NAME)?;
+    invisible.extend_from_slice(b"\r\n\r\n");
+    let mut clients = Vec::new();
+    for (asked, opened) in [
+        (connect.into_bytes(), "HTTP/1.1 200"),
+        (invisible, "HTTP/1.1 200"),
+        (websocket(authority).into_bytes(), "HTTP/1.1 101"),
+    ] {
+        let mut client = TcpStream::connect(at).await?;
+        client.write_all(&asked).await?;
+        let answer = head(&mut client).await?;
+        assert!(answer.starts_with(opened), "{answer}");
+        clients.push(client);
+    }
+    Ok(clients)
+}
+
+/// What is left to read on each of `clients`, which Penta has to end.
+async fn all_end(clients: &mut [TcpStream]) -> Vec<Vec<u8>> {
+    let mut left = Vec::new();
+    for (at, client) in clients.iter_mut().enumerate() {
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(SOON, client.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "client {at} stays open");
+        left.push(rest);
+    }
+    left
+}
+
+/// For each event that starts with `start`, whether it says `why`.
+fn said(bus: &EventBus, start: &str, why: &str) -> Vec<bool> {
+    bus.snapshot()
+        .iter()
+        .filter(|e| e.summary.starts_with(start))
+        .map(|e| e.summary.contains(why))
+        .collect()
+}
+
+#[tokio::test]
+async fn what_is_open_ends_with_the_proxy_and_says_so_once() -> TestResult {
+    let why = "the proxy was stopped";
+    let (addr, _) = plain(OK).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let mut settings = overridden("127.0.0.1");
+    settings.tls_passthrough = vec![NAME.to_string()];
+    settings.invisible_tls_port = addr.port();
+    let (store, upstream) = saved(&settings)?;
+    let (bus, socks_bus) = (EventBus::new(), EventBus::new());
+    let running = proxy_telling(bus.clone(), &store, scope(), ProxyStartOptions::default()).await?;
+    let beside = running.crawler_listener().await?;
+    let mut clients = open_relays(running.addr, &authority).await?;
+    clients.extend(open_relays(beside.addr, &authority).await?);
+    running.shutdown().await;
+    all_end(&mut clients).await;
+    let tunnel = format!("Closed the connection to {authority}: ");
+    assert_eq!(said(&bus, &tunnel, why), [true; 4]);
+    assert_eq!(said(&bus, "Penta closed this connection: ", why), [true; 2]);
+    let connections = store.list_ws_connections(10)?;
+    assert_eq!(connections.len(), 2);
+    for one in connections {
+        assert!(one.closed_ms.is_some());
+        let frames = store.list_ws_connection_frames(one.id, None, 10)?;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].payload_preview.contains(why), "{frames:?}");
+    }
+
+    let mut listener = proxy::start_socks5_proxy(
+        "127.0.0.1:0",
+        Arc::new(scope()),
+        upstream,
+        socks_bus.clone(),
+    )
+    .await?;
+    let (reply, client) = socks(listener.listen_addr, NAME, addr.port()).await?;
+    assert_eq!(reply, 0);
+    listener.shutdown().await;
+    all_end(&mut [client]).await;
+    let socks_closed = format!("SOCKS5 closed {authority}: ");
+    assert_eq!(said(&socks_bus, &socks_closed, why), [true]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_proxy_answers_the_request_in_hand_and_no_other() -> TestResult {
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let port = silent.local_addr()?.port();
+    let (asked, arrived) = tokio::sync::oneshot::channel();
+    let (answer, wanted) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut sock, _) = silent.accept().await?;
+        let _ = asked.send(head(&mut sock).await?);
+        let _ = wanted.await;
+        sock.write_all(OK).await?;
+        // Open until the proxy is done with it.
+        sock.read(&mut [0_u8; 1]).await
+    });
+    let (store, _) = saved(&overridden("127.0.0.1"))?;
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let get =
+        |port: u16| format!("GET http://{NAME}:{port}/x HTTP/1.1\r\nHost: {NAME}:{port}\r\n\r\n");
+    let mut in_hand = TcpStream::connect(running.addr).await?;
+    in_hand.write_all(get(port).as_bytes()).await?;
+    arrived.await?;
+
+    // One that had its answer, and one that has not asked yet.
+    let (addr, log) = plain(OK).await?;
+    let mut idle = TcpStream::connect(running.addr).await?;
+    idle.write_all(get(addr.port()).as_bytes()).await?;
+    assert!(head(&mut idle).await?.starts_with("HTTP/1.1 200"));
+    idle.read_exact(&mut [0_u8; 2]).await?;
+    let fresh = TcpStream::connect(running.addr).await?;
+
+    let _folder = tokio::time::timeout(SOON, running.stop()).await?;
+    let _ = idle.write_all(get(addr.port()).as_bytes()).await;
+    all_end(&mut [idle, fresh]).await;
+    assert_eq!(logged(&log).len(), 1, "{:?}", logged(&log));
+
+    assert!(answer.send(()).is_ok());
+    assert!(head(&mut in_hand).await?.starts_with("HTTP/1.1 200"));
+    assert_eq!(all_end(&mut [in_hand]).await, [b"ok"]);
+
+    // The same inside a decrypted connection.
+    let (addr, _) = versioned(b"http/1.1").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _) = listener("stopped", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let mut client = H1::open(&proxy, addr.port()).await?;
+    assert_eq!(client.get("/").await?.0, 200);
+    proxy.shutdown().await;
+    assert!(!matches!(client.get("/").await, Ok((200, _))));
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_open_connection_says_once_why_penta_closed_it() -> TestResult {
     let (addr, _) = plain(OK).await?;
@@ -1660,22 +1797,7 @@ async fn an_open_connection_says_once_why_penta_closed_it() -> TestResult {
         )
         .await?;
 
-        let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-        // The server answers the blank line after it, so the tunnel is known to be open.
-        let mut invisible = client_hello(NAME)?;
-        invisible.extend_from_slice(b"\r\n\r\n");
-        let mut clients = Vec::new();
-        for (asked, opened) in [
-            (connect.into_bytes(), "HTTP/1.1 200"),
-            (invisible, "HTTP/1.1 200"),
-            (websocket(&authority).into_bytes(), "HTTP/1.1 101"),
-        ] {
-            let mut client = TcpStream::connect(running.addr).await?;
-            client.write_all(&asked).await?;
-            let answer = head(&mut client).await?;
-            assert!(answer.starts_with(opened), "{answer}");
-            clients.push(client);
-        }
+        let mut clients = open_relays(running.addr, &authority).await?;
         let (reply, client) = socks(socks_listener.listen_addr, NAME, addr.port()).await?;
         assert_eq!(reply, 0);
         clients.push(client);
@@ -1684,11 +1806,7 @@ async fn an_open_connection_says_once_why_penta_closed_it() -> TestResult {
             running.update_scope(policy.clone());
             socks_listener.update_scope(policy);
         }
-        for (at, client) in clients.iter_mut().enumerate() {
-            let mut rest = Vec::new();
-            let ended = tokio::time::timeout(SOON, client.read_to_end(&mut rest)).await;
-            assert!(ended.is_ok(), "{why}: client {at} stays open");
-        }
+        all_end(&mut clients).await;
         let notices: Vec<_> = closed_websocket(&store)
             .await?
             .into_iter()
@@ -1697,18 +1815,11 @@ async fn an_open_connection_says_once_why_penta_closed_it() -> TestResult {
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].1.contains(why), "{notices:?}");
 
-        let said = |bus: &EventBus, start: &str| {
-            let events = bus.snapshot();
-            let about = events.iter().filter(|e| e.summary.starts_with(start));
-            about
-                .map(|e| e.summary.contains(why))
-                .collect::<Vec<bool>>()
-        };
         let tunnel = format!("Closed the connection to {authority}: ");
-        assert_eq!(said(&bus, &tunnel), [true, true], "{why}");
-        assert_eq!(said(&bus, "Penta closed this connection: "), [true]);
+        assert_eq!(said(&bus, &tunnel, why), [true, true], "{why}");
+        assert_eq!(said(&bus, "Penta closed this connection: ", why), [true]);
         let socks_closed = format!("SOCKS5 closed {authority}: ");
-        assert_eq!(said(&socks_bus, &socks_closed), [true], "{why}");
+        assert_eq!(said(&socks_bus, &socks_closed, why), [true], "{why}");
         socks_listener.shutdown().await;
         running.shutdown().await;
     }
@@ -1718,31 +1829,43 @@ async fn an_open_connection_says_once_why_penta_closed_it() -> TestResult {
 #[tokio::test]
 async fn a_held_message_leaves_the_queue_with_its_connection() -> TestResult {
     let (addr, _) = plain(OK).await?;
-    let (store, _) = saved(&overridden("127.0.0.1"))?;
-    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
-    running
-        .ws
-        .set_intercept(proxy::WsDirection::ClientToServer, true);
-    let mut client = TcpStream::connect(running.addr).await?;
-    let asked = websocket(&format!("{NAME}:{}", addr.port()));
-    client.write_all(asked.as_bytes()).await?;
-    assert!(head(&mut client).await?.starts_with("HTTP/1.1 101"));
-    let message = proxy::encode_ws_frame(true, 0, 1, Some([1, 2, 3, 4]), b"held");
-    client.write_all(&message).await?;
-    let deadline = Instant::now() + SOON;
-    let id = loop {
-        if let Some(held) = running.ws.held().first() {
-            break held.id;
+    for (stops, why) in [(false, "denylist"), (true, "the proxy was stopped")] {
+        let (store, _) = saved(&overridden("127.0.0.1"))?;
+        let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+        let ws = running.ws.clone();
+        ws.set_intercept(proxy::WsDirection::ClientToServer, true);
+        let mut client = TcpStream::connect(running.addr).await?;
+        let asked = websocket(&format!("{NAME}:{}", addr.port()));
+        client.write_all(asked.as_bytes()).await?;
+        assert!(head(&mut client).await?.starts_with("HTTP/1.1 101"));
+        let message = proxy::encode_ws_frame(true, 0, 1, Some([1, 2, 3, 4]), b"held");
+        client.write_all(&message).await?;
+        let deadline = Instant::now() + SOON;
+        let id = loop {
+            if let Some(held) = ws.held().first() {
+                break held.id;
+            }
+            assert!(Instant::now() < deadline, "the message is not held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut running = Some(running);
+        if stops {
+            if let Some(running) = running.take() {
+                running.shutdown().await;
+            }
+        } else if let Some(running) = &running {
+            running.update_scope(name_denied());
         }
-        assert!(Instant::now() < deadline, "the message is not held");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    running.update_scope(name_denied());
-    let frames = closed_websocket(&store).await?;
-    assert_eq!(frames.len(), 1, "{frames:?}");
-    assert!(running.ws.held().is_empty());
-    assert!(!running.ws.forward(id, None), "nothing is left to send");
-    running.shutdown().await;
+        // A message that was sent would be listed before the notice.
+        let frames = closed_websocket(&store).await?;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].1.contains(why), "{frames:?}");
+        assert!(ws.held().is_empty());
+        assert!(!ws.forward(id, None), "nothing is left to send");
+        if let Some(running) = running {
+            running.shutdown().await;
+        }
+    }
     Ok(())
 }
 
