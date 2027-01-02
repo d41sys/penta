@@ -166,6 +166,12 @@ pub fn unsafe_to_follow(method: &str, url: &Url) -> bool {
             .any(|(name, value)| names_the_action(&name, &value))
 }
 
+/// [`unsafe_to_follow`] for an address a crawl found, whose query names what it does in more
+/// ways, as in `?page=logout` or `?delete=5`.
+pub(crate) fn found_address_unsafe(url: &Url) -> bool {
+    unsafe_to_follow("GET", url) || pairs_sign_out_or_destroy(false, url.query_pairs())
+}
+
 fn decoded_path(url: &Url) -> Cow<'_, str> {
     percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy()
 }

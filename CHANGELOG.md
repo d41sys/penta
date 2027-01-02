@@ -47,6 +47,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans. A header in an older encoding keeps its bytes on the way, and History says that it cannot show them all.
+- The browser crawl no longer follows links that may sign out or delete, and lists what it left out. It answers no to a page's questions, and a dialog no longer stalls it.
+- The browser crawl does not click buttons or links that look destructive, and does not click on a site outside the scope that a redirect led to.
+- A page with very many unclosed buttons no longer hangs the crawler.
 - Unencrypted WebSockets and HTTP that a client sends through a tunnel work, and History says so when Penta cannot read what is in a tunnel. Unencrypted WebSockets to sites outside the scope work too when that traffic passes through.
 - When a server refuses a WebSocket, the body of its answer reaches the client and History.
 - A request edited in Intercept that then fails is shown in History as it was edited. One edited to an invalid method, or with an invalid header name, is refused with the reason.

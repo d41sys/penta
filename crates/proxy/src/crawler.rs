@@ -36,7 +36,8 @@ use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
 use crate::intruder::AttackControl;
 use crate::login::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, SessionRegistry,
-    SignInMode, Standing, account_login, form_signs_out_or_destroys, send_as, unsafe_to_follow,
+    SignInMode, Standing, account_login, form_signs_out_or_destroys, found_address_unsafe, send_as,
+    unsafe_to_follow,
 };
 use crate::replay::{ReplayError, ReplayOptions, ReplayRequest};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
@@ -657,7 +658,7 @@ impl<'a> CrawlState<'a> {
         if self.ended() {
             return false;
         }
-        if unsafe_to_follow("GET", url) {
+        if found_address_unsafe(url) {
             self.leave_out(url, LeftOutWhy::MaySignOutOrDelete);
             return false;
         }
@@ -2084,7 +2085,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             }
             "input" | "select" | "textarea" | "button" => {
                 let text = if tag.name == "button" {
-                    consume_raw_element_body(html, idx, "button").0
+                    button_words(html, idx)
                 } else {
                     ""
                 };
@@ -2480,6 +2481,29 @@ pub(crate) fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
     } else {
         TagParseOutcome::MalformedAdvance(i)
     }
+}
+
+const MAX_BUTTON_WORDS_BYTES: usize = 8 * 1024;
+
+/// A button's inside: up to its end tag, or to the next button or the end of the form when it has
+/// none, so that a page of unclosed buttons is read once and not once for each of them.
+fn button_words(html: &str, start: usize) -> &str {
+    let rest = &html[start..];
+    let bytes = rest.as_bytes();
+    let mut cap = bytes.len().min(MAX_BUTTON_WORDS_BYTES);
+    while !rest.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let ends = [b"</button".as_slice(), b"<button", b"</form"];
+    let end = (0..cap).find(|&at| {
+        bytes[at] == b'<'
+            && ends.iter().any(|tag| {
+                bytes[at..]
+                    .get(..tag.len())
+                    .is_some_and(|here| here.eq_ignore_ascii_case(tag))
+            })
+    });
+    &rest[..end.unwrap_or(cap)]
 }
 
 fn consume_raw_element_body<'a>(html: &'a str, start: usize, tag_name: &str) -> (&'a str, usize) {
@@ -3296,5 +3320,21 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::button_words;
+
+    #[test]
+    fn an_unclosed_button_ends_where_the_next_one_or_the_form_does() {
+        assert_eq!(button_words("one<button>two", 0), "one");
+        assert_eq!(button_words("one</FORM>two", 0), "one");
+        assert_eq!(
+            button_words("<img alt=x>go</button>rest", 0),
+            "<img alt=x>go"
+        );
+        assert!(button_words(&"é".repeat(10_000), 0).len() <= super::MAX_BUTTON_WORDS_BYTES);
     }
 }
