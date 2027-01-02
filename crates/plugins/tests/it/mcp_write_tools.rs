@@ -315,6 +315,27 @@ async fn repeat_request_checks_the_edited_url_and_leaves_the_original() -> TestR
 }
 
 #[tokio::test]
+async fn a_request_whose_body_is_lost_is_not_repeated_without_it() -> TestResult {
+    let h = Harness::new("repeat-lost")?;
+    let (port, seen) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (_, first) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/a") }),
+    )
+    .await;
+    let id = first["traffic_id"].as_i64().ok_or("id")?;
+    let mut row = h.store.get_traffic_by_id(id)?.ok_or("row")?;
+    row.request_body_missing = true;
+    let lost = h.store.record_traffic(&row)?;
+    let (err, out) = call(&ctx, "repeat_request", json!({ "traffic_id": lost })).await;
+    assert!(err, "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_repeat_of_a_cut_answer_reports_no_size_difference() -> TestResult {
     let h = Harness::new("repeat-cut")?;
     let (port, _) = target().await?;

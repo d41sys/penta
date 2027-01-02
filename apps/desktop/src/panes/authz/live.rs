@@ -139,7 +139,7 @@ impl LiveChecker {
         if identities.is_empty() && !settings.config.test_unauthenticated {
             return Ok(None);
         }
-        let (request, status, body, id) = build_original(&self.blobs, record);
+        let (request, status, body, id) = build_original(&self.blobs, record)?;
         let pacer = self.pacer.lock().await.clone();
         let ctx = AttackContext {
             policy: &policy,

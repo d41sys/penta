@@ -1227,15 +1227,44 @@ fn build_repeat(
         ));
     }
     let mut headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
-    let raw_body = match (&record.request_blob_hash, ctx.blobs) {
-        (Some(hash), Some(blobs)) => blobs.get(hash).map_err(|e| e.to_string())?,
-        _ => Vec::new(),
+    let body = if edits.get("body").is_some_and(|v| !v.is_null()) {
+        body_arg(edits)?
+    } else {
+        // The bytes that were sent: the text shown for them is not them.
+        let lost = || {
+            format!(
+                "History does not hold the body of exchange {id}, so it cannot be repeated as \
+                 it was; give it as 'edits.body'"
+            )
+        };
+        if record.request_body_missing {
+            return Err(lost());
+        }
+        match record.request_blob_hash.as_deref() {
+            Some(hash) => {
+                let stored = ctx
+                    .blobs
+                    .ok_or_else(lost)?
+                    .get(hash)
+                    .map_err(|e| e.to_string())?;
+                proxy::decode_http_body(
+                    headers.get_joined("content-encoding").as_deref(),
+                    &stored,
+                    proxy::DEFAULT_MAX_DECODED_BYTES,
+                )
+                .map_err(|e| format!("the recorded body could not be unpacked: {e}"))?
+                .bytes
+            }
+            // Rows from before a lost body was noted still say how long it was.
+            None if headers
+                .get("content-length")
+                .is_some_and(|length| length.trim() != "0") =>
+            {
+                return Err(lost());
+            }
+            None => Vec::new(),
+        }
     };
-    let mut body = proxy::encoding::decode_body_for_text(
-        headers.get_joined("content-encoding").as_deref(),
-        &raw_body,
-    )
-    .into_bytes();
     // The engine frames the request itself; the originals would contradict a changed body.
     for framing in [
         "host",
@@ -1277,9 +1306,6 @@ fn build_repeat(
     }
     for (name, value) in headers_arg(edits, "set_headers")? {
         headers.set(&name, value);
-    }
-    if edits.get("body").is_some_and(|v| !v.is_null()) {
-        body = body_arg(edits)?;
     }
     let method = match edits.get("method") {
         Some(Value::Null) | None => record.method.to_ascii_uppercase(),
