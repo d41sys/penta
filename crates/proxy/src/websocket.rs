@@ -969,7 +969,7 @@ impl WsInterceptController {
             }
         };
         for entry in released {
-            self.finish(entry, None, Actor::System);
+            self.finish(entry, Some(None), Actor::System);
         }
     }
 
@@ -1494,6 +1494,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn turning_interception_off_sends_what_was_held() {
+        let control = WsInterceptController::new(EventBus::new());
+        let direction = WsDirection::ClientToServer;
+        control.set_intercept(direction, true);
+        let held = control.hold(
+            None,
+            "ws://app.test/",
+            direction,
+            WsOpcode::Text,
+            b"kept".to_vec(),
+        );
+        let off = async {
+            assert_eq!(control.held().len(), 1);
+            control.set_intercept(direction, false);
+        };
+        // In this order: the message is held before it is turned off.
+        let (decision, ()) = tokio::join!(biased; held, off);
+        assert_eq!(decision, WsHoldDecision::Forward(b"kept".to_vec()));
+        assert!(control.held().is_empty());
     }
 
     #[test]
