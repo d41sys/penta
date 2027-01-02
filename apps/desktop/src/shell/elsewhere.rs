@@ -15,6 +15,8 @@ const EVERY: Duration = Duration::from_secs(1);
 /// Watches `host`'s store for the window of workspace `epoch`; ends with the host's runtime.
 pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let store = host.store.clone();
+    // Before asking what changed: a change that lands between the two is then seen as one.
+    let mut network = proxy::ListenerSettings::load(&store);
     let mut last = store.seen().ok();
     // `penta-cli trust` writes no row, only the record of what may run.
     let mut trusted = domain::trust_stamp();
@@ -26,6 +28,9 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
             tick.tick().await;
             let asked = store.clone();
             let read = tokio::task::spawn_blocking(move || {
+                // Each time, as the app's own saves are no change from elsewhere. Read first, so
+                // that a change landing after it is left for the next tick.
+                let network = proxy::ListenerSettings::load(&asked);
                 // A store that cannot be read now is asked again at the next tick.
                 let changed = match &mut last {
                     Some(last) => asked.changed_elsewhere(last).unwrap_or(false),
@@ -34,14 +39,21 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         last.is_some()
                     }
                 };
-                (last, changed, domain::trust_stamp())
+                let network = match changed {
+                    true => proxy::ListenerSettings::load(&asked),
+                    false => network,
+                };
+                (last, changed, domain::trust_stamp(), network)
             });
-            let Ok((seen, changed, stamp)) = read.await else {
+            let Ok((seen, changed, stamp, now)) = read.await else {
                 return;
             };
             last = seen;
             let allowed = stamp != trusted;
             trusted = stamp;
+            // What was allowed may also be a hook the proxy runs.
+            let reaches_proxy = allowed || changed && now != network;
+            network = now;
             if changed || allowed {
                 ui.send(move |app: &mut App, _| {
                     if app.workspace_epoch != epoch {
@@ -51,6 +63,9 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         crate::panes::on_changed_elsewhere(app);
                     } else {
                         crate::panes::editor::extra::hooks_changed(app);
+                    }
+                    if reaches_proxy {
+                        crate::panes::settings::network_changed(app);
                     }
                 });
             }

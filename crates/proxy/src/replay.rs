@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use domain::{
-    Actor, BlobError, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
-    WorkspaceStore,
+    Actor, BlobError, BlobStore, CAPTURE_CUT_REASON, CUT_BODY_REASON, EventBus, EventKind,
+    HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
 };
 use http_body_util::Full;
 use hyper::Request;
@@ -33,7 +33,8 @@ use crate::egress::{
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::login::wire::{self, Overlay, Secret};
 use crate::login::{LoginUse, SessionRegistry, SignInWhy, Slot};
-use crate::raw_http::{MAX_RAW_RESPONSE_BYTES, RawConn, RawIo};
+use crate::raw_http::{MAX_RAW_RESPONSE_BYTES, RawConn, RawLink};
+use crate::reach::{TargetTimeouts, TimedBody, TlsVersions};
 use crate::routing::UpstreamProxy;
 use crate::suite::{HttpExchange, ToolSource};
 use crate::upstream::Upstream;
@@ -48,6 +49,9 @@ pub enum ReplayError {
     Dns(String),
     #[error("network/HTTP error: {0}")]
     Transport(String),
+    /// The target took longer than the limit for the connection, its answer or the rest of it.
+    #[error("network/HTTP error: {0}")]
+    TimedOut(String),
     /// A race over HTTP/2 could not be set up; the same race over HTTP/1.1 may still run.
     #[error("HTTP/2: {0}; nothing was released")]
     Http2(String),
@@ -103,6 +107,15 @@ pub(crate) fn vault_refusal(err: AgentVaultError) -> ReplayError {
 }
 
 impl ReplayError {
+    /// What `err` says of `what` that failed on the way to a target.
+    pub(crate) fn of_io(what: &str, err: &std::io::Error) -> Self {
+        let why = format!("{what}: {err}");
+        match err.kind() {
+            std::io::ErrorKind::TimedOut => Self::TimedOut(why),
+            _ => Self::Transport(why),
+        }
+    }
+
     /// The History row of a request that was sent, when this error left one.
     #[must_use]
     pub const fn traffic_id(&self) -> Option<i64> {
@@ -140,6 +153,53 @@ pub struct ReplayResponse {
     /// Why the body is a placeholder: it could not be scrubbed of an injected secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<String>,
+    /// Why the body is only the start of the answer. Nothing may be concluded from what is
+    /// missing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+}
+
+/// Why a body is only the start of the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cut {
+    /// It broke off, for this reason.
+    BrokeOff(String),
+    /// It is longer than the `limit` bytes that are read.
+    TooLong { limit: usize },
+}
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrokeOff(why) => f.write_str(why),
+            Self::TooLong { limit } => {
+                write!(
+                    f,
+                    "{CAPTURE_CUT_REASON}: only its first {limit} bytes were read"
+                )
+            }
+        }
+    }
+}
+
+impl ReplayResponse {
+    /// Whether the answer ended before all of it came.
+    #[must_use]
+    pub fn broke_off(&self) -> bool {
+        matches!(self.cut, Some(Cut::BrokeOff(_)))
+    }
+
+    /// This answer for a reader that judges by its body: one that was cut counts as none.
+    ///
+    /// # Errors
+    /// [`ReplayError::Transport`] with why it was cut.
+    pub fn whole(self) -> Result<Self, ReplayError> {
+        match self.cut {
+            Some(why) => Err(ReplayError::Transport(why.to_string())),
+            None => Ok(self),
+        }
+    }
 }
 
 /// Protocol a response came back over.
@@ -455,7 +515,7 @@ pub(crate) async fn replay_once(
     match limit {
         Some(limit) => egress::timeout_paced(limit, send)
             .await
-            .unwrap_or_else(|_| Err(ReplayError::Transport("the answer took too long".into()))),
+            .unwrap_or_else(|_| Err(ReplayError::TimedOut("the answer took too long".into()))),
         None => send.await,
     }
 }
@@ -769,9 +829,7 @@ async fn exchange(
     let tunnel = https || named.is_some();
     // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
     // everything else runs over a tunnel to the destination.
-    let absolute_form = route
-        .proxy()
-        .is_some_and(|proxy| proxy.forwards_absolute_form(tunnel));
+    let absolute_form = route.absolute_form_proxy(tunnel).is_some();
     let (wire_uri, proxy_auth_hdr) = match route.proxy() {
         Some(proxy) if absolute_form => (
             format!("http://{host_port}{path_and_query}"),
@@ -898,27 +956,32 @@ async fn exchange(
 
     // A connection along the route picked above, with TLS done for https.
     let dial = async || -> Result<Dialed, ReplayError> {
-        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, route.connect(tunnel))
+        let tcp = route
+            .connect_within(REPLAY_CONNECT_TIMEOUT, tunnel)
             .await
-            .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
-            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
+            .map_err(|e| ReplayError::of_io("connect failed", &e))?;
+        let link = |io, cert_error, remote_ip| RawLink {
+            io,
+            cert_error,
+            remote_ip,
+            timeouts: route.timeouts(),
+        };
+        let remote_ip = route.remote_ip(&tcp);
         if !https {
             return Ok(Dialed {
-                io: Box::new(tcp),
+                link: link(Box::new(tcp), None, remote_ip),
                 h2: offer_h2,
-                cert_error: None,
             });
         }
         let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
         let connected = route
-            .tls(tcp, alpn)
+            .tls(tcp, alpn, None)
             .await
-            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+            .map_err(|e| ReplayError::of_io("TLS handshake failed", &e))?;
         let h2 = connected.stream.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok(Dialed {
-            io: Box::new(connected.stream),
+            link: link(Box::new(connected.stream), connected.cert_error, remote_ip),
             h2,
-            cert_error: connected.cert_error,
         })
     };
 
@@ -936,10 +999,15 @@ async fn exchange(
         client_cert: route.identity().map(|i| i.leaf_sha256().to_string()),
         strict_tls: route.strict_tls(),
         offer_h2,
+        absolute_form,
+        override_to: route.override_to(),
+        timeouts: route.timeouts(),
+        tls_versions: route.tls_versions(),
     };
     attempt.started = Instant::now();
     attempt.armed = true;
     let mut upstream_cert_error = None;
+    let mut remote_ip = String::new();
     let mut keep: Option<H1Conn> = None;
     let mut answered = None;
     let (sse_max_bytes, sse_duration) = options
@@ -947,13 +1015,14 @@ async fn exchange(
         .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
             (p.sse_capture_max_bytes, p.sse_capture_duration)
         });
-    let mut cut_note = None;
+    let mut cut = None;
     let network = async {
         if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
             guard_tls(conn.cert_error.as_deref())?;
             match conn.resend(build_request(false)?).await {
                 Ok(resp) => {
                     upstream_cert_error.clone_from(&conn.cert_error);
+                    remote_ip.clone_from(&conn.remote_ip);
                     answered = Some(Answer::Hyper(resp, HttpVersion::Http11, true));
                     keep = Some(conn);
                 }
@@ -965,11 +1034,12 @@ async fn exchange(
         let answered = match answered {
             Some(answered) => answered,
             None => {
-                let dialed = dial().await?;
-                guard_tls(dialed.cert_error.as_deref())?;
-                upstream_cert_error.clone_from(&dialed.cert_error);
-                if dialed.h2 {
-                    let resp = send_h2(dialed.io, build_request(true)?).await?;
+                let Dialed { link, h2 } = dial().await?;
+                guard_tls(link.cert_error.as_deref())?;
+                upstream_cert_error.clone_from(&link.cert_error);
+                remote_ip.clone_from(&link.remote_ip);
+                if h2 {
+                    let resp = send_h2(link, build_request(true)?).await?;
                     Answer::Hyper(resp, HttpVersion::Http2, false)
                 } else if own_writer {
                     let uri = if absolute_form {
@@ -983,7 +1053,7 @@ async fn exchange(
                     }
                     // Boxed: the reader's buffer would otherwise sit in every send's future.
                     let resp = Box::pin(send_own(
-                        RawConn::new(dialed.io, dialed.cert_error),
+                        RawConn::new(link),
                         &working_method,
                         uri,
                         &host_port,
@@ -992,13 +1062,16 @@ async fn exchange(
                     ))
                     .await?;
                     if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
-                        cut_note = Some(format!(
-                            "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
-                        ));
+                        cut = Some(Cut::TooLong {
+                            limit: MAX_RAW_RESPONSE_BYTES,
+                        });
+                    }
+                    if let Some(why) = &resp.cut {
+                        cut = Some(Cut::BrokeOff(why.clone()));
                     }
                     Answer::Own(resp)
                 } else {
-                    let mut conn = H1Conn::handshake(dialed.io, dialed.cert_error).await?;
+                    let mut conn = H1Conn::handshake(link).await?;
                     let resp = conn.send(build_request(false)?).await?;
                     keep = slot.and(Some(conn));
                     Answer::Hyper(resp, HttpVersion::Http11, false)
@@ -1018,19 +1091,31 @@ async fn exchange(
                 let status_code = upstream_resp.status().as_u16();
                 let resp_headers = crate::capture_headers(upstream_resp.headers());
                 let sse = egress::is_sse_response(&resp_headers);
+                let timeouts = route.timeouts();
+                let (resp_parts, resp_body) = upstream_resp.into_parts();
+                let mut resp_body = TimedBody::new(resp_body, timeouts);
+                let broken = |body: &TimedBody<_>, why| {
+                    if body.fell_silent() {
+                        ReplayError::TimedOut(why)
+                    } else {
+                        ReplayError::Transport(why)
+                    }
+                };
                 let resp_bytes = if sse {
-                    egress::read_sse_body_bounded(
-                        upstream_resp.into_body(),
-                        sse_max_bytes,
-                        sse_duration,
-                    )
-                    .await
-                    .map_err(ReplayError::Transport)?
-                    .bytes
+                    let captured =
+                        egress::read_sse_body_bounded(&mut resp_body, sse_max_bytes, sse_duration)
+                            .await
+                            .map_err(|why| broken(&resp_body, why))?;
+                    if let Some(why) = captured.broke_off {
+                        cut = Some(Cut::BrokeOff(format!(
+                            "{CUT_BODY_REASON} after {} bytes: {why}",
+                            captured.bytes.len()
+                        )));
+                    }
+                    captured.bytes
                 } else {
-                    let (resp_parts, mut resp_body) = upstream_resp.into_parts();
                     match tokio::time::timeout(
-                        REPLAY_REQUEST_TIMEOUT,
+                        timeouts.whole_body(REPLAY_REQUEST_TIMEOUT),
                         crate::read_incoming_body_bounded(
                             &resp_parts.headers,
                             &mut resp_body,
@@ -1046,10 +1131,10 @@ async fn exchange(
                             )));
                         }
                         Ok(Err(crate::BoundedBodyError::ReadFailed(err))) => {
-                            return Err(ReplayError::Transport(err));
+                            return Err(broken(&resp_body, err));
                         }
                         Err(_) => {
-                            return Err(ReplayError::Transport(
+                            return Err(ReplayError::TimedOut(
                                 "upstream response body read timed out".to_string(),
                             ));
                         }
@@ -1129,12 +1214,9 @@ async fn exchange(
 
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
     // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
-    let withheld = injected
-        .as_ref()
-        .and_then(|inj| {
-            crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
-        })
-        .or(cut_note);
+    let withheld = injected.as_ref().and_then(|inj| {
+        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+    });
     let withheld = session_redactor
         .as_ref()
         .and_then(|redactor| {
@@ -1169,10 +1251,12 @@ async fn exchange(
         resp_bytes = hook_resp.body;
     }
 
-    let mut body_utf8 = crate::encoding::decode_body_for_text(
-        resp_headers.get_joined("content-encoding").as_deref(),
-        &resp_bytes,
-    );
+    let encoding = resp_headers.get_joined("content-encoding");
+    // A compressed body that ends early does not unpack whole: its start is what there is.
+    let mut body_utf8 = match &cut {
+        Some(_) => crate::encoding::decode_cut_body_for_text(encoding.as_deref(), &resp_bytes),
+        None => crate::encoding::decode_body_for_text(encoding.as_deref(), &resp_bytes),
+    };
     if let Some(ref inj) = injected
         && !inj.injected_handles.is_empty()
     {
@@ -1200,8 +1284,17 @@ async fn exchange(
         scheme: TrafficScheme::from_scheme(&scheme),
         tool: options.tool_source.traffic_tool(),
         http_version: http_version.name().to_string(),
-        state: domain::TrafficState::Complete,
-        state_reason: withheld.clone().unwrap_or_default(),
+        // What came of an answer that broke off is kept, as a failed exchange.
+        state: if matches!(cut, Some(Cut::BrokeOff(_))) {
+            domain::TrafficState::Failed
+        } else {
+            domain::TrafficState::Complete
+        },
+        state_reason: [cut.as_ref().map(Cut::to_string), withheld.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; "),
     };
     let (traffic_id, unstored) = record_sent(
         store,
@@ -1211,6 +1304,7 @@ async fn exchange(
         &resp_bytes,
         &body_utf8,
         duration_ms,
+        &remote_ip,
     )?;
     if let Some(err) = upstream_cert_error.as_deref() {
         crate::note_unverified_tls(store, traffic_id, err);
@@ -1301,6 +1395,7 @@ async fn exchange(
         http_version,
         connection_reused,
         withheld,
+        cut,
     };
     Ok((response, received))
 }
@@ -1335,13 +1430,23 @@ async fn send_own(
         method, uri, host, headers, body,
     ))
     .await?;
-    tokio::time::timeout(
-        REPLAY_REQUEST_TIMEOUT,
-        conn.read_final_response(REPLAY_REQUEST_TIMEOUT, method.eq_ignore_ascii_case("HEAD")),
-    )
-    .await
-    .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
-    .map_err(|e| ReplayError::Transport(e.to_string()))
+    conn.read_final_response(REPLAY_REQUEST_TIMEOUT, method.eq_ignore_ascii_case("HEAD"))
+        .await
+        .map_err(ReplayError::from)
+}
+
+/// The answer to a request `send` puts on a connection with these limits.
+async fn answer<T>(
+    timeouts: TargetTimeouts,
+    send: impl Future<Output = T>,
+) -> Result<T, ReplayError> {
+    let limit = timeouts.first_byte().unwrap_or(REPLAY_REQUEST_TIMEOUT);
+    tokio::time::timeout(limit, send).await.map_err(|_| {
+        ReplayError::TimedOut(format!(
+            "the server did not answer within {} s",
+            limit.as_secs()
+        ))
+    })
 }
 
 /// A response as it was read: by hyper, or by our own writer's reader.
@@ -1352,9 +1457,8 @@ enum Answer {
 
 /// A new connection, TLS done; `h2` when HTTP/2 goes over it.
 struct Dialed {
-    io: Box<dyn RawIo>,
+    link: RawLink,
     h2: bool,
-    cert_error: Option<String>,
 }
 
 /// A Repeater tab's kept HTTP/1.1 connection: a later send of the same tab to the same origin
@@ -1363,7 +1467,8 @@ struct Dialed {
 /// Reuse changes only the socket. Every send runs scope, DNS pinning, asset intercept, the
 /// egress lease, pacing, hooks and session rules exactly as on a new connection before it
 /// looks here, and the connection matches only the same scheme, host, port, pinned address,
-/// client certificate, certificate checking, HTTP/2 offer and upstream proxy. The connection is kept only after a whole
+/// client certificate, certificate checking, TLS versions, time limits, HTTP/2 offer and
+/// upstream proxy. The connection is kept only after a whole
 /// HTTP/1.1 response was read with neither side asking to close; it is closed on any error or
 /// timeout, when it has idled for the slot's idle limit ([`KEPT_CONNECTION_IDLE_LIMIT`] by
 /// default; a timer closes it, no later send is needed), and when a send goes elsewhere.
@@ -1436,8 +1541,14 @@ impl ConnectionSlot {
         let kept = lock_slot(&self.state).kept.take()?;
         (kept.key == *key
             && !kept.conn.sender.is_closed()
-            && now.saturating_duration_since(kept.idle_since) < self.idle_limit)
-            .then_some(kept.conn)
+            && now.saturating_duration_since(kept.idle_since) < self.limit_of(key))
+        .then_some(kept.conn)
+    }
+
+    /// The slot's idle limit, or the workspace's when that is shorter.
+    fn limit_of(&self, key: &ConnectionKey) -> Duration {
+        let limit = self.idle_limit;
+        key.timeouts.idle().map_or(limit, |idle| idle.min(limit))
     }
 
     /// Keep `conn` and start its idle timer. The timer holds the slot weakly and closes the
@@ -1445,6 +1556,7 @@ impl ConnectionSlot {
     /// meantime (and maybe kept it again) is not affected. Runs on the Tokio runtime of the
     /// send that keeps it.
     fn keep(&self, key: ConnectionKey, conn: H1Conn) {
+        let idle_limit = self.limit_of(&key);
         let generation = {
             let mut state = lock_slot(&self.state);
             state.generation += 1;
@@ -1458,7 +1570,6 @@ impl ConnectionSlot {
             generation
         };
         let state = Arc::downgrade(&self.state);
-        let idle_limit = self.idle_limit;
         tokio::spawn(async move {
             tokio::time::sleep(idle_limit).await;
             let Some(state) = state.upgrade() else {
@@ -1493,35 +1604,43 @@ struct ConnectionKey {
     client_cert: Option<String>,
     strict_tls: bool,
     offer_h2: bool,
+    /// The connection ends at the upstream proxy, which is sent its own sign-in.
+    absolute_form: bool,
+    override_to: Option<std::net::IpAddr>,
+    timeouts: TargetTimeouts,
+    tls_versions: TlsVersions,
 }
 
 /// An HTTP/1.1 client connection; it takes another request once its last response is read.
 struct H1Conn {
     sender: http1::SendRequest<Full<Bytes>>,
     cert_error: Option<String>,
+    remote_ip: String,
+    timeouts: TargetTimeouts,
 }
 
 impl H1Conn {
-    async fn handshake(
-        io: Box<dyn RawIo>,
-        cert_error: Option<String>,
-    ) -> Result<Self, ReplayError> {
-        let (sender, conn) = http1::handshake(TokioIo::new(io))
+    async fn handshake(link: RawLink) -> Result<Self, ReplayError> {
+        let (sender, conn) = http1::handshake(TokioIo::new(link.io))
             .await
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(Self { sender, cert_error })
+        Ok(Self {
+            sender,
+            cert_error: link.cert_error,
+            remote_ip: link.remote_ip,
+            timeouts: link.timeouts,
+        })
     }
 
     async fn send(
         &mut self,
         req: Request<Full<Bytes>>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError> {
-        tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, self.sender.send_request(req))
-            .await
-            .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+        answer(self.timeouts, self.sender.send_request(req))
+            .await?
             .map_err(|e| ReplayError::Transport(e.to_string()))
     }
 
@@ -1539,35 +1658,28 @@ impl H1Conn {
         ) {
             return Err(None);
         }
-        match tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, self.sender.try_send_request(req)).await
-        {
+        match answer(self.timeouts, self.sender.try_send_request(req)).await {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(err)) if err.message().is_some() => Err(None),
             Ok(Err(err)) => Err(Some(ReplayError::Transport(err.into_error().to_string()))),
-            Err(_) => Err(Some(ReplayError::Transport(
-                "upstream request timed out".to_string(),
-            ))),
+            Err(late) => Err(Some(late)),
         }
     }
 }
 
-async fn send_h2<S>(
-    io: S,
+async fn send_h2(
+    link: RawLink,
     req: Request<Full<Bytes>>,
-) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError> {
     let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(link.io))
             .await
             .map_err(|e| ReplayError::Transport(format!("HTTP/2 handshake failed: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    tokio::time::timeout(REPLAY_REQUEST_TIMEOUT, sender.send_request(req))
-        .await
-        .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+    answer(link.timeouts, sender.send_request(req))
+        .await?
         .map_err(|e| ReplayError::Transport(format!("HTTP/2 request failed: {e}")))
 }
 
@@ -1592,10 +1704,12 @@ impl Unstored {
 
 /// Put the bodies of an exchange that was sent in `blobs`, and its `record` in History. A row
 /// missing a body says why. One whose body the store could not take is marked failed, and the
-/// reason is returned with its id; a body over the size limit is not a failure.
+/// reason is returned with its id; a body over the size limit is not a failure. `remote_ip` is
+/// where it was sent, empty when that is not known.
 ///
 /// # Errors
 /// [`ReplayError::Unrecorded`] when the row itself cannot be written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_sent(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
@@ -1604,6 +1718,7 @@ pub(crate) fn record_sent(
     response_body: &[u8],
     response_text: &str,
     duration_ms: u64,
+    remote_ip: &str,
 ) -> Result<(i64, Option<String>), ReplayError> {
     // Pinned from writing the bodies until the row names them (see `domain::blobs::pin`).
     let blob_pin = domain::blobs::pin();
@@ -1638,7 +1753,18 @@ pub(crate) fn record_sent(
     );
     drop(blob_pin);
     match recorded {
-        Ok(traffic_id) => Ok((traffic_id, failed)),
+        Ok(traffic_id) => {
+            if !remote_ip.is_empty() {
+                let _ = store.set_traffic_provenance(
+                    traffic_id,
+                    &domain::store::TrafficProvenance {
+                        remote_ip: remote_ip.to_string(),
+                        ..domain::store::TrafficProvenance::default()
+                    },
+                );
+            }
+            Ok((traffic_id, failed))
+        }
         Err(err) => Err(ReplayError::Unrecorded {
             status_code: record.status_code,
             traffic_id: None,
@@ -1672,7 +1798,10 @@ impl Attempt<'_> {
     /// recorded, and a row that cannot be written is counted by the store.
     pub(crate) fn failed(mut self, err: &ReplayError) -> Option<i64> {
         self.armed = false;
-        if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
+        if matches!(
+            err,
+            ReplayError::Transport(_) | ReplayError::TimedOut(_) | ReplayError::Dns(_)
+        ) {
             return self.record(&err.to_string()).ok();
         }
         None
@@ -1726,6 +1855,7 @@ impl Attempt<'_> {
             &[],
             "",
             duration_ms,
+            "",
         )?;
         if let Some(bus) = self.bus {
             bus.publish_with_payload(

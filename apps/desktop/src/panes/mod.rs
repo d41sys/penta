@@ -769,5 +769,7 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         api_file::on_file_choice(app, choice);
     } else if choice.tag.starts_with("scans-") {
         scans::on_file_choice(app, choice);
+    } else if choice.tag == message::page::SAVE_TAG {
+        message::page::on_file_choice(app, choice);
     }
 }

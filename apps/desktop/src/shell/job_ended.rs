@@ -5,7 +5,8 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use weft::Cx;
+use agent::AgentNotificationPrefs;
+use weft::{Cx, NotificationPermission};
 
 use crate::App;
 use crate::host::now_ms;
@@ -58,14 +59,13 @@ pub struct State {
     ended: Vec<Ended>,
     /// The person was asked whether Penta may notify them, since it started.
     asked: Cell<bool>,
+    /// The system said that Penta may not notify the person.
+    refused: bool,
+    /// The Dock icon has the mark of an agent that waits.
+    marked: bool,
 }
 
 impl State {
-    /// Called by every frame. A window that is not seen may draw none: `left` tells that.
-    pub fn look(&self, cx: &Cx) {
-        self.in_front.set(cx.window().focused);
-    }
-
     pub fn left(&self) {
         self.in_front.set(false);
     }
@@ -74,13 +74,64 @@ impl State {
         self.in_front.get()
     }
 
+    pub fn marked(&mut self) {
+        self.marked = true;
+    }
+
+    pub fn answered(&mut self, answer: NotificationPermission) {
+        self.refused = answer == NotificationPermission::Denied;
+    }
+
+    /// What is said beside the switches while the system shows none of Penta's notifications.
+    pub fn refusal(&self, cx: &Cx) -> Option<String> {
+        self.refused
+            .then(|| cx.text("settings.notifications_refused").to_string())
+    }
+
+    #[cfg(test)]
+    pub fn returned(&self) {
+        self.in_front.set(true);
+    }
+
     #[cfg(test)]
     pub fn asked(&self) -> bool {
         self.asked.get()
     }
 }
 
+/// Whether the person wants to be told of an agent now: of one that waits for them
+/// (`needs_attention`), or of a turn that ended.
+pub fn tells_of_agent(
+    prefs: &AgentNotificationPrefs,
+    needs_attention: bool,
+    in_front: bool,
+) -> bool {
+    let wanted = if needs_attention {
+        prefs.notify_needs_attention
+    } else {
+        prefs.notify_turn_finished
+    };
+    wanted && !(prefs.notify_in_background_only && in_front)
+}
+
 impl App {
+    /// Called by every frame. A window that is not seen may draw none: `State::left` tells that.
+    pub fn look_at_front(&self, cx: &Cx) {
+        let (before, now) = (&self.shell.job_ended.in_front, cx.window().focused);
+        if now && !before.replace(now) && !self.headless() {
+            self.later(Duration::ZERO, |app, act| {
+                if std::mem::take(&mut app.shell.job_ended.marked) {
+                    act.set_badge("");
+                }
+                // They may have been in the system's settings.
+                if app.scope.open {
+                    act.notification_permission();
+                }
+            });
+        }
+        before.set(now);
+    }
+
     /// A job that took `took` has ended: told by the system when the person is not looking. Not
     /// for one the person stopped.
     pub fn job_ended(&mut self, ended: Ended, took: Duration) {
@@ -290,6 +341,37 @@ mod tests {
             scans::rerun_task(app, id);
             assert!(app.shell.job_ended.asked());
         });
+    }
+
+    #[test]
+    fn an_agent_is_told_of_as_its_switches_say() {
+        let prefs = AgentNotificationPrefs {
+            notify_turn_finished: false,
+            notify_needs_attention: true,
+            notify_in_background_only: true,
+        };
+        assert!(!tells_of_agent(&prefs, false, false));
+        assert!(tells_of_agent(&prefs, true, false));
+        assert!(!tells_of_agent(&prefs, true, true));
+        let always = AgentNotificationPrefs {
+            notify_in_background_only: false,
+            ..prefs
+        };
+        assert!(tells_of_agent(&always, true, true));
+    }
+
+    #[test]
+    fn a_refusal_of_the_system_is_said_in_settings_until_it_is_taken_back() {
+        let (_dir, mut rt) = runtime();
+        for (answer, said) in [
+            (NotificationPermission::Denied, true),
+            (NotificationPermission::Granted, false),
+        ] {
+            rt.set_notification_permission(answer);
+            rt.update(crate::panes::settings::open);
+            rt.frame();
+            assert_eq!(rt.state().shell.job_ended.refused, said, "{answer:?}");
+        }
     }
 
     #[test]

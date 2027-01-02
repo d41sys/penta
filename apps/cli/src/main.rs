@@ -4033,8 +4033,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 proxy::ListenerSettings::reset(&store)?;
                 println!(
-                    "Proxy settings reset to the defaults: no upstream proxy and no client \
-                     certificate."
+                    "Proxy settings reset. Certificates of targets need not verify, every host in \
+                     scope is decrypted, and there is no upstream proxy, client certificate or \
+                     host override. Listener address, ports, time limits and TLS versions are the \
+                     defaults."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -4826,11 +4828,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
-                // An error beside a status: the request was answered but not recorded.
+                // An error beside a status: the request was answered but not recorded, unless
+                // the error is that the answer was cut.
                 let unrecorded = report
                     .attempts
                     .iter()
-                    .filter(|a| a.error.is_some() && a.status_code != 0)
+                    .filter(|a| a.error.is_some() && a.status_code != 0 && !a.cut)
                     .count();
                 if unrecorded > 0 {
                     return Err(format!(
@@ -5274,7 +5277,8 @@ fn warn_inactive_grants(store: &WorkspaceStore, workspace: &Path) {
         Ok(grants) if grants.is_empty() => {}
         Ok(grants) => eprintln!(
             "warning: {} stored permission(s) in this workspace were not given on this machine \
-             and are off. Review them with: penta-cli trust --workspace {}",
+             and are off. Nothing is sent to a host name whose override is among them. Review \
+             them with: penta-cli trust --workspace {}",
             grants.len(),
             workspace.display()
         ),

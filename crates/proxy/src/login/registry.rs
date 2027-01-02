@@ -572,7 +572,8 @@ impl SessionRegistry {
         let entry = Arc::clone(&lease.entry);
         if !login.fails(answer.status_code, &answer.headers, &answer.body_utf8) {
             // Only the request that failed, sent again, shows anything about the session.
-            if lease.resent && !lease.typed && lease.session.is_some() {
+            // What says that it is gone may be in the part of a cut answer that never came.
+            if lease.resent && !lease.typed && lease.session.is_some() && answer.cut.is_none() {
                 let mut state = locked(&entry.state);
                 if lease.fresh
                     && state.unproven

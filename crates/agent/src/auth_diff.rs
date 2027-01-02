@@ -281,6 +281,13 @@ pub(crate) async fn diff_auth_roles(
         "test_role": test.name(),
     });
     let mut shown = vec![original.traffic_id];
+    if let Some(cut) = &original.cut {
+        answer["reason"] = json!(format!(
+            "the baseline role's answer is not whole, so there is nothing to compare: no verdict \
+             ({cut})"
+        ));
+        return Ok(Compared { answer, shown });
+    }
     if !(200..300).contains(&original.status_code) {
         answer["reason"] = json!(format!(
             "the baseline role was answered {}, so there is nothing to compare: no verdict",

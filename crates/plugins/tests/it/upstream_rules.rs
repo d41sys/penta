@@ -208,6 +208,37 @@ async fn the_probe_hands_a_name_only_the_named_proxy_knows_to_it() -> TestResult
     chain.carried(&format!("GET {url} "))
 }
 
+#[tokio::test]
+async fn the_probe_hands_an_overridden_name_to_no_proxy_but_pentas() -> TestResult {
+    let chain = Chain::new().await?;
+    let settings = ListenerSettings {
+        host_overrides: vec![proxy::HostOverrideSetting {
+            id: "host-1".to_string(),
+            enabled: true,
+            host: "internal.penta.invalid".to_string(),
+            address: "127.0.0.1".to_string(),
+        }],
+        ..ListenerSettings::default()
+    };
+    let store = WorkspaceStore::open_in_memory()?;
+    let upstream = settings.save(&store, SecretChanges::default())?;
+    let policy = ScopePolicy::new(
+        vec![
+            "internal.penta.invalid".to_string(),
+            "127.0.0.1".to_string(),
+        ],
+        vec![],
+        true,
+    );
+    let through = format!("http://127.0.0.1:{}", chain.proxy_port);
+    let url = "http://internal.penta.invalid/";
+    let probe = run_tier0_http_probe(&policy, &upstream, url, Some(&through)).await;
+    let why = probe.err().ok_or("handed over")?.to_string();
+    assert!(why.contains("the host override"), "{why}");
+    assert!(chain.seen.lock().map_err(|_| "poisoned")?.is_empty());
+    Ok(())
+}
+
 /// Denylisted, cloud metadata, and a numeric spelling of loopback with the lab off.
 const REFUSED: [&str; 3] = [
     "http://blocked.penta.invalid/",

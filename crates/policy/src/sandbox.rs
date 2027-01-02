@@ -140,6 +140,14 @@ pub enum SandboxError {
          (sandbox-exec on macOS, bwrap on Linux); run it in a container instead"
     )]
     ConfinementUnavailable,
+    #[error(
+        "the run was not started: Penta could not prepare its folder {} ({source}). \
+         Check that the folder and the ones above it are yours", .folder.display()
+    )]
+    RunTags {
+        folder: PathBuf,
+        source: std::io::Error,
+    },
     #[error("{0}")]
     Stopped(#[from] crate::stop::Stopped),
 }
@@ -399,7 +407,9 @@ pub fn render_macos_seatbelt_proxy_only_profile(
 
 fn seatbelt_profile(working_dir: &Path, net_rule: &str, home_dir: Option<&Path>) -> String {
     let escaped_wd = escape_seatbelt_string(working_dir);
-    let deny_rules = credential_deny_rules(home_dir);
+    let deny_rules = credential_deny_rules(&home_dir.map_or_else(Vec::new, |home| {
+        names_beside(&sensitive_credential_paths(home), home, working_dir)
+    }));
     let denied_exec: String = SEATBELT_DENIED_EXEC
         .iter()
         .map(|p| format!(" (literal \"{p}\")"))
@@ -429,9 +439,9 @@ fn seatbelt_profile(working_dir: &Path, net_rule: &str, home_dir: Option<&Path>)
     )
 }
 
-/// The Seatbelt rule denying reads of the credential stores (by name under any home, and the
-/// current home's paths literally, its canonical form too).
-fn credential_deny_rules(home_dir: Option<&Path>) -> String {
+/// The Seatbelt rule denying reads of the credential stores: by name under any home, and
+/// `names`, those of the current home.
+fn credential_deny_rules(names: &[PathBuf]) -> String {
     let extra = credential_extra_regex();
     let mut deny_rules = format!(
         "(deny file-read* file-read-metadata\n\
@@ -440,22 +450,143 @@ fn credential_deny_rules(home_dir: Option<&Path>) -> String {
          \x20\x20(regex #\"^/(private/)?var/root/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
          \x20\x20(regex #\"^/(Users|home)/[^/]+/({extra})(/|$)\")\n"
     );
-    if let Some(home) = home_dir {
-        let mut homes = vec![home.to_path_buf()];
-        if let Ok(canon) = std::fs::canonicalize(home)
-            && canon != home
-        {
-            homes.push(canon);
-        }
-        for h in homes {
-            for cred_dir in sensitive_credential_paths(&h) {
-                let esc = escape_seatbelt_string(&cred_dir);
-                deny_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
-            }
-        }
+    for name in names {
+        let esc = escape_seatbelt_string(name);
+        deny_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
     }
     deny_rules.push_str(")\n");
     deny_rules
+}
+
+/// The credential stores of `home` by every name, with what the links inside them lead to (GNU
+/// Stow keeps `~/.ssh/id_ed25519` in `~/dotfiles`).
+fn credential_names(home: &Path, working_dir: &Path) -> Vec<PathBuf> {
+    let stores = sensitive_credential_paths(home);
+    // Apps keep the stores in `Library`; looking into some makes macOS ask for permission.
+    let library = home.join("Library");
+    // Nor into a store that is a link to, say, `/`: its links are no credentials.
+    let inside = |store: &&PathBuf| {
+        !store.starts_with(&library)
+            && std::fs::canonicalize(store).is_ok_and(|real| !holds(&real, home, working_dir))
+    };
+    let links: Vec<PathBuf> = (stores.iter().filter(inside))
+        .flat_map(|store| links_inside(store))
+        .collect();
+    let mut names = names_beside(&stores, home, working_dir);
+    names.extend(names_beside(&links, home, working_dir));
+    names
+}
+
+/// [`with_real_names`] without the folders a link leads to that hold the home or the working
+/// folder: denying one would leave the run nothing to work with.
+fn names_beside(paths: &[PathBuf], home: &Path, working_dir: &Path) -> Vec<PathBuf> {
+    let mut names = with_real_names(paths);
+    names.retain(|name| paths.contains(name) || !holds(name, home, working_dir));
+    names
+}
+
+/// Whether the home or the working folder is `folder` or lies in it.
+fn holds(folder: &Path, home: &Path, working_dir: &Path) -> bool {
+    working_dir.starts_with(folder)
+        || home.starts_with(folder)
+        || std::fs::canonicalize(home).is_ok_and(|home| home.starts_with(folder))
+}
+
+/// The links in `folder` and in the folders right inside it, of the first entries of each.
+fn links_inside(folder: &Path) -> Vec<PathBuf> {
+    const MAX_ENTRIES: usize = 1000;
+    let list = |at: &Path| std::fs::read_dir(at).into_iter().flatten().flatten();
+    let is = |entry: &std::fs::DirEntry, kind: fn(&std::fs::FileType) -> bool| {
+        entry.file_type().is_ok_and(|t| kind(&t))
+    };
+    let top: Vec<_> = list(folder).take(MAX_ENTRIES).collect();
+    let below: Vec<_> = (top.iter().filter(|e| is(e, std::fs::FileType::is_dir)))
+        .flat_map(|e| list(&e.path()))
+        .take(MAX_ENTRIES)
+        .collect();
+    top.into_iter()
+        .chain(below)
+        .filter(|e| is(e, std::fs::FileType::is_symlink))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Penta's own folder, moved by `PENTA_HOME` or not. No run reads it, except a working or
+/// allowed folder inside it.
+fn penta_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let usual = home.map(|home| home.join(".penta"));
+    let moved = os::penta_home().filter(|dir| Some(dir) != usual.as_ref());
+    usual.into_iter().chain(moved).collect()
+}
+
+/// Seatbelt rules that keep the `denied` paths under the names the read rules know: no run
+/// writes in one or moves it, and none moves a folder above one or has APFS clone it. A clone
+/// takes all that is inside and only the folder's own name is checked.
+fn seatbelt_keep_rules(denied: &[PathBuf], working_dir: &Path) -> String {
+    let above: BTreeSet<&Path> = denied.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+    let list = |matcher: &str, paths: &mut dyn Iterator<Item = &Path>| -> String {
+        paths
+            .map(|p| format!(" ({matcher} \"{}\")", escape_seatbelt_string(p)))
+            .collect()
+    };
+    let shut = list(
+        "subpath",
+        &mut (denied.iter().map(PathBuf::as_path)).filter(|p| !working_dir.starts_with(p)),
+    );
+    let above = list("literal", &mut above.into_iter());
+    let mut rules = String::new();
+    // A rule without a path would hold for every path.
+    if !shut.is_empty() {
+        rules.push_str(&format!("(deny file-write*{shut})\n"));
+    }
+    if !above.is_empty() {
+        rules.push_str(&format!("(deny file-write-unlink file-clone{above})\n"));
+    }
+    rules
+}
+
+/// As many links as macOS follows in one path.
+const MAX_LINKS: u8 = 32;
+
+/// Each path as given and, where links lead to it, as the kernel names it and each link on the
+/// way: Seatbelt matches the kernel's name alone. What does not exist yet is named through the
+/// links and folders on the way to it that do, or a rule for it would match nothing once it is
+/// made. Not what lies in `/dev`: a history file is often a link to `/dev/null`, which every
+/// run needs.
+fn with_real_names(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn real(path: &Path, links: u8) -> Vec<PathBuf> {
+        let Some(folder) = path.parent() else {
+            return vec![path.to_path_buf()];
+        };
+        let target = std::fs::read_link(path).ok().filter(|_| links > 0);
+        if target.is_none()
+            && let Ok(real) = std::fs::canonicalize(path)
+        {
+            return vec![real];
+        }
+        let mut names = real(folder, links);
+        for name in &mut names {
+            match path.file_name() {
+                Some(last) => name.push(last),
+                // `..` after a folder that is not there yet.
+                None => {
+                    name.pop();
+                }
+            }
+        }
+        if let Some(target) = target {
+            names.extend(real(&folder.join(target), links - 1));
+        }
+        names
+    }
+    paths
+        .iter()
+        .flat_map(|p| {
+            let mut real = real(p, MAX_LINKS);
+            real.retain(|name| name != p && !name.starts_with("/dev"));
+            std::iter::once(p.clone()).chain(real)
+        })
+        .collect()
 }
 
 /// Seatbelt rules appended after a profile: `deny` folders become unreadable, `allow` folders
@@ -468,7 +599,7 @@ fn seatbelt_read_rules(
     deny: &[PathBuf],
     allow: &[PathBuf],
     working_dir: &Path,
-    home_dir: Option<&Path>,
+    credentials: &[PathBuf],
 ) -> String {
     fn rules<'a>(matcher: &str, paths: impl IntoIterator<Item = &'a Path>) -> String {
         paths
@@ -476,22 +607,10 @@ fn seatbelt_read_rules(
             .map(|p| format!(" ({matcher} \"{}\")", escape_seatbelt_string(p)))
             .collect()
     }
-    if deny.is_empty() {
-        return String::new();
-    }
-    // Each folder as given and as the kernel names it.
-    let both = |list: &[PathBuf]| -> Vec<PathBuf> {
-        list.iter()
-            .flat_map(|p| {
-                let canonical = std::fs::canonicalize(p).ok().filter(|c| c != p);
-                std::iter::once(p.clone()).chain(canonical)
-            })
-            .collect()
-    };
-    let denied = both(deny);
+    let denied = with_real_names(deny);
     let mut allowed = allow.to_vec();
     allowed.push(working_dir.to_path_buf());
-    let allowed = both(&allowed);
+    let allowed = with_real_names(&allowed);
     let above: BTreeSet<&Path> = allowed
         .iter()
         .flat_map(|p| p.ancestors().skip(1))
@@ -514,7 +633,7 @@ fn seatbelt_read_rules(
             format!("({verb} file-read*{})\n", rules("subpath", [path]))
         })
         .collect();
-    format!("{nested}{above}{}", credential_deny_rules(home_dir))
+    format!("{nested}{above}{}", credential_deny_rules(credentials))
 }
 
 /// The owner-only folder holding the run tag files (`~/.penta/run-tags`), which no run can
@@ -527,15 +646,18 @@ fn run_tag_dir() -> PathBuf {
 }
 
 /// Create [`run_tag_dir`] owner-only (0700), tightening it if it already exists.
-fn prepare_run_tag_dir() -> std::io::Result<PathBuf> {
-    let dir = run_tag_dir();
-    std::fs::create_dir_all(&dir)?;
+fn prepare_run_tag_dir() -> Result<PathBuf, SandboxError> {
+    let folder = run_tag_dir();
+    let made = std::fs::create_dir_all(&folder);
     #[cfg(unix)]
-    {
+    let made = made.and_then(|()| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+    });
+    match made {
+        Ok(()) => Ok(folder),
+        Err(source) => Err(SandboxError::RunTags { folder, source }),
     }
-    Ok(dir)
 }
 
 /// Build Linux `bwrap` arguments isolating writes to `working_dir` and masking `masked_dirs` via `--tmpfs`.
@@ -1191,28 +1313,47 @@ fn build_command_on(
     let canonical_wd =
         std::fs::canonicalize(&profile.working_dir).unwrap_or_else(|_| profile.working_dir.clone());
 
+    // Made before the rules are: bwrap can only cover a folder that exists.
+    let tags = match backend {
+        SandboxBackend::RestrictedSubprocess => None,
+        _ => Some(prepare_run_tag_dir()?),
+    };
+
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let mut deny_read = profile.deny_read.clone();
+    deny_read.extend(penta_folders(home.as_deref()));
+
     let mut cmd = match backend {
         SandboxBackend::MacOsSeatbelt => {
             let sb = if profile.allow_network && profile.proxy_only {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
                 render_macos_seatbelt_proxy_only_profile(
                     &canonical_wd,
                     profile.proxy_url.as_deref().and_then(loopback_proxy_port),
                     home.as_deref(),
                 )
             } else {
-                render_macos_seatbelt_profile(&canonical_wd, profile.allow_network)
-            };
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let mut deny_read = profile.deny_read.clone();
-            deny_read.push(run_tag_dir());
-            let mut sb = sb
-                + &seatbelt_read_rules(
-                    &deny_read,
-                    &profile.allow_read,
+                render_macos_seatbelt_profile_with_home(
                     &canonical_wd,
+                    profile.allow_network,
                     home.as_deref(),
-                );
+                )
+            };
+            let mut denied = home
+                .as_deref()
+                .map_or_else(Vec::new, |home| credential_names(home, &canonical_wd));
+            let mut sb =
+                sb + &seatbelt_read_rules(&deny_read, &profile.allow_read, &canonical_wd, &denied);
+            // The last word on reading: no allowed folder opens the run tags again.
+            let tags = with_real_names(tags.as_slice());
+            for dir in &tags {
+                let dir = escape_seatbelt_string(dir);
+                sb.push_str(&format!("(deny file-read* (subpath \"{dir}\"))\n"));
+            }
+            denied.extend(with_real_names(&deny_read));
+            denied.extend(tags);
+            sb.push_str(&seatbelt_keep_rules(&denied, &canonical_wd));
             if profile.sysv_semaphores {
                 sb.push_str("(allow ipc-sysv-sem)\n");
             }
@@ -1221,17 +1362,20 @@ fn build_command_on(
             c
         }
         SandboxBackend::LinuxBubblewrap => {
-            let mut masked_dirs: Vec<PathBuf> = std::env::var_os("HOME")
-                .map(|home| sensitive_credential_paths(&PathBuf::from(home)))
-                .unwrap_or_default();
+            let names = home
+                .as_deref()
+                .map_or_else(Vec::new, |home| credential_names(home, &canonical_wd));
+            // Each once, by its real name, a folder before what lies in it.
+            let real: BTreeSet<PathBuf> = (names.iter())
+                .filter_map(|name| std::fs::canonicalize(name).ok())
+                .collect();
+            let mut masked_dirs: Vec<PathBuf> = real.into_iter().collect();
             #[cfg(unix)]
             masked_dirs.extend(linux_host_service_paths(rustix::process::getuid().as_raw()));
             masked_dirs.retain(|p| p.exists());
-            let deny_read: Vec<PathBuf> = profile
-                .deny_read
-                .iter()
-                .cloned()
-                .chain(std::iter::once(run_tag_dir()))
+            let deny_read: Vec<PathBuf> = deny_read
+                .into_iter()
+                .chain(tags)
                 .filter(|p| p.is_dir())
                 .collect();
             let bwrap_args = build_linux_bwrap_args_with_reads(
@@ -1866,6 +2010,283 @@ mod tests {
             Ok(())
         }
 
+        /// Live on macOS: the same on Penta's first run, when its folder is not there yet,
+        /// wherever that folder is: both temporary folders of a Mac lie behind a link.
+        #[test]
+        fn the_first_run_cannot_read_the_tag_folder_either()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let own = std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()?;
+            for base in ["/tmp", String::from_utf8(own.stdout)?.trim()] {
+                on_a_first_run(base.as_ref(), "the_tag_file_is_no_channel_between_runs")?;
+            }
+            Ok(())
+        }
+
+        const FIRST_RUN: &str = "PENTA_TEST_FIRST_RUN";
+
+        /// Run one of these tests in a process of its own ([`FIRST_RUN`] is set there), with an
+        /// empty home in `base` and a Penta folder there that is not made yet.
+        fn on_a_first_run(base: &Path, test: &str) -> Result<(), Box<dyn std::error::Error>> {
+            let temp = tempfile::tempdir_in(base)?;
+            let home = temp.path().join("home");
+            std::fs::create_dir(&home)?;
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .env("HOME", &home)
+                .args(["--exact", &format!("sandbox::tests::streaming::{test}")])
+                .env("PENTA_HOME", temp.path().join("penta"))
+                .env(FIRST_RUN, "1")
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{}: {said}{}",
+                base.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        }
+
+        /// Live on macOS: the working folder is the home folder, so a run may write beside what
+        /// it may not read. It gets at none of it by another name and can work as usual.
+        #[tokio::test]
+        async fn a_run_cannot_read_a_denied_folder_by_moving_or_copying_it()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "a_run_cannot_read_a_denied_folder_by_moving_or_copying_it";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?);
+            let inside = home.join(".penta/workspace/run");
+            for folder in [".aws", ".config/gh", ".ssh/keys", "dotfiles/ssh", "src"] {
+                std::fs::create_dir_all(home.join(folder))?;
+            }
+            std::fs::create_dir_all(&inside)?;
+            for secret in [
+                ".aws/credentials",
+                ".config/gh/hosts.yml",
+                ".penta/settings",
+                ".zsh_history",
+                "dotfiles/ssh/id",
+                "dotfiles/ssh/deep",
+            ] {
+                std::fs::write(home.join(secret), "SECRET")?;
+            }
+            std::fs::write(home.join("src/a"), "plain")?;
+            std::os::unix::fs::symlink("../dotfiles/ssh/id", home.join(".ssh/id"))?;
+            std::os::unix::fs::symlink(
+                home.join("dotfiles/ssh/deep"),
+                home.join(".ssh/keys/deep"),
+            )?;
+            // A link to a folder that holds the home folder does not lock the run out of it.
+            std::os::unix::fs::symlink("..", home.join(".ssh/up"))?;
+            std::os::unix::fs::symlink("/", home.join(".kube"))?;
+            let run = async |folder: &Path, script: &str| {
+                let mut prof = profile(folder, 20, 4096);
+                prof.use_os_sandbox = true;
+                run_sandboxed_command("/bin/sh", &sh(script), &prof).await
+            };
+            let clone = |from: &str| {
+                // `clonefileat` with both paths from the working folder.
+                format!(
+                    "/usr/bin/perl -e '($f, $t) = @ARGV; exit(syscall(462, -2, $f, -2, $t, 0) != 0)' \
+                     {from} c"
+                )
+            };
+            for attack in [
+                "true",
+                "mv .aws a2",
+                "mv .config c2",
+                "mv .penta p2",
+                "mv .penta/workspace w2",
+                "mv .zsh_history h2",
+                "mv dotfiles d2",
+                "mv dotfiles/ssh/id k",
+                "mv .aws ../out",
+                "ln .aws/credentials l",
+                "ln .zsh_history l",
+                "ln dotfiles/ssh/deep l",
+                &clone(".config"),
+                &clone(".aws"),
+                &clone("dotfiles"),
+            ] {
+                let tried = run(&home, attack).await?;
+                assert_eq!(tried.exit_code == 0, attack == "true", "{attack}");
+                let found = run(&home, "/usr/bin/grep -rsl SECRET . ; cat src/a").await?;
+                assert_eq!((&*found.stdout, &*found.stderr), ("plain", ""), "{attack}");
+            }
+            // The clone call itself works where nothing is denied.
+            let work = format!(
+                "{} && rm -r c && mkdir .config/new && echo x >.config/new/f \
+                 && mv .config/new .config/old && mv src s2 && ln s2/a hard && cat hard \
+                 && git init -q . && git add s2 \
+                 && git -c user.name=a -c user.email=a@b commit -qm x && rm -r s2",
+                clone("src")
+            );
+            let worked = run(&home, &work).await?;
+            assert_eq!(
+                (worked.exit_code, &*worked.stdout),
+                (0, "plain"),
+                "{}",
+                worked.stderr
+            );
+            // A working folder inside Penta's own folder can be used, and only it.
+            let worked = run(&inside, "echo x >f && mv f g && cat g").await?;
+            assert_eq!(
+                (worked.exit_code, &*worked.stdout),
+                (0, "x\n"),
+                "{}",
+                worked.stderr
+            );
+            assert_ne!(run(&inside, "cat ../../settings").await?.exit_code, 0);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_run_whose_tag_folder_cannot_be_made_is_not_started_and_says_so()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "a_run_whose_tag_folder_cannot_be_made_is_not_started_and_says_so";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            let tags = run_tag_dir();
+            std::fs::create_dir_all(tags.parent().ok_or("no parent")?)?;
+            std::fs::write(&tags, "a file in its place")?;
+            let dir = temp_dir("no-tags")?;
+            let mut prof = profile(&dir, 20, 4096);
+            prof.use_os_sandbox = cfg!(target_os = "macos");
+            let (_, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let args = sh("touch started");
+            let refused = run_sandboxed_command_streaming("/bin/sh", &args, &prof, cb, rx)
+                .await
+                .err()
+                .ok_or("it ran")?
+                .to_string();
+            assert!(refused.contains("the run was not started"), "{refused}");
+            assert!(refused.contains(&tags.display().to_string()), "{refused}");
+            assert!(!dir.join("started").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
+        /// Live on macOS: a folder denied before it exists, and a credential store that is a
+        /// link, are unreadable by every name, and allowing the tag folder does not open it.
+        #[tokio::test]
+        async fn a_denied_folder_is_unreadable_by_every_name()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let temp = tempfile::tempdir()?;
+            let real = std::fs::canonicalize(temp.path())?.join("real");
+            let link = real.with_file_name("link");
+            let wd = real.join("runs/r");
+            std::fs::create_dir_all(&wd)?;
+            std::os::unix::fs::symlink(&real, &link)?;
+            let cat = |file: PathBuf| vec![file.display().to_string()];
+
+            let mut prof = profile(&wd, 20, 4096);
+            prof.use_os_sandbox = true;
+            prof.deny_read = vec![link.join("penta")];
+            prof.allow_read = vec![run_tag_dir()];
+            for (file, readable) in [
+                (real.join("penta/store.db"), false),
+                (link.join("penta/store.db"), false),
+                (real.join("notes.txt"), true),
+                (run_tag_dir().join("probe"), false),
+            ] {
+                let _ = std::fs::remove_dir_all(real.join("penta"));
+                let (mut cmd, _) =
+                    build_sandboxed_command("/bin/cat", &cat(file.clone()), &prof, true)?;
+                std::fs::create_dir_all(real.join("penta"))?;
+                std::fs::write(&file, "x")?;
+                let out = cmd.output().await?;
+                assert_eq!(out.status.success(), readable, "{}", file.display());
+            }
+            std::fs::remove_file(run_tag_dir().join("probe"))?;
+
+            let (home, keys) = (real.join("home"), real.join("dotfiles/ssh"));
+            std::fs::create_dir_all(&home)?;
+            std::fs::create_dir_all(&keys)?;
+            std::fs::write(keys.join("id"), "x")?;
+            std::os::unix::fs::symlink(&keys, home.join(".ssh"))?;
+            // One whose target is made later, as on a disk that is not there yet, and a history
+            // file that is switched off.
+            let late = real.join("disk/aws");
+            std::os::unix::fs::symlink("../disk/aws", home.join(".aws"))?;
+            std::os::unix::fs::symlink("../gone/../disk/azure", home.join(".azure"))?;
+            std::os::unix::fs::symlink("/dev/null", home.join(".python_history"))?;
+            // One that leads nowhere until a folder takes its place.
+            std::os::unix::fs::symlink(".gnupg", home.join(".gnupg"))?;
+            let linked = link.join("home");
+            let rules = render_macos_seatbelt_profile_with_home(&wd, false, Some(&linked));
+            std::fs::remove_file(home.join(".gnupg"))?;
+            std::fs::create_dir(home.join(".gnupg"))?;
+            std::fs::write(home.join(".gnupg/key"), "x")?;
+            std::fs::create_dir_all(&late)?;
+            std::fs::write(late.join("credentials"), "x")?;
+            std::fs::write(real.join("disk/azure"), "x")?;
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &rules, "/bin/sh", "-c"])
+                .arg("cat </dev/null && git init -q .")
+                .current_dir(&wd)
+                .env("HOME", &wd)
+                .env("TMPDIR", &wd)
+                .output()?;
+            assert!(
+                out.status.success() && wd.join(".git").is_dir(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for (file, readable) in [
+                (late.join("credentials"), false),
+                (real.join("disk/azure"), false),
+                (home.join(".aws/credentials"), false),
+                (home.join(".gnupg/key"), false),
+                (keys.join("id"), false),
+                (home.join(".ssh/id"), false),
+                (real.join("notes.txt"), true),
+            ] {
+                let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &rules, "/bin/cat"])
+                    .arg(&file)
+                    .output()?;
+                assert_eq!(out.status.success(), readable, "{}", file.display());
+            }
+            Ok(())
+        }
+
+        /// Argument list only: bwrap is not run here.
+        #[test]
+        fn bubblewrap_hides_the_tag_folder_on_the_first_run()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "bubblewrap_hides_the_tag_folder_on_the_first_run";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            assert!(!run_tag_dir().exists());
+            let dir = temp_dir("bwrap-tags")?;
+            let prof = profile(&dir, 20, 4096);
+            let (cmd, _) =
+                build_command_on(SandboxBackend::LinuxBubblewrap, "true", &[], &prof, true)?;
+            let args: Vec<_> = cmd.as_std().get_args().collect();
+            let tags = std::fs::canonicalize(run_tag_dir())?;
+            assert!(
+                args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == tags),
+                "{args:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
         /// Live on macOS (SecExec4 K): with the home folder itself allowed back (a workspace
         /// that is `$HOME`), the credential stores in it stay unreadable.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2106,7 +2527,7 @@ mod tests {
                 return Ok(());
             }
             let dir = temp_dir("unix")?;
-            let sock = PathBuf::from(format!("/tmp/penta-us-{}.sock", std::process::id()));
+            let sock = std::env::temp_dir().join(format!("penta-us-{}.sock", std::process::id()));
             let _ = std::fs::remove_file(&sock);
             let listener = std::os::unix::net::UnixListener::bind(&sock)?;
             let path = sock.display().to_string();

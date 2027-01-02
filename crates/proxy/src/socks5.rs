@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::ProxyError;
 use crate::dial;
 use crate::listener_task::ListenerTask;
+use crate::reach::{TimedStream, WaitedTooLong};
 use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
@@ -324,33 +325,35 @@ async fn handle_socks5_client(
         }
     };
 
-    let mut upstream = match timeout(config.connect_timeout, route.connect(true)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(_)) => {
-            // 0x05 Connection refused
-            send_reply(&mut client, 0x05).await;
-            return Ok(());
-        }
-        Err(_) => {
-            // 0x06 TTL expired / connect timed out
-            send_reply(&mut client, 0x06).await;
+    let upstream = match route.connect_within(config.connect_timeout, true).await {
+        Ok(s) => s,
+        Err(err) => {
+            // 0x06 TTL expired / connect timed out, 0x05 Connection refused
+            let late = err.kind() == std::io::ErrorKind::TimedOut;
+            send_reply(&mut client, if late { 0x06 } else { 0x05 }).await;
             return Ok(());
         }
     };
+    let mut upstream = TimedStream::new(upstream, route.timeouts());
 
     counter.fetch_add(1, Ordering::Relaxed);
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
         .await?;
 
-    let target = format!("{host}:{port}");
-    let no_longer_allowed =
-        policy::until_refused(|| dial::no_longer_allowed(&scope_now(), &target, false));
+    let opened = route.opened();
+    let target = opened.target();
+    let no_longer_allowed = policy::until_refused(|| opened.no_longer_allowed(&scope_now(), false));
     let ended = tokio::select! {
-        copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
-            let (to_up, to_client) = copied?;
-            format!("SOCKS5 tunnel {target} ({to_up}B tx / {to_client}B rx)")
-        }
+        copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => match copied {
+            Ok((to_up, to_client)) => {
+                format!("SOCKS5 tunnel {target} ({to_up}B tx / {to_client}B rx)")
+            }
+            Err(err) => {
+                let late = WaitedTooLong::behind(&err).ok_or(err)?;
+                format!("SOCKS5 closed {target}: {late}")
+            }
+        },
         reason = no_longer_allowed => format!("SOCKS5 closed {target}: {reason}"),
     };
     bus.publish(Actor::System, EventKind::TrafficExchangeCaptured, ended);

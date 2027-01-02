@@ -891,6 +891,10 @@ impl<'a> Run<'a> {
                 ))
                 .await;
             let resp = match sent {
+                // Nothing may be concluded from what is missing in an answer that broke off.
+                Ok(resp) if resp.broke_off() => {
+                    return self.went_silent(resp.cut.map(|cut| cut.to_string()));
+                }
                 Ok(resp) => resp,
                 Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
                     self.fail(err.to_string(), true);
@@ -898,13 +902,7 @@ impl<'a> Run<'a> {
                 }
                 Err(ReplayError::PolicyDenied(reason)) => return self.denied(reason),
                 Err(_) if self.control.is_stopped() => return Asked::Over,
-                Err(err) => {
-                    *lock(&self.last_failure) = Some(err.to_string());
-                    if self.silent.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_SILENT {
-                        self.end(Halt::NoAnswer);
-                    }
-                    return Asked::Silent;
-                }
+                Err(err) => return self.went_silent(Some(err.to_string())),
             };
             self.silent.store(0, Ordering::Relaxed);
             let retry_after = resp.headers.get("retry-after");
@@ -928,6 +926,14 @@ impl<'a> Run<'a> {
             });
         }
         Asked::Over
+    }
+
+    fn went_silent(&self, why: Option<String>) -> Asked {
+        *lock(&self.last_failure) = why;
+        if self.silent.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_SILENT {
+            self.end(Halt::NoAnswer);
+        }
+        Asked::Silent
     }
 
     /// [`Self::ask`] for an answer that decides what every other one means: without it nothing
