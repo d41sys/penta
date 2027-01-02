@@ -2,7 +2,7 @@
 //! (its help and a few more) and its element, so the search filters the rows of every section
 //! from the same strings the row shows.
 
-use weft::{Act, Cx, El, col};
+use weft::{Act, Cx, Edges, El, col};
 
 use ui::{self, Kind, Size, Tokens, UiState, form, space, text};
 
@@ -71,7 +71,10 @@ impl<S: 'static> Row<S> {
                 .w_full()
                 .child(self.el)
                 .child(error.w_full())
-                .pad_bottom(Tokens::of(cx.theme()).block);
+                .pad_edges(Edges {
+                    bottom: Tokens::of(cx.theme()).block,
+                    ..Edges::default()
+                });
         }
         self
     }
