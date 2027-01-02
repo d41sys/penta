@@ -1273,7 +1273,8 @@ mod tests {
             seeds_text: "https://shop.test/?q=1".into(),
             ..WizardState::default()
         };
-        let wrong: [(ScanKind, fn(&mut WizardState)); 4] = [
+        type Mistype = fn(&mut WizardState);
+        let wrong: [(ScanKind, Mistype); 4] = [
             (ScanKind::Discovery, |w| {
                 w.discovery_max_requests = "1,000".into();
             }),
