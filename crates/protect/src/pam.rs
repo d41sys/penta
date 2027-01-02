@@ -312,7 +312,7 @@ impl LeaseBroker {
     pub fn register_to(&self, name: &str, file: &Path) -> Result<MachineIdentity, LeaseError> {
         let (folder, file) = place(file)?;
         let (identity, secret) = self.register(name)?;
-        let credentials = Zeroizing::new(format!("{}:{}\n", identity.client_id, &*secret));
+        let credentials = Zeroizing::new(format!("{}:{}\n", identity.client_id, *secret));
         if let Err(why) = folder.write_private_atomic(file, credentials.as_bytes()) {
             self.revoke_identity(&identity.client_id)?;
             return Err(why.into());
