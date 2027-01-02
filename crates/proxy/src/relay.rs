@@ -16,7 +16,8 @@ use domain::{
 };
 use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::{Response, StatusCode, Version};
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::{HeaderMap, Response, StatusCode, Version};
 use policy::ScopePolicy;
 use policy::stop::Work;
 use serde_json::json;
@@ -27,8 +28,8 @@ use crate::in_flight::{self, InFlight};
 use crate::pool::Checkin;
 use crate::reach::TimedBody;
 use crate::{
-    HttpExchange, ProxyPipelineControls, ProxyState, ToolSource, encoding, frame_response,
-    maybe_store_blob, note_unverified_tls, passive, put_body, replay,
+    HttpExchange, ProxyPipelineControls, ProxyState, ToolSource, capture_headers, encoding,
+    frame_response, maybe_store_blob, note_unverified_tls, passive, put_body, replay,
 };
 
 /// The longest line of an event stream held back to be searched for injected secrets.
@@ -44,8 +45,38 @@ pub(crate) fn full(bytes: impl Into<Bytes>) -> ProxyBody {
     Either::Left(Full::new(bytes.into()))
 }
 
-/// A response body that is not in memory as a whole.
+/// A whole body and the trailers that came after it.
+pub(crate) fn with_trailers(bytes: Bytes, trailers: Option<HeaderMap>) -> ProxyBody {
+    if trailers.is_none() {
+        return full(bytes);
+    }
+    Either::Right(Streamed::Whole {
+        data: Some(bytes).filter(|bytes| !bytes.is_empty()),
+        trailers,
+    })
+}
+
+/// `trailers` without the secrets sent with the request.
+pub(crate) fn masked(trailers: &HeaderMap, redactor: &protect::ResponseRedactor) -> HeaderMap {
+    let mut shown = HeaderMap::new();
+    for (name, value) in redactor.redact_headers(&capture_headers(trailers)).iter() {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            shown.append(name, value);
+        }
+    }
+    shown
+}
+
+/// A body that is more than bytes in memory.
 pub(crate) enum Streamed {
+    /// In memory, with trailers to follow.
+    Whole {
+        data: Option<Bytes>,
+        trailers: Option<HeaderMap>,
+    },
     /// Read by a task that records it. An error ends the connection without the final chunk, so
     /// the client knows the response was cut.
     Relayed {
@@ -66,6 +97,12 @@ impl Body for Streamed {
     ) -> std::task::Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         use std::task::Poll;
         match &mut *self {
+            Self::Whole { data, trailers } => Poll::Ready(
+                data.take()
+                    .map(Frame::data)
+                    .or_else(|| trailers.take().map(Frame::trailers))
+                    .map(Ok),
+            ),
             Self::Direct(body) => std::pin::Pin::new(body).poll_frame(cx),
             Self::Relayed { frames, end } => match frames.poll_recv(cx) {
                 Poll::Ready(Some(frame)) => Poll::Ready(Some(Ok(frame))),
@@ -715,6 +752,7 @@ struct Capture {
 impl Capture {
     /// Record what was captured, with what `ended` it when that was not the server.
     fn finish(mut self, ended: Option<String>, failed: bool) {
+        self.exchange.response_cut = ended.is_some();
         self.exchange.notes.extend(ended);
         let duration_ms = u64::try_from(self.exchange.started.elapsed().as_millis()).unwrap_or(0);
         self.exchange
@@ -751,6 +789,7 @@ async fn relay(
     // What cut the stream short, and whether that is a failure of the exchange.
     let mut cut = None;
     let mut ended = false;
+    let mut trailers = None;
     'relay: while !ended {
         let next = tokio::select! {
             biased;
@@ -773,7 +812,10 @@ async fn relay(
         let chunk = match next {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(data) => scrub.push(data),
-                Err(_) => continue,
+                Err(last) => {
+                    trailers = last.into_trailers().ok();
+                    continue;
+                }
             },
             Some(Err(err)) => Err(format!("{CUT_BODY_REASON}: {err}")),
             None => {
@@ -834,9 +876,17 @@ async fn relay(
         Some((reason, failed)) => (Some(reason), failed),
         None => (None, false),
     };
+    let whole = reason.is_none();
     let _ = client.end.send(reason.clone().map(std::io::Error::other));
     if let Some(capture) = capture {
         capture.finish(reason, failed);
+    }
+    if let Some(trailers) = trailers.filter(|_| whole) {
+        let trailers = match &scrub.redactor {
+            Some(redactor) => masked(&trailers, redactor),
+            None => trailers,
+        };
+        let _ = client.frames.send(Frame::trailers(trailers)).await;
     }
 }
 

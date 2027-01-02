@@ -8,6 +8,8 @@ use proxy::{ProxyConfig, ProxyStartOptions, start_proxy_with_options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::proxy_messages::{greet, greeting_server};
+
 /// Upstream that answers each connection with its first request line.
 async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -79,6 +81,34 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
 
     assert!(running.intercept.list_pending().is_empty());
     assert!(store.list_traffic(10)?.is_empty());
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_out_of_scope_websocket_passes_through_unrecorded() -> Result<(), Box<dyn Error>> {
+    let upstream = greeting_server().await?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let running = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], true).for_operator(),
+        store.clone(),
+        BlobStore::open(dir.path().join("blobs"))?,
+        EventBus::new(),
+        "passthrough-ws",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+    let mut client = TcpStream::connect(running.addr).await?;
+    let host = upstream.to_string();
+    greet(&mut client, &format!("http://{host}/chat"), &host).await?;
+    assert!(store.list_traffic(10)?.is_empty());
+    assert!(store.list_ws_connections(10)?.is_empty());
+    drop(client);
     running.shutdown().await;
     Ok(())
 }

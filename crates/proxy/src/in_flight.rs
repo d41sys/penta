@@ -149,38 +149,77 @@ impl InFlightSlot {
         Ok(())
     }
 
-    /// Store the body Intercept changed before it is sent.
+    /// Write the request as Intercept changed it on its row, before it is sent.
     ///
     /// # Errors
     /// Why it cannot be recorded; the caller refuses the request.
-    pub(crate) fn edited_body(&mut self, body: &Bytes) -> Result<(), String> {
+    pub(crate) fn edited_request(
+        &mut self,
+        method: &str,
+        path_and_query: &str,
+        headers: &HeaderList,
+        body: &[u8],
+    ) -> Result<(), String> {
         let Some(row) = &mut self.0 else {
             return Ok(());
         };
         let cannot = |why: &dyn std::fmt::Display| {
             format!(
-                "Penta did not send this request: it cannot record the edited body ({why}). \
+                "Penta did not send this request: it cannot record the edited request ({why}). \
                  Free disk space or make the workspace writable."
             )
         };
+        let store = &row.state.store;
+        // Gone when History was cleared meanwhile.
+        let Some(mut record) = store
+            .get_traffic_by_id(row.traffic_id)
+            .map_err(|err| cannot(&err))?
+        else {
+            return Ok(());
+        };
+        let body = Bytes::copy_from_slice(body);
         // Pinned until the row names it.
         let pin = domain::blobs::pin();
-        match maybe_store_blob(&row.state, body, &pin) {
-            Ok(Some(hash)) => {
-                row.state
-                    .store
-                    .set_pending_request_body(row.traffic_id, &hash)
-                    .map_err(|e| cannot(&e))?;
-                row.unstored.clear();
-                Ok(())
-            }
+        let (hash, unstored) = match maybe_store_blob(&row.state, &body, &pin) {
+            Ok(hash) => (hash, String::new()),
             Err(err @ domain::BlobError::Io(_)) => {
-                row.state.store.refused_for_body();
-                Err(cannot(&err))
+                store.refused_for_body();
+                return Err(cannot(&err));
             }
-            // Over a configured limit: sent, and the finished row says so.
-            Ok(None) | Err(_) => Ok(()),
+            // Over a configured limit: sent, and the row says so.
+            Err(err) => (None, format!("request body not stored: {err}")),
+        };
+        record.method = method.to_string();
+        record.path = path_and_query.to_string();
+        record.request_headers_json = headers.to_json();
+        record.request_blob_hash = hash;
+        record.request_body_missing = !unstored.is_empty();
+        record.state_reason.clone_from(&unstored);
+        let req_text = encoding::decode_body_for_text(
+            headers.get_joined("content-encoding").as_deref(),
+            &body,
+        );
+        let written = store.edit_pending_request(row.traffic_id, &record, &req_text);
+        drop(pin);
+        if !matches!(written, Ok(true)) {
+            // Nothing names the body just written.
+            if let Some(hash) = record.request_blob_hash {
+                let _ = store.discard_blobs(&[hash], &row.state.blobs);
+            }
+            return written.map(drop).map_err(|err| cannot(&err));
         }
+        row.unstored = unstored;
+        // The same exchange again, so that whoever shows the row reads it once more.
+        row.state.bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeStarted,
+            format!(
+                "{method} {}{path_and_query} -> pending, edited",
+                record.host
+            ),
+            json!({ "traffic_id": row.traffic_id, "arriving": true }),
+        );
+        Ok(())
     }
 
     /// Say `note` on the row, after what it says already, however it ends.

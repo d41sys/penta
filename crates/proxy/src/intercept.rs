@@ -171,6 +171,8 @@ pub enum InterceptResolveError {
         held: String,
         edited: String,
     },
+    #[error("Intercept #{id} is still held: {reason}.")]
+    InvalidHeader { id: u64, reason: String },
 }
 
 /// Facts about the exchange that rules can test, independent of the phase being paused.
@@ -941,8 +943,8 @@ impl InterceptController {
             .collect()
     }
 
-    /// Resolve a paused intercept by ID. A request edit that aims the message at another target
-    /// is refused and the message stays held.
+    /// Resolve a paused intercept by ID. A request edit that aims the message at another target,
+    /// or an edit with a header HTTP cannot carry, is refused and the message stays held.
     pub fn resolve(
         &self,
         id: u64,
@@ -953,6 +955,10 @@ impl InterceptController {
             let entry = map.get(&id).ok_or(InterceptResolveError::NotPending(id))?;
             if entry.snapshot.phase == InterceptPhase::Request {
                 check_request_target(&entry.snapshot, &mut resolution)?;
+            }
+            if let InterceptResolution::Modify { headers, .. } = &resolution {
+                crate::egress::validate_header_list(headers)
+                    .map_err(|reason| InterceptResolveError::InvalidHeader { id, reason })?;
             }
             map.remove(&id)
                 .ok_or(InterceptResolveError::NotPending(id))?

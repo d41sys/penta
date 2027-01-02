@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(20);
 type Row = domain::TrafficRecord;
 
 /// The newest row, once it is no longer pending.
-async fn finished(store: &WorkspaceStore) -> Result<Row, Box<dyn std::error::Error>> {
+pub async fn finished(store: &WorkspaceStore) -> Result<Row, Box<dyn std::error::Error>> {
     tokio::time::timeout(WAIT, async {
         loop {
             if let Some(row) = store.list_traffic(1)?.pop()
@@ -42,7 +42,7 @@ async fn finished(store: &WorkspaceStore) -> Result<Row, Box<dyn std::error::Err
     .map_err(Into::into)
 }
 
-fn stored(blobs: &BlobStore, row: &Row) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub fn stored(blobs: &BlobStore, row: &Row) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(blobs.get(row.response_blob_hash.as_deref().ok_or("no body")?)?)
 }
 
@@ -71,7 +71,7 @@ fn ok_head(length: usize, extra: &str) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n{extra}\r\n")
 }
 
-async fn start(
+pub async fn start(
     tag: &str,
     store: &WorkspaceStore,
 ) -> Result<(ProxyInFolder, BlobStore), Box<dyn std::error::Error>> {
@@ -152,11 +152,12 @@ async fn trailers_pass_through_over_http2() -> TestResult {
         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .serve_connection(
                 TokioIo::new(stream),
-                service_fn(|_: Request<hyper::body::Incoming>| async {
+                service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let said = Bytes::copy_from_slice(&req.uri().path().as_bytes()[1..]);
                     let mut trailers = hyper::HeaderMap::new();
                     trailers.insert("grpc-status", hyper::header::HeaderValue::from_static("0"));
                     let frames = [
-                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from("message"))),
+                        Ok::<_, std::convert::Infallible>(Frame::data(said)),
                         Ok(Frame::trailers(trailers)),
                     ];
                     Ok::<_, std::convert::Infallible>(Response::new(StreamBody::new(
@@ -170,19 +171,30 @@ async fn trailers_pass_through_over_http2() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let (proxy, _) = start("trailers", &store).await?;
     let mut sender = h2(&proxy, addr.port()).await?;
-    let req = Request::get(format!("https://localhost:{}/", addr.port()))
-        .body(Full::new(Bytes::new()))?;
-    let body = sender
-        .send_request(req)
-        .await?
-        .into_body()
-        .collect()
-        .await?;
-    assert_eq!(
-        body.trailers().and_then(|t| t.get("grpc-status")),
-        Some(&hyper::header::HeaderValue::from_static("0"))
-    );
-    assert_eq!(body.to_bytes(), "message");
+    // As it arrives, then held whole for a rule that leaves it alone and one that changes it.
+    for (rule, sent, expected) in [
+        (false, "message", "message"),
+        (true, "message", "message"),
+        (true, "aaaa", "bbbb"),
+    ] {
+        if rule {
+            proxy.rewrite.upsert_rule(body_rule())?;
+        }
+        let req = Request::get(format!("https://localhost:{}/{sent}", addr.port()))
+            .body(Full::new(Bytes::new()))?;
+        let body = sender
+            .send_request(req)
+            .await?
+            .into_body()
+            .collect()
+            .await?;
+        assert_eq!(
+            body.trailers().and_then(|t| t.get("grpc-status")),
+            Some(&hyper::header::HeaderValue::from_static("0")),
+            "{sent}, rule {rule}"
+        );
+        assert_eq!(body.to_bytes(), expected);
+    }
     proxy.shutdown().await;
     Ok(())
 }

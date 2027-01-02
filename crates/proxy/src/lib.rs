@@ -98,6 +98,7 @@ pub mod ws_workbench;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -107,7 +108,7 @@ use domain::{
     Actor, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
     TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
 };
-use http_body_util::{BodyExt, Either, Full};
+use http_body_util::{BodyExt, Either};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -1233,7 +1234,7 @@ async fn read_client_hello(stream: &mut TcpStream) -> Result<(Vec<u8>, Option<St
     }
 }
 
-/// A client stream whose first bytes were already read (the ClientHello) and are replayed.
+/// A stream whose first bytes were already read and are replayed.
 struct PrefixedStream<S> {
     prefix: Bytes,
     inner: S,
@@ -1375,7 +1376,7 @@ async fn forward_http_exchange(
     {
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
-                Ok((stream, route)) => (stream, route.timeouts()),
+                Ok(connected) => connected,
                 Err(refusal) => {
                     if matches!(refusal, Refusal::Own(_)) {
                         let _ = in_flight.begin(
@@ -1399,7 +1400,7 @@ async fn forward_http_exchange(
         if state.stopped.is_now() {
             return stopped_response();
         }
-        return passthrough_http(req, upstream, &host_port, &path_and_query).await;
+        return passthrough_http(req, state, upstream, &host_port, &path_and_query).await;
     }
     let decision = initial_policy.evaluate_http_request(&host_port, &path_and_query, &method_str);
     match decision {
@@ -1528,14 +1529,14 @@ async fn forward_http_exchange(
     }
 
     let (parts, mut body) = req.into_parts();
-    let mut req_bytes = match read_incoming_body_bounded(
+    let (mut req_bytes, req_trailers) = match read_whole_bounded(
         &parts.headers,
         &mut body,
         MAX_ACCEPTED_BODY_BYTES,
     )
     .await
     {
-        Ok(bytes) => bytes,
+        Ok(read) => read,
         Err(BoundedBodyError::TooLarge { limit }) => {
             let scheme = if upstream_tls { "https" } else { "http" };
             if !untouched
@@ -1581,20 +1582,26 @@ async fn forward_http_exchange(
     }
 
     // 1. Request-phase compiled rewrite rules.
-    // A body rule reads the plain bytes, so a compressed request is unpacked for it.
-    if req_headers.contains("content-encoding")
+    // A body rule reads the plain bytes, so a compressed request is unpacked for it. One that
+    // stays packed is no text for a rule to change.
+    let still_packed = if req_headers.contains("content-encoding")
         && rewrite.request_body_rule_applies(
             &method_str,
             &host_port,
             &path_and_query,
             rewrite_in_scope,
-        )
-        && !encoding::unpack_body(&mut req_headers, &mut req_bytes, MAX_ACCEPTED_BODY_BYTES)
-    {
+        ) {
+        encoding::try_unpack_body(&mut req_headers, &mut req_bytes, MAX_ACCEPTED_BODY_BYTES).err()
+    } else {
+        None
+    };
+    let still_packed = still_packed
+        .map(|err| format!("body rules not applied: the request could not be unpacked: {err}"));
+    if let Some(why) = &still_packed {
         state.bus.publish(
             Actor::System,
             EventKind::AssetUpdated,
-            format!("{host_port}{path_and_query}: request body rules skipped, the body could not be decoded"),
+            format!("{host_port}{path_and_query}: {why}"),
         );
     }
     // Without the key only a handle the text of a rule holds is filled. One that appears any
@@ -1608,14 +1615,24 @@ async fn forward_http_exchange(
     };
     let before_rules = (!rule_handles.is_empty())
         .then(|| WrittenHandles::of(&url_of(&path_and_query), &req_headers, &req_bytes));
-    let req_trace = rewrite.apply_request(
-        &mut method_str,
-        &host_port,
-        &mut path_and_query,
-        &mut req_headers,
-        &mut req_bytes,
-        rewrite_in_scope,
-    );
+    let req_trace = if still_packed.is_some() {
+        rewrite.apply_request_head(
+            &mut method_str,
+            &host_port,
+            &mut path_and_query,
+            &mut req_headers,
+            rewrite_in_scope,
+        )
+    } else {
+        rewrite.apply_request(
+            &mut method_str,
+            &host_port,
+            &mut path_and_query,
+            &mut req_headers,
+            &mut req_bytes,
+            rewrite_in_scope,
+        )
+    };
     let from_rules = before_rules.map(|before| {
         let after = WrittenHandles::of(&url_of(&path_and_query), &req_headers, &req_bytes);
         let applied = req_trace
@@ -1718,6 +1735,9 @@ async fn forward_http_exchange(
         return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
     req_as_received.say(in_flight, "request");
+    if let Some(why) = still_packed {
+        in_flight.note(why);
+    }
 
     // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler, nor
     // for what passes through)
@@ -1755,6 +1775,7 @@ async fn forward_http_exchange(
     let intercept_response = request_resolution
         .as_ref()
         .is_some_and(InterceptResolution::intercepts_response);
+    let mut edited_here = false;
     match request_resolution {
         None | Some(InterceptResolution::Forward { .. }) => {}
         Some(InterceptResolution::Modify {
@@ -1780,16 +1801,8 @@ async fn forward_http_exchange(
                     Ok(bytes) => req_bytes = bytes,
                     Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
                 }
-                if let Err(why) = in_flight.edited_body(&Bytes::copy_from_slice(&req_bytes)) {
-                    return in_flight
-                        .fail_with_response(error_response(StatusCode::SERVICE_UNAVAILABLE, &why))
-                        .await;
-                }
             }
-            if let Err(err) = egress::validate_request_target_path(&path_and_query) {
-                return error_response(StatusCode::BAD_REQUEST, &err);
-            }
-            edited = true;
+            edited_here = true;
         }
         Some(InterceptResolution::Drop { reason }) => {
             if let Some(pending) = in_flight.take() {
@@ -1804,6 +1817,24 @@ async fn forward_http_exchange(
         req_bytes.len(),
         parts.version,
     );
+    // On the row before anything can refuse it or fail: that is what was to be sent.
+    if edited_here {
+        edited = true;
+        if let Err(why) =
+            in_flight.edited_request(&method_str, &path_and_query, &req_headers, &req_bytes)
+        {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
+        }
+        if let Err(err) = egress::validate_request_target_path(&path_and_query) {
+            return error_response(StatusCode::BAD_REQUEST, &err);
+        }
+    }
+    let Ok(wire_method) = Method::from_bytes(method_str.as_bytes()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("'{method_str}' is not an HTTP method: the request was not sent"),
+        );
+    };
     let full_target_url = url_of(&path_and_query);
 
     // Interception may outlast a scope change, and rewrite/hooks/intercept can change method or path.
@@ -1938,7 +1969,6 @@ async fn forward_http_exchange(
         ),
         _ => (wire_path.clone(), None),
     };
-    let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
     // An HTTP/2 client names the target in `:authority`; HTTP/1 falls back to `host:port`. One
     // that names another host was judged as a `Host` line, and is not used if that is gone.
     let authority = parts
@@ -2007,13 +2037,21 @@ async fn forward_http_exchange(
             wire_req_bytes.len(),
             version,
         );
+        // HTTP/1 has trailers only where a `Trailer` line names them, and only in chunks.
+        let trailers = req_trailers
+            .clone()
+            .filter(|_| version == Version::HTTP_2 || wire_headers.contains("trailer"));
+        if trailers.is_some() && version != Version::HTTP_2 {
+            wire_headers.remove("content-length");
+            wire_headers.push("Transfer-Encoding", "chunked");
+        }
         let upstream_req = match build_upstream_request(
             wire_method.clone(),
             &wire_uri,
             (&wire_headers, &req_as_received),
             &authority,
             proxy_auth_hdr.as_deref(),
-            wire_req_bytes.clone(),
+            relay::with_trailers(wire_req_bytes.clone(), trailers),
             version,
         ) {
             Ok(req) => req,
@@ -2259,6 +2297,7 @@ async fn forward_http_exchange(
     // Why the body is not the one the server sent.
     let mut too_large = None;
     let mut resp_bytes = Vec::new();
+    let mut resp_trailers = None;
     // Whether what has to be read whole turns out to be over the limit.
     let mut over = holds
         && !method_str.eq_ignore_ascii_case("HEAD")
@@ -2275,12 +2314,13 @@ async fn forward_http_exchange(
         };
         match next {
             None => break,
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => {
                     over = resp_bytes.len().saturating_add(data.len()) > MAX_ACCEPTED_BODY_BYTES;
                     resp_bytes.extend_from_slice(&data);
                 }
-            }
+                Err(last) => resp_trailers = last.into_trailers().ok(),
+            },
             Some(Err(err)) => {
                 let reason = format!(
                     "{CUT_BODY_REASON} after {} bytes (status {status_code}): {err}",
@@ -2465,6 +2505,9 @@ async fn forward_http_exchange(
 
     // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
     let withheld = vault_injected.as_ref().and_then(|inj| {
+        if let Some(trailers) = &mut resp_trailers {
+            *trailers = relay::masked(trailers, &inj.redactor);
+        }
         redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
     });
     let withheld = withheld.or_else(|| {
@@ -2492,16 +2535,42 @@ async fn forward_http_exchange(
     resp_headers = hook_resp.headers;
     resp_bytes = hook_resp.body;
 
-    // 3. Response-phase compiled rewrite rules
-    let resp_trace = rewrite.apply_response(
-        &method_str,
-        &host_port,
-        &path_and_query,
-        &mut status_code,
-        &mut resp_headers,
-        &mut resp_bytes,
-        rewrite_in_scope,
-    );
+    // 3. Response-phase compiled rewrite rules. A body that is still packed is no text for a
+    // rule to change.
+    let still_packed = if resp_headers.contains("content-encoding")
+        && rewrite.response_body_rule_applies(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            status_code,
+            rewrite_in_scope,
+        ) {
+        encoding::try_unpack_body(&mut resp_headers, &mut resp_bytes, MAX_ACCEPTED_BODY_BYTES).err()
+    } else {
+        None
+    };
+    let resp_trace = if still_packed.is_some() {
+        rewrite.apply_response_head(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            &mut status_code,
+            &mut resp_headers,
+            rewrite_in_scope,
+        )
+    } else {
+        rewrite.apply_response(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            &mut status_code,
+            &mut resp_headers,
+            &mut resp_bytes,
+            rewrite_in_scope,
+        )
+    };
+    let still_packed = still_packed
+        .map(|err| format!("body rules not applied: the response could not be unpacked: {err}"));
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
     edited |= !resp_trace.is_empty();
 
@@ -2590,7 +2659,12 @@ async fn forward_http_exchange(
         remote_ip,
         upstream_cert_error,
         response_cut: cut.is_some(),
-        notes: withheld.into_iter().chain(too_large).chain(cut).collect(),
+        notes: withheld
+            .into_iter()
+            .chain(too_large)
+            .chain(still_packed)
+            .chain(cut)
+            .collect(),
     };
     let (method_str, mut resp_headers) =
         exchange.record(&resp_bytes_obj, dropped, failed, duration_ms);
@@ -2609,14 +2683,20 @@ async fn forward_http_exchange(
             parts.version,
         );
     }
+    // A length would leave no room for them in HTTP/1.
+    if resp_trailers.is_some() {
+        resp_headers.remove("content-length");
+    }
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
     for (name, value) in resp_as_received.lines(&resp_headers) {
         client_resp = client_resp.header(name, value);
     }
-    client_resp.body(full(resp_bytes_obj)).unwrap_or_else(|_| {
-        error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
-    })
+    client_resp
+        .body(relay::with_trailers(resp_bytes_obj, resp_trailers))
+        .unwrap_or_else(|_| {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
+        })
 }
 
 /// The assessment User-Agent, when one is set for the upgrade's origin.
@@ -2723,6 +2803,9 @@ async fn handle_websocket_upgrade(
         .await
     }
 }
+
+/// How long the body of a refused WebSocket may take where the workspace sets no limit.
+const REFUSED_UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[allow(clippy::too_many_arguments)]
 async fn complete_ws_tunnel<S>(
@@ -2845,16 +2928,22 @@ where
         .unwrap_or(502);
 
     let mut resp_headers = HeaderList::new();
-    let mut resp_builder =
-        Response::builder().status(StatusCode::from_u16(status_num).unwrap_or(StatusCode::OK));
+    let mut received = hyper::HeaderMap::new();
     for line in lines {
         if let Some(colon) = line.iter().position(|b| *b == b':') {
-            let key = String::from_utf8_lossy(line[..colon].trim_ascii());
+            let key = line[..colon].trim_ascii();
             let value = line[colon + 1..].trim_ascii();
-            resp_builder = resp_builder.header(&*key, value);
-            resp_headers.push(key, String::from_utf8_lossy(value));
+            if let (Ok(name), Ok(value)) = (
+                hyper::header::HeaderName::from_bytes(key),
+                hyper::header::HeaderValue::from_bytes(value),
+            ) {
+                received.append(name, value);
+            }
+            resp_headers.push(String::from_utf8_lossy(key), String::from_utf8_lossy(value));
         }
     }
+    let resp_as_received = AsReceived::of(&received);
+    resp_as_received.say(&mut pending, "response");
 
     state.pipeline_snapshot().record_egress_status(
         host_port,
@@ -2862,7 +2951,72 @@ where
         resp_headers.get("retry-after"),
     );
 
+    let mut opened_socket = None;
+    let mut body = Bytes::new();
+    // Why the whole of a refusal's body is not here.
+    let mut cut = None;
+    if status_num == 101 {
+        opened_socket = Some((upstream, header_buf[header_end..].to_vec()));
+    } else {
+        let mut refusal = raw_http::RawConn::new(raw_http::RawLink {
+            io: Box::new(PrefixedStream {
+                prefix: Bytes::from(header_buf),
+                inner: upstream,
+            }),
+            cert_error: None,
+            remote_ip: String::new(),
+            timeouts,
+        });
+        let read = tokio::select! {
+            read = refusal.read_answer(REFUSED_UPGRADE_TIMEOUT, false) => {
+                read.map_err(|err| err.to_string())
+            }
+            () = state.stopped.wait() => Err(STOPPED.to_string()),
+        };
+        match read {
+            Ok(answer) => {
+                let over =
+                    !answer.reusable && answer.body.len() == raw_http::MAX_RAW_RESPONSE_BYTES;
+                cut = answer.cut.or_else(|| {
+                    over.then(|| {
+                        format!(
+                            "{CUT_BODY_REASON} after {} bytes: that is the most that is read of a \
+                             refused WebSocket",
+                            answer.body.len()
+                        )
+                    })
+                });
+                body = Bytes::from(answer.body);
+            }
+            Err(why) => cut = Some(format!("{CUT_BODY_REASON}: {why}")),
+        }
+        // Its chunks are undone, and a cut one is shorter than it said.
+        frame_response(
+            &mut resp_headers,
+            status_num,
+            "GET",
+            body.len(),
+            Version::HTTP_11,
+        );
+    }
+
     let traffic_id = pending.take().and_then(|row| {
+        // Pinned until the row names it.
+        let blob_pin = domain::blobs::pin();
+        let mut unstored = replay::Unstored::default();
+        let response_blob_hash = maybe_store_blob(&state, &body, &blob_pin).unwrap_or_else(|err| {
+            unstored.add("response", &err);
+            None
+        });
+        let coding = resp_headers.get_joined("content-encoding");
+        let resp_text = if status_num == 101 {
+            "websocket-upgrade".to_string()
+        } else if cut.is_some() {
+            encoding::decode_cut_body_for_text(coding.as_deref(), &body)
+        } else {
+            encoding::decode_body_for_text(coding.as_deref(), &body)
+        };
+        let whole = cut.is_none() && unstored.failed.is_empty();
         let record = TrafficRecord {
             request_body_missing: false,
             id: 0,
@@ -2872,16 +3026,26 @@ where
             path: path_and_query.to_string(),
             status_code: status_num,
             request_blob_hash: None,
-            response_blob_hash: None,
+            response_blob_hash,
             request_headers_json: req_headers.to_json(),
             response_headers_json: resp_headers.to_json(),
             scheme,
             tool: traffic_tool(state.from_crawler),
             http_version: "HTTP/1.1".to_string(),
-            state: TrafficState::Complete,
-            state_reason: String::new(),
+            state: if whole {
+                TrafficState::Complete
+            } else {
+                TrafficState::Failed
+            },
+            state_reason: cut
+                .into_iter()
+                .chain(unstored.notes)
+                .collect::<Vec<_>>()
+                .join("; "),
         };
-        match row.complete(&record, "", "websocket-upgrade", 0) {
+        let completion = row.complete(&record, "", &resp_text, 0);
+        drop(blob_pin);
+        match completion {
             in_flight::Completion::Recorded(id) => {
                 let _ = state.store.set_traffic_provenance(
                     id,
@@ -2905,15 +3069,21 @@ where
                 );
                 Some(id)
             }
-            in_flight::Completion::Gone | in_flight::Completion::Failed => None,
+            in_flight::Completion::Gone => {
+                // The pending row was deleted meanwhile: nothing names the body just written.
+                if let Some(hash) = record.response_blob_hash {
+                    let _ = state.store.discard_blobs(&[hash], &state.blobs);
+                }
+                None
+            }
+            in_flight::Completion::Failed => None,
         }
     });
     if let (Some(id), Some(err)) = (traffic_id, cert_error.as_deref()) {
         note_unverified_tls(&state.store, id, err);
     }
 
-    let trailing = header_buf[header_end..].to_vec();
-    if status_num == 101 {
+    if let Some((upstream, trailing)) = opened_socket {
         let on_upgrade = hyper::upgrade::on(req);
         // For WebSocket rules marked "only in-scope items": a declared scope only.
         let in_scope = in_scope(ScopePolicy::url_in_declared_scope);
@@ -2952,8 +3122,13 @@ where
         });
     }
 
-    resp_builder
-        .body(full(Bytes::new()))
+    let mut answer =
+        Response::builder().status(StatusCode::from_u16(status_num).unwrap_or(StatusCode::OK));
+    for (name, value) in resp_as_received.lines(&resp_headers) {
+        answer = answer.header(name, value);
+    }
+    answer
+        .body(full(body))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws upgrade response failed"))
 }
 
@@ -2968,7 +3143,10 @@ async fn handle_connect(
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
     };
     let host = authority.host().to_string();
-    let port = authority.port_u16().unwrap_or(443);
+    let port = match named_port(authority, 443) {
+        Ok(port) => port,
+        Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
+    };
     // What the client calls itself, to tell one that refuses the certificate from another.
     let client_name = req
         .headers()
@@ -2986,26 +3164,14 @@ async fn handle_connect(
             }
             // A tunnel to Penta itself; one that would be decrypted is refused at its first
             // request instead.
-            let mut in_flight = InFlightSlot::default();
-            let _ = in_flight.begin(
-                &state,
-                &ExchangeStart {
-                    scheme: "https",
-                    host_port: &format!("{host}:{port}"),
-                    method: "CONNECT",
-                    path_and_query: "",
-                    headers: &capture_headers(req.headers()),
-                    body: &[],
-                    body_omitted: None,
-                    tool: traffic_tool(state.from_crawler),
-                    http_version: in_flight::version_label(req.version()),
-                },
-            );
+            let headers = capture_headers(req.headers());
+            let mut in_flight = connect_row(&state, &host, port, &headers, req.version());
             return in_flight.fail_with_response(refusal.into_response()).await;
         }
     };
 
     tokio::spawn(async move {
+        let (headers, version) = (capture_headers(req.headers()), req.version());
         let Ok(upgraded) = hyper::upgrade::on(req).await else {
             return;
         };
@@ -3018,8 +3184,45 @@ async fn handle_connect(
                     .await;
             }
             TlsPlan::Mitm(server_cfg) => {
-                let target = (host, port);
-                serve_mitm(client, server_cfg, state, target, client_name, has_key).await;
+                let mut first = [0_u8; 1];
+                let read = tokio::select! {
+                    read = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, client.read(&mut first)) => read,
+                    () = state.stopped.wait() => return,
+                };
+                let unread = match read {
+                    // Opened ahead of need, and not needed.
+                    Ok(Ok(0) | Err(_)) => None,
+                    Ok(Ok(_)) => {
+                        let target = (host.clone(), port);
+                        let client = PrefixedStream {
+                            prefix: Bytes::copy_from_slice(&first),
+                            inner: client,
+                        };
+                        let state = Arc::clone(&state);
+                        if first[0] == TLS_HANDSHAKE_RECORD {
+                            serve_mitm(client, server_cfg, state, target, client_name, has_key)
+                                .await;
+                            None
+                        } else {
+                            // As a browser does for `ws://`.
+                            serve_tunnel(client, state, target, false, has_key)
+                                .await
+                                .map(|why| {
+                                    format!("what the client sent is neither TLS nor HTTP: {why}")
+                                })
+                        }
+                    }
+                    Err(_) => Some(format!(
+                        "the client sent nothing within {} seconds: Penta reads TLS and HTTP, \
+                         where the client speaks first",
+                        CLIENT_HELLO_TIMEOUT.as_secs()
+                    )),
+                };
+                if let Some(why) = unread
+                    && let Some(row) = connect_row(&state, &host, port, &headers, version).take()
+                {
+                    row.fail(&why);
+                }
             }
         }
     });
@@ -3032,11 +3235,37 @@ async fn handle_connect(
         })
 }
 
-/// What the proxy does with a TLS connection to `host:port` (CONNECT or invisible TLS).
+/// The row of a `CONNECT` that came to nothing, for the caller to fail with the reason.
+fn connect_row(
+    state: &Arc<ProxyState>,
+    host: &str,
+    port: u16,
+    headers: &HeaderList,
+    version: Version,
+) -> InFlightSlot {
+    let mut row = InFlightSlot::default();
+    let _ = row.begin(
+        state,
+        &ExchangeStart {
+            scheme: "https",
+            host_port: &format!("{host}:{port}"),
+            method: "CONNECT",
+            path_and_query: "",
+            headers,
+            body: &[],
+            body_omitted: None,
+            tool: traffic_tool(state.from_crawler),
+            http_version: in_flight::version_label(version),
+        },
+    );
+    row
+}
+
+/// What the proxy does with a connection to `host:port` (CONNECT or invisible TLS).
 enum TlsPlan {
     /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
     Tunnel(RouteStream, TargetTimeouts, dial::OpenTo),
-    /// Decrypt with this leaf config and serve the requests inside.
+    /// Serve the requests inside, decrypted with this leaf config when they are in TLS.
     Mitm(Arc<rustls::ServerConfig>),
 }
 
@@ -3101,10 +3330,8 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
         })
 }
 
-/// Decrypt a client connection with `server_cfg` (ALPN `h2` and `http/1.1`) and serve every
-/// request inside through [`forward_http_request`], HTTP/1.1 or HTTP/2 as the client chose.
-/// HTTP/1 upgrades (WebSocket) work; extended CONNECT is not offered on HTTP/2. When the proxy
-/// stops it ends after the requests in hand.
+/// Decrypt a client connection with `server_cfg` (ALPN `h2` and `http/1.1`) and serve it as
+/// [`serve_tunnel`] does.
 async fn serve_mitm<S>(
     client: S,
     server_cfg: Arc<rustls::ServerConfig>,
@@ -3127,9 +3354,29 @@ async fn serve_mitm<S>(
         }
     };
     state.tls_refusals.accepted(bare, port, &client_name);
+    serve_tunnel(tls, state, target, true, has_key).await;
+}
+
+/// Serve every request of a client connection to `target` through [`forward_http_request`],
+/// HTTP/1.1 or HTTP/2 as the client chose, whether it came in TLS (`https`) or plain. HTTP/1
+/// upgrades (WebSocket) work; extended CONNECT is not offered on HTTP/2. When the proxy stops it
+/// ends after the requests in hand. Returns why, when what came first is not HTTP.
+async fn serve_tunnel<S>(
+    client: S,
+    state: Arc<ProxyState>,
+    target: (String, u16),
+    https: bool,
+    has_key: bool,
+) -> Option<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let stopped = state.stopped.clone();
     let pool = Arc::new(pool::Pool::default());
+    let served = Arc::new(AtomicBool::new(false));
+    let serving = Arc::clone(&served);
     let svc = service_fn(move |mut req: Request<Incoming>| {
+        serving.store(true, Ordering::Relaxed);
         let state = Arc::clone(&state);
         let target = target.clone();
         let pool = Arc::clone(&pool);
@@ -3141,18 +3388,28 @@ async fn serve_mitm<S>(
             if state.stopped.is_now() {
                 return Ok(stopped_response());
             }
-            let resp = forward_http_request(req, state, &pool, Some(target), true, has_key).await;
+            let resp = forward_http_request(req, state, &pool, Some(target), https, has_key).await;
             Ok::<_, hyper::Error>(resp)
         }
     });
-    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc);
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http2()
+        .max_header_list_size(pool::MAX_HEADER_LIST_BYTES);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(client), svc);
     let mut conn = std::pin::pin!(conn);
     tokio::select! {
-        _ = conn.as_mut() => {}
+        ended = conn.as_mut() => ended
+            .err()
+            .filter(|_| !served.load(Ordering::Relaxed))
+            .and_then(|err| {
+                let err = err.downcast_ref::<hyper::Error>()?;
+                err.is_parse().then(|| err.to_string())
+            }),
         () = stopped.wait() => {
             conn.as_mut().graceful_shutdown();
             let _ = conn.as_mut().await;
+            None
         }
     }
 }
@@ -3211,10 +3468,12 @@ async fn connect_passthrough(
     }
 }
 
-/// Relay an out-of-scope plain-HTTP request untouched: no recording, intercept, or rewrite.
+/// Relay an out-of-scope plain-HTTP request untouched: no recording, intercept, or rewrite. What
+/// follows an upgrade (WebSocket) is relayed as a tunnel is.
 async fn passthrough_http(
-    req: Request<Incoming>,
-    (stream, timeouts): (RouteStream, TargetTimeouts),
+    mut req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    (stream, route): (RouteStream, Route),
     host_port: &str,
     path_and_query: &str,
 ) -> Response<ProxyBody> {
@@ -3229,8 +3488,10 @@ async fn passthrough_http(
         }
     };
     tokio::spawn(async move {
-        let _ = conn.await;
+        let _ = conn.with_upgrades().await;
     });
+    let timeouts = route.timeouts();
+    let client = hyper::upgrade::on(&mut req);
     let (mut parts, body) = req.into_parts();
     parts.uri = match path_and_query.parse::<Uri>() {
         Ok(uri) => uri,
@@ -3244,6 +3505,21 @@ async fn passthrough_http(
     }
     let answer = sender.send_request(Request::from_parts(parts, body));
     let failed = match timeouts.answer(answer).await {
+        Ok(Ok(mut resp)) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            let upstream = hyper::upgrade::on(&mut resp);
+            let opened = route.opened();
+            tokio::spawn(async move {
+                let Ok((client, upstream)) = tokio::try_join!(client, upstream) else {
+                    return;
+                };
+                let mut client = TokioIo::new(client);
+                let mut upstream = reach::TimedStream::new(TokioIo::new(upstream), timeouts);
+                state
+                    .relay_tunnel(&mut client, &mut upstream, &opened)
+                    .await;
+            });
+            return resp.map(|_| full(Bytes::new()));
+        }
         Ok(Ok(resp)) => {
             return resp.map(|body| {
                 Either::Right(relay::Streamed::Direct(reach::TimedBody::new(
@@ -3362,7 +3638,7 @@ fn extract_target(
         } else {
             80
         };
-        let port = auth.port_u16().unwrap_or(default_port);
+        let port = named_port(auth, default_port)?;
         let pq = uri
             .path_and_query()
             .map_or_else(|| "/".to_string(), |p| p.as_str().to_string());
@@ -3373,11 +3649,9 @@ fn extract_target(
         .get(hyper::header::HOST)
         .and_then(|v| v.to_str().ok())
     {
-        let (host, port) = if let Some((h, p)) = host_hdr.rsplit_once(':') {
-            (h.to_string(), p.parse::<u16>().unwrap_or(80))
-        } else {
-            (host_hdr.to_string(), 80)
-        };
+        let authority = replay::bare_authority(host_hdr.trim())
+            .ok_or_else(|| format!("Host '{host_hdr}' is not a host[:port]"))?;
+        let (host, port) = (authority.host().to_string(), named_port(&authority, 80)?);
         let pq = uri
             .path_and_query()
             .map_or_else(|| "/".to_string(), |p| p.as_str().to_string());
@@ -3385,6 +3659,20 @@ fn extract_target(
     }
 
     Err("proxy request missing target host".to_string())
+}
+
+/// The port `authority` names, or `default` when it names none.
+fn named_port(authority: &hyper::http::uri::Authority, default: u16) -> Result<u16, String> {
+    let written = authority.as_str();
+    let host_port = written.rsplit_once('@').map_or(written, |(_, rest)| rest);
+    let port = host_port.rsplit_once(':').map_or("", |(_, port)| port);
+    // None at all, the last `:` of an IPv6 address, or one with nothing after it.
+    if port.is_empty() || port.ends_with(']') {
+        return Ok(default);
+    }
+    authority
+        .port_u16()
+        .ok_or_else(|| format!("'{authority}' names a port that is not one"))
 }
 
 /// Store `data` when bodies are recorded, and note on the store whether it could be written.
@@ -3538,9 +3826,9 @@ fn build_upstream_request(
     (headers, as_received): (&HeaderList, &AsReceived),
     authority: &str,
     proxy_authorization: Option<&str>,
-    body: Bytes,
+    body: ProxyBody,
     version: Version,
-) -> Result<Request<Full<Bytes>>, (StatusCode, String)> {
+) -> Result<Request<ProxyBody>, (StatusCode, String)> {
     let h2 = version == Version::HTTP_2;
     let host_line = headers.get("host");
     let mut builder = if h2 {
@@ -3586,7 +3874,7 @@ fn build_upstream_request(
     if let Some(auth) = proxy_authorization {
         builder = builder.header(hyper::header::PROXY_AUTHORIZATION, auth);
     }
-    builder.body(Full::new(body)).map_err(|err| {
+    builder.body(body).map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to build upstream request: {err}"),
@@ -3696,24 +3984,38 @@ pub(crate) async fn read_incoming_body_bounded<B>(
 where
     B: hyper::body::Body<Data = Bytes, Error: std::fmt::Display> + Unpin,
 {
+    read_whole_bounded(headers, body, max_bytes)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+/// [`read_incoming_body_bounded`], with the trailers that came after the body.
+async fn read_whole_bounded<B>(
+    headers: &hyper::HeaderMap,
+    body: &mut B,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<hyper::HeaderMap>), BoundedBodyError>
+where
+    B: hyper::body::Body<Data = Bytes, Error: std::fmt::Display> + Unpin,
+{
     if content_length_exceeds(headers, max_bytes) {
         return Err(BoundedBodyError::TooLarge { limit: max_bytes });
     }
     let mut out = Vec::new();
+    let mut trailers = None;
     while let Some(frame_res) = body.frame().await {
-        match frame_res {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    if out.len().saturating_add(data.len()) > max_bytes {
-                        return Err(BoundedBodyError::TooLarge { limit: max_bytes });
-                    }
-                    out.extend_from_slice(&data);
+        match frame_res.map(hyper::body::Frame::into_data) {
+            Ok(Ok(data)) => {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return Err(BoundedBodyError::TooLarge { limit: max_bytes });
                 }
+                out.extend_from_slice(&data);
             }
+            Ok(Err(last)) => trailers = last.into_trailers().ok(),
             Err(err) => return Err(BoundedBodyError::ReadFailed(err.to_string())),
         }
     }
-    Ok(out)
+    Ok((out, trailers))
 }
 
 fn now_ms() -> i64 {
@@ -3730,6 +4032,28 @@ mod traffic_provenance;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_line_is_read_with_ipv6_and_without_a_bad_port() {
+        let asked = |host: &'static str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                hyper::header::HOST,
+                hyper::header::HeaderValue::from_static(host),
+            );
+            extract_target(&Uri::from_static("/a"), &headers, None)
+        };
+        for (host, name, port) in [
+            ("[::1]", "[::1]", 80),
+            ("[::1]:8080", "[::1]", 8080),
+            ("a.test", "a.test", 80),
+            ("a.test:8080", "a.test", 8080),
+        ] {
+            let target = (name.to_string(), port, "/a".to_string());
+            assert_eq!(asked(host), Ok(target), "{host}");
+        }
+        assert!(asked("a.test:99999").is_err());
+    }
 
     #[tokio::test]
     async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>

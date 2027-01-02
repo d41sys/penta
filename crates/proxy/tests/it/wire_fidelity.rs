@@ -282,11 +282,13 @@ async fn read_head(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 #[tokio::test]
 async fn header_bytes_that_are_no_text_pass_as_they_came() -> TestResult {
+    const ASKS_UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     let has = |head: &[u8], line: &[u8]| {
         let head = head.to_ascii_lowercase();
         head.windows(line.len()).any(|at| at == line)
     };
-    // Held until it is whole, passed on as it arrives, an event stream, and a WebSocket.
+    // Held until it is whole, passed on as it arrives, an event stream, and a WebSocket that is
+    // accepted or refused.
     for (start, upgrade) in [
         ("302 Found\r\nContent-Length: 0", ""),
         (
@@ -296,8 +298,9 @@ async fn header_bytes_that_are_no_text_pass_as_they_came() -> TestResult {
         ("200 OK\r\nContent-Type: text/event-stream", ""),
         (
             "101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade",
-            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            ASKS_UPGRADE,
         ),
+        ("403 Forbidden\r\nContent-Length: 2", ASKS_UPGRADE),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let up = listener.local_addr()?;

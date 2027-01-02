@@ -176,18 +176,28 @@ pub fn decode_prefix(
 /// encoding is absent, unknown, or fails to decode within `max_decoded_bytes`, bytes and
 /// headers stay as they were.
 pub fn unpack_body(headers: &mut HeaderList, body: &mut Vec<u8>, max_decoded_bytes: usize) -> bool {
+    matches!(try_unpack_body(headers, body, max_decoded_bytes), Ok(true))
+}
+
+/// [`unpack_body`], telling a body that is not packed from one that stays packed.
+///
+/// # Errors
+/// Why it cannot be unpacked.
+pub(crate) fn try_unpack_body(
+    headers: &mut HeaderList,
+    body: &mut Vec<u8>,
+    max_decoded_bytes: usize,
+) -> Result<bool, EncodingError> {
     let encoding = headers.get_joined("content-encoding");
-    let Ok(decoded) = decode_http_body(encoding.as_deref(), body, max_decoded_bytes) else {
-        return false;
-    };
+    let decoded = decode_http_body(encoding.as_deref(), body, max_decoded_bytes)?;
     if !decoded.was_compressed {
-        return false;
+        return Ok(false);
     }
     *body = decoded.bytes;
     headers.remove("content-encoding");
     headers.remove("transfer-encoding");
     headers.set("content-length", body.len().to_string());
-    true
+    Ok(true)
 }
 
 /// `body` unpacked per `content_encoding` for an export that has to search it for secrets;
