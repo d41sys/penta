@@ -546,35 +546,39 @@ impl ProxyState {
         )
     }
 
-    /// Resolves with the reason once the scope in force no longer allows an open connection to
-    /// `target` (`host:port`): the scope was changed, or the dates of a signed one are over.
-    async fn no_longer_allowed(&self, target: &str) -> String {
+    /// Resolves with the reason once the scope in force no longer allows the open connection
+    /// `opened`: the scope was changed, or the dates of a signed one are over.
+    async fn no_longer_allowed(&self, opened: &dial::OpenTo) -> String {
         policy::until_refused(|| {
-            dial::no_longer_allowed(
-                &self.scope_snapshot(),
-                target,
-                self.passthrough_out_of_scope,
-            )
+            opened.no_longer_allowed(&self.scope_snapshot(), self.passthrough_out_of_scope)
         })
         .await
     }
 
-    /// Relay a tunnel byte for byte until either side ends it or the scope no longer allows it.
-    async fn relay_tunnel<C, U>(&self, client: &mut C, upstream: &mut U, target: &str)
+    /// Relay a tunnel byte for byte until either side ends it, the workspace's limit on silence
+    /// does or the scope no longer allows it. The last two are said on the bus.
+    async fn relay_tunnel<C, U>(&self, client: &mut C, upstream: &mut U, opened: &dial::OpenTo)
     where
         C: AsyncRead + AsyncWrite + Unpin,
         U: AsyncRead + AsyncWrite + Unpin,
     {
-        tokio::select! {
-            _ = tokio::io::copy_bidirectional(client, upstream) => {}
-            reason = self.no_longer_allowed(target) => {
-                self.bus.publish(
-                    Actor::System,
-                    EventKind::AssetUpdated,
-                    format!("Closed the connection to {target}: {reason}"),
-                );
+        let reason = tokio::select! {
+            copied = tokio::io::copy_bidirectional(client, upstream) => {
+                let late = copied
+                    .err()
+                    .and_then(|err| reach::WaitedTooLong::behind(&err));
+                let Some(late) = late else {
+                    return;
+                };
+                late.to_string()
             }
-        }
+            reason = self.no_longer_allowed(opened) => reason,
+        };
+        self.bus.publish(
+            Actor::System,
+            EventKind::AssetUpdated,
+            format!("Closed the connection to {}: {reason}", opened.target()),
+        );
     }
 
     fn upstream_snapshot(&self) -> Arc<Upstream> {
@@ -1153,12 +1157,11 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     };
     let port = state.upstream_snapshot().invisible_tls_port();
     match plan_tls_target(&state, &host, port).await {
-        Ok(TlsPlan::Tunnel(upstream, timeouts)) => {
+        Ok(TlsPlan::Tunnel(upstream, timeouts, opened)) => {
             let mut upstream = reach::TimedStream::new(upstream, timeouts);
             if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
-                let target = format!("{host}:{port}");
                 state
-                    .relay_tunnel(&mut stream, &mut upstream, &target)
+                    .relay_tunnel(&mut stream, &mut upstream, &opened)
                     .await;
             }
         }
@@ -1393,7 +1396,7 @@ async fn forward_http_exchange(
     {
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
-                Ok(stream) => stream,
+                Ok((stream, route)) => (stream, route.timeouts()),
                 Err(refusal) => {
                     if matches!(refusal, Refusal::Own(_)) {
                         let _ = in_flight.begin(
@@ -2650,6 +2653,7 @@ async fn handle_websocket_upgrade(
 
     let remote_ip = route.remote_ip(&tcp);
     let timeouts = route.timeouts();
+    let opened = route.opened();
     let mut req_headers = capture_headers(req.headers());
     // Without an extension offer the server cannot pick permessage-deflate, so frames stay
     // plain text that History, Intercept and rewrite rules can read.
@@ -2681,7 +2685,7 @@ async fn handle_websocket_upgrade(
             raw_handshake,
             state,
             (host_port, asked, TrafficScheme::Https),
-            (tls.cert_error, remote_ip, timeouts),
+            (tls.cert_error, remote_ip, timeouts, opened),
             path_and_query,
             req_headers,
         )
@@ -2693,7 +2697,7 @@ async fn handle_websocket_upgrade(
             raw_handshake,
             state,
             (host_port, asked, TrafficScheme::Http),
-            (None, remote_ip, timeouts),
+            (None, remote_ip, timeouts, opened),
             path_and_query,
             req_headers,
         )
@@ -2708,7 +2712,12 @@ async fn complete_ws_tunnel<S>(
     raw_handshake: String,
     state: Arc<ProxyState>,
     (host_port, asked, scheme): (&str, &AskedHosts, TrafficScheme),
-    (cert_error, remote_ip, timeouts): (Option<String>, String, TargetTimeouts),
+    (cert_error, remote_ip, timeouts, opened): (
+        Option<String>,
+        String,
+        TargetTimeouts,
+        dial::OpenTo,
+    ),
     path_and_query: &str,
     req_headers: HeaderList,
 ) -> Response<ProxyBody>
@@ -2906,14 +2915,13 @@ where
             in_scope,
             from_crawler: state.from_crawler,
         };
-        let target = host_port.to_string();
         let relaying = Arc::clone(&state);
         tokio::spawn(async move {
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
             let client = TokioIo::new(upgraded);
-            let refused = relaying.no_longer_allowed(&target);
+            let refused = relaying.no_longer_allowed(&opened);
             relay_ws_connection(client, upstream, timeouts, trailing, relay, refused).await;
         });
     }
@@ -2980,11 +2988,10 @@ async fn handle_connect(
         };
         let mut client = TokioIo::new(upgraded);
         match plan {
-            TlsPlan::Tunnel(upstream, timeouts) => {
+            TlsPlan::Tunnel(upstream, timeouts, opened) => {
                 let mut upstream = reach::TimedStream::new(upstream, timeouts);
-                let target = format!("{host}:{port}");
                 state
-                    .relay_tunnel(&mut client, &mut upstream, &target)
+                    .relay_tunnel(&mut client, &mut upstream, &opened)
                     .await;
             }
             TlsPlan::Mitm(server_cfg) => {
@@ -3005,7 +3012,7 @@ async fn handle_connect(
 /// What the proxy does with a TLS connection to `host:port` (CONNECT or invisible TLS).
 enum TlsPlan {
     /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
-    Tunnel(RouteStream, TargetTimeouts),
+    Tunnel(RouteStream, TargetTimeouts, dial::OpenTo),
     /// Decrypt with this leaf config and serve the requests inside.
     Mitm(Arc<rustls::ServerConfig>),
 }
@@ -3048,7 +3055,7 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
     if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
         return connect_passthrough(state, &policy, host, port, &host_port)
             .await
-            .map(|(stream, timeouts)| TlsPlan::Tunnel(stream, timeouts));
+            .map(|(stream, route)| TlsPlan::Tunnel(stream, route.timeouts(), route.opened()));
     }
     match policy.evaluate_host(&host_port, ActionRisk::Active) {
         PolicyDecision::Allow => {}
@@ -3124,14 +3131,14 @@ async fn serve_mitm<S>(
 /// Dial a target whose bytes are relayed untouched: a host outside the scope, or a TLS
 /// pass-through host. The denylist and asset-intercept rules always refuse. Out of scope, the
 /// address rules of authorized browsing apply. Either way an upstream proxy whose rule matches
-/// the host carries the connection. What is relayed over it keeps the returned limits.
+/// the host carries the connection. What is relayed over it keeps the returned route's limits.
 async fn connect_passthrough(
     state: &ProxyState,
     policy: &ScopePolicy,
     host: &str,
     port: u16,
     host_port: &str,
-) -> Result<(RouteStream, TargetTimeouts), Refusal> {
+) -> Result<(RouteStream, Route), Refusal> {
     let pipeline = state.pipeline_snapshot();
     if policy.denies(host_port) {
         return Err(Refusal::Denied(format!(
@@ -3167,7 +3174,7 @@ async fn connect_passthrough(
         dial::RouteError::Own(reason) => Refusal::Own(reason),
     })?;
     match route.connect(true).await {
-        Ok(stream) => Ok((stream, route.timeouts())),
+        Ok(stream) => Ok((stream, route)),
         Err(err) => Err(Refusal::Failed(
             StatusCode::BAD_GATEWAY,
             format!("upstream connect failed: {err}"),
