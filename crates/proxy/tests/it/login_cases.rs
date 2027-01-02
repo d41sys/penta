@@ -982,6 +982,7 @@ fn intruder(url: String, cookie: &str, payloads: &[&str], retries: u8) -> Intrud
             mode: IntruderMode::Sniper,
             payload_lists: vec![payloads.iter().map(|p| (*p).to_string()).collect()],
             max_requests: 50,
+            tags: false,
         },
         payload_sets: Vec::new(),
         grep: Default::default(),

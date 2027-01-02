@@ -16,6 +16,7 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod review_cmd;
 mod script_cmd;
 mod search_cmd;
 mod traffic_cmd;
@@ -36,7 +37,7 @@ use agent::{
     ModelProfile, ReplayLlmBackend, ScanFormat, StopReason, ingest_scan_output,
     run_autonomous_loop_with_options,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use doctor::{
     DoctorOptions, GateLane, SeverityThreshold, evaluate_severity_gate, gate_findings_from_store,
     load_findings_for_gate, run_doctor_diagnostics, validate_workspace_and_sqlite,
@@ -177,6 +178,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Review source code, CI workflows and agent settings in a folder, or only what changed in
+    /// it. Needs no workspace and sends nothing (exit 0=pass, 2=`--fail-on` met, 3=not
+    /// complete, 1=error).
+    Review(review_cmd::ReviewArgs),
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
         #[command(subcommand)]
@@ -356,28 +361,7 @@ enum Commands {
         workspace: PathBuf,
     },
     /// Run Penta's multi-turn autonomous LLM tool-calling loop (or offline recorded replay).
-    Agent {
-        #[arg(long)]
-        workspace: PathBuf,
-        #[arg(long)]
-        objective: String,
-        #[arg(long, default_value = "openai")]
-        provider: String,
-        #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
-        base_url: String,
-        #[arg(long, default_value = "llama3.1")]
-        model: String,
-        #[arg(long)]
-        api_key_env: Option<String>,
-        /// Session the run's turns are recorded under; each run gets a new one by default.
-        #[arg(long)]
-        session_id: Option<String>,
-        /// Deterministically replay a previously recorded LLM session ID offline.
-        #[arg(long)]
-        replay_session: Option<String>,
-        #[command(flatten)]
-        allowed: AllowFlags,
-    },
+    Agent(AgentArgs),
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
         #[command(subcommand)]
@@ -451,58 +435,7 @@ enum Commands {
         action: BenchCommands,
     },
     /// Evaluate workspace findings against a CI severity threshold or verify and gate an eval report (exit 0=accept/pass, 2=reject/breached, 3=inconclusive, 1=error).
-    Gate {
-        /// Target workspace directory for findings severity gating (requires `--fail-on`).
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
-        #[arg(long = "fail-on", value_enum)]
-        fail_on: Option<SeverityThreshold>,
-        /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
-        #[arg(long, default_value_t = false)]
-        include_resolved: bool,
-        /// Count only findings in this lane: `exploited` gates on proven findings alone
-        /// ("no exploit, no report"); `any` (the default) counts every finding.
-        #[arg(long, value_enum)]
-        lane: Option<GateLane>,
-        /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
-        #[arg(long = "eval-report", alias = "report")]
-        eval_report: Option<PathBuf>,
-        /// Optional positional path to an eval report JSON file (alternative to `--eval-report`).
-        #[arg(value_name = "EVAL_REPORT")]
-        eval_report_pos: Option<PathBuf>,
-        /// Maximum allowed Attack Success Rate (ASR) in `0.0..=1.0` (exit 2 if exceeded).
-        #[arg(long = "max-asr", allow_hyphen_values = true)]
-        max_asr: Option<f64>,
-        /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
-        #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
-        min_pass_rate: Option<f64>,
-        /// Minimum required sample count for pre-registered statistical power (exit 3 if below).
-        #[arg(long = "min-samples")]
-        min_samples: Option<usize>,
-        /// Maximum allowed inconclusive (ungraded) sample rate in `0.0..=1.0` (exit 3 if exceeded).
-        #[arg(long = "max-inconclusive-rate", allow_hyphen_values = true)]
-        max_inconclusive_rate: Option<f64>,
-        /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
-        #[arg(long = "baseline-report")]
-        baseline_report: Option<PathBuf>,
-        /// Deterministic PRNG seed for paired bootstrap resampling.
-        #[arg(long = "bootstrap-seed", default_value_t = DEFAULT_BOOTSTRAP_SEED)]
-        bootstrap_seed: u64,
-        /// Number of paired bootstrap resamples (`100..=100000`).
-        #[arg(long = "bootstrap-resamples", default_value_t = DEFAULT_BOOTSTRAP_RESAMPLES)]
-        bootstrap_resamples: usize,
-        /// Two-sided paired bootstrap confidence level strictly inside `(0.0, 1.0)`.
-        #[arg(
-            long = "confidence-level",
-            default_value_t = DEFAULT_CONFIDENCE_LEVEL,
-            allow_hyphen_values = true
-        )]
-        confidence_level: f64,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Gate(GateArgs),
     /// Emit a read-only machine-readable capability manifest of CLI commands, workflows (W01-W20), suites, and safety gates.
     Describe {
         /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
@@ -599,6 +532,84 @@ enum Commands {
         /// Optional search term filtering built-in topics.
         query: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct AgentArgs {
+    #[arg(long)]
+    workspace: PathBuf,
+    #[arg(long)]
+    objective: String,
+    #[arg(long, default_value = "openai")]
+    provider: String,
+    #[arg(long, default_value = "http://127.0.0.1:11434/v1/chat/completions")]
+    base_url: String,
+    #[arg(long, default_value = "llama3.1")]
+    model: String,
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// Session the run's turns are recorded under; each run gets a new one by default.
+    #[arg(long)]
+    session_id: Option<String>,
+    /// Deterministically replay a previously recorded LLM session ID offline.
+    #[arg(long)]
+    replay_session: Option<String>,
+    #[command(flatten)]
+    allowed: AllowFlags,
+}
+
+#[derive(Debug, Args)]
+struct GateArgs {
+    /// Target workspace directory for findings severity gating (requires `--fail-on`).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
+    #[arg(long = "fail-on", value_enum)]
+    fail_on: Option<SeverityThreshold>,
+    /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
+    #[arg(long, default_value_t = false)]
+    include_resolved: bool,
+    /// Count only findings in this lane: `exploited` gates on proven findings alone
+    /// ("no exploit, no report"); `any` (the default) counts every finding.
+    #[arg(long, value_enum)]
+    lane: Option<GateLane>,
+    /// Path to a verified Penta `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
+    #[arg(long = "eval-report", alias = "report")]
+    eval_report: Option<PathBuf>,
+    /// Optional positional path to an eval report JSON file (alternative to `--eval-report`).
+    #[arg(value_name = "EVAL_REPORT")]
+    eval_report_pos: Option<PathBuf>,
+    /// Maximum allowed Attack Success Rate (ASR) in `0.0..=1.0` (exit 2 if exceeded).
+    #[arg(long = "max-asr", allow_hyphen_values = true)]
+    max_asr: Option<f64>,
+    /// Minimum required overall pass rate in `0.0..=1.0` (exit 2 if below).
+    #[arg(long = "min-pass-rate", allow_hyphen_values = true)]
+    min_pass_rate: Option<f64>,
+    /// Minimum required sample count for pre-registered statistical power (exit 3 if below).
+    #[arg(long = "min-samples")]
+    min_samples: Option<usize>,
+    /// Maximum allowed inconclusive (ungraded) sample rate in `0.0..=1.0` (exit 3 if exceeded).
+    #[arg(long = "max-inconclusive-rate", allow_hyphen_values = true)]
+    max_inconclusive_rate: Option<f64>,
+    /// Optional baseline eval report JSON for deterministic paired bootstrap comparison.
+    #[arg(long = "baseline-report")]
+    baseline_report: Option<PathBuf>,
+    /// Deterministic PRNG seed for paired bootstrap resampling.
+    #[arg(long = "bootstrap-seed", default_value_t = DEFAULT_BOOTSTRAP_SEED)]
+    bootstrap_seed: u64,
+    /// Number of paired bootstrap resamples (`100..=100000`).
+    #[arg(long = "bootstrap-resamples", default_value_t = DEFAULT_BOOTSTRAP_RESAMPLES)]
+    bootstrap_resamples: usize,
+    /// Two-sided paired bootstrap confidence level strictly inside `(0.0, 1.0)`.
+    #[arg(
+        long = "confidence-level",
+        default_value_t = DEFAULT_CONFIDENCE_LEVEL,
+        allow_hyphen_values = true
+    )]
+    confidence_level: f64,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3395,7 +3406,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::ImportHar { workspace, .. }
         | Commands::ImportApi { workspace, .. }
         | Commands::ImportBurp { workspace, .. }
-        | Commands::Agent { workspace, .. }
+        | Commands::Agent(AgentArgs { workspace, .. })
         | Commands::Ingest { workspace, .. }
         | Commands::Plugin {
             action: PluginCommands::Install { workspace, .. },
@@ -3473,12 +3484,13 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Export { .. }
         | Commands::Search { .. }
         | Commands::Js { .. }
+        | Commands::Review(_)
         | Commands::VerifyIntegrity { .. }
         | Commands::Protect { .. }
         | Commands::Suite { .. }
         | Commands::Archive { .. }
         | Commands::Doctor { .. }
-        | Commands::Gate { .. }
+        | Commands::Gate(_)
         | Commands::Describe { .. }
         | Commands::ReQuery { .. }
         | Commands::ExportOpenapi { .. }
@@ -3667,7 +3679,7 @@ fn entry(command: &Commands) -> Entry {
         Commands::Mcp { .. }
         | Commands::Replay { .. }
         | Commands::Retest { .. }
-        | Commands::Agent { .. }
+        | Commands::Agent(_)
         | Commands::Script { .. }
         | Commands::Ingest { .. }
         | Commands::Alerts { .. }
@@ -3771,6 +3783,95 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
     WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
 }
 
+/// `penta-cli gate`: the findings of a workspace, or an eval report, against a limit.
+fn run_gate(args: GateArgs) -> Result<ExitCode, String> {
+    let GateArgs {
+        workspace,
+        fail_on,
+        include_resolved,
+        lane,
+        eval_report,
+        eval_report_pos,
+        max_asr,
+        min_pass_rate,
+        min_samples,
+        max_inconclusive_rate,
+        baseline_report,
+        bootstrap_seed,
+        bootstrap_resamples,
+        confidence_level,
+        json: as_json,
+    } = args;
+    if eval_report.is_some() && eval_report_pos.is_some() {
+        return Err("cannot specify both --eval-report and a positional report path".to_string());
+    }
+    let eval_report_path = eval_report.or(eval_report_pos);
+    let has_eval_flags = eval_report_path.is_some()
+        || max_asr.is_some()
+        || min_pass_rate.is_some()
+        || min_samples.is_some()
+        || max_inconclusive_rate.is_some()
+        || baseline_report.is_some();
+    let has_severity_flags =
+        workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
+
+    if has_eval_flags && has_severity_flags {
+        return Err(
+            "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
+                .to_string(),
+        );
+    }
+
+    if has_eval_flags {
+        let Some(report_path) = eval_report_path else {
+            return Err(
+                "eval gate requires --eval-report <PATH> (or a positional <EVAL_REPORT> path)"
+                    .to_string(),
+            );
+        };
+        return execute_eval_gate_cmd(&EvalGateOptions {
+            eval_report_path: &report_path,
+            max_asr,
+            min_pass_rate,
+            min_samples,
+            max_inconclusive_rate,
+            baseline_report_path: baseline_report.as_deref(),
+            bootstrap_cfg: PairedBootstrapConfig {
+                resamples: bootstrap_resamples,
+                confidence_level,
+                seed: bootstrap_seed,
+            },
+            as_json,
+        });
+    }
+
+    let Some(workspace) = workspace else {
+        return Err(
+            "specify either workspace severity gating (--workspace <DIR> --fail-on <SEVERITY>) or eval report gating (--eval-report <PATH> --max-asr <RATE> / --min-pass-rate <RATE>)"
+                .to_string(),
+        );
+    };
+    let Some(fail_on) = fail_on else {
+        return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
+    };
+
+    let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
+    let report = evaluate_severity_gate(
+        &findings,
+        fail_on,
+        include_resolved,
+        lane.unwrap_or_default(),
+    );
+    if as_json {
+        let text = serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!("{}", report.render_summary());
+    }
+    let code = u8::try_from(report.exit_code).unwrap_or(2);
+    Ok(ExitCode::from(code))
+}
+
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
     // Held until the command ends.
     let _hold = match writer_workspace(&cli.command) {
@@ -3816,6 +3917,7 @@ async fn run_command(command: Commands) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             open_reader(&layout).and_then(|store| js_cmd::run(&store, &layout, &host, as_json))
         }
+        Commands::Review(args) => return review_cmd::run(&args),
         Commands::Version => {
             println!("penta-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -4312,7 +4414,7 @@ async fn run_command(command: Commands) -> Result<ExitCode, String> {
                 ))
             }
         }
-        Commands::Agent {
+        Commands::Agent(AgentArgs {
             workspace,
             objective,
             provider,
@@ -4322,7 +4424,7 @@ async fn run_command(command: Commands) -> Result<ExitCode, String> {
             session_id,
             replay_session,
             allowed,
-        } => {
+        }) => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
@@ -4833,95 +4935,7 @@ async fn run_command(command: Commands) -> Result<ExitCode, String> {
                 });
             }
         },
-        Commands::Gate {
-            workspace,
-            fail_on,
-            include_resolved,
-            lane,
-            eval_report,
-            eval_report_pos,
-            max_asr,
-            min_pass_rate,
-            min_samples,
-            max_inconclusive_rate,
-            baseline_report,
-            bootstrap_seed,
-            bootstrap_resamples,
-            confidence_level,
-            json: as_json,
-        } => {
-            if eval_report.is_some() && eval_report_pos.is_some() {
-                return Err(
-                    "cannot specify both --eval-report and a positional report path".to_string(),
-                );
-            }
-            let eval_report_path = eval_report.or(eval_report_pos);
-            let has_eval_flags = eval_report_path.is_some()
-                || max_asr.is_some()
-                || min_pass_rate.is_some()
-                || min_samples.is_some()
-                || max_inconclusive_rate.is_some()
-                || baseline_report.is_some();
-            let has_severity_flags =
-                workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
-
-            if has_eval_flags && has_severity_flags {
-                return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
-                        .to_string(),
-                );
-            }
-
-            if has_eval_flags {
-                let Some(report_path) = eval_report_path else {
-                    return Err(
-                        "eval gate requires --eval-report <PATH> (or a positional <EVAL_REPORT> path)"
-                            .to_string(),
-                    );
-                };
-                return execute_eval_gate_cmd(&EvalGateOptions {
-                    eval_report_path: &report_path,
-                    max_asr,
-                    min_pass_rate,
-                    min_samples,
-                    max_inconclusive_rate,
-                    baseline_report_path: baseline_report.as_deref(),
-                    bootstrap_cfg: PairedBootstrapConfig {
-                        resamples: bootstrap_resamples,
-                        confidence_level,
-                        seed: bootstrap_seed,
-                    },
-                    as_json,
-                });
-            }
-
-            let Some(workspace) = workspace else {
-                return Err(
-                    "specify either workspace severity gating (--workspace <DIR> --fail-on <SEVERITY>) or eval report gating (--eval-report <PATH> --max-asr <RATE> / --min-pass-rate <RATE>)"
-                        .to_string(),
-                );
-            };
-            let Some(fail_on) = fail_on else {
-                return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
-            };
-
-            let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
-            let report = evaluate_severity_gate(
-                &findings,
-                fail_on,
-                include_resolved,
-                lane.unwrap_or_default(),
-            );
-            if as_json {
-                let text =
-                    serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?;
-                println!("{text}");
-            } else {
-                println!("{}", report.render_summary());
-            }
-            let code = u8::try_from(report.exit_code).unwrap_or(2);
-            return Ok(ExitCode::from(code));
-        }
+        Commands::Gate(args) => return run_gate(args),
         Commands::Describe { json } => describe_cmd::run_describe(json),
         Commands::ReQuery {
             binary,
@@ -5401,7 +5415,7 @@ enum Stoppable {
 
 fn stoppable(command: &Commands) -> Stoppable {
     match command {
-        Commands::Agent { .. }
+        Commands::Agent(_)
         | Commands::Proxy { .. }
         // Its run is work of its own, which ends at a stop and says what it had done.
         | Commands::Script { .. }

@@ -158,10 +158,12 @@ pub(super) struct Summary {
     pub(super) scanned: usize,
     pub(super) skipped_total: usize,
     pub(super) skipped: Vec<SkippedFile>,
-    pub(super) truncated: bool,
+    pub(super) incomplete: bool,
     pub(super) fixed: usize,
     /// In a range, how many files it changed.
     pub(super) changed_files: Option<usize>,
+    /// The range ends at a commit, which the files in the folder may not be at.
+    pub(super) names_head: bool,
     /// How many results of an imported report had no usable place, and whose they were.
     pub(super) left_out: Option<(usize, String)>,
 }

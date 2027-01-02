@@ -144,6 +144,17 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 |s: &mut App, act, on| change(s, act, |ap| ap.restore_tabs = on),
             )],
         ),
+        Group::new(
+            cx.text("settings.general.notifications"),
+            vec![page::switch(
+                cx,
+                "notify-jobs",
+                cx.text("settings.general.notify_jobs"),
+                cx.text("settings.general.notify_jobs_words"),
+                app.shell.appearance.notify_jobs,
+                |s: &mut App, act, on| change(s, act, |ap| ap.notify_jobs = on),
+            )],
+        ),
         super::alerts::group(app, cx),
     ]
 }
