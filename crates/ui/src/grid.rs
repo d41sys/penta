@@ -376,7 +376,10 @@ impl<'a> Table<'a> {
         let ink = &self.ink;
         let cells = self.keep.iter().enumerate().map(|(d, &i)| {
             let c = &self.cols[i];
-            Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric))
+            self.closed(
+                d,
+                Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric)),
+            )
         });
         strip_row(t, key, self.min_w(), cells)
     }

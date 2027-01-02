@@ -3673,6 +3673,22 @@ fn is_control_boundary_after(bytes: &[u8], end: usize) -> bool {
     end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
 }
 
+/// The MITRE ATT&CK technique ids `text` names (`T1059`, `attack.t1059.004`), in capitals, each
+/// once, in the order met. Tactics (`TA0002`) are not techniques.
+#[must_use]
+pub fn attack_techniques_in(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (framework, id) in extract_controls_from_text(text, false) {
+        if framework == ComplianceFramework::MitreAttack
+            && !id.starts_with("TA")
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn extract_controls_from_text(
     text: &str,
     allow_lowercase_asvs_v: bool,

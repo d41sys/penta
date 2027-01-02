@@ -354,6 +354,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     if case.ends_with("settings") {
         seed_profiles(&folder, &store);
     }
+    if case.ends_with("workflows") {
+        seed_baseline(&store);
+    }
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();
     }
@@ -371,6 +374,28 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
+}
+
+/// A baseline no run of this build meets: its distiller made a few bytes of context.
+fn seed_baseline(store: &WorkspaceStore) {
+    let checks = workflow::REGRESSION_CHECK_IDS.map(|id| workflow::BenchmarkCheckResult {
+        id: id.to_string(),
+        name: id.to_string(),
+        passed: true,
+        correct: true,
+        detail: String::new(),
+        duration_ms: 10,
+        deterministic: true,
+        max_latency_ms: 5_000,
+        within_latency_budget: true,
+        context_bytes: (id == "BENCH-04").then_some(10),
+        max_context_bytes: None,
+        metrics: None,
+    });
+    workflow::BenchmarkBaseline::from_checks(&checks, &workflow::BenchmarkBudget::default(), T0)
+        .unwrap()
+        .save(store)
+        .unwrap();
 }
 
 /// A host of the Site map's own, after every other: a page's inline script and a bundle that

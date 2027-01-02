@@ -236,7 +236,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             app.graph.asset_groups = [true; 7];
             app.graph.exploration_kinds = [true; 5];
             app.graph.exploration_statuses = [true; 5];
-            rebuild(app);
+            actions::show_path_only(app, false);
         })
         .on_close(|app: &mut App, _| app.graph.panel = None)
         .build(cx)

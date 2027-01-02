@@ -11,6 +11,7 @@ use domain::{
     GraphSnapshot, HypothesisRecord, SearchableAsset, filter_assets_dsl,
 };
 use ui::color::Hue;
+use workflow::IdentityFormat;
 
 /// Sub-tabs of the Attack Graph pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,10 +54,13 @@ pub enum IngestKind {
     TrivyJson,
     CapaJson,
     FlossJson,
+    Kubernetes,
+    AwsIam,
+    BloodHound,
 }
 
 impl IngestKind {
-    pub const ALL: [IngestKind; 9] = [
+    pub const ALL: [IngestKind; 12] = [
         IngestKind::ApiSchema,
         IngestKind::NmapXml,
         IngestKind::NucleiJsonl,
@@ -66,6 +70,9 @@ impl IngestKind {
         IngestKind::TrivyJson,
         IngestKind::CapaJson,
         IngestKind::FlossJson,
+        IngestKind::Kubernetes,
+        IngestKind::AwsIam,
+        IngestKind::BloodHound,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -79,12 +86,28 @@ impl IngestKind {
             IngestKind::TrivyJson => "Trivy JSON (-f json)",
             IngestKind::CapaJson => "capa JSON (-j)",
             IngestKind::FlossJson => "FLOSS JSON (-j)",
+            IngestKind::Kubernetes => "Kubernetes RBAC (YAML, JSON)",
+            IngestKind::AwsIam => "AWS IAM policy (JSON)",
+            IngestKind::BloodHound => "BloodHound JSON",
+        }
+    }
+
+    /// The identity file it is, when it is one.
+    pub const fn identity_format(self) -> Option<IdentityFormat> {
+        match self {
+            IngestKind::Kubernetes => Some(IdentityFormat::Kubernetes),
+            IngestKind::AwsIam => Some(IdentityFormat::AwsIam),
+            IngestKind::BloodHound => Some(IdentityFormat::BloodHound),
+            _ => None,
         }
     }
 
     pub const fn scan_format(self) -> Option<ScanFormat> {
         match self {
-            IngestKind::ApiSchema => None,
+            IngestKind::ApiSchema
+            | IngestKind::Kubernetes
+            | IngestKind::AwsIam
+            | IngestKind::BloodHound => None,
             IngestKind::NmapXml => Some(ScanFormat::NmapXml),
             IngestKind::NucleiJsonl => Some(ScanFormat::NucleiJsonl),
             IngestKind::HttpxJson => Some(ScanFormat::HttpxJson),
@@ -121,9 +144,22 @@ impl IngestKind {
             }
             IngestKind::CapaJson => "{\"rules\":{}}",
             IngestKind::FlossJson => "{\"strings\":{\"static_strings\":[]}}",
+            IngestKind::Kubernetes => {
+                "kind: ServiceAccount\nmetadata:\n  name: payments\n  namespace: shop\n  annotations:\n    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/payments\n---\nkind: Role\nmetadata:\n  name: secret-reader\n  namespace: shop\nrules:\n  - apiGroups: [\"\"]\n    resources: [\"secrets\"]\n    verbs: [\"get\", \"list\"]\n---\nkind: RoleBinding\nmetadata:\n  name: payments-reads-secrets\n  namespace: shop\nsubjects:\n  - kind: ServiceAccount\n    name: payments\nroleRef:\n  kind: Role\n  name: secret-reader\n"
+            }
+            IngestKind::AwsIam => {
+                "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Action\": \"sts:AssumeRole\",\n      \"Resource\": \"arn:aws:iam::123456789012:role/admin\"\n    }\n  ]\n}"
+            }
+            IngestKind::BloodHound => {
+                "{\n  \"meta\": { \"type\": \"groups\", \"version\": 5 },\n  \"data\": [\n    {\n      \"ObjectIdentifier\": \"S-1-5-21-1-2-3-512\",\n      \"Properties\": { \"name\": \"DOMAIN ADMINS@LAB.LOCAL\" },\n      \"Members\": [{ \"ObjectIdentifier\": \"S-1-5-21-1-2-3-1105\", \"ObjectType\": \"User\" }]\n    }\n  ]\n}"
+            }
         }
     }
 }
+
+/// What a sample says it is from: the cluster, or who the policy is attached to.
+pub const SAMPLE_CLUSTER: &str = "prod-eu";
+pub const SAMPLE_PRINCIPAL: &str = "arn:aws:iam::123456789012:role/payments";
 
 /// The mark a node of a group carries before its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

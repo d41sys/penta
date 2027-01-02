@@ -5,12 +5,14 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, Strings, col, row, wrap_row};
 
 use super::{
-    BudgetDraft, Run, RunKind, SUITE_NAME, Summary, case_notes, choose_case, choose_run,
-    expected_actual, missed_measures, open_budgets, save_budgets, start, stop,
+    Against, BudgetDraft, Run, RunKind, SUITE_NAME, Summary, case_notes, choose_case, choose_run,
+    expected_actual, missed_measures, open_budgets, save_baseline, save_budgets, start, stop,
+    worse_words,
 };
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, form, grid, space};
+use workflow::BenchmarkCheckResult;
 
 /// Under this width the case's expected and actual stack: side by side each gets too little.
 const SIDE_BY_SIDE_MIN_W: f32 = 480.0;
@@ -247,6 +249,18 @@ fn run_detail(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
     .h(0.0)
 }
 
+/// How the case went: passed, worse than the baseline though it passed, or failed.
+fn result_tag(cx: &Cx, st: &super::State, case: &BenchmarkCheckResult) -> El<App> {
+    let (words, tone) = if !case.passed {
+        ("workflows.bench.fail", Tone::Danger)
+    } else if st.regressions.iter().any(|r| r.check_id == case.id) {
+        ("workflows.bench.worse", Tone::Danger)
+    } else {
+        ("workflows.bench.pass", Tone::Success)
+    };
+    ui::tag(cx, cx.text(words), tone)
+}
+
 fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
@@ -260,17 +274,12 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
         .iter()
         .map(|case| {
             let id = case.id.clone();
-            let (tag, tone) = if case.passed {
-                (cx.text("workflows.bench.pass"), Tone::Success)
-            } else {
-                (cx.text("workflows.bench.fail"), Tone::Danger)
-            };
             table
                 .row(
                     st.chosen_case.as_deref() == Some(case.id.as_str()),
                     [
                         Some(grid::words(&ink, case.name.as_str(), ink.strong)),
-                        Some(ui::tag(cx, tag, tone)),
+                        Some(result_tag(cx, st, case)),
                         Some(grid::figure(&ink, format!("{} ms", case.duration_ms))),
                     ],
                 )
@@ -293,10 +302,23 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
         Some(cx.text("workflows.bench.cases")),
         Some(&count),
         status,
-        Vec::<El<App>>::new(),
+        [ui::button(
+            cx,
+            "workflows-bench-save-baseline",
+            cx.text("workflows.bench.save_baseline"),
+            Kind::Quiet,
+        )
+        .disabled(!st.can_be_baseline())
+        .on_press(|s: &mut App, _| save_baseline(s))
+        .build(cx)
+        .tooltip(cx.text(if st.is_baseline(run) {
+            "workflows.bench.is_baseline"
+        } else {
+            "workflows.bench.baseline_help"
+        }))],
     ))
     .body([
-        summary_row(cx, run),
+        summary_row(cx, st, run),
         table.list(
             cx,
             "workflows-bench-cases-table",
@@ -309,7 +331,7 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
 }
 
 /// The run's figures as the suite reports them, a label and its value each.
-fn summary_row(cx: &Cx, run: &Run) -> El<App> {
+fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let sum = Summary::of(run);
@@ -320,52 +342,93 @@ fn summary_row(cx: &Cx, run: &Run) -> El<App> {
             "workflows.bench.no"
         })
     };
+    let ink = |good: bool| {
+        if good {
+            t.colors.text_body
+        } else {
+            t.colors.danger
+        }
+    };
     let mut figures = vec![
         (
             "det",
             cx.text("workflows.mode.deterministic"),
             yes_no(sum.deterministic).to_string(),
-            sum.deterministic,
+            ink(sum.deterministic),
         ),
         (
             "budget",
             cx.text("workflows.bench.within"),
             yes_no(sum.within_budget).to_string(),
-            sum.within_budget,
+            ink(sum.within_budget),
         ),
     ];
     if let Some(f1) = sum.macro_f1 {
-        figures.push(("f1", "Macro F1", format!("{f1:.3}"), true));
+        figures.push(("f1", "Macro F1", format!("{f1:.3}"), ink(true)));
     }
     figures.push((
         "time",
         cx.text("workflows.bench.total_time"),
         format!("{} ms", sum.duration_ms),
-        true,
+        ink(true),
     ));
+    let baseline_at;
+    if let (Some(baseline), Some(against)) = (&st.baseline, st.against(run)) {
+        baseline_at = cx.format(
+            "workflows.bench.against_baseline",
+            &[("at", &ui::utc_stamp(baseline.run_ms))],
+        );
+        let said = match against {
+            Against::Itself => cx.text("workflows.bench.this_run").to_string(),
+            Against::OtherSuite => cx.text("workflows.bench.other_suite").to_string(),
+            Against::NotWorse => cx.text("workflows.bench.not_worse").to_string(),
+            Against::OtherLimits => cx
+                .text("workflows.bench.not_worse_other_budget")
+                .to_string(),
+            Against::PartNotWorse(ran) => cx.plural(
+                "workflows.bench.not_worse_part",
+                ran as f64,
+                &[("count", &ran)],
+            ),
+            Against::Worse(worse) => cx.plural(
+                "workflows.bench.worse_count",
+                worse as f64,
+                &[("count", &worse)],
+            ),
+        };
+        let ink = match against {
+            Against::OtherSuite | Against::Worse(_) => t.colors.danger,
+            Against::PartNotWorse(_) => t.colors.text_muted,
+            Against::OtherLimits if run.failed() > 0 => t.colors.text_muted,
+            Against::OtherLimits | Against::Itself | Against::NotWorse => t.colors.text_body,
+        };
+        figures.push(("baseline", &baseline_at, said, ink));
+    }
     let mut line = wrap_row()
         .key("workflows-bench-summary")
         .w_full()
         .shrink(0.0)
         .pad_xy(tk.inset, tk.gap)
-        .gap(tk.inset);
-    for (key, label, value, good) in figures {
-        let ink = if good {
-            t.colors.text_body
+        .gap(tk.inset)
+        .line_gap(tk.gap);
+    for (key, label, value, ink) in figures {
+        let value = if matches!(key, "f1" | "time") {
+            ui::text::figure(t, value)
         } else {
-            t.colors.danger
+            ui::text::label(t, value)
+        };
+        // In a narrow part the sentence about the baseline goes under its name.
+        let figure = if key == "baseline" {
+            wrap_row()
+        } else {
+            row().shrink(0.0)
         };
         line = line.child(
-            row()
+            figure
                 .gap(space::XS)
                 .align(Align::Center)
-                .shrink(0.0)
                 .child(ui::text::label(t, label).color(t.colors.text_muted))
-                .child(
-                    ui::text::figure(t, value)
-                        .key(format!("workflows-bench-sum-{key}"))
-                        .color(ink),
-                ),
+                .child(value.key(format!("workflows-bench-sum-{key}")).color(ink)),
         );
     }
     line
@@ -389,11 +452,6 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(t);
     };
 
-    let (tag, tone) = if case.passed {
-        (cx.text("workflows.bench.pass"), Tone::Success)
-    } else {
-        (cx.text("workflows.bench.fail"), Tone::Danger)
-    };
     let mut head = col()
         .key("workflows-bench-detail-head")
         .w_full()
@@ -411,7 +469,7 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         .grow(1.0)
                         .tooltip(case.id.clone()),
                 )
-                .child(ui::tag(cx, tag, tone)),
+                .child(result_tag(cx, st, case)),
         );
     // With metrics the detail is the suite's own key=value line, which the figures below say.
     if case.metrics.is_none() {
@@ -425,10 +483,31 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let notes = case_notes(case);
     if !notes.is_empty() {
         head = head.child(
-            ui::text::label(t, notes.join(", "))
+            ui::text::body(t, notes.join(", "))
                 .key("workflows-bench-notes")
-                .color(t.colors.danger)
+                .color(if case.passed {
+                    t.colors.text_muted
+                } else {
+                    t.colors.danger
+                })
                 .w_full(),
+        );
+    }
+    let worse: Vec<String> = st
+        .regressions
+        .iter()
+        .filter(|r| r.check_id == case.id)
+        .map(|r| worse_words(&r.what))
+        .collect();
+    if !worse.is_empty() {
+        head = head.child(
+            ui::text::body(
+                t,
+                cx.format("workflows.bench.worse_list", &[("list", &worse.join(", "))]),
+            )
+            .key("workflows-bench-worse")
+            .color(t.colors.danger)
+            .w_full(),
         );
     }
     let (expected, actual) = expected_actual(case, &run.budget);
@@ -459,9 +538,10 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         t.colors.danger
     };
     head = head.child(
-        ui::text::label(t, words)
+        ui::text::body(t, words)
             .key("workflows-bench-differs")
-            .color(ink),
+            .color(ink)
+            .w_full(),
     );
     if let Some(m) = &case.metrics {
         let line = format!(

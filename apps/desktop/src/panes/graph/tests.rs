@@ -582,6 +582,101 @@ mod window {
     }
 
     #[test]
+    fn an_identity_file_shows_the_path_from_an_account_to_a_secret() {
+        use weft::kit::Tone;
+        let mut w = window("lines", 3);
+        w.press("graph-tabs:3");
+        let kind = crate::panes::graph::IngestKind::Kubernetes;
+        w.rt.update(|app, _| {
+            app.graph.ingest_kind = kind;
+            app.graph.ingest_cluster = "prod".to_string();
+        });
+        w.settle();
+        let choose = |w: &mut Window, bytes: &[u8]| {
+            let path = w._temp.path().join("rbac.yaml");
+            std::fs::write(&path, bytes).unwrap();
+            let choice = weft::FileChoice {
+                tag: "graph-identity-file".into(),
+                kind: weft::PanelKind::Open,
+                paths: vec![path],
+            };
+            w.rt.update(|app, act| crate::panes::on_file_choice(app, act, &choice));
+            w.until("the import", |app| !app.graph.ingest_busy);
+            let toast = w.rt.state().toasts.shown().last().unwrap();
+            (toast.tone, toast.text.clone())
+        };
+
+        let (tone, text) = choose(&mut w, b"kind: [unclosed");
+        assert!(tone == Tone::Danger && text.contains("not valid"), "{text}");
+        let over = vec![b' '; usize::try_from(workflow::MAX_IDENTITY_BYTES).unwrap() + 1];
+        let (tone, text) = choose(&mut w, &over);
+        assert!(tone == Tone::Danger && text.contains("failed"), "{text}");
+
+        let (tone, text) = choose(&mut w, kind.sample_payload().as_bytes());
+        assert_eq!(tone, Tone::Success, "{text}");
+        let unknown = format!(
+            "{}\n---\nkind: RoleBinding\nmetadata: {{name: z, namespace: shop}}\n\
+             subjects: [{{kind: User, name: bob}}]\nroleRef: {{kind: Role, name: elsewhere}}\n",
+            kind.sample_payload()
+        );
+        let (tone, text) = choose(&mut w, unknown.as_bytes());
+        assert_eq!(tone, Tone::Warning, "{text}");
+        let (start, goal) = (
+            "k8s:prod:serviceaccount:shop/payments",
+            "k8s:prod:secrets:shop",
+        );
+        w.until("the identities", |app| {
+            app.graph.asset.nodes.iter().any(|n| n.id == goal)
+        });
+        w.press("graph-tabs:0");
+        let choose_end = |w: &mut Window, id: &str, button: &str| {
+            w.rt.update(|app, _| crate::panes::graph::actions::select_asset(app, id.into()));
+            w.settle();
+            w.press(button);
+        };
+        choose_end(&mut w, start, "graph-path-start");
+        choose_end(&mut w, goal, "graph-path-goal");
+        w.until("the path", |app| app.graph.route.hops().is_some());
+        let steps: Vec<String> =
+            w.rt.state()
+                .graph
+                .route
+                .hops()
+                .unwrap()
+                .iter()
+                .map(|h| h.id.clone())
+                .collect();
+        assert_eq!(steps, [start, "k8s:prod:role:shop/secret-reader", goal]);
+
+        // Only the path is drawn, until every node is asked for again.
+        w.press("graph-path-only");
+        w.until("the path alone", |app| {
+            app.graph.scene().is_some_and(|s| s.layout.nodes.len() == 3)
+        });
+        w.press("graph-path-step-1");
+        assert_eq!(
+            w.rt.state().graph.selected_asset_id.as_deref(),
+            Some("k8s:prod:role:shop/secret-reader")
+        );
+        choose_end(&mut w, goal, "graph-path-start");
+        choose_end(&mut w, start, "graph-path-goal");
+        w.until("the answer that there is none", |app| {
+            let found = app.graph.route.found.as_ref();
+            found.is_some_and(|f| f.hops.is_none())
+        });
+        // A right the files name and do not hold may still be the way.
+        let toast = w.rt.state().toasts.shown().last().unwrap();
+        assert!(toast.text.contains("in no imported file"), "{}", toast.text);
+
+        // The file taken out takes its identities with it, and the path between them.
+        w.press("graph-tabs:3");
+        w.press("graph-identity-remove-0");
+        w.until("the identities gone", |app| {
+            app.graph.asset.nodes.iter().all(|n| n.id != goal) && app.graph.route.start.is_none()
+        });
+    }
+
+    #[test]
     fn an_import_that_lost_a_result_warns() {
         use weft::kit::Tone;
         let mut w = window("lines", 3);

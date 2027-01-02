@@ -82,6 +82,7 @@ const NOT_GRANTING: &[&str] = &[
     "authz_results",
     "backup_settings",
     "bench.runs",
+    "blue_crypto.coverage.v1",
     "blue_crypto.detection.v1",
     "blue_crypto.tls.targets.v1",
     "blue_crypto.tls.v1:*",
@@ -101,6 +102,7 @@ const NOT_GRANTING: &[&str] = &[
     "grc.snapshot.*",
     "history-*",
     "honeytokens_planted:*",
+    "identity.files.v1",
     "llm_breakers_json",
     "message.wrap",
     "monitor_prefs_v1",
@@ -121,6 +123,7 @@ const NOT_GRANTING: &[&str] = &[
     "weft_profile",
     "weft_tabs",
     "weft_tabs_unread",
+    "workflows.regression.baseline",
     "workflows.regression.runs",
     "workspace_sessions_v1",
 ];
