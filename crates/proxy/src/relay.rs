@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::in_flight::{self, InFlight};
 use crate::pool::Checkin;
+use crate::reach::TimedBody;
 use crate::{
     HttpExchange, ProxyPipelineControls, ProxyState, ToolSource, encoding, frame_response,
     maybe_store_blob, note_unverified_tls, passive, put_body, replay,
@@ -55,7 +56,7 @@ pub(crate) enum Streamed {
         end: Option<oneshot::Receiver<Option<std::io::Error>>>,
     },
     /// The upstream's own body, for traffic that is not recorded.
-    Direct(Incoming),
+    Direct(TimedBody<Incoming>),
 }
 
 impl Body for Streamed {
@@ -68,9 +69,7 @@ impl Body for Streamed {
     ) -> std::task::Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         use std::task::Poll;
         match &mut *self {
-            Self::Direct(body) => std::pin::Pin::new(body)
-                .poll_frame(cx)
-                .map_err(std::io::Error::other),
+            Self::Direct(body) => std::pin::Pin::new(body).poll_frame(cx),
             Self::Relayed { frames, end } => match frames.poll_recv(cx) {
                 Poll::Ready(Some(frame)) => Poll::Ready(Some(Ok(frame))),
                 Poll::Pending => Poll::Pending,
@@ -437,7 +436,7 @@ pub(crate) struct Filled {
 pub(crate) fn stream(
     exchange: Exchange,
     work: Work,
-    upstream: Incoming,
+    upstream: TimedBody<Incoming>,
     checkin: Checkin,
     filled: Option<Filled>,
     status: StatusCode,
@@ -456,7 +455,7 @@ pub(crate) fn stream(
 pub(crate) struct Download {
     /// What was read while the response still had to be held whole.
     pub prefix: Vec<u8>,
-    pub upstream: Incoming,
+    pub upstream: TimedBody<Incoming>,
     pub upstream_version: Version,
     /// How much of the body History keeps.
     pub capture_limit: usize,
@@ -760,7 +759,7 @@ async fn lease_end(
 async fn relay(
     exchange: Exchange,
     work: Work,
-    mut upstream: Incoming,
+    mut upstream: TimedBody<Incoming>,
     filled: Option<Filled>,
     client: Outlet,
 ) {

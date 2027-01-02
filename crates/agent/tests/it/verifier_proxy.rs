@@ -89,6 +89,41 @@ async fn a_session_marker_is_never_handed_to_a_proxy() -> Result<(), Box<dyn std
 }
 
 #[tokio::test]
+async fn a_proxy_that_is_not_pentas_is_not_asked_for_an_overridden_host()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let policy = ScopePolicy::new(
+        vec!["app.penta.test".to_string(), "127.0.0.1".to_string()],
+        vec![],
+        true,
+    );
+    let settings = proxy::ListenerSettings {
+        host_overrides: vec![proxy::HostOverrideSetting {
+            id: "host-1".to_string(),
+            enabled: true,
+            host: "app.penta.test".to_string(),
+            address: "127.0.0.1".to_string(),
+        }],
+        ..proxy::ListenerSettings::default()
+    };
+    let store = domain::WorkspaceStore::open_in_memory()?;
+    let saved = settings.save(&store, proxy::SecretChanges::default())?;
+
+    let request = get("http://app.penta.test/");
+    let sent = send_once(&policy, &request, SendVia::Proxy(&proxy, Some(&saved))).await;
+
+    assert!(
+        matches!(&sent, Err(VerifyError::PolicyDenied(why)) if why.contains("the host override")),
+        "{:?}",
+        sent.map(|o| o.status)
+    );
+    let asked = tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept());
+    assert!(asked.await.is_err(), "the proxy was asked");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_proxy_that_is_not_pentas_is_not_asked_for_a_blocked_host()
 -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;

@@ -18,6 +18,7 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let mut last = store.seen().ok();
     // `penta-cli trust` writes no row, only the record of what may run.
     let mut trusted = domain::trust_stamp();
+    let mut network = proxy::ListenerSettings::load(&store);
     let ui = ui.clone();
     host.runtime().spawn(async move {
         let mut tick = tokio::time::interval(EVERY);
@@ -34,14 +35,19 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         last.is_some()
                     }
                 };
-                (last, changed, domain::trust_stamp())
+                // Each time, as the app's own saves are no change from elsewhere.
+                let network = proxy::ListenerSettings::load(&asked);
+                (last, changed, domain::trust_stamp(), network)
             });
-            let Ok((seen, changed, stamp)) = read.await else {
+            let Ok((seen, changed, stamp, now)) = read.await else {
                 return;
             };
             last = seen;
             let allowed = stamp != trusted;
             trusted = stamp;
+            // What was allowed may also be a hook the proxy runs.
+            let reaches_proxy = allowed || changed && now != network;
+            network = now;
             if changed || allowed {
                 ui.send(move |app: &mut App, _| {
                     if app.workspace_epoch != epoch {
@@ -51,6 +57,9 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         crate::panes::on_changed_elsewhere(app);
                     } else {
                         crate::panes::editor::extra::hooks_changed(app);
+                    }
+                    if reaches_proxy {
+                        crate::panes::settings::network_changed(app);
                     }
                 });
             }

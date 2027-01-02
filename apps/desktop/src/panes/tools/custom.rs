@@ -593,9 +593,9 @@ async fn execute_custom_tool_on_host(
                         exit_code: 0,
                         status_code: Some(resp.status_code),
                         stdout,
-                        stderr: String::new(),
+                        truncated: truncated || resp.cut.is_some(),
+                        stderr: resp.cut.map(|cut| cut.to_string()).unwrap_or_default(),
                         duration_ms,
-                        truncated,
                     },
                 }
             }

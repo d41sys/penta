@@ -60,6 +60,7 @@ pub mod privacy_audit;
 pub mod race;
 mod race_h2;
 mod raw_http;
+pub mod reach;
 mod relay;
 pub mod replay;
 pub mod rewrite;
@@ -256,7 +257,7 @@ pub use race::{
     run_race_burst_with_config,
 };
 pub use replay::{
-    ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    Cut, ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
     asks_for_host, hold, replay_request, replay_request_with_vault, replay_traffic_by_id,
     replay_with_options, replay_with_pipeline,
 };
@@ -382,10 +383,11 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
-pub use dial::{Route, RouteError, proxy_may_resolve, route};
+pub use dial::{Route, RouteError, pin_target_behind, proxy_may_resolve, route};
 pub use mcp_servers::{
     MCP_SERVERS_KEY, McpServers, load_mcp_servers, move_mcp_headers, save_mcp_servers,
 };
+pub use reach::{HostOverrideError, HostOverrideSetting, TargetTimeouts, TlsVersions};
 pub use secret_file::{
     Left, LeftBehind, SAVED_ELSEWHERE, migrate_secrets, secret_folder, secrets_saved_elsewhere,
 };
@@ -553,9 +555,10 @@ impl ProxyState {
     }
 
     /// Relay a tunnel byte for byte until either side ends it or the scope no longer allows it.
-    async fn relay_tunnel<C>(&self, client: &mut C, upstream: &mut RouteStream, target: &str)
+    async fn relay_tunnel<C, U>(&self, client: &mut C, upstream: &mut U, target: &str)
     where
         C: AsyncRead + AsyncWrite + Unpin,
+        U: AsyncRead + AsyncWrite + Unpin,
     {
         tokio::select! {
             _ = tokio::io::copy_bidirectional(client, upstream) => {}
@@ -1145,7 +1148,8 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     };
     let port = state.upstream_snapshot().invisible_tls_port();
     match plan_tls_target(&state, &host, port).await {
-        Ok(TlsPlan::Tunnel(mut upstream)) => {
+        Ok(TlsPlan::Tunnel(upstream, timeouts)) => {
+            let mut upstream = reach::TimedStream::new(upstream, timeouts);
             if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
                 let target = format!("{host}:{port}");
                 state
@@ -2062,7 +2066,8 @@ async fn forward_http_exchange(
 
     let mut status_code = upstream_resp.status().as_u16();
     let mut resp_headers = capture_headers(upstream_resp.headers());
-    let (_, mut resp_body) = upstream_resp.into_parts();
+    let (_, resp_body) = upstream_resp.into_parts();
+    let mut resp_body = reach::TimedBody::new(resp_body, route.timeouts());
     let checkin = pool.checkin(conn, &wire_headers, &resp_headers);
     // An event stream is relayed as it arrives: see `relay`.
     let stream = egress::is_sse_response(&resp_headers)
@@ -2638,6 +2643,8 @@ async fn handle_websocket_upgrade(
         }
     };
 
+    let remote_ip = route.remote_ip(&tcp);
+    let timeouts = route.timeouts();
     let mut req_headers = capture_headers(req.headers());
     // Without an extension offer the server cannot pick permessage-deflate, so frames stay
     // plain text that History, Intercept and rewrite rules can read.
@@ -2654,7 +2661,7 @@ async fn handle_websocket_upgrade(
     raw_handshake.push_str("\r\n");
 
     if upstream_tls {
-        let tls = match route.tls(tcp, &[]).await {
+        let tls = match route.tls(tcp, &[], None).await {
             Ok(tls) => tls,
             Err(err) => {
                 return error_response(
@@ -2668,7 +2675,8 @@ async fn handle_websocket_upgrade(
             tls.stream,
             raw_handshake,
             state,
-            (host_port, asked, TrafficScheme::Https, tls.cert_error),
+            (host_port, asked, TrafficScheme::Https),
+            (tls.cert_error, remote_ip, timeouts),
             path_and_query,
             req_headers,
         )
@@ -2679,7 +2687,8 @@ async fn handle_websocket_upgrade(
             tcp,
             raw_handshake,
             state,
-            (host_port, asked, TrafficScheme::Http, None),
+            (host_port, asked, TrafficScheme::Http),
+            (None, remote_ip, timeouts),
             path_and_query,
             req_headers,
         )
@@ -2687,12 +2696,14 @@ async fn handle_websocket_upgrade(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_ws_tunnel<S>(
     req: &mut Request<Incoming>,
     mut upstream: S,
     raw_handshake: String,
     state: Arc<ProxyState>,
-    (host_port, asked, scheme, cert_error): (&str, &AskedHosts, TrafficScheme, Option<String>),
+    (host_port, asked, scheme): (&str, &AskedHosts, TrafficScheme),
+    (cert_error, remote_ip, timeouts): (Option<String>, String, TargetTimeouts),
     path_and_query: &str,
     req_headers: HeaderList,
 ) -> Response<ProxyBody>
@@ -2745,8 +2756,26 @@ where
 
     let mut header_buf = Vec::new();
     let mut tmp = [0_u8; 1024];
+    let answer_by = timeouts
+        .first_byte()
+        .map(|limit| tokio::time::Instant::now() + limit);
     let header_end = loop {
-        match upstream.read(&mut tmp).await {
+        let read = upstream.read(&mut tmp);
+        let read = match answer_by {
+            Some(at) => tokio::time::timeout_at(at, read)
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+            None => read.await,
+        };
+        match read {
+            Err(late) if late.kind() == std::io::ErrorKind::TimedOut => {
+                return pending
+                    .fail_with_response(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "websocket handshake timed out",
+                    ))
+                    .await;
+            }
             Ok(0) | Err(_) => {
                 return pending
                     .fail_with_response(error_response(
@@ -2819,6 +2848,14 @@ where
         };
         match row.complete(&record, "", "websocket-upgrade", 0) {
             in_flight::Completion::Recorded(id) => {
+                let _ = state.store.set_traffic_provenance(
+                    id,
+                    &domain::store::TrafficProvenance {
+                        edited: false,
+                        remote_ip,
+                        listener_port: Some(state.listen_port),
+                    },
+                );
                 state.bus.publish_with_payload(
                     Actor::System,
                     EventKind::TrafficExchangeCaptured,
@@ -2870,8 +2907,9 @@ where
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
+            let client = TokioIo::new(upgraded);
             let refused = relaying.no_longer_allowed(&target);
-            relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay, refused).await;
+            relay_ws_connection(client, upstream, timeouts, trailing, relay, refused).await;
         });
     }
 
@@ -2937,7 +2975,8 @@ async fn handle_connect(
         };
         let mut client = TokioIo::new(upgraded);
         match plan {
-            TlsPlan::Tunnel(mut upstream) => {
+            TlsPlan::Tunnel(upstream, timeouts) => {
+                let mut upstream = reach::TimedStream::new(upstream, timeouts);
                 let target = format!("{host}:{port}");
                 state
                     .relay_tunnel(&mut client, &mut upstream, &target)
@@ -2961,7 +3000,7 @@ async fn handle_connect(
 /// What the proxy does with a TLS connection to `host:port` (CONNECT or invisible TLS).
 enum TlsPlan {
     /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
-    Tunnel(RouteStream),
+    Tunnel(RouteStream, TargetTimeouts),
     /// Decrypt with this leaf config and serve the requests inside.
     Mitm(Arc<rustls::ServerConfig>),
 }
@@ -3004,7 +3043,7 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
     if tls_passthrough || (state.passthrough_out_of_scope && !policy.in_scope(&host_port)) {
         return connect_passthrough(state, &policy, host, port, &host_port)
             .await
-            .map(TlsPlan::Tunnel);
+            .map(|(stream, timeouts)| TlsPlan::Tunnel(stream, timeouts));
     }
     match policy.evaluate_host(&host_port, ActionRisk::Active) {
         PolicyDecision::Allow => {}
@@ -3080,14 +3119,14 @@ async fn serve_mitm<S>(
 /// Dial a target whose bytes are relayed untouched: a host outside the scope, or a TLS
 /// pass-through host. The denylist and asset-intercept rules always refuse. Out of scope, the
 /// address rules of authorized browsing apply. Either way an upstream proxy whose rule matches
-/// the host carries the connection.
+/// the host carries the connection. What is relayed over it keeps the returned limits.
 async fn connect_passthrough(
     state: &ProxyState,
     policy: &ScopePolicy,
     host: &str,
     port: u16,
     host_port: &str,
-) -> Result<RouteStream, Refusal> {
+) -> Result<(RouteStream, TargetTimeouts), Refusal> {
     let pipeline = state.pipeline_snapshot();
     if policy.denies(host_port) {
         return Err(Refusal::Denied(format!(
@@ -3122,18 +3161,19 @@ async fn connect_passthrough(
         dial::RouteError::Refused(reason) => Refusal::Denied(reason),
         dial::RouteError::Own(reason) => Refusal::Own(reason),
     })?;
-    route.connect(true).await.map_err(|err| {
-        Refusal::Failed(
+    match route.connect(true).await {
+        Ok(stream) => Ok((stream, route.timeouts())),
+        Err(err) => Err(Refusal::Failed(
             StatusCode::BAD_GATEWAY,
             format!("upstream connect failed: {err}"),
-        )
-    })
+        )),
+    }
 }
 
 /// Relay an out-of-scope plain-HTTP request untouched: no recording, intercept, or rewrite.
 async fn passthrough_http(
     req: Request<Incoming>,
-    stream: RouteStream,
+    (stream, timeouts): (RouteStream, TargetTimeouts),
     host_port: &str,
     path_and_query: &str,
 ) -> Response<ProxyBody> {
@@ -3161,16 +3201,22 @@ async fn passthrough_http(
     {
         parts.headers.insert(hyper::header::HOST, value);
     }
-    let resp = match sender.send_request(Request::from_parts(parts, body)).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream request failed: {err}"),
-            );
+    let answer = sender.send_request(Request::from_parts(parts, body));
+    let failed = match timeouts.answer(answer).await {
+        Ok(Ok(resp)) => {
+            return resp.map(|body| {
+                Either::Right(relay::Streamed::Direct(reach::TimedBody::new(
+                    body, timeouts,
+                )))
+            });
         }
+        Ok(Err(err)) => err.to_string(),
+        Err(late) => late.to_string(),
     };
-    resp.map(|body| Either::Right(relay::Streamed::Direct(body)))
+    error_response(
+        StatusCode::BAD_GATEWAY,
+        &format!("upstream request failed: {failed}"),
+    )
 }
 
 fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTraceEntry]) {
@@ -3621,11 +3667,14 @@ async fn discard_upload(headers: &hyper::HeaderMap, mut body: Incoming) {
     }
 }
 
-pub(crate) async fn read_incoming_body_bounded(
+pub(crate) async fn read_incoming_body_bounded<B>(
     headers: &hyper::HeaderMap,
-    body: &mut Incoming,
+    body: &mut B,
     max_bytes: usize,
-) -> Result<Vec<u8>, BoundedBodyError> {
+) -> Result<Vec<u8>, BoundedBodyError>
+where
+    B: hyper::body::Body<Data = Bytes, Error: std::fmt::Display> + Unpin,
+{
     if content_length_exceeds(headers, max_bytes) {
         return Err(BoundedBodyError::TooLarge { limit: max_bytes });
     }
