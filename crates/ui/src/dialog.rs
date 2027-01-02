@@ -74,8 +74,8 @@ impl<S: 'static> SmallDialog<S> {
 
     /// What the dialog says about its last try, between the fields and the buttons: it does not
     /// scroll with the fields, so it is in view wherever they are.
-    pub fn notice(mut self, notice: El<S>) -> Self {
-        self.notice = Some(notice);
+    pub fn notice(mut self, notice: impl Into<Option<El<S>>>) -> Self {
+        self.notice = notice.into();
         self
     }
 
