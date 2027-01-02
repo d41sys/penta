@@ -71,8 +71,10 @@ async fn draw(
     Some(page_picture(&chrome, page, part, view, timeout).await)
 }
 
-/// A picture's width and height, and its pixel at `at` as red, green and blue.
-fn look(png: &[u8], at: (u32, u32)) -> Result<((u32, u32), [u8; 3]), Box<dyn std::error::Error>> {
+/// A picture's width and height, and one of its pixels as red, green and blue.
+type Look = ((u32, u32), [u8; 3]);
+
+fn look(png: &[u8], at: (u32, u32)) -> Result<Look, Box<dyn std::error::Error>> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
     let mut pixels = vec![0; reader.output_buffer_size().ok_or("too large")?];
     let info = reader.next_frame(&mut pixels)?;
