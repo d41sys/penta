@@ -281,7 +281,13 @@ fn request_menu(app: &App, cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
 
 /// The shown `hop` of a send as the message menu takes it.
 pub(super) fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
-    if sent.tags {
+    // `sent.raw` is the first request. A hop a redirect led to may be on another host, which must
+    // get neither its credentials nor its body.
+    let first = sent
+        .hops
+        .first()
+        .is_some_and(|h| h.traffic_id == hop.traffic_id);
+    if sent.tags || !first {
         return recorded(hop);
     }
     let mut msg = Message::from_raw(
@@ -836,5 +842,41 @@ mod tests {
             rt.state().repeater.tab().unwrap().text,
             format!("{head}Content-Length: 8\n\nq=<<<>&z")
         );
+    }
+
+    #[test]
+    fn a_hop_a_redirect_led_to_does_not_carry_the_first_request() {
+        let hop = |id: i64, url: &str| {
+            Arc::new(Hop {
+                method: "GET".into(),
+                url: url.into(),
+                traffic_id: id,
+                status: 200,
+                headers: HeaderList::new(),
+                body_text: String::new(),
+                body: Arc::default(),
+                body_len: 0,
+                duration_ms: 1,
+                version: None,
+                reused: None,
+                cut: None,
+                restored: crate::panes::repeater::Restored::Live,
+            })
+        };
+        let sent = Sent {
+            sent_at_ms: 0,
+            target: "https://a.test".into(),
+            raw: "GET / HTTP/1.1\nAuthorization: secret\n\n".into(),
+            tags: false,
+            hops: vec![hop(1, "https://a.test/"), hop(2, "https://b.test/")],
+            stop: RedirectStop::Final,
+            error: None,
+        };
+        let tab = Tab::new("t".into(), "T".into());
+        let later = response_message(&tab, &sent, &sent.hops[1]);
+        assert!(later.request.is_empty());
+        assert_eq!(later.record, Some(2));
+        let first = response_message(&tab, &sent, &sent.hops[0]);
+        assert!(first.request.contains("secret"));
     }
 }

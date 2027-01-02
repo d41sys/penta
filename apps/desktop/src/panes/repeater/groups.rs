@@ -212,7 +212,7 @@ impl State {
             r.closed.drain(..extra);
         }
         if r.tabs.is_empty() {
-            let tab = Tab::blank(r.next_n_with_closed(), &r.default_target);
+            let tab = Tab::blank(r.new_n(), &r.default_target);
             r.tabs.push(tab);
         }
         r.active = active
@@ -252,7 +252,7 @@ impl State {
             return false;
         };
         if r.tabs.iter().any(|t| t.id == tab.id) {
-            tab.id = format!("rep-{}", r.next_n_with_closed());
+            tab.id = format!("rep-{}", r.new_n());
         }
         let at = (r.active + 1).min(r.tabs.len());
         r.tabs.insert(at, tab);
@@ -274,18 +274,6 @@ impl State {
             &self.tabs[at + 1..]
         };
         side.iter().map(|t| t.id.clone()).collect()
-    }
-
-    /// The number after the highest `rep-N` id, open or closed, so a reopened tab never
-    /// takes the id of a new one.
-    fn next_n_with_closed(&self) -> u64 {
-        self.tabs
-            .iter()
-            .chain(&self.closed)
-            .filter_map(|t| t.id.strip_prefix("rep-")?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1
     }
 }
 
@@ -616,5 +604,13 @@ mod tests {
             unfit.error.as_deref(),
             Some("HTTP/2: too many. You can send it in parallel over HTTP/1.1 from the same menu.")
         );
+    }
+
+    #[test]
+    fn a_new_tab_never_takes_the_id_of_a_closed_one() {
+        let mut r = State::default();
+        let first = r.new_n();
+        r.closed.clear();
+        assert!(r.new_n() > first);
     }
 }

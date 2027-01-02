@@ -224,7 +224,8 @@ pub fn request_text(request: &RawRequest) -> String {
     }
     out.push('\n');
     out.push_str(&request.body);
-    ui::text::sanitize_display(out)
+    // What is here is sent again: no character is replaced, unlike in a response.
+    out
 }
 
 /// The editor text of a response: status line, headers, a blank line and `body`.
@@ -302,5 +303,11 @@ mod tests {
             response_text(r.status, &r.version, &r.headers, &r.body),
             text
         );
+    }
+
+    #[test]
+    fn a_request_keeps_the_characters_it_was_typed_with() {
+        let text = "POST / HTTP/1.1\nHost: a.test\n\nx\u{200b}y\u{1}";
+        assert_eq!(request_text(&parse_request(text).unwrap()), text);
     }
 }

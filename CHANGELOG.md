@@ -50,6 +50,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The browser crawl no longer follows links that may sign out or delete, and lists what it left out. It answers no to a page's questions, and a dialog no longer stalls it.
 - The browser crawl does not click buttons or links that look destructive, and does not click on a site outside the scope that a redirect led to.
 - A page with very many unclosed buttons no longer hangs the crawler.
+- In Repeater, Send to on a response that a redirect led to no longer carries the first request to the other host.
+- A closed Repeater tab's number is not given to a new tab, so a late answer does not land there.
+- With Update Content-Length off, an unchanged body keeps its line ends.
+- A binary body that was not kept is no longer replaced by the words shown for it when you send.
+- Repeater and Intercept keep the characters of a request as typed, such as zero-width spaces.
 - Unencrypted WebSockets and HTTP that a client sends through a tunnel work, and History says so when Penta cannot read what is in a tunnel. Unencrypted WebSockets to sites outside the scope work too when that traffic passes through.
 - When a server refuses a WebSocket, the body of its answer reaches the client and History.
 - A request edited in Intercept that then fails is shown in History as it was edited. One edited to an invalid method, or with an invalid header name, is refused with the reason.

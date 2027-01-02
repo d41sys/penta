@@ -9279,6 +9279,7 @@
   "repeater.response.cut": "Chỉ nhận được phần đầu của response này, nên có thể thiếu thứ bạn tìm: {why}",
   "repeater.prove.error.varies": "Trong request này, thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy viết một giá trị cố định thay vào.",
   "repeater.prove.error.control_varies": "Trong đối chứng, thẻ {tag} tạo giá trị mới mỗi lần, còn chứng minh thì gửi lại đúng request đó. Hãy chọn đối chứng khác, hoặc một tab có giá trị cố định thay vào.",
+  "repeater.body.lost": "Penta không còn giữ body nhị phân của request này. Hãy gửi lại request vào Repeater từ History.",
   "organizer.status.new": "Mới",
   "organizer.status.in_progress": "Đang xử lý",
   "organizer.status.postponed": "Hoãn",

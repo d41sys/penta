@@ -9246,6 +9246,7 @@
   "repeater.response.cut": "Only the start of this response arrived, so it may be missing what you look for: {why}",
   "repeater.prove.error.varies": "In this request, tag {tag} makes a new value each time, and a proof sends the same request again. Write a fixed value in its place.",
   "repeater.prove.error.control_varies": "In the control, tag {tag} makes a new value each time, and a proof sends the same request again. Choose another control, or a tab with a fixed value in its place.",
+  "repeater.body.lost": "The binary body of this request was not kept. Send the request to Repeater again from History.",
   "organizer.status.new": "New",
   "organizer.status.in_progress": "In progress",
   "organizer.status.postponed": "Postponed",

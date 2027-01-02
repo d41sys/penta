@@ -129,6 +129,13 @@ impl Draft<'_> {
         if !self.tags {
             return prepare(self.text, self.target, self.auto_length, self.held);
         }
+        let (_, body) = head_and_body(self.text);
+        if !self
+            .held
+            .is_some_and(|held| body_text_unedited(body, &held.text))
+        {
+            refuse_placeholder(body)?;
+        }
         let filled = fill(self.text, self.held, !self.auto_length)
             .map_err(|e| crate::panes::editor::tags::say(&e))?;
         let parsed = parse_request(&filled.head)?;
@@ -140,6 +147,8 @@ impl Draft<'_> {
             filled.body,
             self.target,
             self.auto_length,
+            // Its line breaks were written when the tags ran.
+            true,
         )?;
         // The editor keeps its tags: only Host and Content-Length change in it.
         let mut text =
@@ -230,7 +239,7 @@ pub fn fill(text: &str, held: Option<&HeldBody>, crlf: bool) -> Result<Filled, T
         (None, Some(held)) => held.text.as_str(),
         (None, None) => body,
     };
-    let typed = match crlf {
+    let typed = match crlf && held.is_none() {
         true => std::borrow::Cow::Owned(crlf_body(body)),
         false => std::borrow::Cow::Borrowed(body),
     };
@@ -259,11 +268,15 @@ pub fn prepare(
     held: Option<&HeldBody>,
 ) -> Result<Prepared, String> {
     let parsed = parse_request(text)?;
+    let held = held.filter(|held| body_text_unedited(&parsed.body, &held.text));
     let body = match held {
-        Some(held) if body_text_unedited(&parsed.body, &held.text) => held.bytes.clone(),
-        _ => parsed.body.as_bytes().to_vec(),
+        Some(held) => held.bytes.clone(),
+        None => {
+            refuse_placeholder(&parsed.body)?;
+            parsed.body.as_bytes().to_vec()
+        }
     };
-    build(text, parsed, body, target, auto_length)
+    build(text, parsed, body, target, auto_length, held.is_some())
 }
 
 /// The request of `text`, read as `parsed`, with `body` as its body.
@@ -273,6 +286,7 @@ fn build(
     body: Vec<u8>,
     target: &str,
     auto_length: bool,
+    exact: bool,
 ) -> Result<Prepared, String> {
     let url = request_url(&parsed.target, target)?;
     let mut changed = false;
@@ -282,7 +296,7 @@ fn build(
     }
     if !auto_length {
         let host = changed.then(|| host_header(&url));
-        let raw = verbatim_bytes(text, host.as_deref(), &parsed, &body);
+        let raw = verbatim_bytes(text, host.as_deref(), &parsed, &body, exact);
         let text = changed.then(|| insert_host(text, &host_header(&url), false));
         return Ok(Prepared {
             request: ReplayRequest {
@@ -363,10 +377,29 @@ fn insert_host(text: &str, host: &str, tagged: bool) -> String {
     }
 }
 
+/// Refuse to send the words the editor shows for a binary body whose bytes are gone.
+fn refuse_placeholder(body: &str) -> Result<(), String> {
+    let lost = body
+        .trim()
+        .strip_prefix("[Binary body, ")
+        .and_then(|rest| rest.strip_suffix(" bytes]"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    match lost {
+        true => Err(crate::i18n::text("repeater.body.lost")),
+        false => Ok(()),
+    }
+}
+
 /// The wire bytes of a verbatim send: the head lines as typed, each ending in CRLF, with
-/// `host` added after the request line when given, a blank line, then the body with its line
-/// breaks written as CRLF (held bytes go out unchanged).
-fn verbatim_bytes(text: &str, host: Option<&str>, parsed: &RawRequest, body: &[u8]) -> Vec<u8> {
+/// `host` added after the request line when given, a blank line, then the body. `exact` bytes
+/// go out unchanged; a typed body has its line breaks written as CRLF.
+fn verbatim_bytes(
+    text: &str,
+    host: Option<&str>,
+    parsed: &RawRequest,
+    body: &[u8],
+    exact: bool,
+) -> Vec<u8> {
     let text = text.trim_start_matches(['\r', '\n']);
     let mut head: Vec<String> = text
         .lines()
@@ -378,10 +411,10 @@ fn verbatim_bytes(text: &str, host: Option<&str>, parsed: &RawRequest, body: &[u
     }
     let mut out = head.join("\r\n").into_bytes();
     out.extend_from_slice(b"\r\n\r\n");
-    if body == parsed.body.as_bytes() {
-        out.extend_from_slice(crlf_body(&parsed.body).as_bytes());
-    } else {
+    if exact {
         out.extend_from_slice(body);
+    } else {
+        out.extend_from_slice(crlf_body(&parsed.body).as_bytes());
     }
     out
 }
@@ -707,5 +740,22 @@ mod tests {
         );
         assert_eq!(method_of("  \nPUT /a HTTP/1.1"), "");
         assert_eq!(method_of("\nPUT /a HTTP/1.1"), "PUT");
+    }
+
+    #[test]
+    fn an_unedited_body_keeps_its_line_ends_when_sent_as_typed() {
+        let held = HeldBody {
+            text: "a\nb".into(),
+            bytes: b"a\nb".to_vec(),
+        };
+        let text = "POST / HTTP/1.1\nContent-Length: 3\n\na\nb";
+        let p = prepare(text, "https://a.test", false, Some(&held)).unwrap();
+        assert!(p.raw.unwrap().ends_with(b"\r\n\r\na\nb"));
+    }
+
+    #[test]
+    fn the_words_of_a_binary_body_that_was_lost_are_not_sent() {
+        let text = "POST / HTTP/1.1\n\n[Binary body, 300000 bytes]";
+        assert!(prepare(text, "https://a.test", true, None).is_err());
     }
 }
