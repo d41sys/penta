@@ -145,6 +145,8 @@ pub struct ParamMinerCheckpoint {
     /// The page the run was turned away with.
     block: Vec<Nothing>,
     witnesses: Vec<Witness>,
+    /// The pages that took the place of the answers of requests that were used up, by server.
+    replaced: Vec<(Option<url::Origin>, Look)>,
     file: Option<FileState>,
 }
 
@@ -776,6 +778,7 @@ pub async fn resume_param_miner(
         tally: Tally::default(),
         block: Vec::new(),
         witnesses: Vec::new(),
+        replaced: Vec::new(),
         file: file.clone(),
     });
     if state.file != file {
@@ -794,6 +797,8 @@ pub async fn resume_param_miner(
     // A name was due, and the requests that get another page than they did before.
     let mut named = false;
     let mut changed = BTreeSet::new();
+    // Those that get the page that took the place of an earlier request's answer.
+    let mut like_replaced = BTreeSet::new();
     // What waits for the run to go on: names without an answer, and every request to a server
     // that gave none.
     let mut waiting: VecDeque<Left> = VecDeque::new();
@@ -854,7 +859,7 @@ pub async fn resume_param_miner(
                 plain: &mut left.plain,
                 barred: false,
                 changed: false,
-                used_up: false,
+                used_up: None,
                 nothing: Vec::new(),
                 learned_at: 0,
                 repeats: false,
@@ -892,9 +897,18 @@ pub async fn resume_param_miner(
             if mined.changed {
                 changed.insert(left.request);
             }
-            if mined.used_up {
+            if let Some(page) = mined.used_up {
+                state.replaced.push((server.clone(), page));
                 left.missed = left.missed.or(Some(UntestedReason::Unstable));
                 break;
+            }
+            if let Some(plain) = &left.plain
+                && state
+                    .replaced
+                    .iter()
+                    .any(|(at, page)| *at == server && !page.is_another_page(plain))
+            {
+                like_replaced.insert(left.request);
             }
             witness(&mut state.witnesses, &left, mined.unchecked);
             let missed = scan.missed.take();
@@ -987,6 +1001,13 @@ pub async fn resume_param_miner(
                 "{} request(s) got another page than before, with no name added; if that is a \
                  block, hidden parameters were missed",
                 changed.len()
+            )
+        }),
+        (!like_replaced.is_empty()).then(|| {
+            format!(
+                "{} request(s) got the page that took the place of an earlier request's answer; \
+                 if that is a block, hidden parameters were missed",
+                like_replaced.len()
             )
         }),
         (now_other > 0).then(|| {
@@ -1159,7 +1180,7 @@ struct Mining<'m, 'a, 'c> {
     /// As it is, the request is answered otherwise than `plain` was.
     changed: bool,
     /// As [`Mined::used_up`].
-    used_up: bool,
+    used_up: Option<Look>,
     /// What the response is with names that cannot exist.
     nothing: Vec<Nothing>,
     /// Where `nothing` stands in `learned`.
@@ -1179,8 +1200,9 @@ struct Mined {
     /// The answers follow no pattern, so the names after the last found were not told apart.
     unstable: bool,
     /// The request, which does more than read, was answered otherwise once it was sent: it may
-    /// work only once, as deleting something does. It is not sent again.
-    used_up: bool,
+    /// work only once, as deleting something does. It is not sent again. This is the page it got
+    /// then, which may also be that of a block.
+    used_up: Option<Look>,
     /// There was a name to try.
     named: bool,
     /// The server turns the request away, so that its names say nothing.
@@ -1355,7 +1377,7 @@ impl Mining<'_, '_, '_> {
             && self.turned_away(|look| !half.is_another_page(look)).await?
         {
             if needs_confirming(self.req) {
-                self.used_up = true;
+                self.used_up = Some(half);
             } else {
                 self.blocked(Nothing::of(std::slice::from_ref(&half)));
             }
@@ -1468,7 +1490,7 @@ impl Mining<'_, '_, '_> {
         mined.named = true;
         let batch = self.calibrate(group.len()).await;
         mined.changed = self.changed;
-        mined.used_up = self.used_up;
+        mined.used_up = self.used_up.take();
         let Some(batch) = batch else {
             mined.dead = self.is_dead();
             return mined;

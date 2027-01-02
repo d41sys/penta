@@ -45,6 +45,14 @@ struct Asked {
 
 struct Page(u16, String, String);
 
+/// The header of a page that says it is longer than what comes.
+const CUT: &str = "X-Cut: 1\r\n";
+
+/// An answer that breaks off, with more `headers`.
+fn cut(status: u16, headers: &str, body: &str) -> Page {
+    Page(status, format!("{CUT}{headers}"), body.into())
+}
+
 /// No answer: the connection is closed.
 fn silence() -> Page {
     page(0, "")
@@ -121,17 +129,11 @@ async fn answer_one<S: AsyncRead + AsyncWrite + Unpin>(
     if status == 0 {
         return Ok(());
     }
-    let body = if asked.method == "HEAD" {
-        format!(
-            "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-    } else {
-        format!(
-            "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    };
+    let length = body.len() + if headers.starts_with(CUT) { 50 } else { 0 };
+    let sent = if asked.method == "HEAD" { "" } else { &body };
+    let body = format!(
+        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n{sent}"
+    );
     stream.write_all(body.as_bytes()).await?;
     stream.shutdown().await
 }
@@ -2019,6 +2021,71 @@ async fn an_audit_and_a_token_attack_say_that_their_signed_scope_ended() -> Test
     .await;
     assert_eq!(report.results.len(), 1);
     assert!(says(report.error));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_whose_answer_breaks_off_is_not_tested() -> TestResult {
+    // What came of a stream is kept as an answer, which says that it broke off.
+    for headers in ["", "Content-Type: text/event-stream\r\n"] {
+        let lab = Lab::start(move |asked| {
+            if asked.target == "/broken" {
+                cut(404, headers, "not found")
+            } else if query(asked).contains_key("broken") {
+                cut(200, headers, "items")
+            } else if asked.target.starts_with("/api?") {
+                page(200, "items")
+            } else {
+                page(404, "not found")
+            }
+        })
+        .await?;
+        let report = lab.discover(&lab.paths(&["first", "broken", "last"])).await;
+        assert_eq!((report.tally.missing, report.tally.unanswered), (2, 1));
+        assert!(report.found.is_empty() && report.checkpoint.is_some());
+
+        let cfg = query_of(&["first", "broken", "last"]);
+        let report = lab.mine(&[get(lab.url("/api?a=1"))], &cfg).await;
+        assert_eq!((report.tally.nothing, report.tally.unanswered), (2, 1));
+        assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
+        assert!(report.discovered.is_empty() && report.checkpoint.is_some());
+
+        // The look at the front page at the end.
+        let lab = Lab::start(move |asked| match asked.target.as_str() {
+            "/" => cut(200, headers, "the front page"),
+            _ => page(403, "Forbidden"),
+        })
+        .await?;
+        let report = lab.discover(&lab.paths(&["first", "last"])).await;
+        let warned = report.warning.unwrap_or_default();
+        assert!(warned.contains("could not be checked"), "{warned}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_starts_on_a_confirmed_request_is_said_by_the_next() -> TestResult {
+    let lab = Lab::start(|asked| {
+        if asked.before == 0 {
+            page(200, "the order was made")
+        } else {
+            page(200, "<h1>Prove that you are human</h1>")
+        }
+    })
+    .await?;
+    let post = AuditRequest {
+        method: "POST".into(),
+        ..get(lab.url("/orders?a=1"))
+    };
+    let cfg = ParamMinerConfig {
+        confirmed: true,
+        ..query_of(&["one", "two"])
+    };
+    let report = lab.mine(&[post, get(lab.url("/items?a=1"))], &cfg).await;
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(report.untested.count(UntestedReason::Unstable), 1);
+    let warned = report.warning.unwrap_or_default();
+    assert!(warned.contains("earlier request's answer"), "{warned}");
     Ok(())
 }
 

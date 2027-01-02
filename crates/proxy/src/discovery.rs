@@ -1163,8 +1163,17 @@ impl<'a> Run<'a> {
         }
         let root = self.root();
         let page = self.page_of(&root)?;
-        let Asked::Got(reply) = self.ask(&page).await else {
-            return None;
+        let reply = match self.ask(&page).await {
+            Asked::Got(reply) if !reply.throttled => reply,
+            // Said as such already.
+            Asked::Refused => return None,
+            Asked::Got(_) | Asked::Silent | Asked::Over => {
+                return Some(format!(
+                    "Whether {} itself is answered like names that do not exist could not be \
+                     checked at the end",
+                    root.url
+                ));
+            }
         };
         let look = reply.look(&page.sent);
         let same = lock(&self.book)
