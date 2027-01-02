@@ -38,7 +38,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
-- Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. A WebSocket message still held at that moment is not sent, and a request on its way is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
+- Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
+- A WebSocket message held in Intercept leaves the list when the browser or the server closes the connection; it stayed there, and Forward sent it nowhere.
+- When the scope closes a Repeater WebSocket connection, a notice and its message list say why.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front.
 - Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.

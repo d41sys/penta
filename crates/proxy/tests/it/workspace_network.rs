@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use domain::{BlobStore, CUT_BODY_REASON, EventBus, HeaderList, TrafficState, WorkspaceStore};
+use domain::{
+    BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficState, WorkspaceStore,
+};
 use policy::{ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
 use proxy::abuse_control::{AceConfig, AceScenarioKind};
 use proxy::active::{ActiveAuditConfig, AuditRequest, CheckId, run_active_audit};
@@ -28,7 +30,7 @@ use proxy::replay::{
 };
 use proxy::scan_report::UntestedReason;
 use proxy::{
-    CrawlConfig, CrawlOptions, HostOverrideSetting, ListenerSettings, ProxyConfig,
+    CrawlConfig, CrawlOptions, HostOverrideSetting, InterceptPhase, ListenerSettings, ProxyConfig,
     ProxyStartOptions, SecretChanges, TargetTimeouts, TlsVersions, Upstream, UpstreamKind,
     UpstreamRuleSetting, WsRepeaterRecorder, WsRepeaterTarget, WsReplayRequest,
 };
@@ -1765,6 +1767,79 @@ async fn a_stopped_proxy_answers_the_request_in_hand_and_no_other() -> TestResul
     assert_eq!(client.get("/").await?.0, 200);
     proxy.shutdown().await;
     assert!(!matches!(client.get("/").await, Ok((200, _))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_proxy_sends_no_request_that_had_not_gone_out() -> TestResult {
+    let why = "the proxy was stopped";
+    let (addr, log) = plain(OK).await?;
+    let authority = format!("{NAME}:{}", addr.port());
+    let (store, _) = saved(&overridden("127.0.0.1"))?;
+    let bus = EventBus::new();
+    let running = proxy_telling(bus.clone(), &store, scope(), ProxyStartOptions::default()).await?;
+    let intercept = running.intercept.clone();
+    let held = async |count: usize| {
+        let deadline = Instant::now() + SOON;
+        while intercept.list_pending().len() < count {
+            assert!(Instant::now() < deadline, "{count} are not held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // An upload that is still on its way: the 100 says the proxy is reading it.
+    let mut upload = TcpStream::connect(running.addr).await?;
+    let asked = format!(
+        "POST http://{authority}/upload HTTP/1.1\r\nHost: {authority}\r\n\
+         Content-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+    );
+    upload.write_all(asked.as_bytes()).await?;
+    assert!(head(&mut upload).await?.starts_with("HTTP/1.1 100"));
+    upload.write_all(b"ha").await?;
+
+    // A held response, and then a held request.
+    intercept.set_enabled(true);
+    intercept.set_phase_enabled(InterceptPhase::Request, false);
+    intercept.set_phase_enabled(InterceptPhase::Response, true);
+    let get =
+        |path: &str| format!("GET http://{authority}/{path} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let mut answered = TcpStream::connect(running.addr).await?;
+    answered.write_all(get("answered").as_bytes()).await?;
+    held(1).await;
+    intercept.set_phase_enabled(InterceptPhase::Request, true);
+    let mut unsent = TcpStream::connect(running.addr).await?;
+    unsent.write_all(get("unsent").as_bytes()).await?;
+    held(2).await;
+
+    let _folder = tokio::time::timeout(SOON, running.stop()).await?;
+    assert!(intercept.list_pending().is_empty());
+    upload.write_all(b"lf").await?;
+    for client in [&mut upload, &mut unsent] {
+        assert!(head(client).await?.starts_with("HTTP/1.1 503"));
+    }
+    assert!(head(&mut answered).await?.starts_with("HTTP/1.1 200"));
+    let bodies = all_end(&mut [upload, unsent, answered]).await;
+    assert_eq!(bodies, [why.as_bytes(), why.as_bytes(), b"ok"]);
+
+    let seen = logged(&log);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("GET /answered "), "{seen:?}");
+    let resolved: Vec<String> = bus
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::TrafficInterceptResolved)
+        .map(|e| e.summary)
+        .collect();
+    assert_eq!(resolved.len(), 2, "{resolved:?}");
+    let refused = resolved.iter().filter(|said| said.contains(why)).count();
+    assert_eq!(refused, 1, "{resolved:?}");
+    let reasons = intercept.history();
+    assert!(
+        reasons
+            .iter()
+            .all(|d| d.automatic_reason.as_deref() == Some("proxy_stopped")),
+        "{reasons:?}"
+    );
     Ok(())
 }
 

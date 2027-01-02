@@ -798,12 +798,13 @@ impl RunningProxy {
     }
 
     /// Stop listening and wait until the socket is closed, so its port can be bound again.
-    /// Tunnels and WebSockets end, as no change of the scope would reach them any more, and a
-    /// WebSocket message that is held is not sent. A request in hand is still answered, and its
-    /// connection takes no other.
+    /// Tunnels and WebSockets end, as no change of the scope would reach them any more. What is
+    /// held for a target, and a request that has not gone out yet, is not sent. One that has is
+    /// still answered, and its connection takes no other.
     pub async fn shutdown(self) {
-        self.intercept.set_enabled(false);
+        // First, so that a request released or not held from here on sees it.
         drop(self.running);
+        self.intercept.stop();
         let _ = self.accepting.await;
         self.state.stopped.relays_ended().await;
     }
@@ -1071,7 +1072,7 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
     }
 }
 
-/// To a request that came just as the proxy stopped: no change of the scope reaches it.
+/// To a request that had not gone out when the proxy stopped: no change of the scope reaches it.
 fn stopped_response() -> Response<ProxyBody> {
     error_response(StatusCode::SERVICE_UNAVAILABLE, STOPPED)
 }
@@ -1380,6 +1381,9 @@ async fn forward_http_exchange(
                     return refusal.into_response();
                 }
             };
+        if state.stopped.is_now() {
+            return stopped_response();
+        }
         return passthrough_http(req, upstream, &host_port, &path_and_query).await;
     }
     let decision = initial_policy.evaluate_http_request(&host_port, &path_and_query, &method_str);
@@ -1523,6 +1527,10 @@ async fn forward_http_exchange(
             );
         }
     };
+    // A slow upload may have outlasted the proxy, and what follows may sign in first.
+    if state.stopped.is_now() {
+        return stopped_response();
+    }
 
     // 1. Request-phase compiled rewrite rules. "Only in-scope items" is decided once per
     // exchange, on the URL the client asked for, and only a declared scope counts: an empty
@@ -1699,6 +1707,9 @@ async fn forward_http_exchange(
             )
             .await
     };
+    if state.stopped.is_now() {
+        return stopped_response();
+    }
     let request_intercepted = request_resolution.is_some();
     let intercept_response = request_resolution
         .as_ref()
@@ -1920,6 +1931,9 @@ async fn forward_http_exchange(
             Err(stop) => return stopped(stop),
         };
     }
+    if state.stopped.is_now() {
+        return stopped_response();
+    }
     let mut conn = match work.unless_stopped(pool.connect(&target)).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
@@ -1930,6 +1944,9 @@ async fn forward_http_exchange(
     // upstreams speak HTTP/1.1. Framing follows the version actually used (vault injection can
     // also change the body length), and the recorded request matches the wire.
     let mut sent_again = false;
+    if state.stopped.is_now() {
+        return stopped_response();
+    }
     let (upstream_resp, upstream_version) = loop {
         if let Err(reason) = upstream_tls::guard_secrets_on_unverified_tls(
             conn.cert_error.as_deref(),
@@ -1986,7 +2003,8 @@ async fn forward_http_exchange(
         };
         // Everything this request was checked against still has to be in force.
         let unchanged = || {
-            Arc::ptr_eq(&policy, &state.scope_snapshot())
+            !state.stopped.is_now()
+                && Arc::ptr_eq(&policy, &state.scope_snapshot())
                 && Arc::ptr_eq(&current, &state.upstream_snapshot())
                 && Arc::ptr_eq(&pipeline_judged, &state.saved_pipeline())
         };
@@ -2693,6 +2711,9 @@ where
         )
     {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
+    }
+    if state.stopped.is_now() {
+        return pending.fail_with_response(stopped_response()).await;
     }
     if upstream.write_all(raw_handshake.as_bytes()).await.is_err()
         || upstream.flush().await.is_err()

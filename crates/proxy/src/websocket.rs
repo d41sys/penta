@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::reach::{Pauses, TargetTimeouts, TimedStream, WaitedTooLong};
 use crate::ws_workbench::{WsDirection, WsOpcode};
@@ -25,6 +25,8 @@ pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 pub const WS_NOTICE_OPCODE: &str = "notice";
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAME_HEADER_BYTES: usize = 14;
+/// How much is read behind a held message, to see its sender close the connection.
+const MAX_BEHIND_HELD_BYTES: usize = 1024 * 1024;
 /// How much is kept of a message the decoder passed over.
 const SKIPPED_HEAD_BYTES: usize = 64;
 
@@ -1174,6 +1176,8 @@ struct PumpState<'a> {
     closed_by_silence: Arc<AtomicBool>,
     /// Why the connection may not go on now.
     refusal: &'a (dyn Fn() -> Option<String> + Sync),
+    /// Told once the other direction has ended: nobody is left to take what this one holds.
+    other_ended: &'a Notify,
 }
 
 enum FrameOutcome {
@@ -1227,6 +1231,7 @@ pub async fn relay_ws_connection<C, U>(
     let (c_read, c_write) = tokio::io::split(client);
     let (u_read, u_write) = tokio::io::split(upstream);
     let closed_by_silence = Arc::new(AtomicBool::new(false));
+    let (client_ended, server_ended) = (Notify::new(), Notify::new());
     let to_server = PumpState {
         ctx: Arc::clone(&ctx),
         owner,
@@ -1234,6 +1239,7 @@ pub async fn relay_ws_connection<C, U>(
         pauses: pauses.clone(),
         closed_by_silence: Arc::clone(&closed_by_silence),
         refusal,
+        other_ended: &server_ended,
     };
     let to_client = PumpState {
         ctx: Arc::clone(&ctx),
@@ -1242,8 +1248,9 @@ pub async fn relay_ws_connection<C, U>(
         pauses,
         closed_by_silence: Arc::clone(&closed_by_silence),
         refusal,
+        other_ended: &client_ended,
     };
-    let closed = tokio::sync::Notify::new();
+    let closed = Notify::new();
     // The connection counts as closed as soon as either side is gone.
     let mark_closed = || {
         if let Some(id) = connection_id {
@@ -1257,10 +1264,12 @@ pub async fn relay_ws_connection<C, U>(
                     _ = pump(c_read, u_write, Vec::new(), to_server) => {}
                     () = closed.notified() => {}
                 }
+                client_ended.notify_one();
                 mark_closed();
             },
             async {
                 let by_limit = pump(u_read, c_write, upstream_initial, to_client).await;
+                server_ended.notify_one();
                 mark_closed();
                 if by_limit {
                     closed.notify_one();
@@ -1301,7 +1310,31 @@ where
                 match parse_wire_frame(&buf, DEFAULT_MAX_WS_FRAME_BYTES) {
                     Ok(Some(frame)) => {
                         let wire_len = frame.wire_len;
-                        let written = match state.process(frame, &mut assembler).await {
+                        let decided = {
+                            let mut deciding = std::pin::pin!(state.process(frame, &mut assembler));
+                            loop {
+                                // Only a held message waits here. It goes with its connection,
+                                // so both ends are watched meanwhile.
+                                tokio::select! {
+                                    biased;
+                                    outcome = deciding.as_mut() => break Some(outcome),
+                                    () = state.other_ended.notified() => break None,
+                                    read = reader.read(&mut chunk),
+                                        if buf.len() < wire_len + MAX_BEHIND_HELD_BYTES =>
+                                    {
+                                        match read {
+                                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                                            _ => break None,
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let Some(decided) = decided else {
+                            let _ = writer.shutdown().await;
+                            return false;
+                        };
+                        let written = match decided {
                             FrameOutcome::Original => writer.write_all(&buf[..wire_len]).await,
                             FrameOutcome::Replaced(bytes) => writer.write_all(&bytes).await,
                             FrameOutcome::Dropped => Ok(()),
@@ -1504,25 +1537,97 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_released_message_waits_while_the_scope_refuses_it()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
+    fn unrecorded(dir: &std::path::Path) -> Result<WsRelayContext, Box<dyn std::error::Error>> {
         let bus = EventBus::new();
-        let control = WsInterceptController::new(bus.clone());
-        control.set_intercept(WsDirection::ClientToServer, true);
-        let ctx = WsRelayContext {
+        Ok(WsRelayContext {
             store: WorkspaceStore::open_in_memory()?,
-            blobs: BlobStore::open(dir.path().join("blobs"))?,
+            blobs: BlobStore::open(dir.join("blobs"))?,
+            control: WsInterceptController::new(bus.clone()),
             bus,
-            control: control.clone(),
             traffic_id: None,
             url: "ws://app.test/".to_string(),
             request_headers_json: "[]".to_string(),
             record: false,
             in_scope: true,
             from_crawler: false,
-        };
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_message_leaves_when_either_end_closes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        for (direction, client_closes) in [
+            (WsDirection::ClientToServer, true),
+            (WsDirection::ClientToServer, false),
+            (WsDirection::ServerToClient, true),
+            (WsDirection::ServerToClient, false),
+        ] {
+            let ctx = unrecorded(dir.path())?;
+            let (bus, control) = (ctx.bus.clone(), ctx.control.clone());
+            control.set_intercept(direction, true);
+            let (client, mut client_end) = tokio::io::duplex(1024);
+            let (upstream, mut upstream_end) = tokio::io::duplex(1024);
+            let timeouts = TargetTimeouts::default();
+            let open = || None;
+            let relay = relay_ws_connection(
+                client,
+                upstream,
+                timeouts,
+                Vec::new(),
+                ctx,
+                &open,
+                std::future::pending(),
+            );
+            let watched = async {
+                let message = encode_frame(true, 0x1, None, b"held");
+                match direction {
+                    WsDirection::ClientToServer => client_end.write_all(&message).await?,
+                    WsDirection::ServerToClient => upstream_end.write_all(&message).await?,
+                }
+                while control.held().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let (gone, mut left) = if client_closes {
+                    (client_end, upstream_end)
+                } else {
+                    (upstream_end, client_end)
+                };
+                drop(gone);
+                let mut rest = Vec::new();
+                left.read_to_end(&mut rest).await?;
+                assert!(rest.is_empty(), "sent: {rest:?}");
+                while !control.held().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let long = std::time::Duration::from_secs(10);
+            let ((), done) =
+                tokio::time::timeout(long, async { tokio::join!(relay, watched) }).await?;
+            done?;
+            let resolved: Vec<String> = bus
+                .snapshot()
+                .into_iter()
+                .filter(|e| e.kind == EventKind::TrafficInterceptResolved)
+                .map(|e| e.summary)
+                .collect();
+            assert_eq!(resolved.len(), 1, "{resolved:?}");
+            assert!(
+                resolved[0].ends_with("released: its connection closed"),
+                "{resolved:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_message_waits_while_the_scope_refuses_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ctx = unrecorded(dir.path())?;
+        let control = ctx.control.clone();
+        control.set_intercept(WsDirection::ClientToServer, true);
         let (client, mut client_end) = tokio::io::duplex(1024);
         let (upstream, mut upstream_end) = tokio::io::duplex(1024);
         let message = encode_frame(true, 0x1, Some([1, 2, 3, 4]), b"held");
