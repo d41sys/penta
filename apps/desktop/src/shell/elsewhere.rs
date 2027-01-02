@@ -15,10 +15,11 @@ const EVERY: Duration = Duration::from_secs(1);
 /// Watches `host`'s store for the window of workspace `epoch`; ends with the host's runtime.
 pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let store = host.store.clone();
+    // Before asking what changed: a change that lands between the two is then seen as one.
+    let mut network = proxy::ListenerSettings::load(&store);
     let mut last = store.seen().ok();
     // `penta-cli trust` writes no row, only the record of what may run.
     let mut trusted = domain::trust_stamp();
-    let mut network = proxy::ListenerSettings::load(&store);
     let ui = ui.clone();
     host.runtime().spawn(async move {
         let mut tick = tokio::time::interval(EVERY);
@@ -27,6 +28,9 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
             tick.tick().await;
             let asked = store.clone();
             let read = tokio::task::spawn_blocking(move || {
+                // Each time, as the app's own saves are no change from elsewhere. Read first, so
+                // that a change landing after it is left for the next tick.
+                let network = proxy::ListenerSettings::load(&asked);
                 // A store that cannot be read now is asked again at the next tick.
                 let changed = match &mut last {
                     Some(last) => asked.changed_elsewhere(last).unwrap_or(false),
@@ -35,8 +39,10 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         last.is_some()
                     }
                 };
-                // Each time, as the app's own saves are no change from elsewhere.
-                let network = proxy::ListenerSettings::load(&asked);
+                let network = match changed {
+                    true => proxy::ListenerSettings::load(&asked),
+                    false => network,
+                };
                 (last, changed, domain::trust_stamp(), network)
             });
             let Ok((seen, changed, stamp, now)) = read.await else {
