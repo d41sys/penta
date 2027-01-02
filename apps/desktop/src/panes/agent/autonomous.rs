@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use weft::Proxy;
 use weft::kit::Tone;
 
-use super::backend::provider_error_words;
+use super::backend::{Endpoint, provider_error_words};
 use super::chats::{ChatRow, ChatView, PendingCall, TaskRegistry};
 use super::limits::RunLimits;
 use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus};

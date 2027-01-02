@@ -348,6 +348,7 @@ pub(super) fn send(app: &mut App) {
     let gen_ = r.agent.gen_;
     let range = preview.lines;
     let messages = Arc::new(preview.messages);
+    let (provider, model) = (preview.provider, preview.model);
     let words = crate::i18n::words();
     let sent = SentRefs {
         files: [preview.file.clone()].into(),
@@ -381,7 +382,7 @@ pub(super) fn send(app: &mut App) {
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
             // The settings may have changed since the preview was made, in another Penta too.
-            if (provider_words(&cfg), &cfg.model) != (preview.provider, &preview.model) {
+            if provider_words(&cfg) != provider || cfg.model != model {
                 return Ok(None);
             }
             let gate = ModelGate::for_workspace(&host.store, "code review", "");

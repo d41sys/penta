@@ -106,6 +106,14 @@ fn parts(rows: &[Arc<HRow>], parted: &[u64], first: u64, i: usize) -> bool {
             .is_some_and(|next| next.wide.first() == Some(&0))
 }
 
+/// A logical line that is put out again: the row it started at, the one it starts at now, and
+/// the cells its wide characters start at.
+struct Start {
+    old: u64,
+    new: u64,
+    wide: Vec<usize>,
+}
+
 /// The cell of a line in a grid of `cols` columns that holds the line's cell `offset`. A wide
 /// character (`wide` has the cell each starts at) that would start in the last column goes to
 /// the next row, and everything after it moves on by one.
@@ -556,13 +564,6 @@ impl Screen {
             },
         );
         parser.process(modes.as_bytes());
-        /// A logical line: the row it started at, the one it starts at now, and the cells its
-        /// wide characters start at.
-        struct Start {
-            old: u64,
-            new: u64,
-            wide: Vec<usize>,
-        }
         let mut starts: Vec<Start> = Vec::new();
         let mut parted = Vec::new();
         let mut at = 0;
