@@ -328,6 +328,13 @@ impl AttackControl {
         self.stopped.load(Ordering::SeqCst) || self.ticket.is_stopped()
     }
 
+    /// Whether it was stopped because its signed scope no longer holds, and not by a person.
+    #[must_use]
+    pub fn stopped_by_scope(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+            && self.ticket.stopped_by() == Some(policy::stop::Reach::Sending)
+    }
+
     /// Resolves once stopped.
     pub(crate) async fn stopped(&self) {
         loop {

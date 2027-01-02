@@ -567,6 +567,46 @@ fn run_report(rt: &mut Runtime<App>, shots: &Path, id: &str) {
 }
 
 #[test]
+fn a_run_approved_after_the_signed_scope_stopped_holding_does_not_start() {
+    use super::plugins::JobStatus;
+
+    let folder = workspace();
+    place_parsed(&folder, "ports", "function parse(output) return nil end");
+    let file = plugin_dir(&folder, "ports").join("plugin.yaml");
+    let online = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("network: none", "network: direct");
+    std::fs::write(&file, online).unwrap();
+    let (mut rt, shots) = open(&folder);
+    rt.update(|app, _| super::plugins::request_run(app, "ports"));
+    until(&mut rt, "the question", |a| {
+        a.extensions.plugins.has_dialog()
+    });
+    let host = rt.state().host.clone().unwrap();
+    host.runtime().block_on(async {
+        let mut scope = host.scope.lock().await;
+        *scope = scope
+            .clone()
+            .with_signed_scope(&folder, Err::<Option<String>, _>("its data is gone"));
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\npress extensions-approve-primary\ntick 100\nsettle",
+    );
+    until(&mut rt, "the end of the run", |a| {
+        let jobs = &a.extensions.plugins.jobs;
+        jobs.first().is_some_and(|j| j.ended_ms.is_some())
+    });
+    let job = &rt.state().extensions.plugins.jobs[0];
+    assert!(
+        matches!(&job.status, JobStatus::Failed(why) if why.contains("its data is gone")),
+        "{:?}",
+        job.status
+    );
+}
+
+#[test]
 fn a_run_shows_what_the_plugins_parser_returned_and_a_parser_that_never_ends_is_stopped() {
     use super::plugins::{JobStatus, RunResult};
 

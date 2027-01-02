@@ -87,7 +87,6 @@ const NOT_GRANTING: &[&str] = &[
     "blue_crypto.tls.v1:*",
     "blue_incidents_v1",
     "collaborator_comments",
-    "collaborator_identifiers",
     "dashboard-logger-*",
     "data_local_only",
     "desktop_capture",

@@ -423,6 +423,11 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
     ("poc_replays", Err("results of past replays")),
     ("passive_alerts", Err("results")),
     ("oast_callbacks", Err("received callbacks")),
+    (
+        "oast_payloads",
+        Err("ids already handed out, and what each tests: a callback to one is a record"),
+    ),
+    ("oast_attempts", Err("which requests carried a payload")),
     ("websocket_frames", Err("recorded traffic")),
     ("ws_connections", Err("recorded traffic")),
     ("ws_frame_annotations", Err("notes")),
@@ -481,6 +486,7 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("weft_terminal_security_prefs_v1", Ok("{}")),
     ("diagnostic_schedule_v1", Ok("[1]")),
     ("collaborator_settings", Ok("{}")),
+    ("collaborator_answers", Ok("{}")),
     ("rewrite_variables_json", Ok("{}")),
     ("proxy_listener_json", Ok(r#"{"bind_address":"0.0.0.0"}"#)),
     ("authz_settings", Ok(r#"{"live":true}"#)),
@@ -515,10 +521,6 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("blue_crypto.tls.v1:*", Err("past assessments")),
     ("blue_incidents_v1", Err("notes")),
     ("collaborator_comments", Err("notes")),
-    (
-        "collaborator_identifiers",
-        Err("identifiers already handed out"),
-    ),
     (
         "desktop_capture",
         Err("whether traffic out of scope is recorded"),

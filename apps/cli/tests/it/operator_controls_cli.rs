@@ -1355,7 +1355,15 @@ async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
     assert!(!replaced.status.success(), "replacing one is asked");
     assert!(!replay(&ws).await?.status.success());
 
-    ok(&import(&other_ws, "now.json", false).await?);
+    // What a person denied stays denied, and the import says so.
+    let layout = WorkspaceLayout::from_root(&other_ws);
+    let mut scope = load_manifest(&layout)?.scope;
+    scope.deny = vec!["pay.example".to_string()];
+    domain::set_manifest_scope(&layout, &scope)?;
+    let imported = import(&other_ws, "now.json", false).await?;
+    ok(&imported);
+    assert!(stdout_str(&imported).contains("pay.example"));
+    assert_eq!(load_manifest(&layout)?.scope.deny, ["pay.example"]);
     ok(&replay(&other_ws).await?);
     Ok(())
 }

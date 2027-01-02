@@ -43,6 +43,7 @@ pub fn start_attack(app: &mut App) {
     let control = Arc::new(AttackControl::default());
     app.intruder.active_attack_id = Some(attack_id);
     app.intruder.active_control = Some(Arc::clone(&control));
+    let run = Arc::clone(&control);
     app.intruder.status = Some(AttackStatus::Running);
     app.intruder.planned_for_run = preview.planned_requests;
     app.intruder.asked_for_run = preview.asked;
@@ -112,8 +113,8 @@ pub fn start_attack(app: &mut App) {
             }
             let cut = cut_requests(app, app.intruder.planned_for_run, result.asked);
             let none_answered = failed > 0 && failed == app.intruder.rows.len();
-            // The person who stopped it knows; one that stopped itself is told.
-            let end = if result.sign_in.is_some() {
+            // The person who stopped it knows; one that stopped otherwise is told.
+            let end = if result.sign_in.is_some() || result.stopped && run.stopped_by_scope() {
                 Some(End::Stopped)
             } else if result.stopped {
                 None

@@ -223,14 +223,14 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
-    AssetInterceptRuleRecord, AttackCheck, AuditAnchor, AuditTemplateRecord, AuthMacroRecord,
-    BodyReader, CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus, CommandAuditRecord,
-    ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, FindingCvss4Record,
-    FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput,
-    FindingRetestRecord, FindingTriageRecord, HiddenTurns, HoneytokenRow, HypothesisRecord,
-    Imported, IntegrityReport, KEV_CATALOG, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord,
-    LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    ANSWERED_REASON, AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord,
+    ApprovalRuleRecord, AssetInterceptRuleRecord, AttackCheck, AuditAnchor, AuditTemplateRecord,
+    AuthMacroRecord, BodyReader, CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus,
+    CommandAuditRecord, ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG,
+    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
+    FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HiddenTurns, HoneytokenRow,
+    HypothesisRecord, Imported, IntegrityReport, KEV_CATALOG, LOW_DISK_BYTES, LlmTelemetryRecord,
+    LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PassiveAlertRecord, PersistedRewriteRule, PocReplayRecord, ProofManifest,
     ProtectionAuditRow, ProvenFinding, ProvenWrite, ProviderTelemetrySummary,
@@ -249,6 +249,10 @@ pub use store::{
     BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
+};
+pub use store::{
+    COLLABORATOR_SETTINGS_KEY, MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt,
+    OastCount, OastHit, OastPayload, OastRun, OastWritten,
 };
 pub use store::{
     Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,

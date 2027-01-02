@@ -102,10 +102,11 @@ struct HeldTo {
 struct SignedImport {
     signed: SignedEngagementScope,
     known: Option<String>,
+    beside: ::host::DeniedBeside,
 }
 
-/// The signed scope in `raw`, unless it can never be used.
-fn parse_signed_scope(raw: &str) -> Result<SignedImport, String> {
+/// The signed scope in `raw` and the name its key is trusted under, unless it can never be used.
+fn parse_signed_scope(raw: &str) -> Result<(SignedEngagementScope, Option<String>), String> {
     let signed = SignedEngagementScope::parse(raw).map_err(|e| e.to_string())?;
     if signed.spec.not_after_ms < now_ms()
         && let Some(ended) = signed.outside_dates(now_ms())
@@ -114,7 +115,63 @@ fn parse_signed_scope(raw: &str) -> Result<SignedImport, String> {
     }
     let signers = policy::scope_signers().map_err(|e| e.to_string())?;
     let known = signed.signer(&signers).map(|signer| signer.name.clone());
-    Ok(SignedImport { signed, known })
+    Ok((signed, known))
+}
+
+/// Ask the person to confirm the signed scope that `read` gives.
+fn confirm_signed(
+    app: &App,
+    read: impl Future<Output = Result<(SignedEngagementScope, Option<String>), String>> + Send + 'static,
+) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        async move {
+            let (signed, known) = read.await?;
+            let beside = host.denied_beside(&signed).await?;
+            Ok::<_, String>(SignedImport {
+                signed,
+                known,
+                beside,
+            })
+        },
+        |app, _, result| match result {
+            Ok(found) => app.target_scope.signed_import = Some(found),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("scope.signed.not_read", &[("error", &e)]),
+            ),
+        },
+    );
+}
+
+/// The kept hosts a confirmation names one by one.
+const KEPT_NAMED: usize = 5;
+
+/// What an import keeps denied, in words; `None` when that is nothing.
+fn kept_words(cx: &Cx, beside: &::host::DeniedBeside) -> Option<String> {
+    let mut parts = Vec::new();
+    let named = beside.hosts.len().min(KEPT_NAMED);
+    if named > 0 {
+        let hosts = beside.hosts[..named].join(", ");
+        let more = beside.hosts.len() - named;
+        parts.push(if more > 0 {
+            cx.format(
+                "scope.signed.kept_more",
+                &[("hosts", &hosts), ("count", &more)],
+            )
+        } else {
+            hosts
+        });
+    }
+    let rules = beside.rules.len();
+    if rules > 0 {
+        parts.push(cx.plural(
+            "scope.signed.kept_rules",
+            rules as f64,
+            &[("count", &rules)],
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 impl Host {
@@ -563,15 +620,9 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) 
             },
         );
     } else if choice.tag == SIGNED_SCOPE_TAG {
-        app.spawn(
+        confirm_signed(
+            app,
             read_scope_file(path, MAX_SIGNED_SCOPE_BYTES, parse_signed_scope),
-            |app, _, result| match result {
-                Ok(found) => app.target_scope.signed_import = Some(found),
-                Err(e) => app.toast(
-                    Tone::Danger,
-                    app.format("scope.signed.not_read", &[("error", &e)]),
-                ),
-            },
         );
     }
 }
@@ -854,10 +905,7 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
             )
             .disabled(s.dirty())
             .on_press(move |app: &mut App, _| {
-                app.target_scope.signed_import = Some(SignedImport {
-                    signed: signed.clone(),
-                    known: None,
-                });
+                confirm_signed(app, std::future::ready(Ok((signed.clone(), None))));
             })
             .build(cx)
         }))
@@ -1006,6 +1054,13 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             "scope-signed-take-deny",
             cx.text(DENY_LABEL),
             spec.deny_hosts.join(", "),
+        ));
+    }
+    if let Some(kept) = kept_words(cx, &found.beside) {
+        dialog = dialog.field(fact(
+            "scope-signed-take-kept",
+            cx.text("scope.signed.kept"),
+            kept,
         ));
     }
     for (on, key, label) in [
@@ -1984,6 +2039,42 @@ mod tests {
             v("ftp://shop.example/").reason,
             "Not a full http, https, ws or wss URL."
         );
+    }
+
+    #[test]
+    fn an_import_that_cannot_read_what_is_denied_trusts_no_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = Host::open(folder.path()).unwrap();
+        let spec = policy::EngagementScopeSpec {
+            engagement_id: "ENG-1".into(),
+            issuer: "Shop".into(),
+            not_before_ms: now_ms() - 60_000,
+            not_after_ms: now_ms() + 3_600_000,
+            allow_hosts: vec!["shop.example".into()],
+            deny_hosts: Vec::new(),
+            allow_loopback_lab: false,
+            passive_only_lock: false,
+        };
+        let key = policy::SigningKeyPair::generate();
+        let signed = policy::sign_engagement_scope(spec, &key).unwrap();
+        let trusted = || {
+            let signers = policy::scope_signers().unwrap();
+            signed.signer(&signers).is_some()
+        };
+        let take = || {
+            host.runtime()
+                .block_on(host.take_signed_scope(signed.clone()))
+        };
+        host.store
+            .set_kv(policy::SAVED_SCOPE_KEY, "not a scope", now_ms())
+            .unwrap();
+        assert!(take().is_err());
+        assert!(!trusted());
+        host.store
+            .set_kv(policy::SAVED_SCOPE_KEY, "{}", now_ms())
+            .unwrap();
+        take().unwrap();
+        assert!(trusted());
     }
 
     #[test]

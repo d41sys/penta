@@ -19,6 +19,7 @@ mod ledger_telemetry_re;
 mod local_only;
 mod logins;
 mod newer_schema;
+mod oast_store;
 mod parser_fuzz_gauntlet;
 mod pdf_report;
 mod re_packet_and_cve_check;

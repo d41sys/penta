@@ -48,6 +48,7 @@ use crate::shell::account_browser::OpenBrowsers;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+mod callbacks;
 mod enrich;
 mod traffic;
 
@@ -109,6 +110,10 @@ pub struct Host {
     _enrich_stop: policy::stop::HookGuard,
     /// Raises the alarm for a saved honeytoken in traffic or in a model's answer.
     _canary_watch: proxy::canary_watch::CanaryWatch,
+    /// The server outside that callbacks are fetched from, when the person set one.
+    pub(crate) callback_server: proxy::oast_server::CallbackServer,
+    /// Pauses that at a stop.
+    _callbacks_stop: policy::stop::HookGuard,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
     /// The signed-in sessions of the workspace's logins.
@@ -253,19 +258,28 @@ impl Host {
         let leases = Arc::new(StatefulLeaseRegistry::shared(&data_dir));
         let proxy = Arc::new(Mutex::new(None));
         let active_socks5 = Arc::new(Mutex::new(None));
+        let traffic = Traffic::new(
+            store.clone(),
+            bus.clone(),
+            Arc::clone(&pacer),
+            Arc::clone(&leases),
+            session_jar.clone(),
+            Arc::clone(&proxy),
+            Arc::clone(&active_socks5),
+        );
+        let callback_server = callbacks::open(
+            &store,
+            &bus,
+            Arc::clone(&scope),
+            traffic.clone(),
+            runtime.handle(),
+        );
+        let callbacks_stop = callback_server.pause_at_stop();
         let auto_enrich = enrich::AutoEnrich::open(
             store.clone(),
             bus.clone(),
             Arc::clone(&scope),
-            Traffic::new(
-                store.clone(),
-                bus.clone(),
-                Arc::clone(&pacer),
-                Arc::clone(&leases),
-                session_jar.clone(),
-                Arc::clone(&proxy),
-                Arc::clone(&active_socks5),
-            ),
+            traffic,
             runtime.handle(),
         );
         let enrich_stop = auto_enrich.off_at_stop();
@@ -278,6 +292,8 @@ impl Host {
             auto_enrich,
             _enrich_stop: enrich_stop,
             _canary_watch: canary_watch,
+            callback_server,
+            _callbacks_stop: callbacks_stop,
             runtime,
             name,
             folder: folder.to_path_buf(),
@@ -614,12 +630,29 @@ impl Host {
         }
     }
 
+    /// What taking over `signed` keeps denied beside it.
+    pub fn denied_beside(
+        &self,
+        signed: &SignedEngagementScope,
+    ) -> impl Future<Output = Result<::host::DeniedBeside, String>> + Send + 'static {
+        let store = self.store.clone();
+        let layout = WorkspaceLayout::from_root(&self.workspace_dir);
+        let spec = signed.spec.clone();
+        async move {
+            tokio::task::spawn_blocking(move || ::host::denied_beside(&layout, &store, &spec))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Trust the key that signed `signed` from now on and make it the workspace's scope.
     pub fn take_signed_scope(
         &self,
         signed: SignedEngagementScope,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         self.change_signed_scope(move |layout, store| {
+            // An import that will fail on these trusts no key.
+            ::host::denied_beside(layout, store, &signed.spec)?;
             policy::trust_scope_signer(&signed).map_err(|e| e.to_string())?;
             ::host::take_signed_scope(layout, store, &signed)
         })

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use domain::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
+use domain::{EventBus, WorkspaceStore};
 use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::listener_task::ListenerTask;
+use crate::oast_hit::{Arrived, caught, record_of, summary_of};
 
 /// Maximum OAST callback request body size buffered in memory (64 KiB).
 pub const MAX_OAST_CALLBACK_BODY_BYTES: usize = 64 * 1024;
@@ -27,7 +28,7 @@ pub const MAX_CONCURRENT_OAST_CONNECTIONS: usize = 64;
 const OAST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Length of identifiers from [`generate_oast_identifier`].
-pub const OAST_IDENTIFIER_LEN: usize = 20;
+pub const OAST_IDENTIFIER_LEN: usize = domain::OAST_ID_LEN;
 
 #[derive(Debug)]
 pub struct RunningOastCatcher {
@@ -66,8 +67,9 @@ pub async fn start_loopback_oast_catcher(
     start_oast_catcher(bind_addr, false, store, bus).await
 }
 
-/// Start the HTTP callback catcher. Every request is stored as an [`OastCallbackRecord`]; the
-/// token is the first path segment after `/cb/`.
+/// Start the HTTP callback catcher. Every request is stored as an `OastCallbackRecord`; the
+/// token is the first path segment after `/cb/`, and a payload with an answer set (see
+/// [`crate::set_answer`]) gets that in place of `ok`.
 ///
 /// A non-loopback `bind_addr` is refused unless `allow_non_loopback` is set, because it lets any
 /// host that can reach this machine write callback records.
@@ -130,16 +132,16 @@ pub async fn start_oast_catcher(
                             let canaries = Arc::clone(&canaries);
                             async move {
                                 let method = req.method().to_string();
-                                let mut path = req
+                                let path = req
                                     .uri()
                                     .path_and_query()
                                     .map_or_else(|| "/".to_string(), ToString::to_string);
-                                let mut token = path
+                                let token = path
                                     .strip_prefix("/cb/")
                                     .and_then(|rest| rest.split(['/', '?']).next())
                                     .unwrap_or("root")
                                     .to_string();
-                                let mut headers_json =
+                                let headers_json =
                                     crate::capture_headers(req.headers()).to_json();
                                 let (parts, mut body) = req.into_parts();
                                 let body_bytes = match crate::read_incoming_body_bounded(
@@ -175,64 +177,30 @@ pub async fn start_oast_catcher(
                                         );
                                     }
                                 };
-                                let mut body_text =
-                                    String::from_utf8_lossy(&body_bytes).into_owned();
-                                let caught = canaries.catch(
-                                    &mut [
-                                        &mut path,
-                                        &mut token,
-                                        &mut headers_json,
-                                        &mut body_text,
-                                    ],
-                                    protect::honeytokens::CALLBACK_SURFACE,
+                                let answer = crate::oast_answer::answer_to(&st, &path);
+                                let record = record_of(
+                                    &st,
+                                    &canaries,
+                                    Arrived {
+                                        token,
+                                        label: "",
+                                        method,
+                                        path,
+                                        headers_json,
+                                        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+                                        remote_addr: remote.to_string(),
+                                        at_ms: crate::now_ms(),
+                                    },
                                 );
-                                let callback_label = match caught {
-                                    Ok(labels) => labels.into_iter().next().unwrap_or_default(),
-                                    // Any part may hold a canary: only the marker of a scan,
-                                    // which its finding waits for, is kept.
-                                    Err(_) => {
-                                        const NOT_KEPT: &str =
-                                            "[not kept: the honeytokens could not be read]";
-                                        if crate::active::is_canary(&token) {
-                                            path = format!("/cb/{token}");
-                                        } else {
-                                            path = NOT_KEPT.to_string();
-                                            token = NOT_KEPT.to_string();
-                                        }
-                                        headers_json = "[]".to_string();
-                                        body_text = NOT_KEPT.to_string();
-                                        String::new()
-                                    }
-                                };
-                                let preview: String = body_text.chars().take(240).collect();
-
-                                let ts = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-                                    .unwrap_or(0);
-                                let _ = st.record_oast_callback(&OastCallbackRecord {
-                                    id: 0,
-                                    token: token.clone(),
-                                    label: callback_label,
-                                    method: method.clone(),
-                                    path: path.clone(),
-                                    headers_json,
-                                    body_preview: preview,
-                                    remote_addr: remote.to_string(),
-                                    timestamp_ms: ts,
-                                });
+                                caught(
+                                    &st,
+                                    &ev_bus,
+                                    &record,
+                                    &summary_of(&record),
+                                    serde_json::json!({}),
+                                );
                                 hits.fetch_add(1, Ordering::Relaxed);
-                                ev_bus.publish(
-                                    Actor::System,
-                                    EventKind::TrafficExchangeCaptured,
-                                    format!("Loopback OAST hit: {method} {path} (token={token})"),
-                                );
-                                Ok::<_, hyper::Error>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .body(Full::new(Bytes::from_static(b"ok")))
-                                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-                                )
+                                Ok::<_, hyper::Error>(answer)
                             }
                         });
                         let _ = tokio::time::timeout(
@@ -312,30 +280,11 @@ pub fn generate_oast_identifier() -> String {
     out
 }
 
-/// The first of `identifiers` this callback reached: its `/cb/<token>`, or the identifier anywhere
-/// in the path, headers (for example a `Host` subdomain) or body preview, ignoring case.
-#[must_use]
-pub fn attribute_oast_callback<'a>(
-    callback: &OastCallbackRecord,
-    identifiers: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let token = callback.token.to_ascii_lowercase();
-    let surface = format!(
-        "{}\n{}\n{}",
-        callback.path, callback.headers_json, callback.body_preview
-    )
-    .to_ascii_lowercase();
-    identifiers.into_iter().find(|id| {
-        let id = id.to_ascii_lowercase();
-        !id.is_empty() && (token == id || surface.contains(&id))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
-    use domain::HoneytokenRow;
+    use domain::{EventKind, HoneytokenRow, OastPayload};
     use protect::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry};
 
     #[tokio::test]
@@ -375,6 +324,17 @@ mod tests {
         Ok(())
     }
 
+    fn payload(id: &str) -> OastPayload {
+        OastPayload {
+            id: id.to_string(),
+            created_at_ms: 1,
+            server: String::new(),
+            run: String::new(),
+            probe_json: String::new(),
+            settled: false,
+        }
+    }
+
     /// A canary saved the way the Protect pane saves one.
     fn save_canary(
         store: &WorkspaceStore,
@@ -409,7 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_canaries_keep_only_the_marker_of_a_scan()
+    async fn unreadable_canaries_keep_only_an_id_handed_out()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("workspace.db");
@@ -417,7 +377,8 @@ mod tests {
         let mut catcher =
             start_loopback_oast_catcher("127.0.0.1:0", store.clone(), EventBus::new()).await?;
         rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE honeytokens")?;
-        let marker = crate::active::canary("probe");
+        let marker = generate_oast_identifier();
+        store.add_oast_payloads(&[payload(&marker)])?;
         for asked in [marker.as_str(), "canary-abc123"] {
             reqwest::Client::new()
                 .post(format!("{}?k=canary-abc123", catcher.callback_url(asked)))
@@ -542,6 +503,9 @@ mod tests {
             );
         }
 
+        // The first is never handed out.
+        store.add_oast_payloads(&[payload(&ids[1]), payload(&ids[2])])?;
+
         let client = reqwest::Client::new();
         let direct = client
             .get(format!("{}/extra?q=1", catcher.callback_url(&ids[1])))
@@ -554,21 +518,21 @@ mod tests {
             .send()
             .await?;
         assert_eq!(exfil.status().as_u16(), 200);
-        client.get(catcher.callback_url("nobody")).send().await?;
+        client.get(catcher.callback_url(&ids[0])).send().await?;
 
-        let hits = store.list_oast_callbacks(10)?;
+        let hits = store.list_oast_hits(0, 10)?;
         assert_eq!(hits.len(), 3);
         let attributed: Vec<Option<&str>> = hits
             .iter()
             .rev()
-            .map(|hit| attribute_oast_callback(hit, ids.iter().map(String::as_str)))
+            .map(|hit| hit.payload_id.as_deref())
             .collect();
         assert_eq!(
             attributed,
             vec![Some(ids[1].as_str()), Some(ids[2].as_str()), None]
         );
-        assert_eq!(hits[2].token, ids[1]);
-        assert_eq!(hits[2].method, "GET");
+        assert_eq!(hits[2].callback.token, ids[1]);
+        assert_eq!(hits[2].callback.method, "GET");
         assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 3);
         catcher.shutdown().await;
         Ok(())

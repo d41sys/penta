@@ -185,6 +185,7 @@ fn registry() -> MutexGuard<'static, Registry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
     at: u64,
+    everything: u64,
     sends: bool,
 }
 
@@ -209,8 +210,10 @@ impl Ticket {
     }
 
     fn of(sends: bool) -> Self {
+        let stops = *EPOCH.borrow();
         Self {
-            at: EPOCH.borrow().told(sends),
+            at: stops.told(sends),
+            everything: stops.everything,
             sends,
         }
     }
@@ -219,6 +222,20 @@ impl Ticket {
     #[must_use]
     pub fn is_stopped(self) -> bool {
         EPOCH.borrow().told(self.sends) != self.at
+    }
+
+    /// What kind of stop was made since this ticket was taken: a stop of everything is a
+    /// person's, one of what sends is the signed scope's. A person's counts when both were made.
+    #[must_use]
+    pub fn stopped_by(self) -> Option<Reach> {
+        let stops = *EPOCH.borrow();
+        if stops.everything != self.everything {
+            Some(Reach::Everything)
+        } else if stops.told(self.sends) != self.at {
+            Some(Reach::Sending)
+        } else {
+            None
+        }
     }
 
     /// Resolves once a stop is made after this ticket was taken.
