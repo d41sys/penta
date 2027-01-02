@@ -31,6 +31,7 @@ use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
+use crate::panes::files::Leave;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
@@ -310,15 +311,12 @@ pub(super) struct Plugins {
     secret_drafts: BTreeMap<(String, String), String>,
     /// A workspace switch waiting for the operator to stop the running jobs.
     pub switch_to: Option<PathBuf>,
-    switch_confirmed: Option<PathBuf>,
     /// Plugins being read, installed, updated or removed, by id.
     pub work: BTreeMap<String, Work>,
     /// The last failure of each plugin's install, update or removal, by id.
     pub failed: BTreeMap<String, Failure>,
     /// Why the last Git fetch failed, shown in its dialog.
     git_error: Option<String>,
-    /// The operator agreed to stop the running jobs and close or quit.
-    exit_confirmed: bool,
     git_url: String,
     git_commit: String,
     pub(super) busy: Option<String>,
@@ -356,11 +354,9 @@ impl Default for Plugins {
             secrets: Secrets::default(),
             secret_drafts: BTreeMap::new(),
             switch_to: None,
-            switch_confirmed: None,
             work: BTreeMap::new(),
             failed: BTreeMap::new(),
             git_error: None,
-            exit_confirmed: false,
             git_url: String::new(),
             git_commit: String::new(),
             busy: None,
@@ -1032,6 +1028,15 @@ pub(super) fn running_job_of(id: &str) -> Job {
         result: None,
         show_log: false,
     }
+}
+
+/// A plugin job that runs until it is told to stop, for tests of what leaving asks.
+#[cfg(test)]
+pub(crate) fn start_endless_job(app: &mut App) {
+    let job = running_job_of("endless");
+    // Its teardown takes no time.
+    job.stopped.store(true, Ordering::Release);
+    app.extensions.plugins.jobs.push(job);
 }
 
 /// Whether a run of plugin `id` is still going: its folder is in use until it stops.
@@ -1811,14 +1816,9 @@ fn cancel_running_jobs(plugins: &Plugins) {
     }
 }
 
-/// Before switching to `folder`: `true` when nothing runs or the operator already agreed to
-/// stop the jobs for this switch; otherwise ask on the Runs page and return `false`.
+/// Before switching to `folder`: `true` when nothing runs; otherwise ask on the Runs page and
+/// return `false`.
 pub(crate) fn confirm_switch(app: &mut App, act: &mut weft::Act, folder: &Path) -> bool {
-    let st = &mut app.extensions.plugins;
-    if st.switch_confirmed.as_deref() == Some(folder) {
-        st.switch_confirmed = None;
-        return true;
-    }
     if !has_running_jobs(app) {
         return true;
     }
@@ -1829,11 +1829,10 @@ pub(crate) fn confirm_switch(app: &mut App, act: &mut weft::Act, folder: &Path) 
     false
 }
 
-/// Before closing the window (`quit: false`) or quitting: `true` when nothing runs or the
-/// operator already agreed to stop the jobs; otherwise ask on the Runs page and return
-/// `false`, so the app neither closes with jobs running nor blocks without saying why.
+/// Before closing the window (`quit: false`) or quitting: `true` when nothing runs;
+/// otherwise ask on the Runs page and return `false`, so the app neither closes with jobs running nor blocks without saying why.
 pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bool {
-    if app.extensions.plugins.exit_confirmed || !has_running_jobs(app) {
+    if !has_running_jobs(app) {
         return true;
     }
     app.extensions.plugins.dialog = Some(PluginDialog::Exit { quit });
@@ -1844,17 +1843,9 @@ pub(crate) fn confirm_exit(app: &mut App, act: &mut weft::Act, quit: bool) -> bo
 
 fn stop_jobs_and_exit(app: &mut App, act: &mut weft::Act, quit: bool) {
     app.extensions.plugins.dialog = None;
-    app.extensions.plugins.exit_confirmed = true;
-    if !app.mac_proxy_lets_go() {
-        return;
-    }
     // Stops the jobs (waiting for their teardown), then the workspace's services.
-    app.shutdown_for_exit();
-    if quit {
-        act.quit();
-    } else {
-        act.close();
-    }
+    let to = if quit { Leave::Quit } else { Leave::Window };
+    app.leave(act, to, true);
 }
 
 fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
@@ -1862,9 +1853,8 @@ fn stop_jobs_and_switch(app: &mut App, act: &mut weft::Act) {
     let Some(folder) = app.extensions.plugins.switch_to.take() else {
         return;
     };
-    // `switch_workspace` stops the jobs and waits for them before the old host goes away.
-    app.extensions.plugins.switch_confirmed = Some(folder.clone());
-    app.switch_workspace(act, folder);
+    // Stops the jobs and waits for them before the old host goes away.
+    app.leave(act, Leave::Workspace(folder), true);
 }
 
 /// Cancel every running job and wait, at most `limit`, until each one's process group is

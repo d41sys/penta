@@ -73,6 +73,19 @@ fn repository_top(from: &Path) -> Result<PathBuf, CodeReviewError> {
     Err(not_a_repository())
 }
 
+/// Where the folder is in the repository that holds it, ending in `/`; empty at its top, and
+/// where there is none.
+#[must_use]
+pub fn place_in_repository(repo: &ConfinedRepo) -> String {
+    let root = repo.root_path();
+    let top = root.ancestors().find(|dir| dir.join(".git").exists());
+    let inside = top.and_then(|top| root.strip_prefix(top).ok());
+    match inside.and_then(Path::to_str) {
+        Some(inside) if !inside.is_empty() => format!("{}/", inside.replace('\\', "/")),
+        _ => String::new(),
+    }
+}
+
 pub(crate) fn status(repo: &ConfinedRepo, run: &GitRun) -> Result<GitMarks, CodeReviewError> {
     let root = repo.root_path();
     let top = repository_top(root)?;
@@ -145,14 +158,16 @@ fn hardened(run: &GitRun, root: &Path, top: &Path) -> Command {
     cmd
 }
 
-/// The unified diff of `base..head` for the files under `repo`'s root, paths relative to it.
-/// The caller has validated both refs. The repository's configuration is checked before git
-/// starts and again after, as for [`status`]; no external diff program or text conversion runs.
+/// The unified diff of the files under `repo`'s root, paths relative to it, from where `head`
+/// left `base` to `head`, or to the files as they are now without one: what `base` got since
+/// then is not in it. The caller has validated both refs. The repository's configuration is
+/// checked before git starts and again after, as for [`status`]; no external diff program or
+/// text conversion runs.
 /// A diff over `run.cap` bytes is an error, not a cut diff.
 pub(crate) fn diff(
     repo: &ConfinedRepo,
     base: &str,
-    head: &str,
+    head: Option<&str>,
     run: &GitRun,
 ) -> Result<Vec<u8>, CodeReviewError> {
     let root = repo.root_path();
@@ -168,12 +183,20 @@ pub(crate) fn diff(
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
-        "--ignore-submodules=all",
+        // A moved submodule is a change; what is inside one is not looked at.
+        "--ignore-submodules=dirty",
+        "--submodule=short",
         "--relative",
         "--unified=3",
-    ])
-    .arg(format!("{base}..{head}"))
-    .args(["--", "."]);
+        // The repository's configuration can choose others, which the reader does not know.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    match head {
+        Some(head) => cmd.arg(format!("{base}...{head}")),
+        None => cmd.args(["--merge-base", base]),
+    };
+    cmd.args(["--", "."]);
     let (raw, truncated) = run_bounded(cmd, run.cap, run.timeout)?;
     if read_config(&top_repo)? != before {
         return Err(off("its configuration changed while git ran"));

@@ -26,7 +26,7 @@ mod traffic_hooks;
 
 pub use admission::{
     AdmissionError, AdmissionRecords, AdmissionStoreError, Admissions, ScreenFinding, Severity,
-    admit, record_decision, screen_skill_markdown, screen_text, skill_digest,
+    admit, blocked_text, record_decision, screen_skill_markdown, screen_text, skill_digest,
 };
 pub use conformance::{
     CollectionConformanceReport, ConformanceIssue, ConformanceSeverity, MAX_BUNDLE_DEPTH,

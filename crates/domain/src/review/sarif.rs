@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Engine, Level, MAX_REVIEW_FINDINGS, MAX_SARIF_BYTES, MAX_TRACE_STEPS, ReviewError,
-    ReviewFinding, StepRole, Suppression, TraceStep, Triage, TriageState, rule_info,
+    ReviewFinding, ScanReport, StepRole, Suppression, TraceStep, Triage, TriageState, rule_info,
 };
 
 /// The name the built-in engine gives itself as a SARIF tool.
@@ -357,9 +357,45 @@ fn normalize_uri(uri: &str, root: Option<&Path>) -> Result<String, ReviewError> 
     Ok(path.to_string())
 }
 
+/// A path as SARIF names it.
+fn uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~@+,=".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// How a scan went: whether it read everything, and what it did not.
+fn invocation(scan: &ScanReport) -> Value {
+    let unread = scan.skipped.iter().filter(|s| s.missed).map(|s| {
+        json!({
+            "level": "warning",
+            "message": { "text": format!("Not read: {}", s.reason) },
+            "locations": [{ "physicalLocation": {
+                "artifactLocation": { "uri": uri(&s.file), "uriBaseId": "%SRCROOT%" }
+            } }],
+        })
+    });
+    let cut = scan.cut.then(|| {
+        json!({
+            "level": "warning",
+            "message": { "text": "There are more files than one review looks at." },
+        })
+    });
+    json!({
+        "executionSuccessful": !scan.incomplete,
+        "toolExecutionNotifications": unread.chain(cut).collect::<Vec<_>>(),
+    })
+}
+
 fn location(file: &str, line: u32, col: u32, end_line: u32, end_col: u32) -> Value {
     json!({
-        "artifactLocation": { "uri": file, "uriBaseId": "%SRCROOT%" },
+        "artifactLocation": { "uri": uri(file), "uriBaseId": "%SRCROOT%" },
         "region": {
             "startLine": line, "startColumn": col, "endLine": end_line, "endColumn": end_col
         }
@@ -368,9 +404,14 @@ fn location(file: &str, line: u32, col: u32, end_line: u32, end_col: u32) -> Val
 
 /// A SARIF 2.1.0 report of `findings`, one run per tool. A finding the reviewer dismissed is
 /// written with an `external` suppression whose justification is the reason and note; one
-/// confirmed carries `properties.pentaTriage`.
+/// confirmed carries `properties.pentaTriage`. With `scan`, the built-in tool's run says whether
+/// everything was read.
 #[must_use]
-pub fn export_sarif(findings: &[ReviewFinding], triage: &HashMap<String, Triage>) -> String {
+pub fn export_sarif(
+    findings: &[ReviewFinding],
+    triage: &HashMap<String, Triage>,
+    scan: Option<&ScanReport>,
+) -> String {
     let mut groups: Vec<(String, Vec<&ReviewFinding>)> = Vec::new();
     for f in findings {
         let tool = if f.engine == Engine::Builtin || f.tool.is_empty() {
@@ -382,6 +423,10 @@ pub fn export_sarif(findings: &[ReviewFinding], triage: &HashMap<String, Triage>
             Some((_, v)) => v.push(f),
             None => groups.push((tool, vec![f])),
         }
+    }
+    // A report without a run names no tool, and then says nothing about what an earlier one told.
+    if groups.is_empty() {
+        groups.push((BUILTIN_TOOL.to_string(), Vec::new()));
     }
     let runs: Vec<Value> = groups
         .into_iter()
@@ -418,7 +463,7 @@ pub fn export_sarif(findings: &[ReviewFinding], triage: &HashMap<String, Triage>
                 .iter()
                 .map(|f| result_json(f, &rule_ids, triage.get(&f.fingerprint)))
                 .collect();
-            json!({
+            let mut run = json!({
                 "tool": { "driver": {
                     "name": tool,
                     "informationUri": "https://github.com/d41sys/penta",
@@ -426,7 +471,11 @@ pub fn export_sarif(findings: &[ReviewFinding], triage: &HashMap<String, Triage>
                 } },
                 "columnKind": "unicodeCodePoints",
                 "results": results,
-            })
+            });
+            if let (Some(scan), true) = (scan, tool == BUILTIN_TOOL) {
+                run["invocations"] = json!([invocation(scan)]);
+            }
+            run
         })
         .collect();
     let doc = json!({

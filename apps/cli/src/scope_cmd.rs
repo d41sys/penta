@@ -314,7 +314,11 @@ fn show(workspace: &Path) -> Result<(), String> {
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     let policy = crate::scope_policy(&layout, &manifest, &store)?;
     println!("Allowed: {}", printable(&policy.allow_hosts().join(", ")));
-    println!("Denied:  {}", printable(&policy.deny_hosts().join(", ")));
+    // The workspace's file and its saved scope can both name a host.
+    let mut denied = policy.deny_hosts().to_vec();
+    denied.sort();
+    denied.dedup();
+    println!("Denied:  {}", printable(&denied.join(", ")));
     let Some(held) = policy.signed_scope() else {
         println!("Signed scope: none");
         if let Some(problem) = policy::held_file_problem() {

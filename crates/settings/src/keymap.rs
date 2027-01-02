@@ -590,6 +590,13 @@ pub fn default_commands() -> Vec<CommandSpec> {
             default_chord: "Cmd+Q",
         },
         CommandSpec {
+            id: "shell-stop-all",
+            label: "Stop all",
+            topic: KeyTopic::WindowAndPalette,
+            scope: KeyScope::Global,
+            default_chord: "Alt+Cmd+S",
+        },
+        CommandSpec {
             id: "shell-close-pane",
             label: "Close pane",
             topic: KeyTopic::TabsAndSplits,
