@@ -85,10 +85,12 @@ pub enum UntestedReason {
     Gone,
     /// History could not give a chosen row, or the body it recorded.
     NotRead,
+    /// The server answered, and the text a check reads was not in the answer.
+    AnswerNotFound,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -108,6 +110,7 @@ impl UntestedReason {
         Self::Untimed,
         Self::Gone,
         Self::NotRead,
+        Self::AnswerNotFound,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

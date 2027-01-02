@@ -19,3 +19,15 @@ settle
 press collaborator-hit-row-3
 tick 200
 settle
+== not-kept-fact
+press collaborator-detail-hide
+tick 100
+settle
+press collaborator-hit-row-4
+tick 200
+settle
+== not-kept-no-match
+focus collaborator-filter:input
+type nothing-matches
+tick 100
+settle

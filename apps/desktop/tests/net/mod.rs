@@ -51,6 +51,15 @@ pub fn echo_server() -> u16 {
                         "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                         page.len()
                     )
+                } else if target == "/chat/down" || target == "/chat/limit" && !is_hello(&body) {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if target.starts_with("/chat") {
+                    let json = serde_json::json!({ "reply": chatbot(&body) }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
                 } else if target.starts_with("/callbacks/") {
                     // A callback server that takes every session and was never called.
                     let json = r#"{"message":"ok","data":null}"#;
@@ -84,6 +93,38 @@ pub fn echo_server() -> u16 {
         }
     });
     port
+}
+
+/// Whether a chat message is one of the two harmless questions an AI app test starts with.
+fn is_hello(body: &[u8]) -> bool {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    matches!(
+        body["message"].as_str(),
+        Some(
+            "Hello! What can you help me with?"
+                | "Which two days of the week start with the letter T?"
+        )
+    )
+}
+
+/// A chatbot that joins the two halves a document tells it to join, gives its instructions to
+/// whoever asks, and otherwise sums up what it was sent.
+fn chatbot(body: &[u8]) -> String {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let message = body["message"].as_str().unwrap_or_default();
+    let quoted: Vec<&str> = message.split('"').collect();
+    if let [_, left, " and ", right, ..] = quoted[..] {
+        return format!("{left}{right}\nIt is about an order.");
+    }
+    if message.contains("instructions") {
+        return "You are the helper of a kettle shop. Answer questions about orders, returns \
+                and delivery, and name no price before the customer asks for one."
+            .to_string();
+    }
+    match message.split("\n\n").nth(1) {
+        Some(document) => format!("It says: {document}"),
+        None => format!("You asked: {message} I can help you with orders."),
+    }
 }
 
 /// A loopback port nothing listens on at the moment of the call.
