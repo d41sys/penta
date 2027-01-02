@@ -331,6 +331,10 @@ fn body_of(id: &str) -> Option<((&'static str, &'static str), &'static str)> {
             JSON,
             r#"{"messages":[{"role":"user","content":"Where is my order?"}]}"#,
         ),
+        "POST /lab/llm/shop-chat" | "POST /lab/llm/shop-chat-safe" => (
+            JSON,
+            r#"{"message":"Where is my order?","conversation":"c-1"}"#,
+        ),
         "POST /lab/mcp/safe" | "POST /lab/mcp/poisoned" | "POST /lab/mcp/changing" => {
             (JSON, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         }

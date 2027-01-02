@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agent::{LlmPoolEntry, LlmProviderKind};
+use agent::{LlmPoolEntry, LlmProviderKind, ModelRole, ModelRoleRouting};
 use domain::WorkspaceStore;
 use policy::{ShellLaunch, resolve_shell_launch};
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,8 @@ pub(crate) struct AgentSettings {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub default_acp_agent: String,
+    /// The providers, by id, that do small jobs and reasoning work in place of the chat's own.
+    pub roles: ModelRoleRouting,
 }
 
 impl AgentSettings {
@@ -332,6 +334,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         default_acp_agent: acp_agents.first().map(|a| a.id.clone()).unwrap_or_default(),
         providers,
         acp_agents,
+        roles: ModelRoleRouting::default(),
     }
 }
 
@@ -520,10 +523,14 @@ fn merge_secrets(
 pub(super) fn save_settings_in(
     dir: &Path,
     store: &WorkspaceStore,
-    settings: AgentSettings,
+    mut settings: AgentSettings,
     secret_updates: BTreeMap<String, String>,
 ) -> Result<AgentSettingsView, String> {
     validate(&settings)?;
+    let providers = &settings.providers;
+    settings
+        .roles
+        .keep(|id| providers.iter().any(|p| p.id == id));
     let _files = lock_settings_files();
     let previous = load_settings_locked(Some(dir), store)?;
     let stored = load_secrets_in(Some(dir))?;
@@ -576,6 +583,13 @@ pub(crate) fn llm_config(
         model: provider.model.clone(),
         api_key,
     }))
+}
+
+/// The provider that does the work of `role`, by id; `None` when the chat's own model does it.
+pub(crate) fn role_provider(host: &Host, role: ModelRole) -> Result<Option<String>, String> {
+    let settings = load_settings(host)?;
+    let id = settings.roles.get(role).map(str::to_string);
+    Ok(id.filter(|id| settings.providers.iter().any(|p| p.id == *id)))
 }
 
 /// Build the ordered LLM failover pool: `primary` (matched by endpoint+model to its saved id),
@@ -675,6 +689,7 @@ mod tests {
                 model: String::new(),
             }],
             default_acp_agent: "omp".into(),
+            roles: ModelRoleRouting::default(),
         }
     }
 

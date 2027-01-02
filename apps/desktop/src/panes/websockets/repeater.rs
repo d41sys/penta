@@ -243,6 +243,18 @@ fn disconnect(app: &mut App) {
     );
 }
 
+/// The scope no longer allows connection `conn_id`, and it was closed for `reason`.
+pub(crate) fn closed_by_scope(app: &mut App, conn_id: i64, reason: &str) {
+    app.toast(
+        Tone::Warning,
+        app.format(
+            "websockets.rep.closed_by_scope",
+            &[("id", &conn_id), ("reason", &reason)],
+        ),
+    );
+    refresh_frames(app);
+}
+
 fn send_frame(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let s = &app.websockets.repeater;
@@ -700,4 +712,70 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .h_full()
         .child(target)
         .child(body)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use policy::ScopePolicy;
+    use weft::Runtime;
+
+    use crate::App;
+
+    #[test]
+    fn a_connection_the_scope_closes_says_why_in_the_tab_and_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&folder, true);
+        let mut rt = Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        let host = rt.state().host.clone().unwrap();
+        let epoch = rt.state().workspace_epoch;
+        crate::shell::stop::watch_signed_scope(&host, &rt.proxy(), epoch);
+
+        let (lab, opened) = host.runtime().block_on(async {
+            let lab = lab::start_practice_lab(0).await.unwrap();
+            let allowed = vec![lab.addr.to_string()];
+            *host.scope.lock().await = ScopePolicy::new(allowed, vec![], true);
+            let url = format!("ws://{}/ws/chat", lab.addr);
+            let opened = host
+                .open_ws_repeater_session(url, domain::HeaderList::new(), None, None)
+                .await
+                .unwrap();
+            (lab, opened)
+        });
+        let id = opened.connection_id;
+        rt.update(|app, _| {
+            app.websockets.repeater.session = Some(opened);
+            app.websockets.repeater.connected = true;
+        });
+        let denied = vec![lab.addr.to_string()];
+        *host.runtime().block_on(host.scope.lock()) =
+            ScopePolicy::new(denied.clone(), denied, true);
+
+        let why = "matches workspace denylist";
+        let said = |app: &App| {
+            let tab = &app.websockets.repeater;
+            let mut notices = tab.frames.iter().filter(|f| f.opcode == "notice");
+            !tab.connected
+                && notices.any(|f| f.payload_preview.contains(why))
+                && app.toasts.shown().iter().any(|t| t.text.contains(why))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !said(rt.state()) {
+            assert!(Instant::now() < deadline, "the tab does not say why");
+            rt.run_proxied();
+            // The list may be read before the connection has written its last lines.
+            rt.update(|app, _| super::refresh_frames(app));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (frames, _) = host.runtime().block_on(host.ws_frames(Some(id))).unwrap();
+        let notices = frames.iter().filter(|f| f.opcode == "notice").count();
+        assert_eq!(notices, 1, "{frames:?}");
+        lab.shutdown();
+    }
 }

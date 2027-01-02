@@ -106,17 +106,24 @@ pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
                     Vec::new()
                 } else {
                     let asked = policy.for_operator();
-                    let ids: Vec<i64> = open
+                    let refused: Vec<(i64, String)> = open
                         .iter()
-                        .filter(|(_, session)| session.refusal(&asked).is_some())
-                        .map(|(id, _)| *id)
+                        .filter_map(|(id, session)| Some((*id, session.refusal(&asked)?)))
                         .collect();
-                    ids.iter().filter_map(|id| open.remove(id)).collect()
+                    refused
+                        .into_iter()
+                        .filter_map(|(id, why)| Some((id, open.remove(&id)?, why)))
+                        .collect()
                 };
                 (policy.signed_refusal_why(), watch.look(&policy), over)
             };
-            for session in over {
-                session.close().await;
+            for (id, session, why) in over {
+                session.close_refused(why.clone()).await;
+                ui.send(move |app: &mut App, _| {
+                    if app.workspace_epoch == epoch {
+                        crate::panes::websockets::repeater::closed_by_scope(app, id, &why);
+                    }
+                });
             }
             // Its kind only: a clock that is behind says another time at each look.
             let kind = refusal.as_ref().map(std::mem::discriminant);

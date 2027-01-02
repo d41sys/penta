@@ -11,6 +11,7 @@ use proxy::scan_report::UntestedReason;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
 
+use super::ai_app;
 use super::guess_results;
 use super::model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
@@ -33,6 +34,7 @@ fn confidence_key(c: Confidence) -> &'static str {
 
 pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i64>) {
     app.scans.selected_finding = Some(sel);
+    app.scans.proof_wanted = traffic_id;
     app.scans.proof = None;
     app.scans.proof_error = None;
     let (Some(host), Some(tid)) = (app.host.clone(), traffic_id) else {
@@ -41,7 +43,10 @@ pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i6
     // Finding indices repeat across tasks: the proof lands only on the task it was asked for.
     let task_id = app.scans.selected_id;
     app.spawn(host.history_detail(tid), move |app, _, result| {
-        if app.scans.selected_finding != Some(sel) || app.scans.selected_id != task_id {
+        if app.scans.selected_finding != Some(sel)
+            || app.scans.selected_id != task_id
+            || app.scans.proof_wanted != Some(tid)
+        {
             return;
         }
         match result {
@@ -220,6 +225,17 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                 }
             }
         }
+        ScanKind::AiApp => {
+            for r in &detail.spec.requests {
+                rows.push(RequestRow {
+                    method: r.method.clone(),
+                    url: r.url.clone(),
+                    status: String::new(),
+                    note: cx.text("scans.ai.request").to_string(),
+                    record: None,
+                });
+            }
+        }
         ScanKind::Api | ScanKind::Desync => {
             for f in &detail.endpoint_findings {
                 rows.push(RequestRow {
@@ -325,8 +341,6 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     let (Some(sel), DetailTab::Overview) = (s.selected_finding, s.detail_tab) else {
         return scan;
     };
-    let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
-    let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
     let split = ui::split(
         "scans-issues-split",
         cx.text("scans.resize_issue"),
@@ -334,7 +348,14 @@ pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
         span,
     )
     .over(0.5);
-    let finding = finding_area(app, cx, sel, issues, endpoints, size, split.layout().second);
+    let second = split.layout().second;
+    let finding = if let SelectedFinding::AiCheck(at) = sel {
+        ai_app::check_area(app, cx, detail, at, size, second)
+    } else {
+        let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
+        let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
+        finding_area(app, cx, sel, issues, endpoints, size, second)
+    };
     split.build(cx, scan, finding, |app| &mut app.scans.split_issues)
 }
 
@@ -558,12 +579,16 @@ fn scan_part(
             ),
         );
     }
-    if let Some(err) = &summary.error {
+    let error = detail
+        .and_then(|d| d.ai_none.as_ref())
+        .map(|why| ai_app::no_baseline_words(cx, why))
+        .or_else(|| summary.error.clone());
+    if let Some(err) = error {
         top = top.child(
             col()
                 .w_full()
                 .pad_edges(edges)
-                .child(ui::form::error(t, "scans-task-error", err).w_full()),
+                .child(ui::form::error(t, "scans-task-error", &err).w_full()),
         );
     }
 
@@ -704,6 +729,7 @@ fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> 
     };
     if detail.issues.is_empty()
         && detail.endpoint_findings.is_empty()
+        && detail.ai.is_empty()
         && detail.untested.total() == 0
         && skipped_count(detail) == 0
     {
@@ -726,7 +752,7 @@ fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> 
         .filter(|&i| {
             matches!(
                 lines[i],
-                Line::IssuesHead | Line::UntestedHead | Line::SkippedHead(_)
+                Line::IssuesHead | Line::AiHead | Line::UntestedHead | Line::SkippedHead(_)
             )
         })
         .collect();
@@ -773,6 +799,9 @@ const ISSUES_LIST: &str = "scans-issues-list";
 /// is an index in the task's detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
+    /// The checks of an AI app test stand for its issues: each has its rates.
+    AiHead,
+    Ai(usize),
     IssuesHead,
     Issue(usize),
     Endpoint(usize),
@@ -811,6 +840,8 @@ fn skipped_count(detail: &ScanTaskDetail) -> usize {
 impl Line {
     fn key(self) -> String {
         match self {
+            Line::AiHead => "scans-ai-head".to_string(),
+            Line::Ai(at) => format!("scans-ai-{at}"),
             Line::IssuesHead => "scans-issues-head".to_string(),
             Line::Issue(at) => format!("scans-issue-{at}"),
             Line::Endpoint(at) => format!("scans-ep-finding-{at}"),
@@ -832,7 +863,10 @@ impl Line {
 fn lines_of(detail: &ScanTaskDetail) -> Vec<Line> {
     let (issues, endpoints) = (detail.issues.len(), detail.endpoint_findings.len());
     let mut lines = Vec::new();
-    if issues + endpoints == 0 {
+    if !detail.ai.is_empty() {
+        lines.push(Line::AiHead);
+        lines.extend((0..detail.ai.len()).map(Line::Ai));
+    } else if issues + endpoints == 0 {
         lines.push(Line::NoIssues);
     } else {
         lines.push(Line::IssuesHead);
@@ -934,6 +968,8 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
     };
     let selected = |sel| app.scans.selected_finding == Some(sel);
     match line {
+        Line::AiHead => ai_app::head(cx, width),
+        Line::Ai(at) => ai_app::line(app, cx, detail, at, width),
         Line::IssuesHead => issues().head(),
         Line::Issue(at) => {
             let Some(issue) = detail.issues.get(at) else {
@@ -1104,7 +1140,7 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
 }
 
 /// A labelled line of the inspector: the name muted on the left, the words after it.
-fn fact(cx: &Cx, name: &str, value: El<App>) -> El<App> {
+pub(super) fn fact(cx: &Cx, name: &str, value: El<App>) -> El<App> {
     let t = cx.theme();
     row()
         .w_full()
@@ -1140,6 +1176,8 @@ fn finding_area(
         .pad_xy(tk.inset, tk.block)
         .gap(space::XS);
     let (title, proof, method, url) = match sel {
+        // Drawn by `ai_app::check_area`.
+        SelectedFinding::AiCheck(_) => return col(),
         SelectedFinding::AuditIssue(idx) => {
             let Some(issue) = issues.get(idx) else {
                 return ui::part("scans-finding")
@@ -1271,14 +1309,43 @@ fn finding_area(
             )
         }
     };
+    let proof = Proof {
+        id: proof,
+        method: &method,
+        url: &url,
+        pick: None,
+    };
+    finding_body(app, cx, title, facts, proof, size, span)
+}
 
+/// The exchange that shows a finding, and its request's address while it is read.
+pub(super) struct Proof<'a> {
+    pub id: Option<i64>,
+    pub method: &'a str,
+    pub url: &'a str,
+    /// The choice of another exchange, in the strip over the words.
+    pub pick: Option<El<App>>,
+}
+
+/// A finding's words as a part, beside its exchange when it has one.
+pub(super) fn finding_body(
+    app: &App,
+    cx: &Cx,
+    title: &str,
+    facts: El<App>,
+    proof: Proof<'_>,
+    size: Size,
+    span: (f32, f32),
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
     let scroll = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "scans-finding-scroll", ui::Surface::Island)
         .child(facts);
-    let Some(id) = proof else {
+    let Some(id) = proof.id else {
         return ui::part("scans-finding")
             .title(title)
             .body([
@@ -1293,6 +1360,7 @@ fn finding_area(
     };
     let facts = ui::part("scans-finding")
         .title(title)
+        .actions(proof.pick)
         .body([scroll])
         .build(t);
     let split = ui::split(
@@ -1308,7 +1376,7 @@ fn finding_area(
     split.build(
         cx,
         facts,
-        proof_pair(app, cx, id, &method, &url, pair_w),
+        proof_pair(app, cx, id, proof.method, proof.url, pair_w),
         |app| &mut app.scans.split_proof,
     )
 }

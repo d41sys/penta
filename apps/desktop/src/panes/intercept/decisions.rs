@@ -29,6 +29,7 @@ fn reason<'a>(cx: &'a Cx, r: &'a str) -> &'a str {
         "intercept_disabled" => cx.text("intercept.reason.phase_off"),
         "rules_changed" => cx.text("intercept.reason.rules"),
         "client_gone" => cx.text("intercept.reason.client_gone"),
+        "proxy_stopped" => cx.text("intercept.reason.proxy_stopped"),
         other => other,
     }
 }

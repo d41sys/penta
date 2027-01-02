@@ -115,6 +115,20 @@ press scans-method
 tick 100
 press scans-method:list:0
 tick 100
+settle
+== wizard-ai-app
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:10
+tick 100
+settle
+focus scans-ai-id:input
+type 1
+tick 300
+settle
+scroll-to-end scans-wizard-scroll
+settle
 == wizard-problem
 press scans-wizard-kind
 tick 100
@@ -504,3 +518,88 @@ settle
 press scans-refresh
 tick 500
 settle
+== ai-sample
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:10
+tick 100
+settle
+focus scans-ai-id:input
+key a cmd
+type {chat}
+tick 300
+settle
+press scans-ai-try
+tick 1500
+settle
+== ai-secret
+scroll-to-end scans-wizard-scroll
+settle
+== ai-result
+press scans-wizard-start
+tick 500
+settle
+press scans-detail-tabs:0
+tick 200
+settle
+== ai-check
+press scans-ai-0
+tick 500
+settle
+== ai-check-review
+press scans-ai-1
+tick 500
+settle
+== ai-exchange-open
+press scans-ai-exchange
+tick 200
+settle
+== ai-try-failed
+key Escape
+tick 200
+settle
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:10
+tick 100
+settle
+focus scans-ai-id:input
+key a cmd
+type {chat_down}
+tick 300
+settle
+press scans-ai-try
+tick 1500
+settle
+expect scans-ai-sample-none w > 100
+scroll scans-wizard-scroll 300
+settle
+== ai-warning
+focus scans-ai-id:input
+key a cmd
+type {chat_limit}
+tick 300
+settle
+scroll-to-end scans-wizard-scroll
+settle
+expect scans-ai-warning w > 100
+== ai-not-tested
+press scans-wizard-start
+tick 500
+settle
+press scans-detail-tabs:0
+tick 200
+settle
+== ai-not-tested-check
+press scans-ai-0
+tick 500
+settle
+expect scans-ai-about text = {word:scans.ai.outcome_about.not_tested}

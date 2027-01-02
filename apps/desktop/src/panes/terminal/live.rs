@@ -1991,3 +1991,114 @@ fn the_approval_banner_shows_a_long_command_whole_and_selectable() {
     });
     until_found(&mut rt, &folder, last, 1);
 }
+
+/// What the one file the app's toast names holds.
+fn saved_transcript(rt: &mut Runtime<App>, ext: &str) -> String {
+    let exports = rt
+        .state()
+        .host
+        .clone()
+        .unwrap()
+        .workspace_dir
+        .join("exports");
+    let mut found = None;
+    until(rt, "the transcript to be saved", |app| {
+        found = std::fs::read_dir(&exports)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == ext));
+        found.as_ref().is_some_and(|path| {
+            let path = path.display().to_string();
+            app.shell.notes.iter().any(|n| n.text.contains(&path))
+        })
+    });
+    let path = found.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "others can read {}", path.display());
+    }
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn a_saved_transcript_holds_what_was_shown_without_escapes_or_secrets() {
+    use super::blocks::{Mark, Prompt};
+    use super::transcript::{Format, save};
+
+    /// A secret that only the vault knows for one.
+    const KNOWN: &str = "plainWords7Qm2LxKd93hTz";
+    let token = ["gh", "p_", "1234567890abcdefABCDEF1234567890"].concat();
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    let host = rt.state().host.clone().unwrap();
+    host.vault
+        .set_role_credential(
+            protect::AuthRole::UserA,
+            "Authorization",
+            &format!("Bearer {KNOWN}"),
+        )
+        .unwrap();
+    rt.update(|app, _| {
+        let mut tab = super::TerminalTab::new("t".into(), "Shell 1".into(), "/w".into(), None, 6);
+        tab.life = Life::Running;
+        tab.request_resize((20, 6));
+        // Longer than the scrollback: its first rows leave, its end stays.
+        tab.screen
+            .feed(format!("start {}\r\n", token.repeat(3)).as_bytes());
+        tab.screen.feed(b"\r\n\r\n\r\n");
+        // Both secrets come in two pieces, and the 20 columns wrap them.
+        let (a, b) = token.split_at(9);
+        let (c, d) = KNOWN.split_at(11);
+        let prompt = Prompt {
+            cwd: "/w/lab".into(),
+            ..Prompt::default()
+        };
+        let line = format!("cat {token}");
+        let marks = vec![
+            (0, Mark::Prompt(Box::new(prompt))),
+            (0, Mark::PromptStart),
+            (2, Mark::PromptEnd),
+            (7, Mark::CommandStart { line }),
+            (7, Mark::OutputStart),
+        ];
+        tab.screen
+            .feed_marked(format!("$ env\r\n\x1b[31mnew {a}").as_bytes(), marks);
+        tab.screen.feed(format!("{b}\x1b[0m\r\nold {c}").as_bytes());
+        let end = Mark::CommandEnd {
+            status: Some(3),
+            duration_ms: Some(40),
+        };
+        tab.screen
+            .feed_marked(format!("{d}\r\n").as_bytes(), vec![(d.len() + 2, end)]);
+        app.terminal.tabs.push(tab);
+        save(app, Format::Text);
+    });
+    let text = saved_transcript(&mut rt, "txt");
+    rt.update(|app, _| save(app, Format::Json));
+    let json = saved_transcript(&mut rt, "json");
+
+    for file in [&text, &json] {
+        assert!(
+            !file.contains(|c: char| c.is_control() && c != '\n'),
+            "{file:?}"
+        );
+        for at in 0..token.len() - 8 {
+            assert!(!file.contains(&token[at..at + 8]), "{file}");
+        }
+        assert!(
+            !file.contains(&KNOWN[..8]) && !file.contains(&KNOWN[12..]),
+            "{file}"
+        );
+    }
+    assert!(text.contains("$ env\nnew "), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["older_lines_gone"], true);
+    let command = &json["commands"][0];
+    assert_eq!(command["folder"], "/w/lab");
+    assert_eq!(command["exit_status"], 3);
+    assert!(command["output"].as_str().unwrap().starts_with("new "));
+}

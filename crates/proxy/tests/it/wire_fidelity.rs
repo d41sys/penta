@@ -220,6 +220,58 @@ async fn repeated_response_headers_reach_client_and_store_in_order() -> TestResu
 }
 
 #[tokio::test]
+async fn header_values_outside_ascii_reach_both_sides() -> TestResult {
+    let disposition = "attachment; filename=\"Nguyễn.pdf\"";
+    // An event stream is passed on as it arrives, anything else once it is all there.
+    for kind in ["text/event-stream", "application/pdf"] {
+        let (up, mut rx) = upstream(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Disposition: {disposition}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .into_bytes(),
+        )
+        .await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let proxy = proxy_for(up, &store).await?;
+        let raw = format!(
+            "GET http://{up}/file HTTP/1.1\r\nHost: {up}\r\nX-Name: Nguyễn\r\nConnection: close\r\n\r\n"
+        );
+        let resp =
+            tokio::time::timeout(STEP, send_via_proxy(proxy.addr, raw.into_bytes())).await??;
+        let said = String::from_utf8_lossy(&resp.body);
+        assert!(resp.start_line.contains("200"), "{kind}: {said}");
+        assert_eq!(resp.values("content-disposition"), [disposition]);
+        // The stream comes in chunks.
+        assert!(said.contains("ok"), "{kind}: {said}");
+        let sent = tokio::time::timeout(STEP, rx.recv())
+            .await?
+            .ok_or("upstream saw nothing")?;
+        assert_eq!(sent.values("x-name"), ["Nguyễn"]);
+
+        let replayed = ReplayRequest {
+            method: "GET".into(),
+            url: format!("http://{up}/again"),
+            headers: [("X-Name", "Nguyễn")].into_iter().collect(),
+            body: Vec::new(),
+        };
+        replay_request(
+            &replayed,
+            &ScopePolicy::new(vec![up.to_string()], vec![], true),
+            &store,
+            None,
+            None,
+        )
+        .await?;
+        let sent = tokio::time::timeout(STEP, rx.recv())
+            .await?
+            .ok_or("upstream saw nothing")?;
+        assert_eq!(sent.values("x-name"), ["Nguyễn"]);
+        proxy.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn request_emptied_at_breakpoint_arrives_without_stale_content_length() -> TestResult {
     let (up, mut rx) =
         upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec())

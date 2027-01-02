@@ -390,8 +390,8 @@ tick 100
 settle
 hover history-menu:menu:5
 tick 600
-expect history-menu:menu:5:sub:3 label = Generate CSRF PoC
-press history-menu:menu:5:sub:3
+expect history-menu:menu:5:sub:4 label = Generate CSRF PoC
+press history-menu:menu:5:sub:4
 tick 300
 settle
 expect poc-csrf-raw:area value contains GET /api/basket/7

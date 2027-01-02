@@ -1290,6 +1290,10 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 app.agent.acp.status = BridgeStatus::Ready;
                 let earlier = with_chat(app, chat_id, |t| {
                     t.acp_session = resume;
+                    // What a fork brought along goes with the next message.
+                    if t.untold {
+                        return 0;
+                    }
                     t.entries
                         .iter()
                         .filter(|e| matches!(e, AgentEntry::User { .. }))
@@ -1499,6 +1503,9 @@ fn prompt_ended(
     started: policy::stop::Ticket,
     result: Result<String, (String, Option<u64>)>,
 ) {
+    if result.is_ok() {
+        with_chat(app, chat_id, |t| t.untold = false);
+    }
     if app.agent.acp.status == BridgeStatus::Running {
         app.agent.acp.status = if app.agent.acp.session.is_some() {
             BridgeStatus::Ready

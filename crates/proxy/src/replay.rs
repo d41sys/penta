@@ -899,7 +899,7 @@ async fn exchange(
                     .any(|h| k.eq_ignore_ascii_case(h))
                     || (k.eq_ignore_ascii_case("te") && !v.eq_ignore_ascii_case("trailers")));
             if !forbidden {
-                builder = builder.header(k, v);
+                builder = builder.header(k, v.as_bytes());
             }
         }
         if !h2 && host_header.is_none() {
@@ -1010,11 +1010,12 @@ async fn exchange(
     let mut remote_ip = String::new();
     let mut keep: Option<H1Conn> = None;
     let mut answered = None;
-    let (sse_max_bytes, sse_duration) = options
-        .pipeline
-        .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
-            (p.sse_capture_max_bytes, p.sse_capture_duration)
-        });
+    let stream_read = egress::stream_read();
+    let (sse_max_bytes, sse_duration) = match (&stream_read, options.pipeline) {
+        (Some(read), _) => (read.max_bytes, read.max_duration),
+        (None, Some(p)) => (p.sse_capture_max_bytes, p.sse_capture_duration),
+        (None, None) => (MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION),
+    };
     let mut cut = None;
     let network = async {
         if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
@@ -1106,6 +1107,9 @@ async fn exchange(
                         egress::read_sse_body_bounded(&mut resp_body, sse_max_bytes, sse_duration)
                             .await
                             .map_err(|why| broken(&resp_body, why))?;
+                    if let Some(limits) = &stream_read {
+                        limits.note(&captured);
+                    }
                     if let Some(why) = captured.broke_off {
                         cut = Some(Cut::BrokeOff(format!(
                             "{CUT_BODY_REASON} after {} bytes: {why}",

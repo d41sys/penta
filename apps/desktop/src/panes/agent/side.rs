@@ -3,15 +3,16 @@
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
 use agent::{
-    ContextDocument, LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool,
+    ContextDocument, LlmPool, ModelGate, ModelRole, SideQuestionExchange,
+    answer_side_question_with_pool,
 };
 use std::rc::Rc;
 
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_provider};
-use super::backend::{ProviderView, provider_error_words};
+use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_for, slash};
+use super::backend::{Endpoint, ProviderView, provider_error_words};
 use super::model::{Backend, ChatId};
 use super::said::said;
 use super::{chat, composer, settings};
@@ -62,7 +63,7 @@ pub struct Attached {
     chat: Option<ChatId>,
     backend: Option<Backend>,
     /// The endpoint and model that got it, once one has.
-    model: Option<(String, String)>,
+    model: Option<Endpoint>,
 }
 
 pub struct SideState {
@@ -95,19 +96,15 @@ impl Default for SideState {
 
 /// The question of a `/btw <question>` message; `None` for anything else, and for `/btw` alone.
 pub fn question_of(raw: &str) -> Option<String> {
-    let rest = raw.trim().strip_prefix("/btw")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let question = rest.trim();
+    let question = slash(raw, "/btw")?;
     (!question.is_empty()).then(|| question.to_string())
 }
 
 /// Opens the panel and asks `question` in it. It is a new question, so what an earlier one
 /// had attached is left behind; `attachment` goes with this one and the ones typed after it.
 ///
-/// An external agent does not answer here, a linked model does: beside such a chat a question
-/// with an attachment is only typed, for the person to send. Returns whether it was.
+/// Where another model than the chat's answers (see [`outside_model`]), a question with an
+/// attachment is only typed, for the person to send. Returns whether it was.
 pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachment>) -> bool {
     app.agent.side.open = true;
     if app.agent.side.busy {
@@ -123,35 +120,47 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
         model: None,
     });
     if outside_model(app).is_some() {
-        let input = &mut app.agent.side.input;
-        if input.trim().is_empty() {
-            *input = question;
-        } else if !input.ends_with(&question) {
-            input.push(' ');
-            input.push_str(&question);
-        }
+        type_in(app, &question);
         return true;
     }
     ask(app, question, false);
     false
 }
 
-/// The model that gets the attachment, when it is not the chat's own: beside an external
-/// agent's chat the default linked model answers, as [`resolve_provider`] picks it, and the
-/// fallbacks when it fails.
+/// Puts `question` in the field, after what is already typed there.
+fn type_in(app: &mut App, question: &str) {
+    let input = &mut app.agent.side.input;
+    if input.trim().is_empty() {
+        input.clear();
+    } else if input.ends_with(question) {
+        return;
+    } else {
+        input.push(' ');
+    }
+    input.push_str(question);
+}
+
+/// The model that gets the attachment, when it is not the chat's own: the model of the small
+/// jobs, or else, beside an external agent's chat, the default linked one, as [`resolve_for`]
+/// picks it, and the fallbacks when it fails.
+///
+/// While the models are not read yet it is not known which one answers, so none counts as the
+/// chat's own.
 pub(super) fn outside_model(app: &App) -> Option<String> {
     let attached = app.agent.side.attached.as_ref()?;
-    if !attached.backend.as_ref().is_some_and(Backend::is_acp) {
-        return None;
-    }
     let linked = &app.agent.linked;
+    if let Some(why) = model_unknown(app) {
+        return Some(app.text(why));
+    }
     let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
-    let Some(first) = linked.provider_for(None) else {
-        return Some(if linked.loaded {
-            format!("{FALLBACK_MODEL} (Ollama)")
-        } else {
-            app.text("agent.models.loading")
-        });
+    let small = linked.role_provider(ModelRole::Small);
+    let backend = attached.backend.as_ref();
+    if !backend.is_some_and(Backend::is_acp) {
+        let own = linked.provider_for(backend).map(|p| &p.id);
+        small.filter(|p| Some(&p.id) != own)?;
+    }
+    let Some(first) = small.or_else(|| linked.provider_for(None)) else {
+        return Some(format!("{FALLBACK_MODEL} (Ollama)"));
     };
     let others = linked.providers.iter();
     let others = others.filter(|p| p.fallback && p.id != first.id).map(named);
@@ -181,7 +190,38 @@ pub fn follow_chat(app: &mut App) {
     }
 }
 
+/// Why a question with an attachment cannot be sent yet: which model answers is not known.
+fn model_unknown(app: &App) -> Option<&'static str> {
+    let linked = &app.agent.linked;
+    if linked.failed {
+        Some("agent.side.unread")
+    } else {
+        (!linked.loaded).then_some("agent.side.loading")
+    }
+}
+
+/// The models a question beside a chat on `backend` can reach as the window knows them: the one
+/// that answers, then the fallbacks. `None` while that is not known.
+fn named_models(app: &App, backend: Option<&Backend>) -> Option<Vec<Endpoint>> {
+    let linked = &app.agent.linked;
+    let own = backend.filter(|b| !b.is_acp());
+    let first = linked
+        .role_provider(ModelRole::Small)
+        .or_else(|| linked.provider_for(own));
+    let first = linked.endpoint(first)?;
+    let others = linked.providers.iter().filter(|p| p.fallback);
+    let others = others.filter_map(|p| linked.endpoint(Some(p)));
+    let others: Vec<Endpoint> = others.filter(|other| *other != first).collect();
+    Some(std::iter::once(first).chain(others).collect())
+}
+
 fn ask_typed(app: &mut App) {
+    if app.agent.side.attached.is_some()
+        && let Some(why) = model_unknown(app)
+    {
+        app.toast(Tone::Neutral, app.text(why));
+        return;
+    }
     let question = std::mem::take(&mut app.agent.side.input);
     if !question.trim().is_empty() && !ask(app, question.clone(), false) {
         app.agent.side.input = question;
@@ -216,6 +256,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
         })
         .collect();
     let backend = app.agent.autonomous.setup().backend.clone();
+    let named = named_models(app, backend.as_ref());
     let attached = app.agent.side.attached.clone();
     app.agent.side.busy = true;
     let asked = question.clone();
@@ -229,7 +270,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             let resolved = tokio::task::spawn_blocking({
                 let host = std::sync::Arc::clone(&host);
                 move || {
-                    let r = resolve_provider(&host, backend.as_ref())?;
+                    let r = resolve_for(&host, Some(ModelRole::Small), backend.as_ref())?;
                     let Resolved { entry, name, kind } = r;
                     let base_url = entry.base_url.clone();
                     Ok::<_, String>((
@@ -243,16 +284,22 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let model = entries
-                .first()
+            let models = entries.iter();
+            let models: Vec<Endpoint> = models
                 .map(|e| (e.base_url.clone(), e.model.clone()))
-                .unwrap_or_default();
+                .collect();
+            // Another Penta may have changed the settings since this one read them: a request
+            // goes to no model the person was not told of.
+            if attached.is_some() && named.as_ref() != Some(&models) {
+                return Ok(None);
+            }
+            let model = models.into_iter().next().unwrap_or_default();
             // The provider's model can be changed in Settings while the panel stands.
             let moved = attached
                 .as_ref()
                 .is_some_and(|a| a.model.as_ref().is_some_and(|had| *had != model));
             if moved && retry {
-                return Ok((None, name, kind, base_url, (model, moved)));
+                return Ok(Some((None, name, kind, base_url, (model, moved))));
             }
             let documents: Vec<ContextDocument> = attached
                 .filter(|_| !moved)
@@ -272,11 +319,18 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             )
             .await
             .response;
-            Ok::<_, String>((Some(answer), name, kind, base_url, (model, moved)))
+            Ok::<_, String>(Some((Some(answer), name, kind, base_url, (model, moved))))
         },
         move |app, _, result| {
             let turn = match result {
-                Ok((answer, name, kind, base_url, (model, moved))) => {
+                Ok(None) => {
+                    app.agent.side.busy = false;
+                    type_in(app, &asked);
+                    app.toast(Tone::Warning, app.text("agent.side.changed"));
+                    super::load_agent_settings(app);
+                    return;
+                }
+                Ok(Some((answer, name, kind, base_url, (model, moved)))) => {
                     let gone = app.text("agent.side.retry_gone");
                     let side = &mut app.agent.side;
                     if moved {
@@ -448,9 +502,17 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     };
     let outside = outside_model(app);
     let attached = side.attached.as_ref().map(|a| {
-        let goes = match &outside {
-            Some(model) => cx.format("agent.side.outside", &[("model", model)]),
-            None => cx.text("agent.side.attached").to_string(),
+        let goes = match (model_unknown(app), &outside) {
+            (Some(why), _) => cx.text(why).to_string(),
+            (None, Some(model)) => {
+                let key = if a.backend.as_ref().is_some_and(Backend::is_acp) {
+                    "agent.side.outside"
+                } else {
+                    "agent.side.small"
+                };
+                cx.format(key, &[("model", model)])
+            }
+            (None, None) => cx.text("agent.side.attached").to_string(),
         };
         col()
             .key("agent-side-attached")

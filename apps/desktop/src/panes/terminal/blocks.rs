@@ -9,7 +9,7 @@
 //! sequences can only make a block look odd, and nothing here lets a command run.
 
 /// The longest text taken from a hook.
-const MAX_TEXT: usize = 512;
+pub(super) const MAX_TEXT: usize = 512;
 /// Output shorter than this many rows is not offered for folding.
 pub(super) const FOLD_FROM: u64 = 6;
 

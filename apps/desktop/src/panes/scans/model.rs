@@ -8,6 +8,7 @@ use domain::HeaderList;
 use proxy::active::{
     ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, FoldedAlert, InsertionKind,
 };
+use proxy::ai_probe::{AiCheckResult, AiProbeConfig, NoBaseline};
 use proxy::api_audit::ApiAuditSeverity;
 use proxy::api_scan::{EndpointFinding, changes_state, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
@@ -38,6 +39,8 @@ pub enum ScanKind {
     BrowserCrawlAndAudit,
     ParamDiscovery,
     VirtualHosts,
+    /// A chatbot or another feature that answers with a language model.
+    AiApp,
     /// The passive rules over exchanges already made: nothing is sent. Started from the
     /// message menu's Scan ›, not offered by the wizard (not in [`ScanKind::ALL`]).
     Passive,
@@ -55,6 +58,7 @@ impl ScanKind {
         ScanKind::BrowserCrawlAndAudit,
         ScanKind::ParamDiscovery,
         ScanKind::VirtualHosts,
+        ScanKind::AiApp,
     ];
 
     /// Whether this kind sends a wordlist to each of its seeds.
@@ -69,6 +73,7 @@ impl ScanKind {
             | ScanKind::Api
             | ScanKind::Desync
             | ScanKind::ParamDiscovery
+            | ScanKind::AiApp
             | ScanKind::Passive => ScanState::Auditing,
             ScanKind::Discovery | ScanKind::VirtualHosts => ScanState::Discovering,
             ScanKind::Crawl
@@ -98,6 +103,7 @@ impl ScanKind {
             ScanKind::BrowserCrawlAndAudit => "Browser crawl and audit",
             ScanKind::ParamDiscovery => "Parameter discovery",
             ScanKind::VirtualHosts => "Virtual host discovery",
+            ScanKind::AiApp => "AI app",
             ScanKind::Passive => "Passive scan",
         }
     }
@@ -115,6 +121,7 @@ impl ScanKind {
             ScanKind::BrowserCrawlAndAudit => "scans.kind.browser_audit",
             ScanKind::ParamDiscovery => "scans.kind.params",
             ScanKind::VirtualHosts => "scans.kind.hosts",
+            ScanKind::AiApp => "scans.kind.ai_app",
             ScanKind::Passive => "scans.kind.passive",
         }
     }
@@ -131,6 +138,7 @@ impl ScanKind {
             ScanKind::BrowserCrawlAndAudit => "scans.short.browser_audit",
             ScanKind::ParamDiscovery => "scans.short.params",
             ScanKind::VirtualHosts => "scans.short.hosts",
+            ScanKind::AiApp => "scans.short.ai_app",
             ScanKind::Passive => "scans.short.passive",
         }
     }
@@ -147,6 +155,7 @@ impl ScanKind {
             ScanKind::BrowserCrawlAndAudit => "scans.about.browser_audit",
             ScanKind::ParamDiscovery => "scans.about.params",
             ScanKind::VirtualHosts => "scans.about.hosts",
+            ScanKind::AiApp => "scans.about.ai_app",
             ScanKind::Passive => "scans.about.passive",
         }
     }
@@ -256,6 +265,9 @@ pub struct ScanTaskSpec {
     pub browser: BrowserCrawlConfig,
     #[serde(default)]
     pub params: ParamMinerConfig,
+    /// How an AI app test reads and attacks `requests[0]`.
+    #[serde(default)]
+    pub ai: AiProbeConfig,
     /// Crawl and audit as this saved account, signed in by its login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -284,6 +296,7 @@ impl ScanTaskSpec {
             desync: DesyncOptions::default(),
             browser: BrowserCrawlConfig::default(),
             params: ParamMinerConfig::default(),
+            ai: AiProbeConfig::default(),
             account: None,
         }
     }
@@ -440,6 +453,12 @@ pub struct ScanTaskDetail {
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
     pub params: Vec<Arc<DiscoveredParam>>,
+    /// What came of each check of an AI app test.
+    #[serde(default)]
+    pub ai: Vec<AiCheckResult>,
+    /// Why an AI app test had no harmless answer to start from.
+    #[serde(default)]
+    pub ai_none: Option<NoBaseline>,
     /// Why an audit as an account could not stay signed in.
     #[serde(default)]
     pub audit_signed_out: Option<String>,
@@ -492,6 +511,7 @@ impl DetailTab {
 pub enum SelectedFinding {
     AuditIssue(usize),
     EndpointFinding(usize),
+    AiCheck(usize),
 }
 
 pub fn now_ms() -> i64 {
@@ -672,6 +692,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::Untimed => "scans.untested.untimed",
         UntestedReason::Gone => "scans.untested.gone",
         UntestedReason::NotRead => "scans.untested.not_read",
+        UntestedReason::AnswerNotFound => "scans.untested.answer_not_found",
     }
 }
 
@@ -734,6 +755,12 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
     }
     let params = task.kind == ScanKind::ParamDiscovery;
     let (tone, key) = match task.state {
+        ScanState::Incomplete if task.kind == ScanKind::AiApp => {
+            return Some((
+                Tone::Warning,
+                crate::i18n::text("scans.ending.incomplete_ai"),
+            ));
+        }
         ScanState::Incomplete if params => (Tone::Warning, "scans.ending.incomplete_requests"),
         ScanState::Incomplete => (Tone::Warning, "scans.ending.incomplete_inputs"),
         ScanState::Finished if params => (Tone::Success, "scans.ending.finished_requests"),
@@ -1123,6 +1150,14 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
                 return Err(crate::i18n::text("scans.error.max_requests"));
             }
             validate_guessing(spec.params.wordlist.as_ref(), &spec.params.filter)?;
+        }
+        ScanKind::AiApp => {
+            if spec.requests.is_empty() {
+                return Err(crate::i18n::text("scans.ai.error.request"));
+            }
+            if spec.ai.checks.is_empty() {
+                return Err(crate::i18n::text("scans.error.check"));
+            }
         }
     }
     Ok(())
