@@ -226,7 +226,7 @@ async fn a_tunnel_penta_cannot_read_is_told_in_history() -> TestResult {
     let silent = tunnel(&proxy, addr.port()).await?;
     // The clock jumps to the next timer whenever nothing else is to be done.
     tokio::time::pause();
-    let second = tokio::time::timeout(Duration::from_secs(60), async {
+    let second = tokio::time::timeout(Duration::from_secs(600), async {
         loop {
             let rows = store.list_traffic(5)?;
             if let [second, _] = rows.as_slice()
@@ -241,7 +241,7 @@ async fn a_tunnel_penta_cannot_read_is_told_in_history() -> TestResult {
     tokio::time::resume();
     assert_eq!(second.state, TrafficState::Failed);
     let why = &second.state_reason;
-    assert!(why.contains("sent nothing within 10 seconds"), "{why}");
+    assert!(why.contains("sent nothing within 60 seconds"), "{why}");
     drop(silent);
     proxy.shutdown().await;
     Ok(())

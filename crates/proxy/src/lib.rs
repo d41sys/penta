@@ -1045,6 +1045,10 @@ async fn accept_connections(listener: TcpListener, state: Arc<ProxyState>) {
     }
 }
 
+/// How long a CONNECT tunnel may lie still before its client speaks: one opened ahead of need
+/// waits for its first request.
+const FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Read on until the method of a request line has ended. hyper judges what it reads only once a
 /// blank line has arrived, so a client of another protocol that sends one line and waits for the
 /// answer would wait for ever.
@@ -3203,7 +3207,7 @@ async fn handle_connect(
             TlsPlan::Mitm(server_cfg) => {
                 let mut first = [0_u8; 1];
                 let read = tokio::select! {
-                    read = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, client.read(&mut first)) => read,
+                    read = tokio::time::timeout(FIRST_BYTE_TIMEOUT, client.read(&mut first)) => read,
                     () = state.stopped.wait() => return,
                 };
                 let unread = match read {
@@ -3243,7 +3247,7 @@ async fn handle_connect(
                     Err(_) => Some(format!(
                         "the client sent nothing within {} seconds: Penta reads TLS and HTTP, \
                          where the client speaks first",
-                        CLIENT_HELLO_TIMEOUT.as_secs()
+                        FIRST_BYTE_TIMEOUT.as_secs()
                     )),
                 };
                 if let Some(why) = unread

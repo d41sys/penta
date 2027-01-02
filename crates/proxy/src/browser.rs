@@ -2181,10 +2181,7 @@ impl Crawl<'_> {
         let words = serde_json::Value::from(DESTRUCTIVE_WORDS);
         let clickables = CLICKABLES_JS.replace("__WORDS__", &words.to_string());
         // Where each element leads, for those that are links to somewhere.
-        let targets = format!(
-            r##"({clickables})().map((el) => {{ const h = el.getAttribute("href");
-                return h && !h.startsWith("#") && !/^\s*javascript:/i.test(h) ? el.href : null }})"##
-        );
+        let targets = format!("({clickables})().map({LINK_TARGET_JS})");
         let targets = match self.evaluate(&targets, on_event).await {
             Ok(Value::Array(targets)) => targets,
             _ => Vec::new(),
@@ -2204,8 +2201,12 @@ impl Crawl<'_> {
                 .evaluate("location.href", on_event)
                 .await
                 .unwrap_or(Value::Null);
-            let click =
-                format!("(() => {{ const el = ({clickables})()[{i}]; if (el) el.click(); }})()");
+            // A click before this one may have moved the elements: this one is pressed only while
+            // it leads where what was judged led, and that is said in the same script.
+            let click = format!(
+                "(() => {{ const el = ({clickables})()[{i}]; \
+                 if (el && ({LINK_TARGET_JS})(el) === {target}) el.click(); }})()"
+            );
             let _ = self.evaluate(&click, on_event).await;
             self.settle(on_event).await;
             let after = self
@@ -2604,6 +2605,10 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
   return el.offsetParent !== null && !el.closest("form") && !el.form &&
     !__WORDS__.some((word) => text.normalize("NFC").includes(word));
 })"##;
+
+/// Where an element of [`CLICKABLES_JS`] leads: its address for a link to somewhere, else `null`.
+const LINK_TARGET_JS: &str = r##"(el) => { const h = el.getAttribute("href");
+  return h && !h.startsWith("#") && !/^\s*javascript:/i.test(h) ? el.href : null }"##;
 
 /// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
 /// navigation to an address the canary's source decides is reported too, and cancelled; one to a

@@ -2488,20 +2488,38 @@ pub(crate) fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
 
 /// The address of the page's first `<base href>`, else of the page.
 fn base_of(html: &str, page_url: &Url) -> Url {
-    let bytes = html.as_bytes();
     let mut from = 0;
     while let Some(at) = html[from..].find('<').map(|at| from + at) {
-        from = at + 1;
-        let is_base = bytes
-            .get(from..from + 4)
-            .is_some_and(|name| name.eq_ignore_ascii_case(b"base"));
-        if is_base
-            && let TagParseOutcome::Parsed(tag, _) = parse_html_tag(html, at)
-            && tag.name == "base"
-            && let Some(href) = tag.attr("href")
-            && let Ok(base) = page_url.join(decode_basic_entities(href).trim())
-        {
-            return base;
+        // What a comment or a script writes is no element of the page.
+        if html[at..].starts_with("<!--") {
+            let Some(end) = html[at + 4..].find("-->") else {
+                break;
+            };
+            from = at + 4 + end + 3;
+            continue;
+        }
+        match parse_html_tag(html, at) {
+            TagParseOutcome::Parsed(tag, next) => {
+                from = next;
+                if tag.is_closing {
+                    continue;
+                }
+                match tag.name.as_str() {
+                    "base" => {
+                        if let Some(href) = tag.attr("href")
+                            && let Ok(base) = page_url.join(decode_basic_entities(href).trim())
+                        {
+                            return base;
+                        }
+                    }
+                    "script" | "style" | "textarea" | "title" if !tag.is_self_closing => {
+                        from = consume_raw_element_body(html, next, &tag.name).1;
+                    }
+                    _ => {}
+                }
+            }
+            TagParseOutcome::MalformedAdvance(next) => from = next,
+            TagParseOutcome::Eof => break,
         }
     }
     page_url.clone()
@@ -3375,5 +3393,7 @@ mod base_tests {
         let base = base_of(r#"<head><base href="/">"#, &page);
         assert_eq!(base.as_str(), "http://t.test/");
         assert_eq!(base_of("<p>no base</p>", &page), page);
+        let hidden = r#"<!-- <base href="/c/"> --><script>"<base href='/s/'>"</script>"#;
+        assert_eq!(base_of(hidden, &page), page);
     }
 }

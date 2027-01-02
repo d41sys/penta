@@ -1554,6 +1554,12 @@ const TRAPS: &str = r#"<!doctype html><title>Traps</title>
 <button title="Delete user" onclick="fetch('/api/icon')">x</button>
 <a href="/signout" onclick="fetch('/api/onclick'); return false">see</a>"#;
 
+/// The first button puts a sign-out link where the second button was counted.
+const SHIFTING: &str = r#"<!doctype html><title>Shifting</title>
+<button onclick="this.insertAdjacentHTML('afterend', document.querySelector('template').innerHTML)">add</button>
+<button>second</button>
+<template><a href="/logout" onclick="fetch('/api/shifted'); return false">x</a></template>"#;
+
 /// `/` is [`TRAPS`] and `/away` redirects to `away`.
 async fn trap_app(away: String) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1573,6 +1579,7 @@ async fn trap_app(away: String) -> Result<SocketAddr, Box<dyn std::error::Error>
                         let body = match path {
                             "/" => TRAPS,
                             "/sub/base" => r#"<base href="/"><a href="based">on</a>"#,
+                            "/shift" => SHIFTING,
                             _ => "<p>here</p>",
                         };
                         Ok::<_, Infallible>(
@@ -1608,7 +1615,13 @@ async fn the_crawl_refuses_questions_and_leaves_what_signs_out_or_deletes() -> T
         dom_hooks: false,
         ..BrowserCrawlConfig::default()
     };
-    let report = crawl_seeds(&browser, addr, &["/", "/away", "/sub/base"], config).await?;
+    let report = crawl_seeds(
+        &browser,
+        addr,
+        &["/", "/away", "/sub/base", "/shift"],
+        config,
+    )
+    .await?;
     browser.close().await;
 
     let asked: Vec<&str> = report
@@ -1618,7 +1631,7 @@ async fn the_crawl_refuses_questions_and_leaves_what_signs_out_or_deletes() -> T
         .collect();
     let called = |path: &str| asked.contains(&format!("http://{addr}{path}").as_str());
     assert!(called("/api/no") && called("/api/after"), "{asked:?}");
-    for path in ["/api/yes", "/api/icon", "/api/onclick"] {
+    for path in ["/api/yes", "/api/icon", "/api/onclick", "/api/shifted"] {
         assert!(!called(path), "{path}: {asked:?}");
     }
     assert!(
