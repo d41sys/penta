@@ -11,18 +11,26 @@ use domain::{
 use crate::common::T0;
 
 /// `F-conf`, confirmed by a person and since retested as fixed; `F-fixed`, marked fixed and
-/// seen again by a scan; `F-plain`, which nobody judged.
+/// seen again by a scan; `F-plain` and `F-binary`, at an address in a file, which nobody judged.
 pub fn seed_verdicts(folder: &Path) {
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
-    for (id, title, severity) in [
+    let in_binary = format!("binary:firmware/httpd@0x4012a0#blake3={}", "a".repeat(64));
+    for (id, title, severity, asset_id) in [
         (
             "F-conf",
             "IDOR on the invoice download route lets one tenant read another's invoices",
             "high",
+            None,
         ),
-        ("F-fixed", "Stored XSS in reviews", "medium"),
-        ("F-plain", "Missing security headers", "low"),
+        ("F-fixed", "Stored XSS in reviews", "medium", None),
+        ("F-plain", "Missing security headers", "low", None),
+        (
+            "F-binary",
+            "The length of a login name is not checked",
+            "low",
+            Some(in_binary),
+        ),
     ] {
         store
             .upsert_finding(
@@ -32,7 +40,7 @@ pub fn seed_verdicts(folder: &Path) {
                     severity: severity.into(),
                     vuln_class: "CWE-639".into(),
                     status: "candidate".into(),
-                    asset_id: None,
+                    asset_id,
                     traffic_id: None,
                     summary: "Seeded with a verdict history.".into(),
                     poc_script: None,

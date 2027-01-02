@@ -15,6 +15,7 @@ use super::analysis::Control;
 use super::security::{
     CANARY_NAMES, Protection, Signature, names_any, parse_signature, signature_rows,
 };
+use crate::masked::{Mask, Masked};
 use crate::static_re::sanitize_re_text;
 
 /// Most sections or segments one image may declare.
@@ -490,6 +491,7 @@ const LOAD_CHECK_EVERY: u64 = 1 << 14;
 struct Steps<'a> {
     ctl: &'a Control,
     n: u64,
+    mask: Mask<'a>,
 }
 
 impl Steps<'_> {
@@ -507,15 +509,21 @@ impl Steps<'_> {
     }
 }
 
-/// Load an image from `file`, choosing the format from its magic bytes. `ctl` cancels it.
-pub fn load(file: &[u8], ctl: &Control) -> Result<Image, ReError> {
-    load_slice(file, None, ctl)
+/// Load an image from `file`, choosing the format from its magic bytes. `ctl` cancels it, and
+/// `mask` hides the secrets of a name that is cut.
+pub fn load(file: &[u8], ctl: &Control, mask: Mask<'_>) -> Result<Image, ReError> {
+    load_slice(file, None, ctl, mask)
 }
 
 /// [`load`], analysing slice `slice` of a Mach-O fat file instead of the default one.
-pub fn load_slice(file: &[u8], slice: Option<usize>, ctl: &Control) -> Result<Image, ReError> {
+pub fn load_slice(
+    file: &[u8],
+    slice: Option<usize>,
+    ctl: &Control,
+    mask: Mask<'_>,
+) -> Result<Image, ReError> {
     ctl.check()?;
-    let mut st = Steps { ctl, n: 0 };
+    let mut st = Steps { ctl, n: 0, mask };
     let mut image = parse(file, slice, &mut st)?;
     image.finish()?;
     Ok(image)
@@ -642,12 +650,16 @@ pub const MAX_RE_NAME_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RE_NAME_SCAN: usize = MAX_RE_NAME_BYTES * 4;
 
 /// The name bytes an image has taken so far, against [`MAX_RE_NAME_TOTAL_BYTES`].
-#[derive(Default)]
-pub(super) struct Names {
+pub(super) struct Names<'a> {
     used: usize,
+    pub(super) mask: Mask<'a>,
 }
 
-impl Names {
+impl<'a> Names<'a> {
+    pub(super) fn new(mask: Mask<'a>) -> Self {
+        Self { used: 0, mask }
+    }
+
     fn charge(&mut self, name: &str) -> Result<(), ReError> {
         self.used = self.used.saturating_add(name.len());
         if self.used > MAX_RE_NAME_TOTAL_BYTES {
@@ -661,7 +673,7 @@ impl Names {
 
     /// [`cstr`], charged.
     pub(super) fn cstr(&mut self, table: &[u8], off: u64) -> Result<Option<String>, ReError> {
-        let name = cstr(table, off);
+        let name = cstr(table, off, self.mask);
         if let Some(n) = &name {
             self.charge(n)?;
         }
@@ -684,7 +696,7 @@ thread_local! {
 
 /// A NUL-terminated name inside `table` at `off`, sanitised and capped. The NUL is looked
 /// for in the next [`MAX_RE_NAME_SCAN`] bytes only.
-fn cstr(table: &[u8], off: u64) -> Option<String> {
+fn cstr(table: &[u8], off: u64, mask: Mask<'_>) -> Option<String> {
     let start = usize::try_from(off).ok()?;
     let rest = table.get(start..)?;
     let rest = &rest[..rest.len().min(MAX_RE_NAME_SCAN)];
@@ -695,27 +707,21 @@ fn cstr(table: &[u8], off: u64) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    Some(clean_name(&String::from_utf8_lossy(raw)))
+    Some(clean_name(&String::from_utf8_lossy(raw), mask))
 }
 
+/// A name in a field of 8 or 16 bytes, sanitised.
 fn fixed_name(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    clean_name(&String::from_utf8_lossy(raw.get(..end).unwrap_or(&[])))
+    sanitize_re_text(&String::from_utf8_lossy(raw.get(..end).unwrap_or(&[])))
 }
 
 /// Sanitise a name from the file: no control or bidi characters, at most
 /// [`MAX_RE_NAME_BYTES`] bytes.
-#[must_use]
-pub fn clean_name(raw: &str) -> String {
-    let mut s = sanitize_re_text(raw);
-    if s.len() > MAX_RE_NAME_BYTES {
-        let mut cut = MAX_RE_NAME_BYTES;
-        while cut > 0 && !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-    }
-    s
+fn clean_name(raw: &str, mask: Mask<'_>) -> String {
+    Masked::before_cut(MAX_RE_NAME_BYTES, &sanitize_re_text(raw), mask)
+        .cut(MAX_RE_NAME_BYTES)
+        .to_string()
 }
 
 fn check_file_range(off: u64, size: u64, file_len: usize, what: &str) -> Result<(), ReError> {
@@ -971,7 +977,7 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         };
         for (name_off, kind, flags, addr, offset, size, link, entsize) in raw {
             shdrs.push(ElfShdr {
-                name: cstr(names, u64::from(name_off)).unwrap_or_default(),
+                name: cstr(names, u64::from(name_off), st.mask).unwrap_or_default(),
                 kind,
                 flags,
                 addr,
@@ -1006,7 +1012,7 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
     // Undefined dynamic symbols by index, for relocation slots.
     let mut dyn_undef: BTreeMap<(usize, u64), usize> = BTreeMap::new();
     let mut total_syms: u64 = 0;
-    let mut names = Names::default();
+    let mut names = Names::new(st.mask);
     for (sec_index, sh) in shdrs.iter().enumerate() {
         if sh.kind != SHT_SYMTAB && sh.kind != SHT_DYNSYM {
             continue;
@@ -1464,7 +1470,7 @@ fn parse_macho(
     let mut entryoff: Option<u64> = None;
     let mut fstarts: Option<(u64, u64)> = None;
     let mut dylibs: Vec<String> = Vec::new();
-    let mut names = Names::default();
+    let mut names = Names::new(st.mask);
     let mut signature_at: Option<(u64, u64)> = None;
     let mut encrypted = false;
     let mut off = header;
@@ -2033,7 +2039,7 @@ fn parse_pe(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
     };
 
     // Imports.
-    let mut budget = Names::default();
+    let mut budget = Names::new(st.mask);
     let mut imports = Vec::new();
     let mut libraries = Vec::new();
     let (imp_rva, imp_size) = dir(1)?;

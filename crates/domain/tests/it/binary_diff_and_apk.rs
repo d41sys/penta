@@ -2,7 +2,8 @@ use domain::{
     ApkManifestReport, AxmlError, MAX_AXML_ATTRS_PER_ELEM, MAX_AXML_BYTES, MAX_AXML_CHUNKS,
     MAX_AXML_DEPTH, MAX_AXML_STRINGS, RES_STRING_POOL_TYPE, RES_XML_END_ELEMENT_TYPE,
     RES_XML_RESOURCE_MAP_TYPE, RES_XML_START_ELEMENT_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
-    TYPE_INT_DEC, TYPE_STRING, UTF8_FLAG, parse_apk_manifest_axml,
+    TYPE_INT_DEC, TYPE_STRING, UTF8_FLAG, parse_apk_manifest_axml, parse_apk_manifest_masked,
+    re::Control,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -441,6 +442,33 @@ fn assert_insecure_manifest_report(report: &ApkManifestReport) {
         cwe250,
         vec!["APK-LOW-MIN-SDK", "APK-EXCESSIVE-DANGEROUS-PERMISSIONS"]
     );
+}
+
+#[test]
+fn axml_cuts_a_long_name_after_masking_it_and_stops_when_told() -> TestResult {
+    let name = format!("{}s3cret{}", "a".repeat(1_020), "b".repeat(2_000));
+    let mut b = AxmlBuilder::new(PoolEncoding::Utf16Le);
+    b.start_element(
+        "activity",
+        &[
+            ("name", SyntheticAttrVal::Str(name)),
+            ("exported", SyntheticAttrVal::Bool(true)),
+        ],
+    );
+    b.end_element("activity");
+    let mask = |text: &str| text.replace("s3cret", "[REDACTED]");
+    let control = Control::default();
+    let report = parse_apk_manifest_masked(&b.build(), &control, &mask)?;
+    let shown = &report.exported_components[0].name;
+    assert!(shown.len() <= 1_024, "{}", shown.len());
+    assert!(!shown.contains("s3"), "{shown}");
+
+    control.cancel();
+    assert_eq!(
+        parse_apk_manifest_masked(&b.build(), &control, &mask),
+        Err(AxmlError::Cancelled)
+    );
+    Ok(())
 }
 
 #[test]

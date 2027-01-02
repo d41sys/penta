@@ -34,6 +34,8 @@ zip.workspace = true
 os = { path = "../os" }
 
 [dev-dependencies]
+# Small executables assembled in code.
+domain = { path = "../domain", features = ["samples"] }
 proptest.workspace = true
 tempfile = "3"
 protect = { path = "../protect", default-features = false }

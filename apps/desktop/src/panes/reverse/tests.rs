@@ -555,3 +555,55 @@ fn a_100_mib_file_opens_off_the_ui_thread_and_its_tables_build_only_the_rows_in_
         (end - 100 - w.s().hex.base) / HEX_ROW
     )));
 }
+
+/// A finding about a binary opens the file on the address it cites, and says when the file is
+/// no longer the one it cites.
+#[test]
+fn a_cited_address_opens_in_the_pane() {
+    let mut w = window();
+    let (elf, at) = elf_x86();
+    let dir = workspace_dir(w.rt.state()).unwrap();
+    std::fs::write(dir.join("app"), &elf).unwrap();
+    let place = BinaryPlace {
+        file: "app".into(),
+        blake3: domain::re::content_hash(&elf),
+        address: at.call_site,
+    };
+    let cited = place.clone();
+    w.rt.update(move |app, act| open_cited(app, act, cited));
+    w.until("the cited address", |s| s.cursor == Some(at.call_site));
+    assert_eq!(w.s().tab, Tab::Listing);
+
+    std::fs::write(dir.join("app"), macho_arm64()).unwrap();
+    let changed = BinaryPlace {
+        blake3: "0".repeat(64),
+        ..place
+    };
+    w.rt.update(move |app, act| open_cited(app, act, changed));
+    w.until("the changed file", |s| matches!(s.load, Load::Idle));
+    let note = w.rt.state().shell.notes.last().map(|n| n.text.clone());
+    assert!(note.is_some_and(|n| n.contains("its content changed")));
+}
+
+/// A finding in a universal file was checked against the default slice, so that one opens even
+/// while another is shown.
+#[test]
+fn a_cited_address_opens_in_the_default_slice() {
+    let mut w = window();
+    let path = workspace_dir(w.rt.state()).unwrap().join("universal");
+    std::fs::write(&path, fat(&macho_arm64())).unwrap();
+    w.pick(&path);
+    let place = BinaryPlace {
+        file: "universal".into(),
+        blake3: w.doc().bin.blake3().to_string(),
+        address: w.doc().summary.entry.unwrap(),
+    };
+    w.press("reverse-slice:0");
+    let slice = |s: &State| s.doc.as_ref().and_then(|d| d.summary.selected_slice);
+    w.until("the other slice", |s| slice(s) == Some(0));
+
+    let address = place.address;
+    w.rt.update(move |app, act| open_cited(app, act, place));
+    w.until("the default slice", |s| slice(s) == Some(1));
+    assert_eq!(w.s().cursor, Some(address));
+}

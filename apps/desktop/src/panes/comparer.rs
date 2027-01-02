@@ -242,6 +242,19 @@ impl Default for State {
     }
 }
 
+#[cfg(test)]
+impl State {
+    /// The texts of A and B, once both came from another tool.
+    pub(crate) fn given_pair(&self) -> Option<(&str, &str)> {
+        let given = |id| {
+            self.item(id)
+                .filter(|i| matches!(i.origin, Origin::Given))
+                .map(|i| i.text.as_str())
+        };
+        given(self.a).zip(given(self.b))
+    }
+}
+
 impl State {
     fn item(&self, id: Option<u64>) -> Option<&ComparerItem> {
         let id = id?;
@@ -792,6 +805,15 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
     };
     app.comparer.add(&source, text);
     app.open_pane(act, Pane::Comparer);
+}
+
+/// Load `part` of both messages and show them: the first as A, the second as B.
+pub fn receive_pair(app: &mut App, act: &mut Act, a: &Message, b: &Message, part: Part) {
+    // The pair marked before gives way: with neither mark set, the two take A and then B.
+    app.comparer.a = None;
+    app.comparer.b = None;
+    receive(app, act, a, part);
+    receive(app, act, b, part);
 }
 
 fn refresh_recent_traffic(app: &mut App) {
