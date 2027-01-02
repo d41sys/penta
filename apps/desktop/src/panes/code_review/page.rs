@@ -406,6 +406,10 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             ],
         );
         d = d.field(ui::text::caption(t, what).max_lines(5));
+        if !p.others.is_empty() {
+            let what = cx.format("code.agent.sends_or", &[("others", &p.others)]);
+            d = d.field(ui::text::caption(t, what).max_lines(20));
+        }
         let editor = CodeEditor::new(
             "code-review-agent-request-view",
             cx.text("code.agent.request"),

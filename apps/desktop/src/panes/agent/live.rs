@@ -1298,6 +1298,10 @@ fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
     assert!(seen.lock().unwrap().is_empty(), "it was sent unasked");
     let named = super::side::outside_model(rt.state());
     assert_eq!(named.as_deref(), Some("model-b (Fake p-b)"));
+    step(&mut rt, "size 480 820\ntick 100\nsettle");
+    let empty = rt.rect_of("agent-side-empty").unwrap();
+    let chip = rt.rect_of("agent-side-attached").unwrap();
+    assert!(empty.y + empty.h <= chip.y, "{empty:?} {chip:?}");
 
     // Nor does it go out while it is not known yet which model answers.
     let read = rt.state().agent.linked.clone();
@@ -1373,8 +1377,27 @@ fn a_message_does_not_go_to_a_model_another_penta_set_before_it_is_named() {
     });
     assert!(seen.lock().unwrap().is_empty(), "sent to an unnamed model");
     send(&mut rt, &shots, "look at this");
-    until(&mut rt, "the reply", |_| !seen.lock().unwrap().is_empty());
+    until(&mut rt, "the reply", |a| {
+        !seen.lock().unwrap().is_empty() && chat_is_over(a)
+    });
     assert_eq!(bodies(&seen)[0]["model"], "model-b");
+
+    // The same model answers, but another one gets the message when it fails.
+    let mut settings = two_providers(addr);
+    settings.default_provider = "p-b".to_string();
+    settings.providers[0].fallback = true;
+    saved_by_another_penta(&rt, settings);
+    let before = seen.lock().unwrap().len();
+    send(&mut rt, &shots, "and this");
+    until(&mut rt, "the new fallback", |a| {
+        a.agent.linked.providers[0].fallback
+    });
+    linger(&mut rt);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        before,
+        "the fallback is unnamed"
+    );
 }
 
 #[test]

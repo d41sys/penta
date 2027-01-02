@@ -6,7 +6,7 @@ use weft::Strings;
 
 use super::autonomous::{FALLBACK_MODEL, FALLBACK_URL};
 use super::model::{Backend, Setup};
-use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
+use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, Endpoint, LlmKind};
 
 /// A linked provider: what the picker lists and what a request needs to be counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +28,6 @@ impl ProviderView {
     }
 }
 
-/// Where a model is asked: the endpoint and the model's name. What a person was told about the
-/// model that answers is compared with it before anything is sent, because another Penta can
-/// change the settings meanwhile.
-pub(crate) type Endpoint = (String, String);
-
 /// The agent settings as the chat reads them: loaded once, refreshed by Reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Linked {
@@ -44,6 +39,23 @@ pub(crate) struct Linked {
     pub acp_agents: Vec<AcpAgentConfig>,
     pub detected: Vec<DetectedAgent>,
     pub roles: ModelRoleRouting,
+}
+
+/// Names the first of `all`, each a model and its provider's name, or words `key` with it as
+/// `{model}` and the rest as `{others}`.
+pub fn who<'a>(
+    words: &Strings,
+    key: &str,
+    all: impl Iterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut named = all.map(|(model, name)| format!("{model} ({name})"));
+    let first = named.next().unwrap_or_default();
+    let others = named.collect::<Vec<_>>().join(", ");
+    if others.is_empty() {
+        first
+    } else {
+        words.format(key, &[("model", &first), ("others", &others)])
+    }
 }
 
 impl Linked {
@@ -72,13 +84,37 @@ impl Linked {
         }
     }
 
-    /// Where a send to `first` goes as the window knows it, or to the model used when none is
-    /// linked; `None` while the settings are not read.
-    pub fn endpoint(&self, first: Option<&ProviderView>) -> Option<Endpoint> {
+    /// The providers asked when the model at `url` does not answer, as
+    /// [`llm_pool_entries`](super::settings::llm_pool_entries) picks them.
+    fn others<'a>(
+        &'a self,
+        url: &'a str,
+        model: &'a str,
+    ) -> impl Iterator<Item = &'a ProviderView> {
+        let first = move |p: &ProviderView| p.base_url == url && p.model == model;
+        self.providers
+            .iter()
+            .filter(move |p| p.fallback && !first(p))
+    }
+
+    /// Everywhere a send to `first`, or to the model used when none is linked, can go as the
+    /// window knows it; `None` while the settings are not read.
+    pub fn endpoints(&self, first: Option<&ProviderView>) -> Option<Vec<Endpoint>> {
         let (url, model) = first.map_or((FALLBACK_URL, FALLBACK_MODEL), |p| {
             (p.base_url.as_str(), p.model.as_str())
         });
-        self.loaded.then(|| (url.to_string(), model.to_string()))
+        let others = self.others(url, model);
+        let others = others.map(|p| (p.base_url.clone(), p.model.clone()));
+        let all = std::iter::once((url.to_string(), model.to_string())).chain(others);
+        self.loaded.then(|| all.collect())
+    }
+
+    /// Names everyone a send to `first` can go to: that model alone, or `key` with the `{model}`
+    /// and the `{others}` asked when it fails.
+    pub fn who(&self, words: &Strings, key: &str, first: &ProviderView) -> String {
+        let others = self.others(&first.base_url, &first.model);
+        let all = std::iter::once(first).chain(others);
+        who(words, key, all.map(|p| (p.model.as_str(), p.name.as_str())))
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {

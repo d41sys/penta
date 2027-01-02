@@ -491,23 +491,27 @@ fn code_does_not_go_to_a_model_the_dialog_did_not_show() {
     let mut w = window(|repo| {
         write_repo(repo);
     });
-    let set = |w: &Window, model: &str| {
+    let set = |w: &Window, model: &str, when_it_fails: &str| {
+        let provider = |id: &str, model: &str, fallback| LlmProvider {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: LlmKind::Openai,
+            base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            model: model.into(),
+            fallback,
+        };
         let settings = AgentSettings {
-            providers: vec![LlmProvider {
-                id: "p".into(),
-                name: "P".into(),
-                kind: LlmKind::Openai,
-                base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
-                model: model.into(),
-                fallback: false,
-            }],
+            providers: vec![
+                provider("p", model, false),
+                provider("q", when_it_fails, true),
+            ],
             default_provider: "p".into(),
             ..AgentSettings::default()
         };
         let host = w.rt.state().host.as_ref().unwrap();
         save_settings(host, settings, Default::default()).unwrap();
     };
-    set(&w, "model-a");
+    set(&w, "model-a", "model-x");
     w.open_and_scan();
     w.rt.update(|app, act| scan::open_file(app, act, "util.py".to_string(), None));
     w.until("read", |r| r.viewer.load == state::Load::Ready);
@@ -516,18 +520,18 @@ fn code_does_not_go_to_a_model_the_dialog_did_not_show() {
         agent::open(app);
     });
     w.until("prepared", |r| r.agent.preview.is_some());
-    set(&w, "model-b");
-    w.rt.update(|app, _| agent::send(app));
-    w.until("prepared for the other model", |r| {
-        r.agent
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.model == "model-b")
-    });
-    let a = &w.r().agent;
-    assert!(!a.running && a.reply.is_none());
-    let told = a.error.as_deref().unwrap();
-    assert!(told.contains("nothing was sent"), "{told}");
+    // The model that answers is another, then only the one asked when it fails.
+    for (model, when_it_fails) in [("model-b", "model-x"), ("model-b", "model-y")] {
+        set(&w, model, when_it_fails);
+        w.rt.update(|app, _| agent::send(app));
+        w.until("an answer", |r| !r.agent.running && !r.agent.preparing);
+        let a = &w.r().agent;
+        let told = a.error.as_deref().unwrap();
+        assert!(told.contains("nothing was sent"), "{told}");
+        let shown = a.preview.as_ref().unwrap();
+        assert_eq!(shown.model, model);
+        assert!(shown.others.starts_with(when_it_fails), "{}", shown.others);
+    }
 }
 
 #[test]

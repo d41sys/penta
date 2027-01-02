@@ -16,7 +16,8 @@ use protect::{AgentVaultBroker, SecretScanner};
 use serde::Deserialize;
 
 use super::*;
-use crate::panes::agent::settings;
+use crate::host::Host;
+use crate::panes::agent::settings::{self, Endpoint};
 
 /// The most lines and bytes of code one request carries.
 pub(super) const MAX_LINES: u32 = 400;
@@ -37,6 +38,10 @@ pub(super) struct Preview {
     pub(super) shown: String,
     pub(super) provider: String,
     pub(super) model: String,
+    /// Who gets the same request when that model does not answer; empty when nobody does.
+    pub(super) others: String,
+    /// Everywhere the request can go, as named above.
+    to: Vec<Endpoint>,
     pub(super) tokens: u64,
     pub(super) bytes: usize,
 }
@@ -207,9 +212,25 @@ pub(super) fn finding_of(
     }
 }
 
-/// The provider as the dialog names it.
-fn provider_words(cfg: &settings::LlmConfigPayload) -> String {
-    format!("{} ({})", cfg.name, cfg.base_url)
+/// The model that reviews code, then those asked when it fails; `None` when none is linked.
+fn models(host: &Host) -> Result<Option<(LlmPoolEntry, Vec<LlmPoolEntry>)>, String> {
+    let role = settings::role_provider(host, ModelRole::Reasoning)?;
+    let Some(cfg) = settings::llm_config(host, role.as_deref())? else {
+        return Ok(None);
+    };
+    let first = LlmPoolEntry {
+        id: cfg.id,
+        name: cfg.name,
+        provider: cfg.provider.into(),
+        base_url: cfg.base_url,
+        model: cfg.model,
+        api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key),
+        enabled: true,
+        priority: 0,
+        limits_override: None,
+    };
+    let all = settings::llm_pool_entries(host, first.clone());
+    Ok(Some((first, all)))
 }
 
 /// Opens the dialog on the selected lines of the open file and prepares its request. Refused
@@ -262,20 +283,10 @@ pub(super) fn open(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let model = settings::role_provider(&host, ModelRole::Reasoning)?;
-                let cfg = settings::llm_config(&host, model.as_deref())?
+                let (entry, all) = models(&host)?
                     .ok_or_else(|| words.get("code.agent.no_model_link").to_string())?;
-                let entry = LlmPoolEntry {
-                    id: cfg.id.clone(),
-                    name: cfg.name.clone(),
-                    provider: cfg.provider.into(),
-                    base_url: cfg.base_url.clone(),
-                    model: cfg.model.clone(),
-                    api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                    enabled: true,
-                    priority: 0,
-                    limits_override: None,
-                };
+                let others = all.iter().skip(1);
+                let others = others.map(|e| format!("{} ({}, {})", e.model, e.name, e.base_url));
                 let body = request_body(
                     entry.provider,
                     &entry.model,
@@ -291,8 +302,10 @@ pub(super) fn open(app: &mut App) {
                     shown: shown_words(&messages),
                     tokens: estimate_request_tokens(&body),
                     bytes,
-                    provider: provider_words(&cfg),
-                    model: cfg.model,
+                    provider: format!("{}, {}", entry.name, entry.base_url),
+                    model: entry.model,
+                    others: others.collect::<Vec<_>>().join(", "),
+                    to: settings::endpoints(&all),
                     messages,
                 })
             })
@@ -313,7 +326,7 @@ pub(super) fn open(app: &mut App) {
     );
 }
 
-/// One request, the one the dialog shows, to the model it shows. A second press while it runs
+/// One request, the one the dialog shows, to the models it names. A second press while it runs
 /// does nothing.
 pub(super) fn send(app: &mut App) {
     let r = &mut app.code_review.review;
@@ -348,7 +361,7 @@ pub(super) fn send(app: &mut App) {
     let gen_ = r.agent.gen_;
     let range = preview.lines;
     let messages = Arc::new(preview.messages);
-    let (provider, model) = (preview.provider, preview.model);
+    let to = preview.to;
     let words = crate::i18n::words();
     let sent = SentRefs {
         files: [preview.file.clone()].into(),
@@ -359,30 +372,15 @@ pub(super) fn send(app: &mut App) {
     app.spawn(
         async move {
             let unlinked = words.get("code.agent.no_model").to_string();
-            let cfg = tokio::task::spawn_blocking({
+            let found = tokio::task::spawn_blocking({
                 let host = Arc::clone(&host);
-                move || {
-                    let model = settings::role_provider(&host, ModelRole::Reasoning)?;
-                    let cfg = settings::llm_config(&host, model.as_deref())?.ok_or(unlinked)?;
-                    let entry = LlmPoolEntry {
-                        id: cfg.id.clone(),
-                        name: cfg.name.clone(),
-                        provider: cfg.provider.into(),
-                        base_url: cfg.base_url.clone(),
-                        model: cfg.model.clone(),
-                        api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                        enabled: true,
-                        priority: 0,
-                        limits_override: None,
-                    };
-                    Ok::<_, String>((settings::llm_pool_entries(&host, entry), cfg))
-                }
+                move || models(&host)
             })
             .await
             .map_err(|e| e.to_string())??;
-            let (entries, cfg) = cfg;
+            let (first, entries) = found.ok_or(unlinked)?;
             // The settings may have changed since the preview was made, in another Penta too.
-            if provider_words(&cfg) != provider || cfg.model != model {
+            if settings::endpoints(&entries) != to {
                 return Ok(None);
             }
             let gate = ModelGate::for_workspace(&host.store, "code review", "");
@@ -393,7 +391,7 @@ pub(super) fn send(app: &mut App) {
                 .await
                 .map(|(turn, _)| Some(turn.content))
                 .map_err(|e| {
-                    words.format("code.agent.no_answer", &[("name", &cfg.name), ("e", &e)])
+                    words.format("code.agent.no_answer", &[("name", &first.name), ("e", &e)])
                 })
         },
         move |app, _, res| {

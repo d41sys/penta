@@ -592,6 +592,16 @@ pub(crate) fn role_provider(host: &Host, role: ModelRole) -> Result<Option<Strin
     Ok(id.filter(|id| settings.providers.iter().any(|p| p.id == *id)))
 }
 
+/// Where a model is asked: the endpoint and the model's name.
+pub(crate) type Endpoint = (String, String);
+
+/// Everywhere a request to the pool `entries` can go. What a person was told is compared with it
+/// before anything is sent, because another Penta can change the settings meanwhile.
+pub(crate) fn endpoints(entries: &[LlmPoolEntry]) -> Vec<Endpoint> {
+    let one = |e: &LlmPoolEntry| (e.base_url.clone(), e.model.clone());
+    entries.iter().map(one).collect()
+}
+
 /// Build the ordered LLM failover pool: `primary` (matched by endpoint+model to its saved id),
 /// followed by all providers marked `fallback` with their stored API keys.
 pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<LlmPoolEntry> {
