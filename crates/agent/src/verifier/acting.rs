@@ -15,7 +15,8 @@ use proxy::{
 use url::Url;
 
 use super::{
-    Observation, PocProof, PocRequest, REQUEST_TIMEOUT, VerifyError, observed, wire_request,
+    Observation, PocProof, PocRequest, REQUEST_TIMEOUT, VerifyError, observed, time_for,
+    wire_request,
 };
 
 /// Who a proof's account requests are sent as, and what has answered them.
@@ -173,7 +174,7 @@ impl<'a> Acting<'a> {
             ..ReplayOptions::default()
         };
         let answer = proxy::timeout_paced(
-            REQUEST_TIMEOUT,
+            time_for(REQUEST_TIMEOUT, self.store, upstream),
             send_as(&account, &request, self.send_with(policy), options),
         )
         .await

@@ -1,6 +1,7 @@
 //! Confined repository reader, unified diff parser, and deterministic security hotspot ranker
 //! for Track 2 Security Code Review (`W13`).
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read};
@@ -206,6 +207,9 @@ pub struct FileDiff {
     pub old_path: Option<String>,
     pub change_kind: FileChangeKind,
     pub is_binary: bool,
+    /// Another repository, of which only the commit is named here.
+    #[serde(default)]
+    pub is_submodule: bool,
     pub additions: u32,
     pub deletions: u32,
     pub hunks: Vec<DiffHunk>,
@@ -219,6 +223,9 @@ pub struct CodeReviewDiff {
     pub files: Vec<FileDiff>,
     pub total_additions: u32,
     pub total_deletions: u32,
+    /// Files or hunks past a bound were left out.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Single line-anchored security hotspot discovered by the deterministic ranker.
@@ -399,26 +406,56 @@ impl ConfinedRepo {
     /// Deterministically list non-symlink regular files inside the repository (excluding `.git`).
     pub fn list_files(&self, max_files: usize) -> Result<Vec<String>, CodeReviewError> {
         let cap = max_files.min(MAX_REPO_LIST_FILES);
-        let mut out = Vec::new();
-        if cap == 0 {
-            return Ok(out);
-        }
-        walk_confined_dir(&self.dir, "", 0, cap, &mut out)?;
-        out.sort();
+        Ok(self.walk(cap, &|_| false)?.files)
+    }
+
+    /// [`Self::list_files`], with what it leaves out. Folders that `skip` names are not entered.
+    pub(crate) fn walk(
+        &self,
+        max_files: usize,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> Result<Listing, CodeReviewError> {
+        let mut out = Listing::default();
+        walk_confined_dir(&self.dir, "", 0, max_files, skip, &mut out)?;
+        out.files.sort();
         Ok(out)
     }
 
-    /// Run `git diff <base>..<head>` through the hardened runner of [`crate::git_marks`] (empty
+    /// Whether a file starts as no text does, with a NUL byte.
+    pub(crate) fn starts_binary(&self, rel: &str) -> bool {
+        let mut start = Vec::new();
+        self.dir.open(rel).is_ok_and(|file| {
+            file.take(8 * 1024).read_to_end(&mut start).is_ok() && start.contains(&0)
+        })
+    }
+
+    /// Whether `rel` is a link to a folder of this repository.
+    pub(crate) fn links_to_folder(&self, rel: &str) -> bool {
+        self.link_target(rel)
+            .is_some_and(|to| to != rel && self.dir.is_dir(&to))
+    }
+
+    /// The file or folder in this repository that `link` leads to.
+    pub(crate) fn link_target(&self, link: &str) -> Option<String> {
+        let root = std::fs::canonicalize(&self.root_path).ok()?;
+        let target = std::fs::canonicalize(root.join(link)).ok()?;
+        let inside = target.strip_prefix(&root).ok()?;
+        Some(inside.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+
+    /// What changed since `head_ref` left `base_ref`, up to `head_ref` or, without one, to the
+    /// files as they are now. Run through the hardened runner of [`crate::git_marks`] (empty
     /// environment, no external diff or text conversion, the repository's configuration checked
-    /// first) against this repository, paths relative to its root, and parse the output into a
-    /// structured [`CodeReviewDiff`].
+    /// first) against this repository, paths relative to its root.
     pub fn git_diff(
         &self,
         base_ref: &str,
-        head_ref: &str,
+        head_ref: Option<&str>,
     ) -> Result<CodeReviewDiff, CodeReviewError> {
         validate_git_ref(base_ref)?;
-        validate_git_ref(head_ref)?;
+        if let Some(head_ref) = head_ref {
+            validate_git_ref(head_ref)?;
+        }
         let run = crate::git_marks::GitRun {
             cap: MAX_DIFF_BYTES,
             timeout: std::time::Duration::from_secs(30),
@@ -426,7 +463,7 @@ impl ConfinedRepo {
         };
         let buf = crate::git_marks::diff(self, base_ref, head_ref, &run)?;
         let raw_diff = String::from_utf8_lossy(&buf);
-        parse_unified_diff(&raw_diff, Some(base_ref), Some(head_ref))
+        parse_unified_diff(&raw_diff, Some(base_ref), head_ref)
     }
 
     /// What git says about the files under this root: changed and untracked paths with their
@@ -570,20 +607,25 @@ pub fn parse_unified_diff(
     let mut old_remaining: u32 = 0;
     let mut new_remaining: u32 = 0;
 
+    let truncated = Cell::new(false);
     let flush_hunk = |file: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
-        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take())
-            && f.hunks.len() < MAX_DIFF_HUNKS_PER_FILE
-        {
-            f.hunks.push(h);
+        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
+            if f.hunks.len() < MAX_DIFF_HUNKS_PER_FILE {
+                f.hunks.push(h);
+            } else {
+                truncated.set(true);
+            }
         }
     };
     let flush_file =
         |files: &mut Vec<FileDiff>, file: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
             flush_hunk(file, hunk);
-            if let Some(f) = file.take()
-                && files.len() < MAX_DIFF_FILES
-            {
-                files.push(f);
+            if let Some(f) = file.take() {
+                if files.len() < MAX_DIFF_FILES {
+                    files.push(f);
+                } else {
+                    truncated.set(true);
+                }
             }
         };
 
@@ -600,6 +642,7 @@ pub fn parse_unified_diff(
                 old_path: if same_path { None } else { Some(old_p) },
                 change_kind: FileChangeKind::Modified,
                 is_binary: false,
+                is_submodule: false,
                 additions: 0,
                 deletions: 0,
                 hunks: Vec::new(),
@@ -620,6 +663,7 @@ pub fn parse_unified_diff(
                         FileChangeKind::Modified
                     },
                     is_binary: false,
+                    is_submodule: false,
                     additions: 0,
                     deletions: 0,
                     hunks: Vec::new(),
@@ -661,6 +705,11 @@ pub fn parse_unified_diff(
         if current_hunk.is_none()
             && let Some(file) = current_file.as_mut()
         {
+            // `new file mode 160000`, or the end of `index 1234..5678 160000`.
+            file.is_submodule |= line.ends_with(" 160000")
+                && ["new file mode ", "index "]
+                    .iter()
+                    .any(|is| line.starts_with(is));
             if line.starts_with("new file mode ") {
                 file.change_kind = FileChangeKind::Added;
                 file.old_path = None;
@@ -723,6 +772,7 @@ pub fn parse_unified_diff(
                             FileChangeKind::Modified
                         },
                         is_binary: false,
+                        is_submodule: false,
                         additions: 0,
                         deletions: 0,
                         hunks: Vec::new(),
@@ -807,6 +857,7 @@ pub fn parse_unified_diff(
         files,
         total_additions,
         total_deletions,
+        truncated: truncated.get(),
     })
 }
 
@@ -1486,43 +1537,60 @@ fn map_cap_escape(rel: &Path, err: io::Error) -> CodeReviewError {
     }
 }
 
+/// The files of a folder.
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub files: Vec<String>,
+    /// Links, which are not followed.
+    pub links: Vec<String>,
+    /// Something was left out: past the bound, too deep, not to be opened, or with a name that
+    /// is not text.
+    pub cut: bool,
+}
+
 fn walk_confined_dir(
     dir: &Dir,
     prefix: &str,
     depth: usize,
     cap: usize,
-    out: &mut Vec<String>,
+    skip: &dyn Fn(&str) -> bool,
+    out: &mut Listing,
 ) -> Result<(), CodeReviewError> {
-    if depth > MAX_REPO_WALK_DEPTH || out.len() >= cap {
+    if depth > MAX_REPO_WALK_DEPTH {
+        out.cut = true;
         return Ok(());
     }
     for entry_res in dir.entries()? {
-        if out.len() >= cap {
+        if out.files.len() >= cap {
+            out.cut = true;
             break;
         }
         let entry = entry_res?;
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
+            out.cut = true;
             continue;
         };
         if name == ".git" {
             continue;
         }
         let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
         let rel = if prefix.is_empty() {
             name.to_string()
         } else {
             format!("{prefix}/{name}")
         };
-        if ft.is_dir() {
-            if let Ok(sub) = entry.open_dir() {
-                walk_confined_dir(&sub, &rel, depth + 1, cap, out)?;
+        if ft.is_symlink() {
+            out.links.push(rel);
+        } else if ft.is_dir() {
+            if !skip(&rel) {
+                match entry.open_dir() {
+                    Ok(sub) => walk_confined_dir(&sub, &rel, depth + 1, cap, skip, out)?,
+                    Err(_) => out.cut = true,
+                }
             }
         } else if ft.is_file() && !names_penta_secrets(Path::new(name)) {
-            out.push(rel);
+            out.files.push(rel);
         }
     }
     Ok(())

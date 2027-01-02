@@ -7,12 +7,15 @@
 //! Ed25519 signature over both. A folder carries it as [`SIGNATURE_FILE`]; its digest covers
 //! the files an install publishes (`plugin.yaml` and the guide; a pinned Git checkout is held
 //! by the commit the signed manifest names). An artifact's digest is that of the downloaded
-//! bytes, and its signature comes with the manifest entry that names the download.
+//! bytes, and its signature comes with the manifest entry that names the download. The plugin
+//! registry is signed the same way over the exact bytes of `registry.json`
+//! ([`crate::registry`]), by keys of its own.
 //!
 //! # Trust roots, rotation and revocation
 //!
 //! The public keys Penta trusts are built in from `trust_roots.json`:
-//! - `keys`: `{"id", "public_key"}` entries (32-byte Ed25519 public keys, hex).
+//! - `keys`: `{"id", "public_key"}` entries (32-byte Ed25519 public keys, hex), for plugins.
+//! - `registry_keys`: the same, for the registry. While it is empty no registry is checked.
 //! - `revoked_keys`: key ids whose signatures are refused.
 //! - `revoked_digests`: content digests refused whoever signed them.
 //!
@@ -29,7 +32,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use policy::{SigningKeyPair, sign_domain_payload, verify_domain_payload_strict};
+use policy::{
+    SigningKeyPair, public_key_from_hex, sign_domain_payload, verify_domain_payload_strict,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -52,17 +57,17 @@ pub enum ProvenanceError {
          confirm the unsigned warning in the app, or pass --allow-unsigned-local on the command line"
     )]
     Unsigned,
-    #[error("the plugin is signed by '{0}', a key Penta does not trust")]
+    #[error("it is signed by '{0}', a key Penta does not trust")]
     UnknownKey(String),
-    #[error("the plugin is signed by '{0}', a key that has been revoked")]
+    #[error("it is signed by '{0}', a key that has been revoked")]
     RevokedKey(String),
-    #[error("this plugin content ({0}) has been revoked")]
+    #[error("this content ({0}) has been revoked")]
     RevokedContent(String),
-    #[error("the plugin's files do not match its signature (expected {expected}, found {actual})")]
+    #[error("it was changed after it was signed (expected {expected}, found {actual})")]
     DigestMismatch { expected: String, actual: String },
-    #[error("the plugin's signature does not verify")]
+    #[error("its signature does not verify")]
     BadSignature,
-    #[error("the plugin's signature cannot be read: {0}")]
+    #[error("its signature cannot be read: {0}")]
     Malformed(String),
     #[error("Penta's trusted keys cannot be read: {0}")]
     TrustRoots(String),
@@ -82,6 +87,9 @@ pub struct TrustedKey {
 pub struct TrustRoots {
     #[serde(default)]
     pub keys: Vec<TrustedKey>,
+    /// The keys the plugin registry may be signed by.
+    #[serde(default)]
+    pub registry_keys: Vec<TrustedKey>,
     #[serde(default)]
     pub revoked_keys: BTreeSet<String>,
     #[serde(default)]
@@ -103,6 +111,8 @@ pub enum Content {
     Bundle,
     /// The bytes of a downloaded artifact.
     Artifact,
+    /// The bytes of `registry.json`.
+    Registry,
 }
 
 impl Content {
@@ -110,6 +120,14 @@ impl Content {
         match self {
             Self::Bundle => "penta-plugin-bundle-v1",
             Self::Artifact => "penta-plugin-artifact-v1",
+            Self::Registry => "penta-plugin-registry-v1",
+        }
+    }
+
+    fn keys(self, trust: &TrustRoots) -> &[TrustedKey] {
+        match self {
+            Self::Bundle | Self::Artifact => &trust.keys,
+            Self::Registry => &trust.registry_keys,
         }
     }
 }
@@ -184,8 +202,8 @@ pub fn inspect(
     if trust.revoked_keys.contains(&sig.key_id) {
         return Err(ProvenanceError::RevokedKey(sig.key_id.clone()));
     }
-    let key = trust
-        .keys
+    let key = content
+        .keys(trust)
         .iter()
         .find(|k| k.id == sig.key_id)
         .ok_or_else(|| ProvenanceError::UnknownKey(sig.key_id.clone()))?;
@@ -195,13 +213,7 @@ pub fn inspect(
             actual: sha256.to_string(),
         });
     }
-    let bytes: [u8; 32] = hex::decode(key.public_key.trim())
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| {
-            ProvenanceError::TrustRoots(format!("key '{}' is not a 32-byte hex key", key.id))
-        })?;
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+    let verifying = public_key_from_hex(&key.public_key)
         .map_err(|e| ProvenanceError::TrustRoots(format!("key '{}': {e}", key.id)))?;
     verify_domain_payload_strict(
         &verifying,
@@ -226,18 +238,23 @@ pub fn require(found: Provenance, unsigned: Unsigned) -> Result<Provenance, Prov
 
 /// The signature file of the plugin folder `dir`, when it has one.
 pub fn read_signature(dir: &Path) -> Result<Option<PluginSignature>, ProvenanceError> {
-    let path = dir.join(SIGNATURE_FILE);
-    match fs::symlink_metadata(&path) {
+    read_signature_file(&dir.join(SIGNATURE_FILE))
+}
+
+/// The signature in the file `path`, when there is one.
+pub(crate) fn read_signature_file(path: &Path) -> Result<Option<PluginSignature>, ProvenanceError> {
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(meta) if !meta.is_file() || meta.len() > MAX_SIGNATURE_BYTES => {
             return Err(ProvenanceError::Malformed(format!(
-                "{SIGNATURE_FILE} is not a small file"
+                "{} is not a small file",
+                path.display()
             )));
         }
         Ok(_) => {}
     }
-    serde_json::from_slice(&fs::read(&path)?)
+    serde_json::from_slice(&fs::read(path)?)
         .map(Some)
         .map_err(|e| ProvenanceError::Malformed(e.to_string()))
 }
@@ -328,7 +345,7 @@ pub(crate) fn tree_digest(dir: &Path, skip_dir: Option<&str>) -> Result<String, 
 /// The digest a bundle's signature covers: the files an install copies out of it.
 pub fn bundle_digest(dir: &Path, manifest: &PluginManifest) -> Result<String, ProvenanceError> {
     let mut files = vec!["plugin.yaml".to_string(), manifest.guide.clone()];
-    files.extend(manifest.files.iter().cloned());
+    files.extend(manifest.extra_files().cloned());
     files_digest(dir, files)
 }
 
@@ -341,15 +358,22 @@ pub fn sign_bundle(
 ) -> Result<PluginSignature, ProvenanceError> {
     let signature =
         PluginSignature::sign(Content::Bundle, &bundle_digest(dir, manifest)?, key_id, key);
-    let json = serde_json::to_vec_pretty(&signature)
-        .map_err(|e| ProvenanceError::Malformed(e.to_string()))?;
-    // A link left at the signature's name is replaced, never written through.
-    let path = dir.join(SIGNATURE_FILE);
-    if fs::symlink_metadata(&path).is_ok() {
-        fs::remove_file(&path)?;
-    }
-    fs::File::create_new(&path)?.write_all(&json)?;
+    write_signature_file(&dir.join(SIGNATURE_FILE), &signature)?;
     Ok(signature)
+}
+
+/// Write `signature` to `path`. A link left there is replaced, never written through.
+pub(crate) fn write_signature_file(
+    path: &Path,
+    signature: &PluginSignature,
+) -> Result<(), ProvenanceError> {
+    let json = serde_json::to_vec_pretty(signature)
+        .map_err(|e| ProvenanceError::Malformed(e.to_string()))?;
+    if fs::symlink_metadata(path).is_ok() {
+        fs::remove_file(path)?;
+    }
+    fs::File::create_new(path)?.write_all(&json)?;
+    Ok(())
 }
 
 /// Who signed the bundle in `dir`, as the install dialog shows before anything is copied.

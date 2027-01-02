@@ -19,7 +19,9 @@ use url::Url;
 
 use crate::dial;
 use crate::egress::ProxyPipelineControls;
-use crate::replay::{ReplayError, ReplayRequest, replay_request, replay_with_pipeline};
+use crate::replay::{
+    ReplayError, ReplayRequest, ReplayResponse, replay_request, replay_with_pipeline,
+};
 use crate::upstream::Upstream;
 
 /// Default TTL (seconds) before a previously enriched host is eligible for re-enrichment.
@@ -204,8 +206,8 @@ impl AutoEnricher {
         Some(result)
     }
 
-    /// Enrich the host of each asset `assets` brings, `max_concurrency` at once, until a stop is
-    /// made after this call. What waits is what `assets` holds: its oldest are dropped when it is
+    /// Enrich the host of each asset `assets` brings, `max_concurrency` at once, until a stop of
+    /// everything is made after this call. A stop of what sends ends the hosts under way only. What waits is what `assets` holds: its oldest are dropped when it is
     /// full. `context` gives the scope and the controls as they are when a host's turn comes;
     /// `None` skips it. Dropping the future drops the sends under way.
     pub fn watch<C, F>(
@@ -217,7 +219,7 @@ impl AutoEnricher {
         C: Fn() -> F + Send + 'static,
         F: Future<Output = Option<(ScopePolicy, ProxyPipelineControls)>> + Send + 'static,
     {
-        let ticket = Ticket::now();
+        let ticket = Ticket::for_switch();
         async move {
             let feed = async move {
                 let mut jobs = JoinSet::new();
@@ -234,12 +236,20 @@ impl AutoEnricher {
                         continue;
                     };
                     let (enricher, context) = (self.clone(), context());
+                    let sending = Ticket::now();
                     jobs.spawn(async move {
-                        if let Some((scope, pipeline)) = context.await {
-                            // A failed try has nowhere to be told: nobody asked for it.
-                            enricher
-                                .enrich_if_needed(&url, &scope, Some(&pipeline))
-                                .await;
+                        let enriching = async {
+                            if let Some((scope, pipeline)) = context.await {
+                                // A failed try has nowhere to be told: nobody asked for it.
+                                enricher
+                                    .enrich_if_needed(&url, &scope, Some(&pipeline))
+                                    .await;
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            () = sending.stopped() => {}
+                            () = enriching => {}
                         }
                     });
                 }
@@ -459,7 +469,8 @@ pub async fn enrich_asset_target(
         // Paced, and held to the blocked hosts, like every other send.
         Some(pipeline) => replay_with_pipeline(&req, policy, store, None, bus, pipeline).await,
         None => replay_request(&req, policy, store, None, bus).await,
-    };
+    }
+    .and_then(ReplayResponse::whole);
     let answered = sent.is_ok();
     let (status_code, title, server_header, missing_security_headers) = match sent {
         Ok(resp) => {

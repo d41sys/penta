@@ -1118,6 +1118,12 @@ fn response_json(
         "duration_ms": resp.duration_ms,
         "hop_traffic_ids": hops,
     });
+    if let Some(why) = &resp.cut {
+        out["body_truncated"] = json!(true);
+        out["body_cut"] = json!(format!(
+            "only the start of the body came, so what is missing in it proves nothing ({why})"
+        ));
+    }
     if let [first, _, ..] = hops {
         out["note"] = json!(format!(
             "Redirects were followed and this is the last hop. The request you sent is History id {first} (the first hop): cite that one as verify_poc's control_traffic_id."

@@ -1045,7 +1045,7 @@ async fn act(
         if !login.fails(response.status_code, &response.headers, &response.body_utf8)
             && !(send.refused)(&response)
         {
-            if sent_twice && can_prove(response.status_code) {
+            if sent_twice && can_prove(response.status_code) && response.cut.is_none() {
                 lease.proven();
             }
             return Ok(answer(response, None, signed_in_again, sent_twice));

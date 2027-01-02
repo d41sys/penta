@@ -519,6 +519,7 @@ fn big_repeater(size: usize) -> Bench {
         request_body: None,
         response: None,
         record: None,
+        again: None,
         source: "Proxy".into(),
     };
     b.rt.update(|app, act| {

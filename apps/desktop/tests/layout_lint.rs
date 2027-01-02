@@ -239,6 +239,51 @@ impl Shot {
 /// with All, as `seed` leaves it.
 const WEB_API: &str = "webapi-";
 
+/// A workspace held to a scope somebody signed, whose key nobody trusted on this computer yet.
+fn seed_signed_scope(folder: &Path) {
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let signed = policy::sign_engagement_scope(
+        policy::EngagementScopeSpec {
+            engagement_id: "ENG-2027-04".to_string(),
+            issuer: "Shop Example Ltd".to_string(),
+            not_before_ms: policy::parse_scope_time("2026-01-05T09:00:00Z").unwrap(),
+            not_after_ms: policy::parse_scope_time("2096-01-05T18:00:00Z").unwrap(),
+            allow_hosts: vec!["shop.example".to_string(), "*.api.shop.example".to_string()],
+            deny_hosts: vec!["pay.shop.example".to_string()],
+            allow_loopback_lab: false,
+            passive_only_lock: false,
+        },
+        &policy::SigningKeyPair::from_seed_hex(&"5a".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    store
+        .set_kv(policy::SIGNED_SCOPE_KEY, &signed.to_json().unwrap(), T0)
+        .unwrap();
+}
+
+/// An installed plugin that prints three lines and turns them into a table.
+fn seed_parsed_plugin(folder: &Path) {
+    let dir = folder.join(".penta/workspace/plugins/port-report");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in [
+        (
+            "plugin.yaml",
+            include_str!("fixtures/port-report/plugin.yaml"),
+        ),
+        (
+            "GUIDE.md",
+            "# Port report\n\nPrints the ports of a saved scan.\n",
+        ),
+        (
+            "parser.luau",
+            include_str!("fixtures/port-report/parser.luau"),
+        ),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
 /// Appearance › Parts look saved the way Settings saves it.
 fn workspace(case: &str, look: Look) -> PathBuf {
@@ -261,6 +306,12 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         "client_certs": [{"id": "cert-1", "enabled": false, "destination": "api.corp.example",
                           "subject": "CN=analyst, O=Corp"}],
         "tls_passthrough": ["pinned.bank.example"],
+        "host_overrides": [
+            {"id": "host-1", "enabled": true, "host": "*.shop.corp.example", "address": "10.20.0.5"},
+            {"id": "host-2", "enabled": false, "host": "old.corp.example:8443", "address": "2001:db8::5"},
+            {"id": "host-3", "enabled": false, "host": "*.shop.corp.example", "address": "10.20.0.6"},
+        ],
+        "timeouts": {"connect": 20, "idle": 120},
     })
     .to_string();
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
@@ -452,6 +503,11 @@ fn run(
     }
     if case.ends_with(".judged") {
         verdicts::seed_verdicts(&folder);
+    }
+    match case {
+        "scope.seeded" => seed_signed_scope(&folder),
+        "extensions.seeded" => seed_parsed_plugin(&folder),
+        _ => {}
     }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
@@ -646,7 +702,8 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
 /// chrome's own menus, palette and tab strip) and lints them for what `id` draws. A pane with a
 /// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
 /// not parse, for the notices only that state shows; one with a `<id>.judged.pages` file over
-/// findings a person judged and a newer result disagrees on.
+/// findings a person judged and a newer result disagrees on; one with a `<id>.seeded.pages` file
+/// over what [`run`] seeds for that case alone.
 fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
     // Settings opens from its shortcut; a pane from the command palette.
     let setup = if id == "settings" {
@@ -668,6 +725,7 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
             (id.to_string(), false),
             (format!("{id}.unreadable"), true),
             (format!("{id}.judged"), false),
+            (format!("{id}.seeded"), false),
         ] {
             let pages = pane_pages(&name);
             if name != id && pages.len() == 1 {

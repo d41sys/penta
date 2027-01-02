@@ -1,11 +1,14 @@
 //! Fail-closed target scope allowlist/denylist, advanced include/exclude URL rules, and an
 //! IPv4/IPv6 SSRF guard.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::signed_scope::{Held, SignedRefusal, SignedScope};
 
 /// Compiled-size cap for operator-written scope regexes.
 const RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -721,6 +724,9 @@ pub struct ScopePolicy {
     deny_paths: Vec<String>,
     #[serde(default)]
     rules: Vec<ScopeRule>,
+    /// The signed scope this policy is held to ([`Self::with_signed_scope`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed: Option<Held>,
     /// Set by [`Self::for_operator`]; never persisted.
     #[serde(skip)]
     operator: bool,
@@ -750,9 +756,85 @@ impl ScopePolicy {
             allow_paths: Vec::new(),
             deny_paths: Vec::new(),
             rules: Vec::new(),
+            signed: None,
             operator: false,
             agent: None,
         }
+    }
+
+    /// This policy with other host lists. Rules, locks and the signed scope it is held to stay.
+    #[must_use]
+    pub fn with_hosts(&self, allow: Vec<String>, deny: Vec<String>, loopback_lab: bool) -> Self {
+        let hosts = Self::new(allow, deny, loopback_lab);
+        Self {
+            allow_hosts: hosts.allow_hosts,
+            deny_hosts: hosts.deny_hosts,
+            allow_loopback_lab: hosts.allow_loopback_lab,
+            ..self.clone()
+        }
+    }
+
+    /// The policy of a proxy that records every host a person's browser asks for: no allowlist
+    /// and no rules. The denylist, the locks and the dates of a signed scope stay.
+    #[must_use]
+    pub fn opened(&self) -> Self {
+        Self {
+            allow_hosts: Vec::new(),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            rules: Vec::new(),
+            operator: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn held_to(mut self, signed: Option<Held>) -> Self {
+        self.signed = signed;
+        self
+    }
+
+    /// The signed scope this policy is held to.
+    #[must_use]
+    pub fn signed_scope(&self) -> Option<&SignedScope> {
+        self.signed.as_ref().map(Held::scope)
+    }
+
+    /// Why a signed scope lets nothing be sent now: its dates do not hold, or it cannot be
+    /// relied on. Every decision on a target asks this, and so does whatever starts something
+    /// that can reach the network without naming a target: while there is a reason, a known
+    /// network program ([`crate::evaluate_shell_command_with_policy`]) and a plugin action with
+    /// a network are refused, and other programs run offline ([`Self::lets_programs_online`]).
+    #[must_use]
+    pub fn signed_refusal(&self) -> Option<String> {
+        self.signed_refusal_why().map(|why| why.to_string())
+    }
+
+    /// [`Self::signed_refusal`], for who says it in other words or acts on the kind.
+    #[must_use]
+    pub fn signed_refusal_why(&self) -> Option<SignedRefusal> {
+        self.signed.as_ref()?.refusal()
+    }
+
+    /// Whether a program Penta starts without knowing what it does may have the network.
+    #[must_use]
+    pub fn lets_programs_online(&self) -> bool {
+        !self.passive_only_lock() && self.signed_refusal_why().is_none()
+    }
+
+    /// Whether the hosts in effect are still those of the signed scope. Somebody who changes
+    /// them by hand no longer has a signature for them; the dates go on holding.
+    #[must_use]
+    pub fn is_as_signed(&self) -> bool {
+        let Some(SignedScope::Trusted(signed)) = self.signed_scope() else {
+            return false;
+        };
+        let signed = signed.spec.hosts();
+        let set = |hosts: &[String]| hosts.iter().cloned().collect::<BTreeSet<_>>();
+        self.rules.is_empty()
+            && !self.has_path_rules()
+            && self.allow_loopback_lab == signed.allow_loopback_lab
+            && set(&self.allow_hosts) == set(&signed.allow_hosts)
+            && set(&self.deny_hosts) == set(&signed.deny_hosts)
     }
 
     /// Policy for traffic a person drives by hand: their own browser through the proxy and
@@ -958,8 +1040,12 @@ impl ScopePolicy {
     }
 
     #[must_use]
-    pub const fn passive_only_lock(&self) -> bool {
+    pub fn passive_only_lock(&self) -> bool {
         self.passive_only_lock
+            || self
+                .signed_scope()
+                .and_then(SignedScope::scope)
+                .is_some_and(|signed| signed.spec.passive_only_lock)
     }
 
     #[must_use]
@@ -1092,13 +1178,18 @@ impl ScopePolicy {
         host_decision
     }
 
-    /// Evaluate an action's risk tier against policy (enforcing `passive_only_lock` fail-closed
-    /// even when no target host is attached to the action).
+    /// Evaluate an action's risk tier against policy (enforcing `passive_only_lock` and a signed
+    /// scope fail-closed even when no target host is attached to the action).
     #[must_use]
     pub fn evaluate_action_risk(&self, risk: ActionRisk, subject: &str) -> PolicyDecision {
         let label = subject.trim();
         let display = if label.is_empty() { "action" } else { label };
-        if self.passive_only_lock && risk != ActionRisk::Passive {
+        if risk != ActionRisk::Passive
+            && let Some(reason) = self.signed_refusal()
+        {
+            return PolicyDecision::Deny { reason };
+        }
+        if self.passive_only_lock() && risk != ActionRisk::Passive {
             return PolicyDecision::Deny {
                 reason: format!(
                     "passive_only_lock is active (NIST SP 800-82 safety lock): {risk:?} action against '{display}' denied"
@@ -1166,9 +1257,12 @@ impl ScopePolicy {
                 format!("target '{normalized}' is outside workspace scope"),
                 true,
             ),
-            Membership::Unscoped | Membership::Inside => HostEvalResult {
-                decision: self.evaluate_action_risk(risk, &normalized),
-                not_in_allowlist_only: false,
+            Membership::Unscoped | Membership::Inside => match self.signed_refusal() {
+                Some(reason) => deny(reason, false),
+                None => HostEvalResult {
+                    decision: self.evaluate_action_risk(risk, &normalized),
+                    not_in_allowlist_only: false,
+                },
             },
         }
     }

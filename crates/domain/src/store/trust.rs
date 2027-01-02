@@ -112,6 +112,7 @@ const NOT_GRANTING: &[&str] = &[
     "reverse_recent_files",
     "secrets_place",
     "session_lifecycle_prefs_v1",
+    "signed_scope",
     "skill_package_records_v1",
     "weft_appearance",
     "workspace_id",
@@ -129,6 +130,8 @@ fn kv_grant(key: &str) -> Option<Kv> {
         "proxy_listener_json" => Kv::Fields(&[
             ("/upstream_rules", Safe::EmptyList),
             ("/client_certs", Safe::EmptyList),
+            // A name sent to another machine.
+            ("/host_overrides", Safe::EmptyList),
             ("/bind_address", Safe::Text("127.0.0.1")),
         ]),
         "authz_settings" => Kv::Fields(&[
@@ -722,6 +725,33 @@ pub struct InactiveGrant {
 const SCRIPTS_KEY: &str = "extensibility_scripts";
 
 impl WorkspaceStore {
+    /// What is stored in `field` of the setting `key` while it is off here, for a reader that
+    /// holds back what it would have covered. `None` when it is in force or grants nothing.
+    ///
+    /// # Errors
+    /// The workspace cannot be read.
+    pub fn inactive_kv_field(&self, key: &str, field: &str) -> Result<Option<Value>, StoreError> {
+        let Some(Kv::Fields(fields)) = kv_grant(key) else {
+            return Ok(None);
+        };
+        let Some(safe) = fields
+            .iter()
+            .find_map(|(f, safe)| (*f == field).then_some(*safe))
+        else {
+            return Ok(None);
+        };
+        // One that is not read strictly reads as unreadable, whole.
+        let Some(stored) = self
+            .stored_kv(key)?
+            .and_then(|raw| settings_object(&raw, fields))
+        else {
+            return Ok(None);
+        };
+        Ok(kv_field_grant(key, &stored, field, safe)
+            .filter(|g| !self.trusted().holds(g))
+            .and_then(|_| stored.pointer(field).cloned()))
+    }
+
     /// The saved scripts as stored, and whether they may run here. Ones that came with a
     /// workspace from elsewhere can be read, so a person can judge them, and nothing more.
     ///

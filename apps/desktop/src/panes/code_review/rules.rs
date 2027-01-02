@@ -571,6 +571,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                 domain::review::RuleKind::Pattern => "code.rules.pattern",
                 domain::review::RuleKind::Taint => "code.rules.taint",
                 domain::review::RuleKind::Diff => "code.tab.diff",
+                domain::review::RuleKind::Config => "code.rules.config",
             });
             grid::Table::new(&ink, &cols)
                 .row(

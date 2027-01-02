@@ -87,7 +87,8 @@ pub(super) fn run_git_diff_action(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || {
                 let repo = ConfinedRepo::open(&root).map_err(|e| e.to_string())?;
-                let diff = repo.git_diff(&base, &head).map_err(|e| e.to_string())?;
+                let head = (!head.is_empty()).then_some(head.as_str());
+                let diff = repo.git_diff(&base, head).map_err(|e| e.to_string())?;
                 let hotspots = rank_diff_hotspots(&diff);
                 Ok::<_, String>((diff, hotspots))
             })
@@ -148,9 +149,9 @@ pub(super) fn header_tools(
         96.0
     };
     let st = &app.code_review;
-    let field = |key, label: &str, value: &str, set: fn(&mut App, String)| {
+    let field = |key, label: &str, hint: &str, value: &str, set: fn(&mut App, String)| {
         ui::field(cx, key, label, value.to_string())
-            .placeholder(label)
+            .placeholder(hint)
             .on_change(move |s: &mut App, _, v| set(s, v))
             .on_submit(|s: &mut App, _| run_git_diff_action(s))
             .build(cx)
@@ -164,6 +165,7 @@ pub(super) fn header_tools(
         .child(field(
             "code-review-diff-base",
             cx.text("code.source.base_ref"),
+            cx.text("code.source.base"),
             &st.diff_base_ref,
             |s, v| s.code_review.diff_base_ref = v,
         ))
@@ -171,6 +173,7 @@ pub(super) fn header_tools(
         .child(field(
             "code-review-diff-head-ref",
             cx.text("code.source.head_ref"),
+            cx.text("code.source.as_now"),
             &st.diff_head_ref,
             |s, v| s.code_review.diff_head_ref = v,
         ));

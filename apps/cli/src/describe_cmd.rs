@@ -511,6 +511,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             false,
         ),
         cmd(
+            "scope",
+            "Make a key, sign a scope with a start and an end, check one, and hold a workspace to it.",
+            false,
+            true,
+            false,
+        ),
+        cmd(
             "verify-integrity",
             "Verify BLAKE3 content integrity of workspace traffic blobs.",
             false,
@@ -590,6 +597,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         cmd(
             "bench",
             "Run deterministic regression benchmarks or statistical eval comparisons.",
+            true,
+            false,
+            false,
+        ),
+        cmd(
+            "review",
+            "Review source, CI workflows and agent settings in a folder or git range (text, JSON, SARIF).",
             true,
             false,
             false,
