@@ -1727,3 +1727,24 @@ fn a_retest_a_persons_verdict_held_off_says_the_finding_was_not_changed() {
     assert_eq!(tone, Tone::Success);
     assert_eq!(words, "Retest: Fixed. Seen.");
 }
+
+#[test]
+fn a_retest_asks_to_notify_and_ends_as_its_verdict_says() {
+    use crate::shell::job_ended::End;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    let mut app = crate::App::new(&dir, true);
+    retest(&mut app, "F-1".into());
+    assert!(app.shell.job_ended.asked());
+    for (verdict, end) in [
+        (RetestVerdict::Fixed, End::Finished),
+        (RetestVerdict::StillVulnerable, End::Finished),
+        (RetestVerdict::Inconclusive, End::Incomplete),
+        (RetestVerdict::AuthFailed, End::Failed),
+        (RetestVerdict::ExecutionFailed, End::Failed),
+    ] {
+        assert_eq!(retest_end(verdict.as_str()), end, "{verdict:?}");
+    }
+}

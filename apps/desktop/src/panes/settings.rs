@@ -356,7 +356,7 @@ impl Section {
     fn edited(self, file: &UserSettings) -> bool {
         use settings::{keymap, layout, rendering, terminal};
         // The appearance group's rows that General and Terminal show.
-        const START_UP: &[&str] = &["restore_tabs", "language"];
+        const GENERAL: &[&str] = &["restore_tabs", "notify_jobs", "language"];
         const TERMINAL_TEXT: &str = "terminal_text";
         let appearance = |mine: &dyn Fn(&str) -> bool| {
             file.changed(settings::APPEARANCE)
@@ -365,9 +365,9 @@ impl Section {
         };
         let any = |groups: &[&str]| groups.iter().any(|group| file.changed(group).is_some());
         match self {
-            Section::General => appearance(&|key| START_UP.contains(&key)),
+            Section::General => appearance(&|key| GENERAL.contains(&key)),
             Section::Appearance => {
-                appearance(&|key| !START_UP.contains(&key) && key != TERMINAL_TEXT)
+                appearance(&|key| !GENERAL.contains(&key) && key != TERMINAL_TEXT)
                     || any(&[layout::GROUP, layout::PRESETS_GROUP, rendering::GROUP])
             }
             Section::Terminal => {
