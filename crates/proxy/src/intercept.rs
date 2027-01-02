@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::listener_task::STOPPED;
+
 pub const DEFAULT_MAX_PENDING_INTERCEPTS: usize = 128;
 /// Recent decisions kept for the Intercept history list; older ones are dropped.
 pub const MAX_INTERCEPT_HISTORY: usize = 200;
@@ -332,7 +334,8 @@ pub struct InterceptDecision {
     pub status_code: Option<u16>,
     pub outcome: InterceptOutcome,
     /// Set when Penta decided without the operator: `queue_full`, `timeout`, `intercept_off`,
-    /// `intercept_disabled` (its phase was switched off), `rules_changed`, `client_gone`.
+    /// `intercept_disabled` (its phase was switched off), `rules_changed`, `client_gone`,
+    /// `proxy_stopped`.
     pub automatic_reason: Option<String>,
 }
 
@@ -814,6 +817,25 @@ impl InterceptController {
         }
     }
 
+    /// The proxy has stopped: no held request is sent, a held response goes to the client
+    /// unchanged, and nothing is held any more.
+    pub(crate) fn stop(&self) {
+        let drained = {
+            let mut map = lock(&self.pending);
+            self.enabled.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *map)
+        };
+        for entry in drained.into_values() {
+            let resolution = match entry.snapshot.phase {
+                InterceptPhase::Request => InterceptResolution::Drop {
+                    reason: STOPPED.to_string(),
+                },
+                InterceptPhase::Response => InterceptResolution::FORWARD,
+            };
+            self.finish(entry, resolution, Some("proxy_stopped"));
+        }
+    }
+
     /// The phase setting, kept while the master switch is off.
     #[must_use]
     pub fn phase_enabled(&self, phase: InterceptPhase) -> bool {
@@ -1041,6 +1063,11 @@ impl InterceptController {
             (Some(_), InterceptOutcome::ClientGone) => (
                 Actor::System,
                 format!("Intercept #{id} released: the client disconnected"),
+            ),
+            // Only the stop of the proxy drops a message by itself.
+            (Some(_), InterceptOutcome::Dropped) => (
+                Actor::System,
+                format!("Intercept #{id} not sent: {STOPPED}"),
             ),
             (Some(reason), _) => (
                 Actor::System,
