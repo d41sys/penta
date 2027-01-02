@@ -2203,6 +2203,16 @@ pub fn asks_for_host(headers: &HeaderList, host: &str, port: u16) -> bool {
         .all(|value| names_host(value, host, port))
 }
 
+/// Whether `headers` ask for another site than the one `url` names: a virtual host, known by its
+/// `Host` alone.
+pub(crate) fn asks_elsewhere(url: &str, headers: &HeaderList) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.host_str()
+            .zip(url.port_or_known_default())
+            .is_some_and(|(host, port)| !asks_for_host(headers, host, port))
+    })
+}
+
 /// The sends of one run that were refused: how many, and why the first one was.
 #[derive(Debug, Default)]
 pub(crate) struct Refusals {

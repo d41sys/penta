@@ -82,6 +82,7 @@ mod upstream_pinning;
 mod upstream_reuse;
 mod upstream_tls_rules_ws;
 mod vault_fail_closed;
+mod virtual_host_login;
 mod wire_fidelity;
 mod wire_parity;
 mod workspace_network;

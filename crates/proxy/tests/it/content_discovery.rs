@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
-use proxy::discovery::{DiscoveryConfig, run_content_discovery};
+use proxy::discovery::{DiscoveryConfig, resume_content_discovery, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::scan_report::UntestedReason;
 use proxy::wordlists::WordSource;
@@ -258,5 +258,82 @@ async fn paths_with_no_answer_are_counted_and_nothing_is_claimed_without_a_not_f
             .collect();
         assert_eq!(listed, expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_goes_on_gets_past_the_names_that_got_no_answer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let addr = start_dropping(|path| !path.starts_with("/dead")).await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let mut words: Vec<String> = (0..12).map(|n| format!("dead{n}")).collect();
+    words.push("admin".into());
+    let cfg = DiscoveryConfig {
+        base_url: format!("http://{addr}/"),
+        wordlist: WordSource::Words(words),
+        max_depth: 0,
+        max_requests: 200,
+        concurrency: 1,
+        ..DiscoveryConfig::default()
+    };
+    let control = AttackControl::default();
+    let first = run_content_discovery(&cfg, ctx, &control, |_| {}).await;
+    assert!(first.found.is_empty(), "{:?}", first.found);
+    let from = first.checkpoint.map(|c| *c);
+    assert!(from.is_some(), "the run can go on");
+    let second = resume_content_discovery(&cfg, from, ctx, &control, |_| {}).await;
+    assert!(
+        second.found.iter().any(|f| f.url.ends_with("/admin")),
+        "{:?}",
+        second.found
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_length_no_page_can_have_ends_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551000\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let cfg = DiscoveryConfig {
+        base_url: format!("http://{addr}/"),
+        method: "HEAD".into(),
+        wordlist: WordSource::Words(vec!["admin".into()]),
+        max_depth: 0,
+        ..DiscoveryConfig::default()
+    };
+    let report = run_content_discovery(&cfg, ctx, &AttackControl::default(), |_| {}).await;
+    assert!(report.found.is_empty(), "{:?}", report.found);
     Ok(())
 }

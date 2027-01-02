@@ -804,7 +804,11 @@ pub async fn resume_param_miner(
     // What waits for the run to go on: names without an answer, and every request to a server
     // that gave none.
     let mut waiting: VecDeque<Left> = VecDeque::new();
+    // Servers left alone for the rest of the run: one that gave no answer, and one that limits
+    // or turns the run away. The others are still tried, and the run ends as the first did.
     let mut silent: Vec<Option<url::Origin>> = Vec::new();
+    let mut limited: Vec<Option<url::Origin>> = Vec::new();
+    let mut held: Option<Halt> = None;
     while let (None, Some(filter)) = (scan.over(), filter.as_ref()) {
         let Some(mut left) = state.left.pop_front() else {
             break;
@@ -813,7 +817,7 @@ pub async fn resume_param_miner(
             continue;
         };
         let server = origin(&req.url);
-        if silent.contains(&server) {
+        if silent.contains(&server) || limited.contains(&server) {
             waiting.push_back(left);
             continue;
         }
@@ -928,8 +932,20 @@ pub async fn resume_param_miner(
         // A dead baseline and dead guesses look alike: nothing found says nothing.
         let signed_out = std::mem::take(&mut scan.dead);
         unheard |= signed_out;
+        // A limit or a block is of this server only.
+        let turned_away = match scan.halted.take() {
+            Some(ScanEnding::Halted { halt }) => {
+                held.get_or_insert(halt);
+                limited.push(server.clone());
+                true
+            }
+            other => {
+                scan.halted = other;
+                false
+            }
+        };
         let over = scan.over().is_some();
-        if dead || signed_out || over {
+        if dead || signed_out || turned_away || over {
             let left = alive.unwrap_or(left);
             state.tally.unanswered += left.unheard();
             if over {
@@ -937,6 +953,7 @@ pub async fn resume_param_miner(
                 break;
             }
             if dead {
+                held.get_or_insert(Halt::NoAnswer);
                 silent.push(server);
             }
             waiting.push_back(left);
@@ -955,7 +972,14 @@ pub async fn resume_param_miner(
     let reason = scan.over().unwrap_or(UntestedReason::Stopped);
     let mut listed = BTreeSet::new();
     let due = state.left.iter().map(|left| (left, reason));
-    let waits = waiting.iter().map(|left| (left, UntestedReason::NoAnswer));
+    let waits = waiting.iter().map(|left| {
+        let server = requests.get(left.request).and_then(|req| origin(&req.url));
+        if limited.contains(&server) {
+            (left, UntestedReason::Stopped)
+        } else {
+            (left, UntestedReason::NoAnswer)
+        }
+    });
     for (left, reason) in due.chain(waits) {
         let reason = match (left.missed, left.signed_out, &left.only) {
             (Some(missed), ..) => missed,
@@ -968,10 +992,10 @@ pub async fn resume_param_miner(
             untested.add_request(&left.request(), reason);
         }
     }
-    if !silent.is_empty() && scan.over().is_none() {
-        scan.halted = Some(ScanEnding::Halted {
-            halt: Halt::NoAnswer,
-        });
+    if let Some(halt) = held
+        && scan.over().is_none()
+    {
+        scan.halted = Some(ScanEnding::Halted { halt });
     }
     state.left.extend(waiting);
     let ending = scan.ending();

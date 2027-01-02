@@ -276,6 +276,8 @@ struct Done {
     left: BTreeSet<usize>,
     /// Those of `left` that were sent and got no answer, with the URL of each.
     silent: BTreeMap<usize, String>,
+    /// The list was walked to its end: what is left got no answer.
+    finished: bool,
 }
 
 impl Done {
@@ -916,6 +918,8 @@ impl<'a> Run<'a> {
             let length = (self.cfg.method == "HEAD")
                 .then(|| resp.headers.get("content-length")?.trim().parse().ok())
                 .flatten()
+                // The server says what it likes: sums are made with it.
+                .map(|length: usize| length.min(u32::MAX as usize))
                 .unwrap_or(resp.body_utf8.len());
             return Asked::Got(Reply {
                 shape: Shape::of(resp.status_code, &resp.body_utf8, length, resp.duration_ms),
@@ -1505,7 +1509,12 @@ where
     // Folders searched to the end with names that got no answer.
     let mut silent = Vec::new();
     while !run.over() {
-        let (folder, mut done) = match state.begun.pop_front() {
+        // A folder with nothing left but names that got no answer waits for the folders not
+        // begun: asked for first, those names could end every run before it got further.
+        let waits =
+            !state.queue.is_empty() && state.begun.front().is_some_and(|(_, done)| done.finished);
+        let begun = if waits { None } else { state.begun.pop_front() };
+        let (folder, mut done) = match begun {
             Some(current) => current,
             None => {
                 let Some(folder) = state.queue.pop_front() else {
@@ -1545,6 +1554,7 @@ where
         if run.over() {
             state.begun.push_front((folder, done));
         } else if !done.silent.is_empty() {
+            done.finished = true;
             silent.push((folder, done));
         }
     }
@@ -1671,9 +1681,14 @@ async fn search(
         run.cfg.hosts.is_none() && only_reads(&run.cfg.method) && folder.depth < run.cfg.max_depth;
     let before = done.clone();
     let mut at = 0;
+    // Names that got no answer before come after those never asked for.
+    let mut later = VecDeque::new();
     let due = std::iter::from_fn(move || {
         while !run.over() {
-            let name = match names.next()? {
+            let Some(word) = names.next() else {
+                return later.pop_front();
+            };
+            let name = match word {
                 Ok(Word::Name(name)) => Some(name),
                 Ok(Word::Unusable) => None,
                 Ok(Word::Reading) => continue,
@@ -1684,6 +1699,10 @@ async fn search(
             };
             at += 1;
             if !before.holds(at - 1) {
+                if before.silent.contains_key(&(at - 1)) {
+                    later.push_back((at - 1, name));
+                    continue;
+                }
                 return Some((at - 1, name));
             }
         }

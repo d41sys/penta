@@ -50,6 +50,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A scan of a virtual host found at an address takes no session rule or client certificate of the address along and names the host in TLS. A server that limits or blocks a parameter search no longer stops it for the other servers, and a path search that goes on asks first for what it has not asked for yet.
 - **New scan uses what you typed or says what it cannot read.** A limit such as `1,000` or `500ms` blocks Start with the reason instead of becoming the default, a URL with a comma stays one URL, and History numbers that cannot be read are named. A scan of a held request sends its binary body as it is, and a scan says when a custom check is left out or an alert cannot be saved.
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.

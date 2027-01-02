@@ -50,7 +50,8 @@ use crate::login::{
 use crate::oast::generate_oast_identifier;
 use crate::oast_server::{CallbackServer, ServerZone, Unheard};
 use crate::replay::{
-    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, asks_elsewhere,
+    replay_with_options,
 };
 use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 use crate::sql_error::{self, SqlErrorKind};
@@ -934,17 +935,22 @@ impl<'a> Scan<'a, '_> {
         self.sent += 1;
         let dead = AtomicBool::new(false);
         let unanswered = AtomicI64::new(0);
+        // A virtual host found at an address is another site: nothing kept for the address goes
+        // to it, neither a session rule nor a client certificate. An account goes only because it
+        // was chosen for this run.
+        let elsewhere = asks_elsewhere(&req.url, &req.headers);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
             foreign_host: ForeignHost::IfInScope,
             sessions: self.ctx.sessions,
-            login: if self.anonymous {
+            login: if self.anonymous || elsewhere {
                 LoginUse::Off
             } else {
                 LoginUse::Rules
             },
+            host_in_tls: elsewhere,
             unanswered: Some(&unanswered),
             tested: &self.tested,
             dead_answer: Some(&dead),
