@@ -385,9 +385,6 @@ pub struct ScanTaskSummary {
     #[serde(default)]
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
-    /// It was stopped because the signed scope it ran under no longer holds.
-    #[serde(default)]
-    pub scope_ended: bool,
     pub pages_crawled: usize,
     pub paths_found: usize,
     /// Guessed names whose answers look like nothing is there.
@@ -407,6 +404,9 @@ pub struct ScanTaskSummary {
     /// It ended early and can go on where it was.
     #[serde(default)]
     pub can_go_on: bool,
+    /// It was stopped because its signed scope no longer holds, not by a person.
+    #[serde(default)]
+    pub stopped_by_scope: bool,
     pub error: Option<String>,
 }
 
@@ -667,6 +667,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
         UntestedReason::RequestDestroys => "scans.untested.request_destroys",
         UntestedReason::Unreadable => "scans.untested.unreadable",
+        UntestedReason::CallbacksUnknown => "scans.untested.callbacks",
         UntestedReason::Unstable => "scans.untested.unstable",
         UntestedReason::Untimed => "scans.untested.untimed",
         UntestedReason::Gone => "scans.untested.gone",
@@ -754,7 +755,7 @@ pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
         ScanState::Finished => End::Finished,
         ScanState::Incomplete => End::Incomplete,
         ScanState::Failed => End::Failed,
-        ScanState::Stopped if task.scope_ended => End::Stopped,
+        ScanState::Stopped if task.stopped_by_scope => End::Stopped,
         ScanState::Stopped
         | ScanState::Crawling
         | ScanState::Discovering

@@ -826,6 +826,10 @@ pub const CUT_BODY_REASON: &str = "upstream response body failed";
 /// How a row's reason starts when History kept only the start of the response body.
 pub const CAPTURE_CUT_REASON: &str = "response body cut in History";
 
+/// How a row's reason starts when a rule answered in the server's place: the server was not
+/// asked, so the response says nothing about it.
+pub const ANSWERED_REASON: &str = "answered by Penta, nothing was sent";
+
 /// Body verdicts, or first values, kept before a quarter of them go.
 const MAX_CACHED: usize = 200_000;
 

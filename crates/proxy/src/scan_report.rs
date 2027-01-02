@@ -106,6 +106,9 @@ pub enum UntestedReason {
     /// Part of a body could not be read for inputs: it does not parse, is coded in a way that
     /// is not undone, or nests or runs past what is read.
     Unreadable,
+    /// Whether the target called back could not be learned: the callbacks could not be fetched,
+    /// or some of them were lost.
+    CallbacksUnknown,
     /// The answers change by themselves, or with any parameter, so nothing can be compared.
     Unstable,
     /// The time of an answer says nothing: the request is slow by itself, or a sign-in came in
@@ -118,7 +121,7 @@ pub enum UntestedReason {
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -133,6 +136,7 @@ impl UntestedReason {
         Self::FormDestroys,
         Self::RequestDestroys,
         Self::Unreadable,
+        Self::CallbacksUnknown,
         Self::Unstable,
         Self::Untimed,
         Self::Gone,

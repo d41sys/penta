@@ -100,6 +100,8 @@ pub struct WizardState {
     pub use_oast: bool,
     // Live OAST status hint (fetched when wizard opens)
     pub oast_http_base: Option<String>,
+    /// The callback server new payloads name.
+    pub oast_server: Option<String>,
     pub oast_dns_zone: Option<String>,
 }
 
@@ -165,6 +167,7 @@ impl Default for WizardState {
             relocate_headers_text: String::new(),
             use_oast: false,
             oast_http_base: None,
+            oast_server: None,
             oast_dns_zone: None,
         }
     }
@@ -333,6 +336,7 @@ impl WizardState {
             test_headers: parse_csv_list(&self.audit_headers_text),
             oast_callback_base: None,
             oast_dns_zone: None,
+            oast_server: None,
             custom_checks: Vec::new(),
             time_delay_secs: self
                 .audit_time_delay_secs
@@ -679,6 +683,7 @@ fn account_row(cx: &Cx, w: &WizardState) -> Option<El<App>> {
 
 pub fn refresh_oast_status(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
+    app.scans.wizard.oast_server = host.callback_server.zone_for_new().map(|zone| zone.host);
     app.spawn(host.oast_status_summary(), |app, _, (http, dns)| {
         app.scans.wizard.oast_http_base = http;
         app.scans.wizard.oast_dns_zone = dns;
@@ -1374,13 +1379,14 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size, inner: f32) -> El<App> {
             .build(cx)
             .w(WIDE_W),
         ));
-        let oast_help = match (&w.oast_http_base, &w.oast_dns_zone) {
-            (Some(http), Some(dns)) => {
+        let oast_help = match (&w.oast_server, &w.oast_http_base, &w.oast_dns_zone) {
+            (Some(server), ..) => cx.format("scans.wizard.oast.server", &[("server", server)]),
+            (None, Some(http), Some(dns)) => {
                 cx.format("scans.wizard.oast.both", &[("http", http), ("dns", dns)])
             }
-            (Some(http), None) => cx.format("scans.wizard.oast.http", &[("http", http)]),
-            (None, Some(dns)) => cx.format("scans.wizard.oast.dns", &[("dns", dns)]),
-            (None, None) => cx.text("scans.wizard.oast.off").to_string(),
+            (None, Some(http), None) => cx.format("scans.wizard.oast.http", &[("http", http)]),
+            (None, None, Some(dns)) => cx.format("scans.wizard.oast.dns", &[("dns", dns)]),
+            (None, None, None) => cx.text("scans.wizard.oast.off").to_string(),
         };
         rows.push(form::inline(
             cx,

@@ -6,7 +6,8 @@ mod guess_form;
 mod guess_results;
 mod guess_run;
 mod host;
-pub(crate) use host::ScanRegistry;
+pub(crate) use host::{ScanRegistry, request_from_traffic};
+pub(crate) use model::check_key;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
@@ -798,6 +799,7 @@ mod tests {
             vault: protect::AgentVaultBroker::ephemeral(),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
+            callback_server: None,
         };
         (deps, dir)
     }
@@ -843,12 +845,44 @@ mod tests {
         task.kind = ScanKind::VirtualHosts;
         assert_eq!(count(&task), Some(Count::Hosts(120)));
 
-        // The person stopped it, so they know; not so when its signed scope ended.
+        // The person stopped it, so they know.
         task.state = ScanState::Stopped;
         assert_eq!(super::model::ended(&task), None);
-        task.scope_ended = true;
-        let end = super::model::ended(&task).map(|(ended, _)| ended.end);
-        assert_eq!(end, Some(End::Stopped));
+    }
+
+    #[tokio::test]
+    async fn a_scan_its_signed_scope_stopped_is_told_as_stopped() {
+        use crate::shell::job_ended::End;
+
+        if !crate::alone::alone().unwrap() {
+            return;
+        }
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let reg = Arc::new(ScanRegistry::new());
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Crawl);
+        spec.seeds = vec!["http://127.0.0.1:9/".into()];
+        for by_person in [false, true] {
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            if by_person {
+                control.stop();
+            }
+            policy::stop::stop_sending(std::time::Duration::from_secs(3)).await;
+            run_task_in_registry(
+                Arc::clone(&reg),
+                None,
+                deps.clone(),
+                id,
+                spec.clone(),
+                Vec::new(),
+                control,
+            )
+            .await;
+            let task = reg.get(id).unwrap().summary;
+            assert_eq!(task.state, ScanState::Stopped);
+            let told = super::model::ended(&task).map(|(ended, _)| ended.end);
+            assert_eq!(told, (!by_person).then_some(End::Stopped));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

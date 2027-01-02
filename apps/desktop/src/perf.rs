@@ -520,6 +520,7 @@ fn big_repeater(size: usize) -> Bench {
         response: None,
         record: None,
         again: None,
+        remade: false,
         source: "Proxy".into(),
     };
     b.rt.update(|app, act| {

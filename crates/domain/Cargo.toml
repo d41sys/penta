@@ -43,6 +43,7 @@ rustix = { version = "1.1", features = ["fs"] }
 [dev-dependencies]
 pdf-extract.workspace = true
 proptest.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 tempfile = "3"
 os = { path = "../os", features = ["test-home"] }
 

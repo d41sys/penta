@@ -1,23 +1,30 @@
 //! Collaborator (OAST) pane: built-in HTTP, DNS and SMTP callback catchers
-//! (`proxy::oast`, `proxy::oast_dns`, `proxy::oast_smtp`), unique payload
-//! identifier generation, live interaction attribution, and request, lookup and mail detail.
+//! (`proxy::oast`, `proxy::oast_dns`, `proxy::oast_smtp`), the callback server a person chose
+//! (`server`), payloads and what the HTTP catcher answers each with (`answer`), the request that
+//! carried the payload of an interaction (`origin`), and request, lookup and mail detail.
 
-use std::collections::{BTreeMap, HashMap};
+mod answer;
+mod origin;
+mod server;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use domain::{EventKind, OastCallbackRecord, WorkspaceEvent, WorkspaceStore};
+use domain::{EventKind, OastCallbackRecord, OastPayload, WorkspaceEvent, WorkspaceStore};
 use proxy::oast_dns::{
     RunningDnsCatcher, default_answer_ip, normalize_dns_zone, start_dns_catcher,
+};
+use proxy::oast_server::{
+    CallbackServer, OTHER_LABEL, ServerStanding, ServerStatus, ServerTrouble,
 };
 use proxy::oast_smtp::{
     RunningSmtpCatcher, SMTP_LABEL, SmtpConversation, SmtpLimits, SmtpOutcome, SmtpTurn,
     smtp_payload_address, start_smtp_catcher,
 };
 use proxy::{
-    RunningOastCatcher, attribute_oast_callback, generate_oast_identifier, reachable_callback_addr,
-    start_oast_catcher,
+    RunningOastCatcher, generate_oast_identifier, reachable_callback_addr, start_oast_catcher,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -30,13 +37,13 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{self, Half, Pair};
 use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
-const SETTINGS_KV: &str = "collaborator_settings";
-const IDENTIFIERS_KV: &str = "collaborator_identifiers";
+const SETTINGS_KV: &str = domain::COLLABORATOR_SETTINGS_KEY;
 /// The operator's comment per interaction, by callback id.
 const COMMENTS_KV: &str = "collaborator_comments";
 /// Longest comment kept, in characters.
 const MAX_COMMENT_CHARS: usize = 500;
-const MAX_IDENTIFIERS: usize = 500;
+/// Payloads the Payloads tab lists, the newest.
+const MAX_LISTED: usize = 500;
 const MAX_GENERATE_PER_CALL: usize = 100;
 const MAX_INTERACTIONS: usize = 1_000;
 const INTERACTION_LIMIT: usize = 500;
@@ -56,7 +63,8 @@ pub struct CollaboratorSettings {
     pub port: u16,
     /// URL that reaches the listener root through a tunnel or DNS name; empty when unused.
     pub public_base_url: String,
-    /// Interactions with ids up to this one are hidden by "Clear view".
+    /// Interactions with ids up to this one are hidden by "Clear view". Read it with
+    /// [`WorkspaceStore::oast_cleared_through`].
     pub cleared_through_id: i64,
     pub dns_bind_address: String,
     pub dns_port: u16,
@@ -83,12 +91,6 @@ impl Default for CollaboratorSettings {
             smtp_port: 8825,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct GeneratedIdentifier {
-    identifier: String,
-    created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,20 @@ pub struct CollaboratorStatus {
     pub payload_base: String,
     pub dns: Option<DnsCatcherStatus>,
     pub smtp: Option<SmtpCatcherStatus>,
+    /// The callback server, when one is set; `Err` is one that cannot be read.
+    pub server: Result<Option<ServerStatus>, ServerTrouble>,
+}
+
+impl CollaboratorStatus {
+    /// Whether callbacks are fetched from a callback server now.
+    fn server_listens(&self) -> bool {
+        matches!(&self.server, Ok(Some(server)) if server.standing == ServerStanding::Listening)
+    }
+
+    /// Whether anything catches callbacks now.
+    fn listens(&self) -> bool {
+        self.running || self.dns.is_some() || self.smtp.is_some() || self.server_listens()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +143,6 @@ pub struct CollaboratorPayload {
     pub dns_host: Option<String>,
     /// The payload as a mail address while the SMTP listener runs.
     pub mail: Option<String>,
-    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,8 +151,12 @@ pub struct CollaboratorIdentifierRow {
     pub url: String,
     pub dns_host: Option<String>,
     pub mail: Option<String>,
-    pub created_at_ms: i64,
-    pub hits: usize,
+    /// The callback server it is caught at; empty for this computer's listeners.
+    pub server: String,
+    /// What the HTTP catcher answers it with, where the person set that.
+    pub answer: Option<proxy::Answer>,
+    /// The ones that are only counted included.
+    pub hits: u64,
     pub last_hit_ms: Option<i64>,
 }
 
@@ -156,8 +175,12 @@ pub struct CollaboratorSnapshot {
     pub interactions: Vec<CollaboratorInteraction>,
     /// Interactions before the listed ones, which are the newest.
     pub older: usize,
+    /// Callbacks since the list was cleared that were counted and not kept.
+    pub dropped: u64,
     /// The comments of the interactions that have one, by callback id.
     pub comments: BTreeMap<i64, String>,
+    /// Who sent the payloads of the listed interactions, by payload id.
+    senders: HashMap<String, origin::Sender>,
 }
 
 /// `comments` with `id`'s comment set to `text` (trimmed, one line, cut long), or removed when
@@ -347,6 +370,8 @@ enum Proto {
     Http,
     Dns,
     Smtp,
+    /// Anything else a callback server tells of; the interaction's method names it.
+    Other,
 }
 
 impl Proto {
@@ -354,15 +379,18 @@ impl Proto {
         match interaction.record.label.as_str() {
             "dns" => Proto::Dns,
             SMTP_LABEL => Proto::Smtp,
+            OTHER_LABEL => Proto::Other,
             _ => Proto::Http,
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Proto::Http => "HTTP",
-            Proto::Dns => "DNS",
-            Proto::Smtp => "SMTP",
+    /// What the table calls `interaction`.
+    fn name(interaction: &CollaboratorInteraction) -> String {
+        match Proto::of(interaction) {
+            Proto::Http => "HTTP".to_string(),
+            Proto::Dns => "DNS".to_string(),
+            Proto::Smtp => "SMTP".to_string(),
+            Proto::Other => shown(&interaction.record.method),
         }
     }
 }
@@ -468,12 +496,13 @@ fn dns_query_type(interaction: &CollaboratorInteraction) -> String {
         })
 }
 
-/// Which kinds of interaction the Filter shows: HTTP, DNS, SMTP, each on or off.
+/// Which kinds of interaction the Filter shows: HTTP, DNS, SMTP and the rest, each on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Kinds {
     http: bool,
     dns: bool,
     smtp: bool,
+    other: bool,
 }
 
 impl Kinds {
@@ -481,6 +510,7 @@ impl Kinds {
         http: true,
         dns: true,
         smtp: true,
+        other: true,
     };
 
     fn keeps(self, item: &CollaboratorInteraction) -> bool {
@@ -488,12 +518,16 @@ impl Kinds {
             Proto::Http => self.http,
             Proto::Dns => self.dns,
             Proto::Smtp => self.smtp,
+            Proto::Other => self.other,
         }
     }
 
     /// How many kinds are turned off.
     fn hidden(self) -> usize {
-        usize::from(!self.http) + usize::from(!self.dns) + usize::from(!self.smtp)
+        [self.http, self.dns, self.smtp, self.other]
+            .into_iter()
+            .filter(|on| !on)
+            .count()
     }
 }
 
@@ -526,9 +560,10 @@ fn filter_interactions<'a>(
         .collect()
 }
 
-/// The three listeners' slots, shared with the host.
-#[derive(Debug, Clone)]
+/// The three listeners' slots and the callback server, shared with the host.
+#[derive(Clone)]
 struct Catchers {
+    server: CallbackServer,
     http: Arc<Mutex<Option<RunningOastCatcher>>>,
     dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
     smtp: Arc<Mutex<Option<RunningSmtpCatcher>>>,
@@ -551,18 +586,20 @@ impl Catchers {
                 http: http.as_ref(),
                 dns: dns.as_ref(),
                 smtp: smtp.as_ref(),
+                server: Some(&self.server),
             },
             limit,
         )
     }
 }
 
-/// The running listeners, borrowed while their locks are held.
-#[derive(Debug, Clone, Copy, Default)]
+/// The running listeners, borrowed while their locks are held, and the callback server.
+#[derive(Clone, Copy, Default)]
 struct Listeners<'a> {
     http: Option<&'a RunningOastCatcher>,
     dns: Option<&'a RunningDnsCatcher>,
     smtp: Option<&'a RunningSmtpCatcher>,
+    server: Option<&'a CallbackServer>,
 }
 
 fn status_of(store: &WorkspaceStore, on: Listeners) -> CollaboratorStatus {
@@ -587,6 +624,7 @@ fn status_of(store: &WorkspaceStore, on: Listeners) -> CollaboratorStatus {
         network_exposed: catcher.is_some_and(|c| !c.listen_addr.ip().is_loopback()),
         hits_total: catcher.map_or(0, |c| c.hits_total.load(Ordering::Relaxed)),
         payload_base: payload_base(&settings, catcher),
+        server: on.server.map_or(Ok(None), CallbackServer::status),
         settings,
     }
 }
@@ -597,61 +635,94 @@ fn build_snapshot(
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
     let status = status_of(store, on);
-    let generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
-    let callbacks = store.all_oast_callbacks().map_err(|e| e.to_string())?;
-    let mut hits: HashMap<&str, (usize, i64)> = HashMap::new();
-    let mut interactions = Vec::new();
-    let shown = limit.clamp(1, MAX_INTERACTIONS);
-    let mut older = 0;
-    for record in callbacks {
-        let matched =
-            attribute_oast_callback(&record, generated.iter().map(|g| g.identifier.as_str()));
-        if let Some(id) = matched {
-            let entry = hits.entry(id).or_insert((0, record.timestamp_ms));
-            entry.0 += 1;
-            entry.1 = entry.1.max(record.timestamp_ms);
-        }
-        if record.id > status.settings.cleared_through_id {
-            if interactions.len() >= shown {
-                older += 1;
-                continue;
-            }
-            interactions.push(CollaboratorInteraction {
-                matched_identifier: matched.map(str::to_string),
-                smtp: SmtpConversation::of(&record),
-                record,
-            });
-        }
-    }
-    let identifiers = generated
+    let cleared = store.oast_cleared_through().map_err(|e| e.to_string())?;
+    let interactions: Vec<CollaboratorInteraction> = store
+        .list_oast_hits(cleared, limit.clamp(1, MAX_INTERACTIONS))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|hit| CollaboratorInteraction {
+            matched_identifier: hit.payload_id,
+            smtp: SmtpConversation::of(&hit.callback),
+            record: hit.callback,
+        })
+        .collect();
+    let older = store
+        .count_oast_callbacks(cleared)
+        .map_err(|e| e.to_string())?
+        .saturating_sub(interactions.len());
+    let payloads = store
+        .list_oast_payloads(MAX_LISTED)
+        .map_err(|e| e.to_string())?;
+    let called: HashSet<&str> = interactions
         .iter()
-        .rev()
-        .map(|g| {
-            let (count, last) = hits.get(g.identifier.as_str()).copied().unzip();
+        .filter_map(|hit| hit.matched_identifier.as_deref())
+        .chain(payloads.iter().map(|payload| payload.id.as_str()))
+        .collect();
+    let counts = store
+        .oast_counts(&called.into_iter().collect::<Vec<_>>())
+        .map_err(|e| e.to_string())?;
+    let mut answers = proxy::answers(store);
+    let identifiers = payloads
+        .iter()
+        .map(|payload| {
+            let named = addresses(&status.settings, &status.payload_base, on.smtp, payload);
+            let count = counts.get(&payload.id).copied().unwrap_or_default();
             CollaboratorIdentifierRow {
-                identifier: g.identifier.clone(),
-                url: format!("{}/{}", status.payload_base, g.identifier),
-                dns_host: dns_host(&status.settings, &g.identifier),
-                mail: mail_address(&status.settings, on.smtp, &g.identifier),
-                created_at_ms: g.created_at_ms,
-                hits: count.unwrap_or(0),
-                last_hit_ms: last,
+                url: named.url,
+                dns_host: named.dns_host,
+                mail: named.mail,
+                server: payload.server.clone(),
+                answer: answers.remove(&payload.id),
+                identifier: named.identifier,
+                hits: count.kept + count.dropped,
+                last_hit_ms: count.last_ms,
             }
         })
         .collect();
+    let senders = origin::senders(store, &interactions, &payloads, &counts)?;
     let mut comments: BTreeMap<i64, String> = load_json(store, COMMENTS_KV);
-    comments.retain(|id, _| *id > status.settings.cleared_through_id);
+    comments.retain(|id, _| *id > cleared);
     Ok(CollaboratorSnapshot {
         status,
         identifiers,
         interactions,
         older,
+        dropped: store
+            .oast_dropped_since_clear()
+            .map_err(|e| e.to_string())?,
         comments,
+        senders,
     })
 }
 
-/// Make and register `count` identifiers. Callers hold the HTTP listener's lock, which keeps
-/// two of them from losing each other's identifiers.
+/// What a request can carry of `payload`. `base` and `smtp` are this computer's listeners'.
+fn addresses(
+    settings: &CollaboratorSettings,
+    base: &str,
+    smtp: Option<&RunningSmtpCatcher>,
+    payload: &OastPayload,
+) -> CollaboratorPayload {
+    let identifier = payload.id.clone();
+    if payload.server.is_empty() {
+        CollaboratorPayload {
+            url: format!("{base}/{identifier}"),
+            dns_host: dns_host(settings, &identifier),
+            mail: mail_address(settings, smtp, &identifier),
+            identifier,
+        }
+    } else {
+        let host = format!("{identifier}.{}", payload.server);
+        CollaboratorPayload {
+            url: format!("http://{host}/"),
+            mail: Some(format!("mail@{host}")),
+            dns_host: Some(host),
+            identifier,
+        }
+    }
+}
+
+/// Make `count` payloads, of the callback server when new ones are to name it, and write them
+/// down before anyone has them.
 fn generate_identifiers(
     store: &WorkspaceStore,
     on: Listeners,
@@ -660,27 +731,26 @@ fn generate_identifiers(
     let count = count.clamp(1, MAX_GENERATE_PER_CALL);
     let settings = load_settings(store);
     let base = payload_base(&settings, on.http);
-    let mut generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
+    let zone = on.server.and_then(CallbackServer::zone_for_new);
     let created_at_ms = now_ms();
-    let fresh: Vec<GeneratedIdentifier> = (0..count)
-        .map(|_| GeneratedIdentifier {
-            identifier: generate_oast_identifier(),
+    let fresh: Vec<OastPayload> = (0..count)
+        .map(|_| OastPayload {
+            id: zone
+                .as_ref()
+                .map_or_else(generate_oast_identifier, |zone| zone.payload_id()),
             created_at_ms,
+            server: zone
+                .as_ref()
+                .map_or_else(String::new, |zone| zone.host.clone()),
+            run: String::new(),
+            probe_json: String::new(),
+            settled: false,
         })
         .collect();
-    generated.extend(fresh.iter().cloned());
-    let overflow = generated.len().saturating_sub(MAX_IDENTIFIERS);
-    generated.drain(..overflow);
-    save_json(store, IDENTIFIERS_KV, &generated)?;
+    store.add_oast_payloads(&fresh).map_err(|e| e.to_string())?;
     Ok(fresh
-        .into_iter()
-        .map(|g| CollaboratorPayload {
-            url: format!("{base}/{}", g.identifier),
-            dns_host: dns_host(&settings, &g.identifier),
-            mail: mail_address(&settings, on.smtp, &g.identifier),
-            identifier: g.identifier,
-            created_at_ms: g.created_at_ms,
-        })
+        .iter()
+        .map(|payload| addresses(&settings, &base, on.smtp, payload))
         .collect())
 }
 
@@ -689,6 +759,7 @@ fn generate_identifiers(
 impl Host {
     fn catchers(&self) -> Catchers {
         Catchers {
+            server: self.callback_server.clone(),
             http: Arc::clone(&self.active_oast),
             dns: Arc::clone(&self.active_oast_dns),
             smtp: Arc::clone(&self.active_oast_smtp),
@@ -911,8 +982,8 @@ impl Host {
                     &store,
                     Listeners {
                         http: http_guard.as_ref(),
-                        dns: None,
                         smtp: Some(smtp),
+                        ..Listeners::default()
                     },
                     1,
                 )?;
@@ -957,6 +1028,7 @@ impl Host {
                 http: http.as_ref(),
                 dns: dns.as_ref(),
                 smtp: smtp.as_ref(),
+                server: Some(&catchers.server),
             };
             let created = generate_identifiers(&store, on, count)?;
             Ok((created, build_snapshot(&store, on, INTERACTION_LIMIT)?))
@@ -977,6 +1049,7 @@ impl Host {
             let mut settings = load_settings(&store);
             settings.cleared_through_id = newest;
             save_json(&store, SETTINGS_KV, &settings)?;
+            store.clear_oast_drops().map_err(|e| e.to_string())?;
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
@@ -987,7 +1060,7 @@ impl Host {
         let store = self.store.clone();
         let catchers = self.catchers();
         async move {
-            save_json(&store, IDENTIFIERS_KV, &Vec::<GeneratedIdentifier>::new())?;
+            store.forget_oast_payloads().map_err(|e| e.to_string())?;
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
     }
@@ -1019,6 +1092,14 @@ pub struct State {
     smtp_port_text: String,
     allow_smtp_network: bool,
     confirm_smtp_network: bool,
+    /// The callback server's form.
+    server: server::Form,
+    /// The answer being written for a payload.
+    answer: Option<answer::Form>,
+    /// Late callbacks not told of yet.
+    late: Vec<Option<i64>>,
+    /// Where the payload of the shown interaction was in its request.
+    place: Option<origin::Place>,
     // Payload generator & interactions
     count_text: String,
     filter: String,
@@ -1086,6 +1167,10 @@ impl Default for State {
             smtp_port_text: defaults.smtp_port.to_string(),
             allow_smtp_network: false,
             confirm_smtp_network: false,
+            server: server::Form::default(),
+            answer: None,
+            late: Vec::new(),
+            place: None,
             count_text: "1".to_string(),
             filter: String::new(),
             selected_interaction_id: None,
@@ -1147,15 +1232,34 @@ fn is_oast_event(ev: &WorkspaceEvent) -> bool {
         return false;
     }
     ev.payload.get("oast").and_then(|v| v.as_bool()) == Some(true)
-        || ev.summary.contains("OAST hit")
-        || ev.summary.starts_with("DNS callback")
 }
 
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if !app.collaborator.auto_poll || !is_oast_event(ev) {
+    if !is_oast_event(ev) {
         return;
     }
-    poll(app, false, false);
+    // Nobody waits for these any more: told whether or not the list follows by itself.
+    if ev.payload["late"] == true
+        && let Some(id) = ev.payload["callback"].as_i64()
+    {
+        origin::tell_late(app, Some(id));
+    }
+    if ev.payload["only_counted"] == true {
+        origin::tell_late(app, None);
+    }
+    if ev.payload["unwritten"] == true {
+        app.toast(
+            Tone::Danger,
+            app.text("collaborator.toast.callback_unwritten"),
+        );
+    }
+    let of_server = ev.payload["server"] == true;
+    if of_server {
+        server::heard(app, ev);
+    }
+    if of_server || app.collaborator.auto_poll {
+        poll(app, false, false);
+    }
 }
 
 fn poll(app: &mut App, sync_form: bool, announce: bool) {
@@ -1660,6 +1764,15 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 &[("n", &shown), ("total", &all.len())],
             )
         };
+        let dropped = s.snapshot.as_ref().map_or(0, |sn| sn.dropped);
+        let count = if dropped > 0 {
+            cx.format(
+                "collaborator.count.not_kept",
+                &[("count", &count), ("n", &dropped)],
+            )
+        } else {
+            count
+        };
         let panel = (s.panel == Panel::Filter).then(|| kinds_panel(app, cx));
         bar = bar
             .search(
@@ -1707,7 +1820,12 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("collaborator.poll_now"),
             Builtin::Refresh,
             s.busy,
-            |app: &mut App, _| poll(app, false, true),
+            |app: &mut App, _| {
+                if let Some(host) = &app.host {
+                    host.callback_server.ask_now();
+                }
+                poll(app, false, true);
+            },
         )
         .primary(
             "collaborator-gen-btn",
@@ -1745,6 +1863,15 @@ fn kinds_panel(app: &App, cx: &Cx) -> El<App> {
             .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.smtp = c.is_on())
             .build(cx),
     )
+    .child(
+        ui::checkbox(
+            "collaborator-type-other",
+            cx.text("collaborator.type.other"),
+        )
+        .state(s.kind_filter.other)
+        .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.other = c.is_on())
+        .build(cx),
+    )
     .on_reset(s.kind_filter != Kinds::ALL, |app: &mut App, _| {
         app.collaborator.kind_filter = Kinds::ALL;
     })
@@ -1753,12 +1880,11 @@ fn kinds_panel(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// What the payload part's strip and its one row of controls need.
-fn payload_h(tk: &Tokens) -> f32 {
-    2.0 * tk.control_h + 2.0 * space::XS
+fn payload_h(t: &weft::Theme) -> f32 {
+    ui::part::strip_h(t) + Tokens::of(t).control_h + 2.0 * space::SM
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
     let (width, height) =
         crate::shell::pane_body_size(app, cx, Pane::Collaborator).unwrap_or((0.0, 0.0));
     let size = Size::of(width);
@@ -1774,7 +1900,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         // The payload and its controls over what called back or what was handed out; the
         // first starts at the height its controls need, which it keeps at least, and the
         // divider moves the share.
-        let top = payload_h(&tk);
+        let top = payload_h(cx.theme());
         let split = ui::split(
             "collaborator-top-split",
             cx.text("collaborator.split.top"),
@@ -1793,7 +1919,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             &mut app.collaborator.split_top
         })
     };
-    col().key("collaborator-pane").w_full().h_full().child(body)
+    col()
+        .key("collaborator-pane")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children(answer::dialog(app, cx))
 }
 
 /// The toolbar's word on which listeners run, like "HTTP and SMTP listening".
@@ -1802,6 +1933,10 @@ fn listening_label(words: &Strings, status: Option<&CollaboratorStatus>) -> Stri
         (status.is_some_and(|st| st.running), "HTTP"),
         (status.is_some_and(|st| st.dns.is_some()), "DNS"),
         (status.is_some_and(|st| st.smtp.is_some()), "SMTP"),
+        (
+            status.is_some_and(CollaboratorStatus::server_listens),
+            words.get("collaborator.listening.server"),
+        ),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -1816,14 +1951,13 @@ fn listening_label(words: &Strings, status: Option<&CollaboratorStatus>) -> Stri
     }
 }
 
-/// The URL of the payload the toolbar's Copy takes: the chosen one, else the newest.
-fn copy_target(s: &State) -> Option<String> {
+/// The payload the payload part acts on: the chosen one, else the newest.
+fn target_payload(s: &State) -> Option<&CollaboratorIdentifierRow> {
     let ids = s.snapshot.as_ref().map(|sn| sn.identifiers.as_slice())?;
     s.selected_payload
         .as_deref()
         .and_then(|sel| ids.iter().find(|r| r.identifier == sel))
         .or_else(|| ids.first())
-        .map(|r| r.url.clone())
 }
 
 /// The payload part: the payload to copy and a button for a new one in its body, which
@@ -1834,7 +1968,7 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
     let s = &app.collaborator;
     let status = s.snapshot.as_ref().map(|sn| &sn.status);
     let listening = listening_label(cx.strings(), status);
-    let on = status.is_some_and(|st| st.running || st.dns.is_some() || st.smtp.is_some());
+    let on = status.is_some_and(CollaboratorStatus::listens);
 
     let strip = ui::part::title_strip(
         t,
@@ -1845,7 +1979,8 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
         [],
     );
 
-    let target = copy_target(s);
+    let payload = target_payload(s);
+    let target = payload.map(|payload| payload.url.clone());
     let url = match &target {
         Some(url) => role::data(t, url.clone())
             .key("collaborator-payload-url")
@@ -1881,7 +2016,8 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
                 })
                 .build(cx)
                 .shrink(0.0),
-        );
+        )
+        .children(payload.map(|payload| answer::button(cx, payload)));
     ui::part("collaborator-payload")
         .bar(strip)
         .body([controls])
@@ -1899,19 +2035,6 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
     let status = s.snapshot.as_ref().map(|sn| &sn.status);
     let http_running = status.is_some_and(|st| st.running);
     let dns_status = status.and_then(|st| st.dns.as_ref());
-
-    let heading = |title: &str, state: String| {
-        col()
-            .w_full()
-            .gap(space::XXS)
-            .child(role::body_strong(t, title))
-            .child(
-                role::label(t, state.clone())
-                    .color(t.colors.text_muted)
-                    .max_lines(4)
-                    .tooltip(state),
-            )
-    };
 
     let start_word = |running: bool| {
         cx.text(if running {
@@ -1962,7 +2085,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
         .key("collaborator-http-controls")
         .w(inner_w)
         .gap(tk.gap)
-        .child(heading(cx.text("collaborator.http.title"), http_state))
+        .child(heading(cx, cx.text("collaborator.http.title"), http_state))
         .child(
             row()
                 .w_full()
@@ -2054,6 +2177,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
         .w(inner_w)
         .gap(tk.gap)
         .child(heading(
+            cx,
             cx.text("collaborator.base.title"),
             if payload_base.is_empty() {
                 cx.text("collaborator.base.help").to_string()
@@ -2136,7 +2260,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
         .key("collaborator-dns-controls")
         .w(inner_w)
         .gap(tk.gap)
-        .child(heading(cx.text("collaborator.dns.title"), dns_state))
+        .child(heading(cx, cx.text("collaborator.dns.title"), dns_state))
         .child(
             row()
                 .w_full()
@@ -2350,12 +2474,15 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
         panel.child(dns)
     } else if s.confirm_smtp_network {
         panel.child(smtp)
+    } else if s.server.asks() {
+        panel.child(server::controls(app, cx, inner_w))
     } else {
         panel
             .child(http)
             .child(base)
             .child(dns)
             .child(smtp)
+            .child(server::controls(app, cx, inner_w))
             .child(count)
             .child(auto)
     };
@@ -2417,17 +2544,7 @@ fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
         .key("collaborator-smtp-controls")
         .w(inner_w)
         .gap(tk.gap)
-        .child(
-            col()
-                .w_full()
-                .gap(space::XXS)
-                .child(role::body_strong(t, cx.text("collaborator.smtp.title")))
-                .child(
-                    role::label(t, state.clone())
-                        .color(t.colors.text_muted)
-                        .tooltip(state),
-                ),
-        )
+        .child(heading(cx, cx.text("collaborator.smtp.title"), state))
         .child(
             row()
                 .w_full()
@@ -2545,6 +2662,21 @@ fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
     ))
 }
 
+/// The name of a settings block and how it stands.
+fn heading(cx: &Cx, title: &str, state: String) -> El<App> {
+    let t = cx.theme();
+    col()
+        .w_full()
+        .gap(space::XXS)
+        .child(role::body_strong(t, title))
+        .child(
+            role::label(t, state.clone())
+                .color(t.colors.text_muted)
+                .max_lines(4)
+                .tooltip(state),
+        )
+}
+
 /// What stays true while a listener is open to other machines.
 fn exposed_words(cx: &Cx, key: &str, words: String) -> El<App> {
     let t = cx.theme();
@@ -2571,15 +2703,29 @@ fn confirm(
     allow: fn(&mut App),
     cancel: fn(&mut App),
 ) -> El<App> {
+    let asked = (
+        cx.text("collaborator.confirm.title"),
+        cx.text("collaborator.confirm.allow"),
+    );
+    question(cx, which, asked, words, allow, cancel)
+}
+
+/// A question in the settings, in place of the other blocks: its title and the word for yes,
+/// what that means, yes and Cancel.
+fn question(
+    cx: &Cx,
+    which: &str,
+    (title, yes): (&str, &str),
+    words: String,
+    allow: fn(&mut App),
+    cancel: fn(&mut App),
+) -> El<App> {
     let tk = Tokens::of(cx.theme());
     col()
         .key(format!("collaborator-confirm-{which}"))
         .w_full()
         .gap(tk.gap)
-        .child(ui::text::body_strong(
-            cx.theme(),
-            cx.text("collaborator.confirm.title"),
-        ))
+        .child(ui::text::body_strong(cx.theme(), title))
         .child(
             ui::text::body(cx.theme(), words)
                 .key(format!("collaborator-confirm-{which}-net"))
@@ -2599,7 +2745,7 @@ fn confirm(
                     )
                     .button(
                         &format!("collaborator-confirm-{which}-allow"),
-                        cx.text("collaborator.confirm.allow"),
+                        yes,
                         Kind::Danger,
                         move |b| b.on_press(move |app: &mut App, _| allow(app)),
                     )
@@ -2618,38 +2764,10 @@ fn request_line(words: &Strings, hit: &CollaboratorInteraction) -> String {
     })
 }
 
-/// Text that came off the wire, made safe to show: control characters other than tab (CR, LF,
-/// NUL, ESC…) and invisible formatting characters (BOM, zero-width marks, bidi overrides)
-/// become visible escapes like `\r` or `\u{202e}`, so nothing can hide, reorder or fake a
-/// line. Use it on every received string before a text or a tooltip.
+/// Text that came off the wire, made safe to show. Use it on every received string before a
+/// text or a tooltip.
 fn shown(s: &str) -> String {
-    fn hidden(c: char) -> bool {
-        (c.is_control() && c != '\t')
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{061c}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            )
-    }
-    if !s.chars().any(hidden) {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            c if hidden(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out
+    proxy::shown_received(s, usize::MAX)
 }
 
 /// Received multi-line text (a body or a message) for a code view: one escaped line per CRLF
@@ -2686,6 +2804,11 @@ fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
                 .min_w(0.0)
                 .tooltip(value),
         )
+}
+
+/// The height of [`comment_field`].
+fn comment_h(tk: &Tokens) -> f32 {
+    tk.control_h + 2.0 * space::XXS
 }
 
 /// The width of a fact's name.
@@ -2788,23 +2911,25 @@ fn save_comment(app: &mut App, id: i64) {
 }
 
 /// A fresh Collaborator payload URL for another tool to put in a request (Insert Collaborator
-/// payload), made off the UI thread and registered like the toolbar's Generate (under the
-/// same listener lock, so the two never lose each other's identifiers); `then` takes it.
+/// payload), made off the UI thread and written down like the toolbar's Generate; `then` takes
+/// it.
 /// Why none was made goes to a toast.
 pub fn payload(app: &mut App, then: impl FnOnce(&mut App, &mut Act, String) + Send + 'static) {
     let Some(host) = app.host.clone() else { return };
     let store = host.store.clone();
     let http = Arc::clone(&host.active_oast);
+    let server = host.callback_server.clone();
     app.spawn(
         async move {
             let guard = http.lock().await;
-            let Some(catcher) = guard.as_ref() else {
+            if guard.is_none() && server.zone_for_new().is_none() {
                 return Err(Refusal::ListenerForPayload);
-            };
+            }
             generate_identifiers(
                 &store,
                 Listeners {
-                    http: Some(catcher),
+                    http: guard.as_ref(),
+                    server: Some(&server),
                     ..Listeners::default()
                 },
                 1,
@@ -2864,9 +2989,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 ),
             ));
         }
-        let running = s.snapshot.as_ref().is_some_and(|sn| {
-            sn.status.running || sn.status.dns.is_some() || sn.status.smtp.is_some()
-        });
+        let running = s.snapshot.as_ref().is_some_and(|sn| sn.status.listens());
         let action = (!running).then(|| {
             ui::button(
                 cx,
@@ -2894,17 +3017,17 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     if size == Size::Compact
         && let Some(hit) = selected
     {
-        let below = (span.1 - Tokens::of(t).control_h - 2.0 * space::SM).max(0.0);
-        return region(interaction_detail(app, cx, hit, size, (span.0, below)));
+        return region(interaction_detail(app, cx, hit, size, span));
     }
 
     let ink = grid::Ink::of(t);
     let cols = [
         grid::Col::text(cx.text("collaborator.col.time"), 88.0),
         grid::Col::text(cx.text("collaborator.col.type"), 72.0),
-        grid::Col::fill(cx.text("collaborator.payload"), 120.0),
+        grid::Col::fill(cx.text("collaborator.payload"), 120.0).drops(2),
         grid::Col::fill("Request", 160.0),
-        grid::Col::text(cx.text("collaborator.col.from"), 190.0).drops(2),
+        grid::Col::fill(cx.text("collaborator.col.sent_by"), 144.0),
+        grid::Col::text(cx.text("collaborator.col.from"), 190.0).drops(3),
         grid::Col::fill(cx.text("collaborator.comment.label"), 140.0).drops(1),
     ];
     let table = grid::Table::new(&ink, &cols).fit(span.0);
@@ -2923,7 +3046,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 .unwrap_or_default();
             let cells = [
                 grid::mono(&ink, ui::clock_or(hit.record.timestamp_ms, "—"), ink.muted),
-                grid::words(&ink, Proto::of(hit).name(), ink.body),
+                grid::words(&ink, Proto::name(hit), ink.body),
                 grid::mono(
                     &ink,
                     payload,
@@ -2934,7 +3057,16 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                     },
                 ),
                 grid::mono(&ink, request_line(cx.strings(), hit), ink.body),
-                grid::mono(&ink, hit.record.remote_addr.clone(), ink.muted),
+                grid::words(
+                    &ink,
+                    origin::sent_by(cx.strings(), s.snapshot.as_ref(), hit),
+                    if hit.matched_identifier.is_some() {
+                        ink.body
+                    } else {
+                        ink.muted
+                    },
+                ),
+                grid::mono(&ink, shown(&hit.record.remote_addr), ink.muted),
                 grid::words(&ink, comment, ink.body),
             ];
             table
@@ -2943,7 +3075,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                     cells.into_iter().map(Some),
                 )
                 .key(format!("collaborator-hit-row-{id}"))
-                .on_press(move |app: &mut App| app.collaborator.selected_interaction_id = Some(id))
+                .on_press(move |app: &mut App| origin::choose(app, id))
         })
         .collect();
     let list = region(table.list(cx, "collaborator-hits", "collaborator-hit-rows", rows, None));
@@ -2961,6 +3093,19 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     split.build(cx, list, detail, |app| &mut app.collaborator.split_list)
 }
 
+/// The height of as many of the first `rows` as fit in `room`, one at least: a list that scrolls
+/// does not begin with its last line cut in two.
+fn whole_rows(rows: impl Iterator<Item = f32>, room: f32) -> f32 {
+    let mut whole = 0.0;
+    for row in rows {
+        if whole > 0.0 && whole + row > room {
+            break;
+        }
+        whole += row;
+    }
+    whole
+}
+
 /// The chosen interaction: its facts and its comment as a part, and beside it the request or
 /// the mail conversation on the shared pair (a DNS lookup has only the facts).
 fn interaction_detail(
@@ -2973,36 +3118,32 @@ fn interaction_detail(
     let t = cx.theme();
     let tk = Tokens::of(t);
     let proto = Proto::of(hit);
-    let mut facts = col()
-        .key("collaborator-detail-facts")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .child(fact(
-            cx,
+    let plain = |key: &str, name: &str, value: &str| (tk.row_h, fact(cx, key, name, value));
+    // Each fact with its height. Who sent it comes first: the table has the rest.
+    let mut facts = origin::facts(app, cx, hit);
+    facts.extend([
+        plain(
             "collaborator-d-time",
             cx.text("collaborator.col.time"),
             &ui::clock_or(hit.record.timestamp_ms, "—"),
-        ))
-        .child(fact(
-            cx,
+        ),
+        plain(
             "collaborator-d-peer",
             cx.text(match proto {
                 Proto::Dns => "collaborator.fact.resolver",
                 Proto::Smtp => "collaborator.fact.client",
-                Proto::Http => "collaborator.col.from",
+                Proto::Http | Proto::Other => "collaborator.col.from",
             }),
             &hit.record.remote_addr,
-        ));
+        ),
+    ]);
     if let Some(id) = &hit.matched_identifier {
-        facts = facts.child(fact(
-            cx,
+        facts.push(plain(
             "collaborator-d-id",
             cx.text("collaborator.payload"),
             id,
         ));
     }
-    facts = facts.child(comment_field(app, cx, hit.record.id, size != Size::Regular));
     let conv = hit.smtp.as_ref().filter(|_| proto == Proto::Smtp);
     if let Some(conv) = conv {
         let sender = if conv.mail_from.is_empty() {
@@ -3010,57 +3151,48 @@ fn interaction_detail(
         } else {
             &conv.mail_from
         };
-        facts = facts
-            .child(fact(
-                cx,
+        facts.extend([
+            plain(
                 "collaborator-smtp-d-outcome",
                 cx.text("collaborator.fact.result"),
                 conv.outcome.describe(),
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-from",
                 cx.text("collaborator.fact.sender"),
                 sender,
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-to",
                 cx.text("collaborator.fact.recipients"),
                 &hit.record.path,
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-helo",
                 cx.text("collaborator.fact.greeting"),
                 &conv.helo,
-            ));
+            ),
+        ]);
     } else if proto == Proto::Dns {
-        facts = facts
-            .child(fact(
-                cx,
+        facts.extend([
+            plain(
                 "collaborator-dns-d-qtype",
                 cx.text("collaborator.fact.query_type"),
                 &dns_query_type(hit),
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-dns-d-name",
                 cx.text("collaborator.fact.name"),
                 &hit.record.path,
-            ));
+            ),
+        ]);
     } else if proto == Proto::Http && !hit.record.label.is_empty() {
-        facts = facts.child(fact(
-            cx,
-            "collaborator-d-canary",
-            "Canary",
-            &hit.record.label,
-        ));
+        facts.push(plain("collaborator-d-canary", "Canary", &hit.record.label));
     }
     let title = match proto {
         Proto::Dns => format!("DNS {}", shown(&hit.record.path)),
         Proto::Smtp => format!("SMTP {}", request_line(cx.strings(), hit)),
-        Proto::Http => request_line(cx.strings(), hit),
+        Proto::Http | Proto::Other => request_line(cx.strings(), hit),
     };
     let hide = ui::icon_button(
         cx,
@@ -3070,30 +3202,6 @@ fn interaction_detail(
     )
     .on_press(|app: &mut App, _| app.collaborator.selected_interaction_id = None)
     .build(cx);
-    let facts_part = ui::part("collaborator-detail")
-        .title(title)
-        .actions([hide])
-        .body([facts.fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island)])
-        .build(t);
-    if proto == Proto::Dns {
-        return facts_part;
-    }
-
-    let (name, text) = match conv {
-        Some(conv) => (
-            cx.text("collaborator.detail.conversation"),
-            smtp_transcript(cx.strings(), conv, &hit.record.body_preview),
-        ),
-        None => {
-            let mut text = format!("{} {}", hit.record.method, shown(&hit.record.path));
-            for (k, v) in callback_headers(&hit.record.headers_json) {
-                text.push_str(&format!("\n{}: {}", shown(&k), shown(&v)));
-            }
-            text.push_str("\n\n");
-            text.push_str(&shown_lines(&hit.record.body_preview));
-            ("Request", text)
-        }
-    };
     let split = ui::split(
         "collaborator-detail-split",
         cx.text(if conv.is_some() {
@@ -3105,8 +3213,64 @@ fn interaction_detail(
         span,
     )
     .stack(size == Size::Compact)
-    .initial(0.35)
+    .initial(if size == Size::Compact { 0.45 } else { 0.35 })
     .min(280.0, 320.0);
+    let side_h = if proto == Proto::Dns {
+        span.1
+    } else {
+        split.layout().first.1
+    };
+    let facts_h = whole_rows(
+        facts.iter().map(|(h, _)| *h),
+        side_h - ui::part::strip_h(t) - comment_h(&tk) - 2.0 * space::SM,
+    );
+    let facts_part = ui::part("collaborator-detail")
+        .title(title)
+        .actions([hide])
+        .body([
+            col()
+                .key("collaborator-detail-facts")
+                .w_full()
+                .shrink(0.0)
+                .pad_edges(weft::Edges {
+                    top: space::SM,
+                    ..weft::Edges::default()
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .h(facts_h)
+                        .pad_xy(tk.inset, 0.0)
+                        .children(facts.into_iter().map(|(_, fact)| fact))
+                        .fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island),
+                ),
+            // Under the facts, not among them: it is there to be written in however many they are.
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, 0.0)
+                .child(comment_field(app, cx, hit.record.id, size != Size::Regular)),
+        ])
+        .build(t);
+    if proto == Proto::Dns {
+        return facts_part;
+    }
+
+    let (name, text) = match conv {
+        Some(conv) => (
+            cx.text("collaborator.detail.conversation"),
+            smtp_transcript(cx.strings(), conv, &hit.record.body_preview),
+        ),
+        None => {
+            let mut text = format!("{} {}", shown(&hit.record.method), shown(&hit.record.path));
+            for (k, v) in callback_headers(&hit.record.headers_json) {
+                text.push_str(&format!("\n{}: {}", shown(&k), shown(&v)));
+            }
+            text.push_str("\n\n");
+            text.push_str(&shown_lines(&hit.record.body_preview));
+            ("Request", text)
+        }
+    };
     let pair_w = split.layout().second.0;
     let copied = text.clone();
     let pair = Pair::new("collaborator", &app.collaborator.pair, |app| {
@@ -3167,6 +3331,10 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     if mail {
         cols.push(grid::Col::fill(cx.text("collaborator.col.mail"), 180.0).drops(3));
     }
+    let answered = ids.iter().any(|r| r.answer.is_some());
+    if answered {
+        cols.push(grid::Col::fill(cx.text("collaborator.col.answer"), 160.0).drops(1));
+    }
     cols.push(grid::Col::num(cx.text("collaborator.col.hits"), 72.0));
     cols.push(grid::Col::num(cx.text("collaborator.col.last_hit"), 96.0));
     let table = grid::Table::new(&ink, &cols).fit(span.0);
@@ -3187,6 +3355,10 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
                     item.mail.clone().unwrap_or_default(),
                     ink.muted,
                 ));
+            }
+            if answered {
+                let answer = item.answer.as_ref().map(answer::summary);
+                cells.push(grid::mono(&ink, answer.unwrap_or_default(), ink.muted));
             }
             cells.push(grid::figure(&ink, item.hits.to_string()));
             cells.push(grid::figure(
@@ -3246,6 +3418,13 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
                 }),
         );
         let id = item.identifier.clone();
+        if item.server.is_empty() {
+            let id = id.clone();
+            items.push(
+                MenuOption::new(cx.text("collaborator.answer.set"))
+                    .on_press(move |app: &mut App, _| answer::open(app, &id)),
+            );
+        }
         items.push(MenuOption::new(cx.text("collaborator.menu.show")).on_press(
             move |app: &mut App, _| {
                 app.collaborator.filter = id.clone();
@@ -3355,20 +3534,7 @@ mod tests {
     #[test]
     fn a_failed_restart_shows_the_http_catcher_stopped() {
         use std::net::TcpListener;
-        use weft::Runtime;
-
-        use crate::backend::workspace_catalog::create_workspace_dir;
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let mut rt = Runtime::new(
-            App::new(&dir, true),
-            crate::view,
-            (1280.0, 800.0),
-            1.0,
-            false,
-        );
-        crate::setup(&mut rt, true);
+        let (_temp, mut rt) = window();
         let running = |app: &App| {
             app.collaborator
                 .snapshot
@@ -3456,6 +3622,226 @@ mod tests {
         assert!(is_loopback_address("127.0.0.1"));
         assert!(is_loopback_address("[::1]"));
         assert!(!is_loopback_address("0.0.0.0"));
+    }
+
+    /// Payloads, the requests that carried them and a callback to each.
+    fn called_back(store: &WorkspaceStore, sends: &[(&str, &[domain::TrafficTool])]) {
+        for (id, tools) in sends {
+            store
+                .add_oast_payloads(&[OastPayload {
+                    id: (*id).to_string(),
+                    created_at_ms: 1,
+                    server: String::new(),
+                    run: String::new(),
+                    probe_json: String::new(),
+                    settled: false,
+                }])
+                .unwrap();
+            for tool in *tools {
+                store
+                    .record_traffic_with_fts(
+                        &domain::TrafficRecord {
+                            timestamp_ms: 10,
+                            method: "GET".to_string(),
+                            host: "app.test".to_string(),
+                            path: format!("/fetch?u={id}\u{202e}"),
+                            tool: *tool,
+                            ..domain::TrafficRecord::default()
+                        },
+                        "",
+                        "",
+                    )
+                    .unwrap();
+            }
+            store
+                .record_oast_callback(&hit(0, "", &format!("/cb/{id}")).record)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_interaction_names_who_sent_its_payload_and_never_guesses() {
+        use domain::TrafficTool::{Agent, Repeater};
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let (one, two, unseen) = (
+            "aaaaaaaaaaaaaaaaaaa1",
+            "bbbbbbbbbbbbbbbbbbb2",
+            "ccccccccccccccccccc3",
+        );
+        called_back(
+            &store,
+            &[(one, &[Agent]), (two, &[Repeater, Agent]), (unseen, &[])],
+        );
+        store
+            .record_oast_callback(&hit(0, "", "/cb/ddddddddddddddddddd4").record)
+            .unwrap();
+        let snapshot = build_snapshot(&store, Listeners::default(), 50).unwrap();
+        let said: Vec<String> = snapshot
+            .interactions
+            .iter()
+            .rev()
+            .map(|hit| origin::sent_by(&words(), Some(&snapshot), hit))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                format!("Agent: GET app.test/fetch?u={one}\\u{{202e}}"),
+                "2 requests".to_string(),
+                "Not in History".to_string(),
+                "Unknown payload".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn callbacks_past_what_is_kept_are_said_and_the_list_is_a_page() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let (flooded, quiet) = ("aaaaaaaaaaaaaaaaaaa1", "bbbbbbbbbbbbbbbbbbb2");
+        called_back(&store, &[(flooded, &[]), (quiet, &[])]);
+        let call = hit(0, "", &format!("/cb/{flooded}")).record;
+        for _ in 0..domain::MAX_OAST_KEPT + 6 {
+            store.record_oast_callback(&call).unwrap();
+        }
+        let snapshot = build_snapshot(&store, Listeners::default(), 50).unwrap();
+        assert_eq!(snapshot.interactions.len(), 50);
+        // The 200 of the one and the callback to the other, without those listed.
+        assert_eq!(snapshot.older, domain::MAX_OAST_KEPT + 1 - 50);
+        assert_eq!(snapshot.dropped, 7);
+        let hits: Vec<(&str, u64)> = snapshot
+            .identifiers
+            .iter()
+            .map(|row| (row.identifier.as_str(), row.hits))
+            .collect();
+        assert_eq!(hits, [(quiet, 1), (flooded, 207)]);
+    }
+
+    /// What is cleared from the list takes no place in it: a payload that had all it is given is
+    /// not one that nobody calls.
+    #[test]
+    fn a_full_payload_is_seen_again_once_the_list_is_cleared() {
+        let (_temp, mut rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let store = &host.store;
+        let id = "aaaaaaaaaaaaaaaaaaa1";
+        called_back(store, &[(id, &[])]);
+        let call = hit(0, "", &format!("/cb/{id}")).record;
+        for _ in 0..domain::MAX_OAST_KEPT + 6 {
+            store.record_oast_callback(&call).unwrap();
+        }
+        let cleared = host
+            .runtime()
+            .block_on(host.collaborator_clear_view())
+            .unwrap();
+        assert!(cleared.interactions.is_empty());
+        assert_eq!((cleared.older, cleared.dropped), (0, 0));
+
+        store.record_oast_callback(&call).unwrap();
+        let called = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
+        assert_eq!((called.interactions.len(), called.dropped), (1, 0));
+        assert_eq!(called.identifiers[0].hits, 208);
+
+        // Full, and called again after a while.
+        rt.proxy().send(|app: &mut App, act| {
+            app.collaborator.auto_poll = false;
+            let ev = WorkspaceEvent {
+                id: 1,
+                timestamp_ms: 1,
+                actor: domain::Actor::System,
+                kind: EventKind::TrafficExchangeCaptured,
+                summary: "Callback".to_string(),
+                payload: serde_json::json!({ "oast": true, "only_counted": true }),
+            };
+            on_event(app, act, &ev);
+        });
+        for _ in 0..4 {
+            rt.run_proxied();
+        }
+        let words = crate::i18n::text("collaborator.toast.only_counted");
+        let told = rt.state().shell.notes.iter().filter(|n| n.text == words);
+        assert_eq!(told.count(), 1);
+    }
+
+    /// A workspace from somebody else may say that what is still to come was cleared.
+    #[test]
+    fn a_clear_ahead_of_every_callback_hides_none() {
+        let (_temp, rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let settings = CollaboratorSettings {
+            cleared_through_id: i64::MAX,
+            ..CollaboratorSettings::default()
+        };
+        save_json(&host.store, SETTINGS_KV, &settings).unwrap();
+        let call = hit(0, "", "/cb/aaaaaaaaaaaaaaaaaaa1").record;
+        let id = host
+            .store
+            .record_oast_callback(&call)
+            .unwrap()
+            .id()
+            .unwrap();
+        save_json(
+            &host.store,
+            COMMENTS_KV,
+            &BTreeMap::from([(id, "seen".to_string())]),
+        )
+        .unwrap();
+        let listed = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
+        assert_eq!(listed.interactions.len(), 1);
+        assert_eq!((listed.older, listed.comments.len()), (0, 1));
+    }
+
+    fn window() -> (tempfile::TempDir, weft::Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        (temp, rt)
+    }
+
+    #[test]
+    fn a_late_callback_is_told_in_a_toast_even_when_the_list_does_not_follow() {
+        let (_temp, mut rt) = window();
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        called_back(
+            &store,
+            &[("aaaaaaaaaaaaaaaaaaa1", &[domain::TrafficTool::Repeater])],
+        );
+        let id = store.list_oast_hits(0, 1).unwrap()[0].callback.id;
+        rt.proxy().send(move |app: &mut App, act| {
+            app.collaborator.auto_poll = false;
+            let mut ev = WorkspaceEvent {
+                id: 1,
+                timestamp_ms: 1,
+                actor: domain::Actor::System,
+                kind: EventKind::TrafficExchangeCaptured,
+                summary: "Callback".to_string(),
+                payload: serde_json::json!({ "oast": true, "callback": id, "late": false }),
+            };
+            on_event(app, act, &ev);
+            assert!(app.collaborator.late.is_empty());
+            ev.payload["late"] = true.into();
+            on_event(app, act, &ev);
+        });
+        for _ in 0..4 {
+            rt.run_proxied();
+        }
+        let told: Vec<&str> = rt
+            .state()
+            .shell
+            .notes
+            .iter()
+            .map(|note| note.text.as_str())
+            .filter(|text| text.contains("Late callback"))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("GET app.test/fetch"), "{told:?}");
     }
 
     #[tokio::test]
@@ -3674,7 +4060,12 @@ mod tests {
         ];
         let ids =
             |v: Vec<&CollaboratorInteraction>| v.iter().map(|h| h.record.id).collect::<Vec<_>>();
-        let only = |http, dns, smtp| Kinds { http, dns, smtp };
+        let only = |http, dns, smtp| Kinds {
+            http,
+            dns,
+            smtp,
+            other: false,
+        };
         assert_eq!(
             ids(filter_interactions(&hits, "", Kinds::ALL)),
             [1, 2, 3, 4]
@@ -3705,7 +4096,7 @@ mod tests {
             [4]
         );
         assert!(filter_interactions(&hits, "", only(false, false, false)).is_empty());
-        assert_eq!(only(true, false, true).hidden(), 1);
+        assert_eq!(only(true, false, true).hidden(), 2);
     }
 
     #[test]

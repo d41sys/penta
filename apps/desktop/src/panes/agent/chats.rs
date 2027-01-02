@@ -99,7 +99,8 @@ pub struct AcpResume {
 
 /// A tool call of Penta's agent that waits for the operator.
 pub struct PendingCall {
-    pub tx: oneshot::Sender<ToolDecision>,
+    /// Takes the answer, and what an "Always allow" saves once that yes is found to hold.
+    pub tx: oneshot::Sender<(ToolDecision, Option<ApprovalScope>)>,
     /// What "Always allow" saves, when the call may be allowed for good.
     pub offer: Option<ApprovalScope>,
 }
@@ -164,7 +165,7 @@ impl TaskRecord {
 
     pub fn release_pending(&mut self) {
         for (_, call) in self.pending.drain() {
-            let _ = call.tx.send(ToolDecision::Reject { message: None });
+            let _ = call.tx.send((ToolDecision::Reject { message: None }, None));
         }
     }
 
@@ -389,16 +390,12 @@ impl TaskRegistry {
             .remove(call_id)
             .ok_or_else(|| NOT_WAITING.to_string())?;
         let resolved = match decision {
-            ToolCallDecision::Approve => ToolDecision::Allow,
-            ToolCallDecision::ApproveAlways => {
-                if let Some(scope) = call.offer {
-                    task.grant(scope);
-                }
-                ToolDecision::Allow
+            ToolCallDecision::Approve => (ToolDecision::Allow, None),
+            ToolCallDecision::ApproveAlways => (ToolDecision::Allow, call.offer),
+            ToolCallDecision::Reject => {
+                let message = redirect.filter(|m| !m.trim().is_empty());
+                (ToolDecision::Reject { message }, None)
             }
-            ToolCallDecision::Reject => ToolDecision::Reject {
-                message: redirect.filter(|m| !m.trim().is_empty()),
-            },
         };
         let _ = call.tx.send(resolved);
         Ok(())

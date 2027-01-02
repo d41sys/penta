@@ -30,6 +30,8 @@ text_enum! {
     /// Why a try has no conclusion.
     TryReason {
         NoAnswer = "no_answer",
+        /// Whether the target called back is not known.
+        CallbacksUnknown = "callbacks_unknown",
         RateLimited = "rate_limited",
         /// A gateway answered in the server's place.
         GatewayError = "gateway_error",
@@ -68,6 +70,7 @@ impl TryReason {
     pub fn words(&self) -> &str {
         match self {
             Self::NoAnswer => "no answer",
+            Self::CallbacksUnknown => "its callbacks could not be fetched",
             Self::RateLimited => "turned away for too many requests",
             Self::GatewayError => "a gateway answered in the server's place",
             Self::SessionExpired => "the session had expired",

@@ -34,6 +34,7 @@ use weft::{Act, Cx, El, col};
 
 pub use filter::tool_name;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
+pub(crate) use grid::format_bytes;
 use grid::{GridRow, Rows};
 use har_export::HarRows;
 pub use host::HistoryDetail;

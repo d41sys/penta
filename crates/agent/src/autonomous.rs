@@ -712,6 +712,8 @@ pub enum ToolDecision {
     AllowDestroy,
     /// `message` is passed to the model as the operator's redirect.
     Reject { message: Option<String> },
+    /// Penta refused it, whatever the operator answered; `reason` is a sentence for the model.
+    Refuse { reason: String },
 }
 
 pub type ToolApprover =
@@ -1822,21 +1824,32 @@ pub async fn run_autonomous_loop_with_options(
                     decision = approver(call.clone()) => decision,
                     () = cancellation(cancel) => ToolDecision::Reject { message: None },
                 };
-                if let ToolDecision::Reject { message } = decision {
-                    let result = if is_cancelled() {
-                        CANCELLED_NOT_RUN.to_string()
-                    } else {
+                let not_run = match decision {
+                    ToolDecision::Reject { message } => Some(
                         match message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
                             Some(m) => format!(
                                 "The operator rejected this call; the tool did not run. The operator says: {m}"
                             ),
                             None => "The operator rejected this call; the tool did not run. Choose a different approach.".to_string(),
-                        }
+                        },
+                    ),
+                    ToolDecision::Refuse { reason } => Some(format!(
+                        "Penta refused this call; the tool did not run. {reason}"
+                    )),
+                    yes @ (ToolDecision::Allow | ToolDecision::AllowDestroy) => {
+                        approved = Some(yes);
+                        None
+                    }
+                };
+                if let Some(why) = not_run {
+                    let result = if is_cancelled() {
+                        CANCELLED_NOT_RUN.to_string()
+                    } else {
+                        why
                     };
                     skip(&mut messages, &scrubber, result);
                     continue;
                 }
-                approved = Some(decision);
             }
             let current = match options.scope.as_ref().map(|read| read()).transpose() {
                 Ok(current) => current,
