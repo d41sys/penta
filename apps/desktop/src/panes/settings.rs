@@ -1203,9 +1203,35 @@ mod tests {
         assert!(rt.press_key("settings-reach-host-0-on"));
         settle(&mut rt);
         assert!(!saved().host_overrides[0].enabled);
-        assert!(rt.press_key("settings-reach-host-0-remove"));
+
+        // One name, one address: a second is added only while the first is off, and then the
+        // first is not switched on beside it.
+        enter(&mut rt, "settings-reach-host", "*.Shop.example");
+        enter(&mut rt, "settings-reach-address", "10.20.0.6");
+        assert!(rt.press_key("settings-reach-add"));
         settle(&mut rt);
-        assert!(saved().host_overrides.is_empty());
+        assert_eq!(saved().host_overrides.len(), 2);
+        assert!(rt.press_key("settings-reach-host-0-on"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-host-0-error").is_some());
+        assert!(!saved().host_overrides[0].enabled);
+        enter(&mut rt, "settings-reach-host", "*.shop.example");
+        enter(&mut rt, "settings-reach-address", "10.20.0.7");
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-error").is_some());
+        assert_eq!(saved().host_overrides.len(), 2);
+        rt.update(|app, _| {
+            app.scope.reach.host.clear();
+            app.scope.reach.address.clear();
+        });
+
+        for left in [1, 0] {
+            assert!(rt.press_key("settings-reach-host-0-remove"));
+            settle(&mut rt);
+            assert_eq!(saved().host_overrides.len(), left);
+        }
+        assert!(rt.rect_of("settings-reach-host-0-error").is_none());
 
         enter(&mut rt, "settings-reach-connect", "999");
         assert!(rt.rect_of("settings-reach-connect-error").is_some());

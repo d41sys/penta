@@ -200,6 +200,23 @@ fn override_refused(host_port: &str, ip: IpAddr, why: impl std::fmt::Display) ->
     }
 }
 
+/// The address the workspace sends `bare:port` to instead of resolving the name.
+///
+/// # Errors
+/// Its override waits to be allowed, or two contradict.
+fn overridden_to(
+    upstream: &Upstream,
+    bare: &str,
+    port: u16,
+) -> Result<Option<IpAddr>, DnsPinError> {
+    upstream
+        .host_override(bare, port)
+        .map_err(|why| DnsPinError::ScopeDenied {
+            host: host_port(bare, port),
+            reason: why.to_string(),
+        })
+}
+
 /// The addresses a send to `host:port` may go to: the one the workspace's host override names,
 /// or those the name resolves to. The scope decides on the name. An override to a private,
 /// loopback or otherwise special address needs what a request to that address itself needs, and
@@ -216,7 +233,7 @@ pub(crate) async fn pin_target(
     risk: ActionRisk,
 ) -> Result<Vec<SocketAddr>, DnsPinError> {
     let bare = host.trim_matches(['[', ']']);
-    let Some(ip) = upstream.host_override(bare, port) else {
+    let Some(ip) = overridden_to(upstream, bare, port)? else {
         return resolver.resolve_and_pin(policy, host, port, risk).await;
     };
     let name = host_port(bare, port);
@@ -265,7 +282,7 @@ pub async fn pin_target_behind(
     risk: ActionRisk,
 ) -> Result<Vec<SocketAddr>, DnsPinError> {
     let bare = host.trim_matches(['[', ']']);
-    if let Some(ip) = upstream.host_override(bare, port)
+    if let Some(ip) = overridden_to(upstream, bare, port)?
         && !upstream.is_own_listener(proxy_url)
     {
         return Err(override_refused(
@@ -384,7 +401,7 @@ impl<'a> Way<'a> {
             proxy: upstream.proxy_for(bare, port).map_err(refused)?,
             identity: upstream.client_identity_for(bare, port).map_err(refused)?,
             strict_tls: upstream.verifies_tls(),
-            override_to: upstream.host_override(bare, port),
+            override_to: upstream.host_override(bare, port).map_err(refused)?,
             timeouts: upstream.timeouts,
             tls_versions: upstream.tls_versions,
         })

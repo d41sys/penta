@@ -3804,8 +3804,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 proxy::ListenerSettings::reset(&store)?;
                 println!(
-                    "Proxy settings reset to the defaults: no upstream proxy and no client \
-                     certificate."
+                    "Proxy settings reset to the defaults: no upstream proxy, client certificate \
+                     or host override (names go where DNS says), built-in time limits, TLS 1.2 \
+                     and 1.3."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -5133,7 +5134,8 @@ fn warn_inactive_grants(store: &WorkspaceStore, workspace: &Path) {
         Ok(grants) if grants.is_empty() => {}
         Ok(grants) => eprintln!(
             "warning: {} stored permission(s) in this workspace were not given on this machine \
-             and are off. Review them with: penta-cli trust --workspace {}",
+             and are off. Nothing is sent to a host name whose override is among them. Review \
+             them with: penta-cli trust --workspace {}",
             grants.len(),
             workspace.display()
         ),

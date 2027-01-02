@@ -22,9 +22,24 @@ pub(super) struct ReachState {
     host: String,
     pub(super) address: String,
     /// Why the last Add was refused.
-    error: Option<HostOverrideError>,
+    error: Option<AddError>,
+    /// The override that was not switched on: its name has another address.
+    refused: Option<String>,
     /// Each of [`LIMITS`] as typed; `None` while it shows the saved one.
     pub(super) limits: [Option<String>; 3],
+}
+
+#[derive(Debug)]
+enum AddError {
+    Invalid(HostOverrideError),
+    /// The name already goes to this address.
+    Taken(String),
+}
+
+/// The address another enabled override sends the names of `of` to.
+fn taken(app: &App, of: &HostOverrideSetting) -> Option<String> {
+    let saved = &app.scope.proxy.as_ref()?.saved;
+    saved.other_override(of).map(|o| o.address.clone())
 }
 
 // ---- Host overrides ---------------------------------------------------------------------
@@ -40,8 +55,12 @@ fn add(app: &mut App) {
         host: s.host.trim().to_string(),
         address: s.address.trim().to_string(),
     };
-    if let Err(why) = added.parse() {
-        app.scope.reach.error = Some(why);
+    let refused = match added.parse() {
+        Err(why) => Some(AddError::Invalid(why)),
+        Ok(_) => taken(app, &added).map(AddError::Taken),
+    };
+    if refused.is_some() {
+        app.scope.reach.error = refused;
         return;
     }
     save(
@@ -55,27 +74,50 @@ fn add(app: &mut App) {
         |app| {
             app.scope.reach.host.clear();
             app.scope.reach.address.clear();
+            app.scope.reach.refused = None;
             saved_toast(app);
         },
     );
 }
 
-fn override_row(cx: &Cx, size: Size, at: usize, saved: &HostOverrideSetting) -> Row<App> {
+fn switch_override(app: &mut App, saved: &HostOverrideSetting, on: bool) {
+    if on && taken(app, saved).is_some() {
+        app.scope.reach.refused = Some(saved.id.clone());
+        return;
+    }
+    app.scope.reach.refused = None;
+    let id = saved.id.clone();
+    change(app, move |settings| {
+        for o in settings.host_overrides.iter_mut().filter(|o| o.id == id) {
+            o.enabled = on;
+        }
+    });
+}
+
+fn override_row(
+    app: &App,
+    cx: &Cx,
+    size: Size,
+    at: usize,
+    saved: &HostOverrideSetting,
+) -> Row<App> {
     let key = format!("settings-reach-host-{at}");
-    let (on_id, remove_id) = (saved.id.clone(), saved.id.clone());
+    let (switched, remove_id) = (saved.clone(), saved.id.clone());
+    let refused = app.scope.reach.refused.as_ref() == Some(&saved.id);
+    let error = taken(app, saved).and_then(|address| {
+        let words = if !saved.enabled {
+            refused.then(|| cx.format("settings.reach.taken", &[("address", &address)]))
+        } else {
+            (address != saved.address).then(|| cx.text("settings.reach.two_addresses").to_string())
+        }?;
+        Some(form::error(cx.theme(), &format!("{key}-error"), &words))
+    });
     let name = cx.format("settings.reach.use_override", &[("host", &saved.host)]);
     let controls = row().gap(space::XS).align(Align::Center).children([
         ui::switch(format!("{key}-on"), name)
             .hide_label()
             .on(saved.enabled)
-            .on_change(move |s: &mut App, _, on| {
-                let id = on_id.clone();
-                change(s, move |settings| {
-                    for o in settings.host_overrides.iter_mut().filter(|o| o.id == id) {
-                        o.enabled = on;
-                    }
-                });
-            })
+            .on_change(move |s: &mut App, _, on| switch_override(s, &switched, on))
             .build(cx),
         ui::icon_button(
             cx,
@@ -85,6 +127,7 @@ fn override_row(cx: &Cx, size: Size, at: usize, saved: &HostOverrideSetting) -> 
         )
         .on_press(move |s: &mut App, _| {
             let id = remove_id.clone();
+            s.scope.reach.refused = None;
             change(s, move |settings| {
                 settings.host_overrides.retain(|o| o.id != id);
             });
@@ -99,6 +142,7 @@ fn override_row(cx: &Cx, size: Size, at: usize, saved: &HostOverrideSetting) -> 
         cx.format("settings.reach.sent_to", &[("address", &saved.address)]),
         controls,
     )
+    .error(cx, error)
 }
 
 fn add_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
@@ -110,7 +154,10 @@ fn add_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
         s.host.clone(),
     )
     .placeholder("*.shop.example")
-    .invalid(matches!(s.error, Some(HostOverrideError::Host(_))))
+    .invalid(matches!(
+        s.error,
+        Some(AddError::Taken(_) | AddError::Invalid(HostOverrideError::Host(_)))
+    ))
     .on_change(|s: &mut App, _, v| {
         s.scope.reach.host = v;
         s.scope.reach.error = None;
@@ -124,7 +171,10 @@ fn add_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
         s.address.clone(),
     )
     .placeholder("10.0.0.5")
-    .invalid(matches!(s.error, Some(HostOverrideError::Address(_))))
+    .invalid(matches!(
+        s.error,
+        Some(AddError::Invalid(HostOverrideError::Address(_)))
+    ))
     .on_change(|s: &mut App, _, v| {
         s.scope.reach.address = v;
         s.scope.reach.error = None;
@@ -141,10 +191,15 @@ fn add_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
     .build(cx);
     let error = s.error.as_ref().map(|e| {
         let words = match e {
-            HostOverrideError::Host(_) => "settings.reach.host_invalid",
-            HostOverrideError::Address(_) => "settings.reach.address_invalid",
+            AddError::Invalid(HostOverrideError::Host(_)) => {
+                cx.text("settings.reach.host_invalid").to_string()
+            }
+            AddError::Invalid(HostOverrideError::Address(_)) => {
+                cx.text("settings.reach.address_invalid").to_string()
+            }
+            AddError::Taken(address) => cx.format("settings.reach.taken", &[("address", address)]),
         };
-        form::error(cx.theme(), "settings-reach-error", cx.text(words)).w_full()
+        form::error(cx.theme(), "settings-reach-error", &words).w_full()
     });
     Row::stacked(
         cx,
@@ -336,7 +391,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size, saved: &ListenerSettings) -
         .host_overrides
         .iter()
         .enumerate()
-        .map(|(at, o)| override_row(cx, size, at, o))
+        .map(|(at, o)| override_row(app, cx, size, at, o))
         .collect();
     overrides.push(add_row(app, cx, size));
     [

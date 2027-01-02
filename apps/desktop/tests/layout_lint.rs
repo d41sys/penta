@@ -264,6 +264,7 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         "host_overrides": [
             {"id": "host-1", "enabled": true, "host": "*.shop.corp.example", "address": "10.20.0.5"},
             {"id": "host-2", "enabled": false, "host": "old.corp.example:8443", "address": "2001:db8::5"},
+            {"id": "host-3", "enabled": false, "host": "*.shop.corp.example", "address": "10.20.0.6"},
         ],
         "timeouts": {"connect": 20, "idle": 120},
     })

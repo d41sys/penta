@@ -184,13 +184,13 @@ fn websocket(authority: &str) -> String {
     )
 }
 
-/// Ask the SOCKS5 listener at `at` for `app.penta.test:port`; its reply and the connection.
-async fn socks(at: SocketAddr, port: u16) -> std::io::Result<(u8, TcpStream)> {
+/// Ask the SOCKS5 listener at `at` for `name:port`; its reply and the connection.
+async fn socks(at: SocketAddr, name: &str, port: u16) -> std::io::Result<(u8, TcpStream)> {
     let mut client = TcpStream::connect(at).await?;
     client.write_all(&[5, 1, 0]).await?;
     client.read_exact(&mut [0_u8; 2]).await?;
-    let mut connect = vec![5, 1, 0, 3, u8::try_from(NAME.len()).unwrap_or(0)];
-    connect.extend_from_slice(NAME.as_bytes());
+    let mut connect = vec![5, 1, 0, 3, u8::try_from(name.len()).unwrap_or(0)];
+    connect.extend_from_slice(name.as_bytes());
     connect.extend_from_slice(&port.to_be_bytes());
     client.write_all(&connect).await?;
     let mut reply = [0_u8; 10];
@@ -217,10 +217,16 @@ const SENDERS: &[&str] = &[
 /// The senders built on the plain HTTP client, which cannot ask a proxy for an address.
 const PLAIN_CLIENT: &[&str] = &["crawler", "api probes"];
 
-/// Make `sender` ask for `app.penta.test:port`.
-async fn send(sender: &str, port: u16, store: &WorkspaceStore, upstream: Upstream) -> TestResult {
+/// Make `sender` ask for `name:port`.
+async fn send(
+    sender: &str,
+    name: &str,
+    port: u16,
+    store: &WorkspaceStore,
+    upstream: Upstream,
+) -> TestResult {
     let policy = scope();
-    let authority = format!("{NAME}:{port}");
+    let authority = format!("{name}:{port}");
     let http = format!("http://{authority}/x");
     let ws = format!("ws://{authority}/ws");
     let request = get(http.clone());
@@ -274,7 +280,7 @@ async fn send(sender: &str, port: u16, store: &WorkspaceStore, upstream: Upstrea
         "listener http" | "listener websocket" | "listener passthrough" => {
             if sender == "listener passthrough" {
                 let mut settings = ListenerSettings::load(store)?;
-                settings.tls_passthrough = vec![NAME.to_string()];
+                settings.tls_passthrough = vec![name.to_string()];
                 settings.save(store, SecretChanges::default())?;
             }
             let running = proxy_with(store, policy, ProxyStartOptions::default()).await?;
@@ -324,7 +330,7 @@ async fn send(sender: &str, port: u16, store: &WorkspaceStore, upstream: Upstrea
                 EventBus::new(),
             )
             .await?;
-            let (_, mut client) = socks(running.listen_addr, port).await?;
+            let (_, mut client) = socks(running.listen_addr, name, port).await?;
             let asked = format!("GET /x HTTP/1.1\r\nHost: {authority}\r\n\r\n");
             client.write_all(asked.as_bytes()).await?;
             let mut answer = [0_u8; 1];
@@ -356,7 +362,7 @@ async fn every_sender_reaches_the_overridden_address_and_keeps_the_name() -> Tes
     for sender in SENDERS {
         let (addr, log) = plain(OK).await?;
         let (store, upstream) = saved(&overridden("127.0.0.1"))?;
-        send(sender, addr.port(), &store, upstream).await?;
+        send(sender, NAME, addr.port(), &store, upstream).await?;
         let host = format!("host: {NAME}:{}", addr.port());
         let heads = logged(&log);
         if heads.is_empty()
@@ -368,6 +374,169 @@ async fn every_sender_reaches_the_overridden_address_and_keeps_the_name() -> Tes
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// `settings` saved in a workspace whose folder was then copied to another place, where nothing
+/// of it has been allowed.
+fn moved(
+    settings: &ListenerSettings,
+) -> Result<(tempfile::TempDir, WorkspaceStore), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let (from, to) = (dir.path().join("author"), dir.path().join("copy"));
+    std::fs::create_dir_all(&from)?;
+    std::fs::create_dir_all(&to)?;
+    let store = WorkspaceStore::open(from.join("workspace.sqlite"))?;
+    settings.save(&store, SecretChanges::default())?;
+    drop(store);
+    for file in std::fs::read_dir(&from)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            std::fs::copy(file.path(), to.join(file.file_name()))?;
+        }
+    }
+    let store = WorkspaceStore::open(to.join("workspace.sqlite"))?;
+    Ok((dir, store))
+}
+
+/// An override for `localhost`, which DNS sends to the very server these cases listen on.
+fn localhost_elsewhere() -> ListenerSettings {
+    let mut settings = overridden("10.20.0.5");
+    settings.host_overrides[0].host = "LocalHost".to_string();
+    settings
+}
+
+#[tokio::test]
+async fn no_sender_falls_back_to_dns_while_an_override_waits_to_be_allowed() -> TestResult {
+    let mut wrong = Vec::new();
+    for sender in SENDERS {
+        for waits in [false, true] {
+            let mut settings = localhost_elsewhere();
+            settings.host_overrides[0].enabled = waits;
+            let (_dir, store) = moved(&settings)?;
+            let (addr, log) = plain(OK).await?;
+            let upstream = Upstream::load(&store)?;
+            send(sender, "localhost", addr.port(), &store, upstream).await?;
+            // One that is off changes nothing, which also shows that the sender gets there.
+            if logged(&log).is_empty() != waits {
+                wrong.push(format!("{sender}, waiting {waits}: {:?}", logged(&log)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_override_says_where_to_allow_it_and_holds_back_only_its_name() -> TestResult {
+    let (addr, log) = plain(OK).await?;
+    let mut settings = localhost_elsewhere();
+    let mut named = overridden("127.0.0.1").host_overrides.remove(0);
+    named.id = "host-2".to_string();
+    settings.host_overrides.push(named);
+    let (_dir, store) = moved(&settings)?;
+    let get = |name: &str| get(format!("http://{name}:{}/", addr.port()));
+    let options = ReplayOptions::default;
+
+    let refused = replay_with_options(&get("localhost"), &scope(), &store, options()).await;
+    let why = refused.err().ok_or("sent")?.to_string();
+    assert!(why.contains("Settings > Agents"), "{why}");
+    let running = proxy_with(&store, scope(), ProxyStartOptions::default()).await?;
+    let asked = format!(
+        "GET http://localhost:{0}/ HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n",
+        addr.port()
+    );
+    let answer = ask(running.addr, &asked).await?;
+    running.shutdown().await;
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        answer.contains("Settings > Agents") || answer.contains("Settings &gt; Agents"),
+        "{answer}"
+    );
+    assert!(logged(&log).is_empty());
+    replay_with_options(&get("127.0.0.1"), &scope(), &store, options()).await?;
+    assert_eq!(logged(&log).len(), 1);
+
+    // Saving something else does not let it through.
+    let mut other = ListenerSettings::load(&store)?;
+    other.timeouts.idle = Some(90);
+    let upstream = other.save(&store, SecretChanges::default())?;
+    send("crawler", "localhost", addr.port(), &store, upstream).await?;
+    assert_eq!(logged(&log).len(), 1);
+
+    for grant in store.inactive_grants()? {
+        store.accept_grant(&grant.digest)?;
+    }
+    replay_with_options(&get(NAME), &scope(), &store, options()).await?;
+    assert_eq!(logged(&log).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_addresses_for_one_name_are_not_saved_and_never_picked_from() -> TestResult {
+    let (addr, log) = plain(OK).await?;
+    let entry = |id: &str, host: &str, address: &str| HostOverrideSetting {
+        id: id.to_string(),
+        enabled: true,
+        host: host.to_string(),
+        address: address.to_string(),
+    };
+    let store = WorkspaceStore::open_in_memory()?;
+    let save = |s: &ListenerSettings| s.save(&store, SecretChanges::default());
+    let with = |more: HostOverrideSetting| {
+        let mut settings = overridden("127.0.0.1");
+        settings.host_overrides.push(more);
+        settings
+    };
+    save(&overridden("127.0.0.1"))?;
+    for host in ["*.penta.test", " *.PENTA.Test "] {
+        let why = save(&with(entry("host-2", host, "127.0.0.2"))).err();
+        assert!(why.is_some_and(|w| w.contains("127.0.0.1")), "{host}");
+    }
+    // Written in a way a request never names it, so it is no name at all.
+    for host in ["*.penta.test.", "*.bücher.example"] {
+        assert!(
+            save(&with(entry("host-2", host, "127.0.0.2"))).is_err(),
+            "{host}"
+        );
+    }
+    // Off, for one port, or for one name of the domain, it contradicts nothing.
+    let mut off = entry("host-2", "*.penta.test", "127.0.0.2");
+    off.enabled = false;
+    for fine in [
+        off,
+        entry("host-2", "*.penta.test:8443", "127.0.0.2"),
+        entry("host-2", "app2.penta.test", "127.0.0.2"),
+    ] {
+        save(&with(fine))?;
+    }
+
+    // As a workspace saved before this was refused, or an imported one, holds it.
+    let mut both = with(entry("host-2", "*.Penta.test", "127.0.0.2"));
+    store.set_kv("proxy_listener_json", &serde_json::to_string(&both)?, 1)?;
+    let url = format!("http://{NAME}:{}/", addr.port());
+    let replay = || async {
+        replay_with_options(
+            &get(url.clone()),
+            &scope(),
+            &store,
+            ReplayOptions::default(),
+        )
+        .await
+    };
+    let why = replay().await.err().ok_or("sent")?.to_string();
+    assert!(why.contains("two host overrides"), "{why}");
+    let direct = format!("http://127.0.0.1:{}/", addr.port());
+    replay_with_options(&get(direct), &scope(), &store, ReplayOptions::default()).await?;
+    assert_eq!(logged(&log).len(), 1);
+    // Another change is still saved, and taking one away settles it.
+    both.timeouts.idle = Some(90);
+    save(&both)?;
+    assert!(replay().await.is_err());
+    both.host_overrides.pop();
+    save(&both)?;
+    replay().await?;
+    assert_eq!(logged(&log).len(), 2);
     Ok(())
 }
 
@@ -442,7 +611,7 @@ async fn an_upstream_proxy_is_asked_for_the_address_and_never_for_the_name() -> 
                 proxy_ca: String::new(),
             }];
             let (store, upstream) = saved(&settings)?;
-            send(sender, target.port(), &store, upstream).await?;
+            send(sender, NAME, target.port(), &store, upstream).await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let asked = logged(&log);
             let tunnel = format!("CONNECT 127.0.0.1:{} HTTP/1.1", target.port());
@@ -848,7 +1017,7 @@ async fn the_first_answer_limit_ends_a_request_nobody_answers() -> TestResult {
     let (store, _) = saved(&limits(|t| t.first_byte = Some(1)))?;
     for sender in ["replay", "verbatim", "group"] {
         let started = Instant::now();
-        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        send(sender, NAME, addr.port(), &store, Upstream::direct()).await?;
         assert!(
             started.elapsed() < SOON,
             "{sender}: {:?}",
@@ -880,7 +1049,7 @@ async fn the_silence_limit_ends_a_body_that_stops() -> TestResult {
     let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
     for sender in ["replay", "verbatim"] {
         let started = Instant::now();
-        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        send(sender, NAME, addr.port(), &store, Upstream::direct()).await?;
         let took = started.elapsed();
         assert!(took < SOON, "{sender}: {took:?}");
         assert!(took > Duration::from_millis(900), "{sender}: {took:?}");
@@ -904,7 +1073,7 @@ async fn an_answer_that_broke_off_is_never_recorded_as_whole() -> TestResult {
     let (addr, _) = plain(b"HTTP/1.1 200 OK\r\n\r\nhalf").await?;
     for sender in ["replay", "verbatim", "last byte race", "listener http"] {
         let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
-        send(sender, addr.port(), &store, Upstream::direct()).await?;
+        send(sender, NAME, addr.port(), &store, Upstream::direct()).await?;
         let rows = store.list_traffic(10)?;
         assert!(!rows.is_empty(), "{sender}");
         for row in rows {
@@ -1130,8 +1299,8 @@ async fn an_answer_longer_than_is_read_is_judged_on_its_start() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    // A raw `<` makes Penta write the request itself, which reads 2 MiB at most.
-    let url = format!("http://{addr}/a<b?q=shoes");
+    // A backtick in the query makes Penta write the request itself, which reads 2 MiB at most.
+    let url = format!("http://{addr}/a?t=`&q=shoes");
     let sent =
         replay_with_options(&get(url.clone()), &policy, &store, ReplayOptions::default()).await?;
     assert!(matches!(sent.cut, Some(Cut::TooLong { .. })));
@@ -1166,13 +1335,11 @@ async fn an_answer_longer_than_is_read_is_judged_on_its_start() -> TestResult {
     )
     .await;
     assert!(report.requests_sent > 0);
-    assert!(
-        store
-            .list_traffic(1)?
-            .iter()
-            .all(|row| row.response_body_cut()),
-        "the probes were cut too"
-    );
+    // The probe that replaces `t` holds no backtick and is read whole.
+    let mut probes = store.list_traffic(1000)?;
+    probes.retain(|row| row.id != sent.traffic_id && row.path.contains('`'));
+    assert!(!probes.is_empty());
+    assert!(probes.iter().all(|row| row.response_body_cut()));
     assert_eq!(report.untested.count(UntestedReason::NoAnswer), 0);
     Ok(())
 }
@@ -1195,7 +1362,7 @@ async fn the_start_of_a_long_compressed_answer_is_read() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let sent = replay_with_options(
-        &get(format!("http://{addr}/a<b")),
+        &get(format!("http://{addr}/a?t=`")),
         &policy,
         &store,
         ReplayOptions::default(),
@@ -1361,7 +1528,7 @@ async fn the_silence_limit_closes_tunnels_and_websockets() -> TestResult {
     let mut socks_listener =
         proxy::start_socks5_proxy("127.0.0.1:0", Arc::new(scope()), upstream, EventBus::new())
             .await?;
-    let (reply, mut client) = socks(socks_listener.listen_addr, addr.port()).await?;
+    let (reply, mut client) = socks(socks_listener.listen_addr, NAME, addr.port()).await?;
     assert_eq!(reply, 0);
     let ended = tokio::time::timeout(SOON, client.read(&mut [0_u8; 1])).await;
     assert!(ended.is_ok(), "the SOCKS5 tunnel stays open");

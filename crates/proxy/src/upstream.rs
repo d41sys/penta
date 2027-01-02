@@ -322,6 +322,18 @@ impl ListenerSettings {
             .map_err(save_failed)?;
         // What is saved now; unreadable settings make every item a new one.
         let before = Self::load(store).unwrap_or_default();
+        for host in self.host_overrides.iter().filter(|o| o.enabled) {
+            // Two that were saved before stop no other change, and refuse their name.
+            if !before.host_overrides.contains(host)
+                && let Some(other) = self.other_override(host)
+            {
+                return Err(format!(
+                    "'{}' is already sent to {}: remove that host override or turn it off first",
+                    other.host.trim(),
+                    other.address.trim()
+                ));
+            }
+        }
         let retyped: HashSet<String> = secrets.passwords.keys().cloned().collect();
         let files = Secrets::of(store)?;
         let old_passwords = files.as_ref().map(read_passwords).transpose();
@@ -379,11 +391,15 @@ impl ListenerSettings {
             |cert| !before.client_certs.contains(cert),
             false,
         )?;
-        let upstream = Upstream {
+        let mut upstream = Upstream {
             host_rules: saved_host_rules(store)?,
             workspace: store.folder(),
             ..upstream
         };
+        // Written back empty, what waits to be allowed stays stored and goes on waiting.
+        if self.host_overrides.is_empty() {
+            upstream.host_overrides = waiting_overrides(store)?;
+        }
 
         let Some(files) = files else {
             if !passwords.is_empty() || !imported.is_empty() {
@@ -430,6 +446,15 @@ impl ListenerSettings {
             self.remove_unlisted_secrets(&files);
         }
         Ok(upstream)
+    }
+
+    /// Another enabled override for the very names `of` is for: only one of them can hold.
+    #[must_use]
+    pub fn other_override(&self, of: &HostOverrideSetting) -> Option<&HostOverrideSetting> {
+        let names = of.names().ok()?;
+        self.host_overrides
+            .iter()
+            .find(|o| o.enabled && o.id != of.id && o.names().as_ref() == Ok(&names))
     }
 
     /// The certificate `id` as these settings list it.
@@ -550,18 +575,65 @@ impl ListenerSettings {
             }
         }
         for host in self.host_overrides.iter().filter(|o| o.enabled) {
-            let parsed = host.parse().map_err(|e| format!("host override: {e}"))?;
-            upstream.host_overrides.push(parsed);
+            let (names, ip) = host.parse().map_err(|e| format!("host override: {e}"))?;
+            let mut saved = upstream.host_overrides.iter_mut();
+            match saved.find(|(other, _)| *other == names) {
+                // Which one was meant is not for Penta to guess.
+                Some((_, to)) if *to != Ok(ip) => {
+                    *to = Err(format!(
+                        "two host overrides send '{names}' to different addresses, so nothing is \
+                         sent to it: turn one off in Settings > Proxy and TLS"
+                    ));
+                }
+                Some(_) => {}
+                None => upstream.host_overrides.push((names, Ok(ip))),
+            }
         }
-        upstream
-            .host_overrides
-            .sort_by_key(|(names, _)| names.breadth());
+        sort_overrides(&mut upstream.host_overrides);
         self.timeouts.check()?;
         upstream.timeouts = self.timeouts;
         upstream.tls_versions = self.tls_versions;
         self.check_listener(self.listen_addr()?)?;
         Ok(upstream)
     }
+}
+
+/// The names of a host override, and the address they are sent to or why nothing is.
+type HostOverride = (HostPattern, Result<IpAddr, String>);
+
+fn sort_overrides(overrides: &mut [HostOverride]) {
+    overrides.sort_by_key(|(names, _)| names.breadth());
+}
+
+/// The host overrides that came with the workspace and were not allowed on this computer. Their
+/// names are refused: what DNS says is not where whoever saved them meant to send.
+fn waiting_overrides(store: &WorkspaceStore) -> Result<Vec<HostOverride>, String> {
+    let unreadable = |why: String| {
+        format!(
+            "a host override that came with this workspace cannot be read: {why}. Nothing is sent \
+             until the proxy settings are reset: `penta-cli proxy --workspace <dir> \
+             --reset-settings`"
+        )
+    };
+    let Some(stored) = store
+        .inactive_kv_field(LISTENER_SETTINGS_KEY, "/host_overrides")
+        .map_err(|e| format!("cannot read the saved host overrides: {e}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    let stored: Vec<HostOverrideSetting> =
+        serde_json::from_value(stored).map_err(|e| unreadable(e.to_string()))?;
+    let mut waiting = Vec::new();
+    for host in stored.iter().filter(|o| o.enabled) {
+        let names = host.names().map_err(|e| unreadable(e.to_string()))?;
+        let why = format!(
+            "the host override for '{names}' was not allowed on this computer, so nothing is sent \
+             to it: allow it in Settings > Agents, or with `penta-cli trust`"
+        );
+        waiting.push((names, Err(why)));
+    }
+    sort_overrides(&mut waiting);
+    Ok(waiting)
 }
 
 /// What a send needs to know to reach a destination. The default goes direct, with no client
@@ -575,7 +647,7 @@ pub struct Upstream {
     /// Hosts and addresses nothing is sent to.
     pub(crate) host_rules: Vec<AssetInterceptRule>,
     /// The most exact first.
-    host_overrides: Vec<(HostPattern, IpAddr)>,
+    host_overrides: Vec<HostOverride>,
     pub(crate) timeouts: TargetTimeouts,
     pub(crate) tls_versions: TlsVersions,
     /// The workspace these are from, when it is in a folder.
@@ -667,11 +739,16 @@ impl Upstream {
             |_| false,
             secrets_saved_elsewhere(store),
         )?;
-        Ok(Self {
+        let mut upstream = Self {
             host_rules,
             workspace: store.folder(),
             ..upstream
-        })
+        };
+        // They are off as one, so none is in force beside them.
+        if settings.host_overrides.is_empty() {
+            upstream.host_overrides = waiting_overrides(store)?;
+        }
+        Ok(upstream)
     }
 
     /// These settings for what Penta fetches for itself: the same way out, and nothing of what
@@ -749,15 +826,20 @@ impl Upstream {
 
     /// The address the workspace sends the name `host` to instead of resolving it. An address is
     /// never sent to another.
-    pub(crate) fn host_override(&self, host: &str, port: u16) -> Option<IpAddr> {
-        let (_, ip) = self
+    ///
+    /// # Errors
+    /// Why nothing may be sent there: the override waits to be allowed, or two contradict.
+    pub(crate) fn host_override(&self, host: &str, port: u16) -> Result<Option<IpAddr>, &str> {
+        let found = self
             .host_overrides
             .iter()
-            .find(|(names, _)| names.matches(host, port))?;
-        host.trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_err()
-            .then_some(*ip)
+            .find(|(names, _)| names.matches(host, port));
+        match found {
+            Some((_, to)) if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() => {
+                to.as_ref().map(|ip| Some(*ip)).map_err(String::as_str)
+            }
+            _ => Ok(None),
+        }
     }
 
     #[must_use]

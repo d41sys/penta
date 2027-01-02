@@ -249,6 +249,8 @@ fn a_host_override_that_came_with_the_workspace_waits_for_the_person() -> Result
     let (root, store) = written("overrides", &[&kv("proxy_listener_json", foreign)])?;
     let shown = store.get_kv("proxy_listener_json")?.ok_or("listener")?;
     assert!(!shown.contains("bank.example"), "{shown}");
+    let waiting = || store.inactive_kv_field("proxy_listener_json", "/host_overrides");
+    assert!(waiting()?.is_some_and(|w| w.to_string().contains("bank.example")));
     // These send nothing anywhere else, so they hold.
     assert!(
         shown.contains("\"idle\":9") && shown.contains("tls12"),
@@ -258,6 +260,7 @@ fn a_host_override_that_came_with_the_workspace_waits_for_the_person() -> Result
     assert!(accept(&store, "kv:proxy_listener_json#/host_overrides")?);
     let allowed = store.get_kv("proxy_listener_json")?.ok_or("listener")?;
     assert!(allowed.contains("bank.example"), "{allowed}");
+    assert_eq!(waiting()?, None);
     let _ = fs::remove_dir_all(root);
     Ok(())
 }

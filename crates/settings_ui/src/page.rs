@@ -64,6 +64,18 @@ impl<S: 'static> Row<S> {
         }
     }
 
+    /// Why its setting is refused or does nothing, under the row ([`form::error`]).
+    pub fn error(mut self, cx: &Cx, error: Option<El<S>>) -> Row<S> {
+        if let Some(error) = error {
+            self.el = col()
+                .w_full()
+                .child(self.el)
+                .child(error.w_full())
+                .pad_bottom(Tokens::of(cx.theme()).block);
+        }
+        self
+    }
+
     /// More words the search finds this row by.
     pub fn also(mut self, words: &str) -> Row<S> {
         self.words.push(' ');

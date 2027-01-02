@@ -47,11 +47,11 @@ impl fmt::Display for HostOverrideError {
 }
 
 impl HostOverrideSetting {
-    /// The names this override is for and the address they are sent to.
+    /// The names this override is for.
     ///
     /// # Errors
-    /// The host is not a name or `*.domain`, or the address is not an IP address.
-    pub fn parse(&self) -> Result<(HostPattern, IpAddr), HostOverrideError> {
+    /// The host is not a name or `*.domain`.
+    pub(crate) fn names(&self) -> Result<HostPattern, HostOverrideError> {
         let host = HostPattern::parse(&self.host).map_err(HostOverrideError::Host)?;
         if !host.is_for_names() {
             return Err(HostOverrideError::Host(format!(
@@ -59,6 +59,15 @@ impl HostOverrideSetting {
                 self.host.trim()
             )));
         }
+        Ok(host)
+    }
+
+    /// The names this override is for and the address they are sent to.
+    ///
+    /// # Errors
+    /// As [`Self::names`], or the address is not an IP address.
+    pub fn parse(&self) -> Result<(HostPattern, IpAddr), HostOverrideError> {
+        let host = self.names()?;
         let address = self
             .address
             .trim()
