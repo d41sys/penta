@@ -460,11 +460,28 @@ fn a_file_edited_while_the_jobs_question_is_open_is_not_lost() {
 #[test]
 fn a_shortcut_does_not_reach_the_tab_behind_a_dialog() {
     type Cover = fn(&mut App, &mut Act);
-    let covers: [(&str, Cover); 3] = [
+    let covers: [(&str, Cover); 5] = [
         ("unsaved files", |app, act| close_doc(app, act, 0)),
         ("settings", crate::panes::settings::open),
         ("crash notice", |app, _| {
             app.crash_report = Some(PathBuf::from("crash.txt"));
+        }),
+        ("response as a page", |app, _| {
+            // Neither a page nor a picture: the dialog says so, and no browser starts.
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}";
+            let msg = crate::panes::message::Message::from_raw(
+                "https://shop.test/",
+                "GET / HTTP/1.1\r\n\r\n".into(),
+                Some(response.into()),
+                "Test",
+            );
+            crate::panes::message::page::open(app, &msg);
+        }),
+        ("request as it is sent", |app, _| {
+            app.tag_preview = Some(crate::panes::editor::tags::Preview {
+                title: "ui.close",
+                shown: Err("no".into()),
+            });
         }),
     ];
     let close_tab = weft::KeyEvent::new("w").cmd();

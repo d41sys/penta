@@ -5116,6 +5116,7 @@ dependencies = [
  "os",
  "p12-keystore",
  "percent-encoding",
+ "png",
  "policy",
  "proptest",
  "protect",
