@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use domain::HeaderList;
 use mlua::{Lua, LuaSerdeExt, Value as LuaValue, VmState};
+use protocol::{UiKind, UiLimits, UiNode};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -36,6 +37,10 @@ pub enum LuauError {
     BudgetExceeded,
     #[error("Luau script does not define function `{0}`")]
     MissingFunction(String),
+    #[error("the output is {0} bytes; a parser gets at most {MAX_PARSER_INPUT_BYTES}")]
+    OutputTooLong(usize),
+    #[error("the view it returned cannot be shown: {0}")]
+    View(String),
 }
 
 fn map_luau_err(err: mlua::Error) -> LuauError {
@@ -47,19 +52,21 @@ fn map_luau_err(err: mlua::Error) -> LuauError {
 }
 
 fn new_sandboxed_lua() -> Result<Lua, LuauError> {
-    new_sandboxed_lua_until(None)
+    new_sandboxed_lua_until(DEFAULT_MAX_INTERRUPT_TICKS, None)
 }
 
-/// [`new_sandboxed_lua`], with a time of day the script also has to be done by.
-fn new_sandboxed_lua_until(deadline: Option<std::time::Instant>) -> Result<Lua, LuauError> {
+/// [`new_sandboxed_lua`] with `max_ticks` interrupts, and a time of day the script also has to
+/// be done by.
+fn new_sandboxed_lua_until(
+    max_ticks: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<Lua, LuauError> {
     let lua = sandboxed_lua(DEFAULT_LUAU_MEMORY_LIMIT, |_| Ok(()))?;
     let ticks = Arc::new(AtomicU64::new(0));
     let ticks_hook = Arc::clone(&ticks);
     lua.set_interrupt(move |_| {
         let count = ticks_hook.fetch_add(1, Ordering::Relaxed);
-        if count > DEFAULT_MAX_INTERRUPT_TICKS
-            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if count > max_ticks || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err(mlua::Error::RuntimeError(
                 "Luau execution budget exceeded".to_string(),
             ));
@@ -404,18 +411,60 @@ pub(crate) fn set_decoders(lua: &Lua, tbl: &mlua::Table, give: Decoded) -> Resul
     Ok(())
 }
 
-/// Run a sandboxed Luau parser script exposing `parse(input)` against raw tool output.
-pub fn run_sandboxed_parser(script: &str, raw_input: &str) -> Result<JsonValue, LuauError> {
-    let lua = new_sandboxed_lua()?;
+/// The most text a plugin's parser is given.
+pub const MAX_PARSER_INPUT_BYTES: usize = 1024 * 1024;
+/// A parser goes over every line of a tool's output once, where a hook handles one message.
+const PARSER_MAX_TICKS: u64 = 1_000_000;
+/// The time one `parse` has, loading its script included.
+const PARSER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a plugin's `parse(output)` made of the output.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedOutput {
+    /// A table whose `kind` is a [`UiKind`]: a view to draw.
+    View(UiNode),
+    /// Any other value.
+    Data(JsonValue),
+}
+
+/// Run `parse(output)` of a plugin's Luau parser; `None` when it returned nil. The script has
+/// no way out of its VM, a memory limit, and ends when its instructions or its time are used
+/// up.
+pub fn run_output_parser(script: &str, output: &str) -> Result<Option<ParsedOutput>, LuauError> {
+    if output.len() > MAX_PARSER_INPUT_BYTES {
+        return Err(LuauError::OutputTooLong(output.len()));
+    }
+    let deadline = std::time::Instant::now() + PARSER_DEADLINE;
+    let lua = new_sandboxed_lua_until(PARSER_MAX_TICKS, Some(deadline))?;
     lua.load(script)
         .set_name("parser.luau")
         .exec()
         .map_err(map_luau_err)?;
-    let parse_fn: mlua::Function = lua.globals().get("parse")?;
-    let result: LuaValue = parse_fn.call(raw_input).map_err(map_luau_err)?;
+    let LuaValue::Function(parse_fn) = lua.globals().get("parse")? else {
+        return Err(LuauError::MissingFunction("parse".to_string()));
+    };
+    let result: LuaValue = parse_fn.call(output).map_err(map_luau_err)?;
     validate_lua_value_bounds("the returned value's", &result)?;
-    let json: JsonValue = lua.from_value(result)?;
-    Ok(json)
+    let is_view = match &result {
+        LuaValue::Nil => return Ok(None),
+        LuaValue::Table(table) => lua.from_value::<UiKind>(table.raw_get("kind")?).is_ok(),
+        _ => false,
+    };
+    if !is_view {
+        return Ok(Some(ParsedOutput::Data(lua.from_value(result)?)));
+    }
+    let view: UiNode = lua
+        .from_value(result)
+        .map_err(|e| LuauError::View(e.to_string()))?;
+    view.validate_bounds(UiLimits::default())
+        .map_err(|e| LuauError::View(e.to_string()))?;
+    // The run is over: nothing would answer a button.
+    if view.is_interactive() {
+        return Err(LuauError::View(
+            "a result has no buttons or fields".to_string(),
+        ));
+    }
+    Ok(Some(ParsedOutput::View(view)))
 }
 
 /// Compile an HTTP rewrite hook and require each of `fn_names` (`on_request`, `on_response`)
@@ -479,7 +528,7 @@ pub(crate) fn run_luau_view_hook(
     body: &[u8],
 ) -> Result<Option<String>, LuauError> {
     let deadline = std::time::Instant::now() + VIEW_DEADLINE;
-    let lua = new_sandboxed_lua_until(Some(deadline))?;
+    let lua = new_sandboxed_lua_until(DEFAULT_MAX_INTERRUPT_TICKS, Some(deadline))?;
     lua.load(script)
         .set_name("view_hook.luau")
         .exec()
@@ -714,9 +763,39 @@ end
     }
 
     #[test]
+    fn a_parser_reads_every_line_of_long_output_and_returns_a_view_or_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parser = r#"
+function parse(output)
+  local rows = {}
+  local lines = 0
+  for line in output:gmatch("[^\n]+") do
+    lines += 1
+    if line:find("open") then table.insert(rows, { line, lines }) end
+  end
+  if lines == 0 then return nil end
+  if #rows == 0 then return { kind = "scan", lines = lines } end
+  return { kind = "table", props = { columns = { "Port", "Line" }, rows = rows }, children = {} }
+end
+"#;
+        let long = format!("{}80 open", "closed\n".repeat(20_000));
+        let Some(ParsedOutput::View(view)) = run_output_parser(parser, &long)? else {
+            return Err("a table with a known kind is a view".into());
+        };
+        assert_eq!(view.kind, UiKind::Table);
+        assert_eq!(view.props["rows"], json!([["80 open", 20_001]]));
+        assert_eq!(
+            run_output_parser(parser, "closed")?,
+            Some(ParsedOutput::Data(json!({ "kind": "scan", "lines": 1 })))
+        );
+        assert_eq!(run_output_parser(parser, "")?, None);
+        Ok(())
+    }
+
+    #[test]
     fn luau_maps_top_level_budget_and_enforces_stdlib_depth_and_output_caps() {
         assert!(matches!(
-            run_sandboxed_parser("while true do end function parse(x) return x end", "a"),
+            run_output_parser("while true do end function parse(x) return x end", "a"),
             Err(LuauError::BudgetExceeded)
         ));
         assert!(matches!(
@@ -729,7 +808,7 @@ end
         ));
         // Output expansion cap: 400 KiB of '!' is under 512 KiB input cap, but url_encode expands 3x to 1.2 MiB (> 1 MiB output cap)
         assert!(
-            run_sandboxed_parser(
+            run_output_parser(
                 "function parse(x) return penta.url_encode(string.rep('!', 400 * 1024)) end",
                 "a"
             )
@@ -737,7 +816,7 @@ end
         );
         // Excessive JSON nesting depth blocked
         assert!(
-            run_sandboxed_parser(
+            run_output_parser(
                 "function parse(x) return penta.json_decode(string.rep('[', 64) .. string.rep(']', 64)) end",
                 "a"
             )

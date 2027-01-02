@@ -402,6 +402,30 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .children(notes)
         .child(body)
+        .children(st.registry_signature.as_ref().map(|signature| {
+            use ::plugins::RegistrySignature;
+            let (words, why) = match signature {
+                RegistrySignature::Signed { key_id } => (
+                    cx.format("tools.registry.signed", &[("key", key_id)]),
+                    cx.text("tools.registry.signed_why"),
+                ),
+                RegistrySignature::Unsigned => (
+                    cx.text("tools.registry.unsigned").to_string(),
+                    cx.text("tools.registry.unsigned_why"),
+                ),
+                RegistrySignature::NoKey => (
+                    cx.text("tools.registry.unsigned").to_string(),
+                    cx.text("tools.registry.no_key_why"),
+                ),
+            };
+            row().pad_xy(tk.inset, tk.gap).child(
+                role::label(t, words)
+                    .key("tools-registry-signature")
+                    .color(t.colors.text_muted)
+                    .max_lines(1)
+                    .tooltip(why),
+            )
+        }))
 }
 
 /// The one Filter panel: the category, and which tools show.
