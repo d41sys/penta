@@ -57,4 +57,5 @@ actions:
       format: jsonl
       ingest_as: asset_fingerprint
 
+parser: parser.luau
 guide: GUIDE.md

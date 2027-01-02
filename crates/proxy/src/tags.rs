@@ -697,11 +697,62 @@ pub fn names_tag(text: &str) -> bool {
         .any(|(at, _)| find(name_at(&text[at + OPEN.len()..])).is_some())
 }
 
+/// `text` with each tag that is in no other, from its start through its end, written over with as
+/// many `1`s: what is found in it is outside the tags, and is at the same place in `text`.
+#[must_use]
+pub fn masked(text: &str) -> Cow<'_, str> {
+    let (tags, _) = spans(text);
+    if tags.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for tag in tags {
+        out.push_str(&text[from..tag.start]);
+        out.extend(std::iter::repeat_n('1', tag.len()));
+        from = tag.end;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
+}
+
+/// `text` in order as plain text (`false`) and what is written for the tags (`true`): a tag
+/// through its end, the `<@` or `</@` of one that is not whole, or the `<@@` of a plain `<@`.
+#[must_use]
+pub fn pieces(text: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let (tags, _) = spans(text);
+    let end = std::iter::once(text.len()..text.len());
+    for tag in tags.into_iter().chain(end) {
+        let mut plain = &text[from..tag.start];
+        while let Some(at) = plain.find(OPEN).into_iter().chain(plain.find(CLOSE)).min() {
+            let mark = if plain[at..].starts_with(CLOSE) {
+                CLOSE
+            } else {
+                OPEN
+            };
+            let end = at + mark.len();
+            let end = end + usize::from(plain[end..].starts_with('@'));
+            out.push((false, &plain[..at]));
+            out.push((true, &plain[at..end]));
+            plain = &plain[end..];
+        }
+        out.push((false, plain));
+        from = tag.end;
+        out.push((true, &text[tag]));
+    }
+    out.retain(|(_, piece)| !piece.is_empty());
+    out
+}
+
 /// Where the tags of `text` that are in no other are, in order, each through its end; and where
-/// one starts that has none.
+/// the first starts that has none. A start that is not written right is no tag, and one without
+/// an end keeps no later tag from being found.
 fn spans(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
-    let mut found = Vec::new();
-    let (mut depth, mut from, mut at) = (0_usize, 0, 0);
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    let mut at = 0;
     while let Some(next) = text[at..].find('<') {
         let start = at + next;
         let close = text[start..].starts_with(CLOSE);
@@ -716,26 +767,32 @@ fn spans(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
             continue;
         }
         at += name.len();
-        if depth == 0 {
-            from = start;
-        }
-        if close {
+        let from = if close {
             at += usize::from(text[at..].starts_with('>'));
-            if depth == 0 {
+            // One further out than tags may nest is refused when it is sent.
+            let mut inner = open.iter().rev().take(MAX_TAG_DEPTH);
+            let Some(above) = inner.position(|(opened, _)| *opened == name) else {
                 continue;
-            }
-            depth -= 1;
+            };
+            let closed = open.len() - 1 - above;
+            let from = open[closed].1;
+            open.truncate(closed);
+            from
         } else if text[at..].starts_with("/>") {
             at += 2;
+            start
         } else {
-            depth += 1;
-            at += key_len(&text[at..]);
-        }
-        if depth == 0 {
-            found.push(from..at);
-        }
+            let end = at + key_len(&text[at..]);
+            if text[end..].starts_with('>') {
+                at = end;
+                open.push((name, start));
+            }
+            continue;
+        };
+        while found.pop_if(|inner| inner.start > from).is_some() {}
+        found.push(from..at);
     }
-    (found, (depth > 0).then_some(from))
+    (found, open.first().map(|&(_, from)| from))
 }
 
 /// The places in `text` where `is` holds of a character that is in none of `spans`.
@@ -759,7 +816,10 @@ fn outside<'a>(
 #[must_use]
 pub fn words(line: &str) -> Vec<&str> {
     let (mut tags, open) = spans(line);
-    tags.extend(open.map(|from| from..line.len()));
+    if let Some(from) = open {
+        tags.retain(|tag| tag.start < from);
+        tags.push(from..line.len());
+    }
     let mut words = Vec::new();
     let mut from = 0;
     for at in outside(line, &tags, |c| c.is_ascii_whitespace()) {
@@ -787,7 +847,7 @@ pub fn lines(head: &str) -> Vec<&str> {
     lines
 }
 
-/// How long the `('key')` that starts `text` is; 0 when there is none.
+/// How long the `('key')` that starts `text` is; 0 when there is none that is whole.
 fn key_len(text: &str) -> usize {
     let Some(quote) = text
         .strip_prefix('(')
@@ -803,10 +863,14 @@ fn key_len(text: &str) -> usize {
         } else if c == '\\' {
             skip = true;
         } else if c == quote {
-            return at + 1;
+            let end = at + c.len_utf8();
+            return match text[end..].starts_with(')') {
+                true => end + 1,
+                false => 0,
+            };
         }
     }
-    text.len()
+    0
 }
 
 #[cfg(test)]
@@ -1174,6 +1238,45 @@ mod tests {
                 Piece::Text("')>x</@hmac_sha1>"),
             ]),
             Ok(said(r"<@hmac_sha1('a\'b')>x</@hmac_sha1>"))
+        );
+    }
+
+    #[test]
+    fn a_masked_text_has_its_tags_covered_and_its_places_kept() {
+        let text = "a=<@hmac_sha1('&=')>é;<@md5>&</@md5></@hmac_sha1>&b=<@uuid/>&c=<@@md5>&d";
+        let masked = masked(text);
+        assert_eq!(masked.len(), text.len());
+        let at = |text: &str| -> Vec<usize> { text.match_indices("&").map(|(at, _)| at).collect() };
+        let all = at(text);
+        assert_eq!(at(&masked), all[all.len() - 3..]);
+        // A tag that is not whole covers nothing of what follows it, and hides no tag after it.
+        let after = super::masked("<@md5>x&<@hmac_sha1('k&<@md5>&</@md5>&");
+        assert_eq!(after, "<@md5>x&<@hmac_sha1('k&11111111111111&");
+        for text in [
+            "a=<@md5>x&b=1",
+            "a=<@md5%3Ex&b=</@md5>",
+            "a=<@hmac_sha1('k&b",
+            "a=<@hmac_sha1('k'>x&b</@hmac_sha1>",
+        ] {
+            assert_eq!(super::masked(text), text);
+        }
+    }
+
+    #[test]
+    fn pieces_part_what_is_written_for_the_tags_from_plain_text() {
+        assert_eq!(
+            pieces("a <@md5>b <@uuid/></@md5>&<@@c</@@d<@sha1>e"),
+            [
+                (false, "a "),
+                (true, "<@md5>b <@uuid/></@md5>"),
+                (false, "&"),
+                (true, "<@@"),
+                (false, "c"),
+                (true, "</@@"),
+                (false, "d"),
+                (true, "<@"),
+                (false, "sha1>e"),
+            ]
         );
     }
 

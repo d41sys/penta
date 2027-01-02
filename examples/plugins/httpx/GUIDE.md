@@ -6,6 +6,8 @@
 ## What It Does
 `httpx` is a fast HTTP probing tool that checks whether a host serves a web application and extracts status codes, page titles, server headers, TLS metadata, and technology fingerprints (e.g., Express, Nginx, GraphQL).
 
+Run from Extensions, the result of a run is a table of the addresses that answered, with status, title, server and technology. **Output** beside it shows the lines as httpx printed them.
+
 ## When to Use
 - At the **start of a web engagement** to see which origins are alive and what tech stack they run.
 - After discovering new subdomains or ports to filter live web applications from unresponsive hosts.
