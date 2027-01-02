@@ -431,6 +431,7 @@ async fn intruder_does_not_resend_what_it_could_not_record() -> TestResult {
             mode: IntruderMode::Sniper,
             payload_lists: vec![vec!["a".to_string(), "b".to_string()]],
             max_requests: 10,
+            tags: false,
         },
         payload_sets: Vec::new(),
         grep: GrepSettings::default(),

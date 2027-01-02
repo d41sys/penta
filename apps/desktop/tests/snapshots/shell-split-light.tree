@@ -336,23 +336,27 @@ generic #shell @0,0,1512,949
                generic #repeater-request @756.5,123,755.5,401
                 generic #repeater-request-strip @756.5,123,755.5,40
                  heading @772.5,134,51.85,18 t="Request"
-                 generic @832.35,143,2.79,0
-                 generic #repeater-request-facts @843.14,143,278.5,0 tip=""
-                 generic @1129.64,127,259,32
-                  radiogroup #repeater-request-mode @1129.64,127,259,32 lb="Request view"
-                   radio #repeater-request-mode:0 @1133.64,131,65,24 lb="Pretty" ck=false tab
-                    text @1147.89,135,36.49,16 t="Pretty"
-                   radio #repeater-request-mode:1 @1199.64,131,79,24 lb="Headers" ck=false tab
-                    text @1213.76,135,50.76,16 t="Headers"
-                   radio #repeater-request-mode:2 @1279.64,131,53,24 lb="Raw" ck tab
-                    generic #repeater-request-mode:pill:2 @1279.64,131,53,24
-                    text @1293.55,135,25.19,16 t="Raw"
-                   radio #repeater-request-mode:3 @1333.64,131,51,24 lb="Hex" ck=false tab
-                    text @1347.44,135,23.41,16 t="Hex"
-                 generic @1396.64,127,67.36,32
-                  button #repeater-req-edit-menu @1396.64,127,67.36,32 lb="Edit" tab
-                   image @1408.64,136,14,14 deco
-                   text @1428.64,135,23.36,16 t="Edit"
+                 generic @832.35,143,1.99,0
+                 generic #repeater-request-facts @842.34,143,198.8,0 tip=""
+                 generic @1049.14,127,259,32
+                  radiogroup #repeater-request-mode @1049.14,127,259,32 lb="Request view"
+                   radio #repeater-request-mode:0 @1053.14,131,65,24 lb="Pretty" ck=false tab
+                    text @1067.39,135,36.49,16 t="Pretty"
+                   radio #repeater-request-mode:1 @1119.14,131,79,24 lb="Headers" ck=false tab
+                    text @1133.26,135,50.76,16 t="Headers"
+                   radio #repeater-request-mode:2 @1199.14,131,53,24 lb="Raw" ck tab
+                    generic #repeater-request-mode:pill:2 @1199.14,131,53,24
+                    text @1213.05,135,25.19,16 t="Raw"
+                   radio #repeater-request-mode:3 @1253.14,131,51,24 lb="Hex" ck=false tab
+                    text @1266.93,135,23.41,16 t="Hex"
+                 generic @1316.14,127,67.36,32
+                  button #repeater-req-edit-menu @1316.14,127,67.36,32 lb="Edit" tab
+                   image @1328.14,136,14,14 deco
+                   text @1348.14,135,23.36,16 t="Edit"
+                 generic @1391.5,127,72.5,32
+                  button #repeater-req-tags @1391.5,127,72.5,32 lb="Tags" tab
+                   image @1403.5,136,14,14 deco
+                   text @1423.5,135,28.5,16 t="Tags"
                  button #repeater-request-copy @1472,127,32,32 lb="Copy request" tab tip="Copy request"
                   image @1481,136,14,14 deco
                 generic #repeater-request-body @756.5,163,755.5,361

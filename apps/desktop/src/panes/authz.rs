@@ -3498,6 +3498,7 @@ mod tests {
                 mode: proxy::IntruderMode::Sniper,
                 payload_lists: vec![vec!["1".into(), "2".into()]],
                 max_requests: 50,
+                tags: false,
             },
             payload_sets: Vec::new(),
             grep: proxy::GrepSettings::default(),

@@ -47,9 +47,9 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> HeaderTools<App> {
         .on_press(move |s: &mut App, a| super::send_to_review(s, a, &path))
         .build(cx),
         ui::chrome_button("files-close", cx.text("files.close_file"), Builtin::Close)
-            .on_press(|s: &mut App, _| {
+            .on_press(|s: &mut App, a| {
                 let at = s.files.active;
-                super::close_doc(s, at);
+                super::close_doc(s, a, at);
             })
             .build(cx),
     ];
@@ -77,15 +77,11 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             }),
         );
     };
-    let mut root = col()
+    col()
         .key("files-pane")
         .w_full()
         .h_full()
-        .child(body(doc, cx));
-    if let Some(path) = &st.closing {
-        root = root.children(discard_dialog(cx, path));
-    }
-    root
+        .child(body(doc, cx))
 }
 
 fn body(doc: &Doc, cx: &Cx) -> El<App> {
@@ -152,21 +148,6 @@ fn body(doc: &Doc, cx: &Cx) -> El<App> {
             })
         }
     }
-}
-
-fn discard_dialog(cx: &Cx, path: &str) -> Vec<El<App>> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    ui::dialog("files-discard-dialog", cx.text("files.close_unsaved"))
-        .field(ui::text::body(
-            cx.theme(),
-            cx.format("files.close_unsaved_detail", &[("name", &name)]),
-        ))
-        .primary(cx.text("files.discard_changes"), |s: &mut App, _| {
-            super::discard_closing(s)
-        })
-        .danger(true)
-        .on_dismiss(|s: &mut App, _| s.files.closing = None)
-        .build(cx)
 }
 
 /// The file's text under the editor's own strip, and over it why it cannot be edited.

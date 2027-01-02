@@ -459,12 +459,14 @@ impl<'a> Half<'a> {
         self
     }
 
-    /// One button before [`Half::actions`]' controls, or alone: alone it takes a button's room,
+    /// One button before [`Half::actions`]' controls, or alone: alone each takes a button's room,
     /// so the strip keeps its views side by side.
     pub fn button(mut self, button: Option<El<App>>) -> Self {
         if let Some(button) = button {
             self.actions.push(button);
-            self.reserve = self.reserve.max(FOLD_BUTTON);
+            if self.reserve < FOLD_ACTIONS {
+                self.reserve += FOLD_BUTTON;
+            }
         }
         self
     }
