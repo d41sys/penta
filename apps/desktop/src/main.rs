@@ -383,13 +383,14 @@ impl App {
     pub fn notify_agent(&self, title: &str, body: &str, needs_attention: bool) {
         let prefs = settings::agent_notification_prefs(self);
         let in_front = self.shell.job_ended.in_front();
-        if !shell::job_ended::tells_of_agent(&prefs, needs_attention, in_front) || self.inline {
+        if !shell::job_ended::tells_of_agent(&prefs, needs_attention, in_front) {
             return;
         }
         let (title, body) = (self.text(title), self.text(body));
         self.later(std::time::Duration::ZERO, move |app, act| {
             act.notify("penta-agent", title, body);
-            if needs_attention {
+            // Only a return to the window takes the mark away.
+            if needs_attention && !app.shell.job_ended.in_front() {
                 act.set_badge("!");
                 app.shell.job_ended.marked();
             }

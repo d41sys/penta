@@ -88,6 +88,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub fn returned(&self) {
+        self.in_front.set(true);
+    }
+
+    #[cfg(test)]
     pub fn asked(&self) -> bool {
         self.asked.get()
     }
