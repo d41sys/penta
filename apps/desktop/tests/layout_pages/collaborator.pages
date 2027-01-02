@@ -85,7 +85,7 @@ key a cmd
 type http://127.0.0.1:{free1}
 focus repeater-request-edit:area
 key a cmd
-type GET /cb/manualprobe?x=1 HTTP/1.1
+type GET /cb/lintpayload000000001?x=1 HTTP/1.1
 key Enter
 type Host: 127.0.0.1:{free1}
 key Enter
@@ -186,7 +186,54 @@ press collaborator-type-filter
 press collaborator-tab:1
 tick 100
 settle
+== answer
+press collaborator-answer
+tick 100
+settle
+== answer-redirect
+focus collaborator-answer-to:input
+type http://169.254.169.254/latest/meta-data/
+tick 100
+settle
+== answer-wrong
+focus collaborator-answer-steps:input
+key a cmd
+type many
+press collaborator-answer-dialog-primary
+tick 200
+settle
+== answered
+focus collaborator-answer-steps:input
+key a cmd
+type 2
+press collaborator-answer-dialog-primary
+tick 300
+settle
 == forgotten
 press collaborator-forget
+tick 300
+settle
+== server-confirm
+press collaborator-settings
+tick 100
+settle
+focus collaborator-server-url:input
+type http://localhost:{echo}/callbacks
+press collaborator-server-connect
+tick 200
+settle
+== server-set
+press collaborator-confirm-server-allow
+tick 800
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== server-paused
+press collaborator-server-pause
+tick 300
+settle
+== server-payload
+press collaborator-settings
+press collaborator-gen-btn
 tick 300
 settle
