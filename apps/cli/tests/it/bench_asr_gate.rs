@@ -56,6 +56,9 @@ fn a_bench_run_worse_than_the_workspaces_baseline_fails() -> Result<(), Box<dyn 
             .success()
     );
     let run = ["bench", "run", "--workspace", &ws];
+    // A build that must have a baseline does not pass without one.
+    let none = run_penta(&[&run[..], &["--require-baseline"]].concat())?;
+    assert!(!none.status.success());
     let saved = run_penta(&[&run[..], &["--save-baseline"]].concat())?;
     assert!(saved.status.success(), "{}", stderr_str(&saved));
     let same = run_penta(&run)?;
@@ -95,7 +98,7 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
         &file,
         "kind: Role\nmetadata: {name: reader, namespace: shop}\nrules:\n- {apiGroups: [\"\"], resources: [secrets], verbs: [get]}\n---\nkind: RoleBinding\nmetadata: {name: b, namespace: shop}\nsubjects: [{kind: User, name: alice}]\nroleRef: {kind: Role, name: reader}\n",
     )?;
-    let path = path_str(&file);
+    let path = format!("prod={}", path_str(&file));
     let ask = |to: &str| {
         run_penta(&[
             "workflow",
@@ -103,13 +106,13 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
             "--k8s",
             &path,
             "--from",
-            "k8s:user:alice",
+            "k8s:prod:user:alice",
             "--to",
             to,
             "--json",
         ])
     };
-    let found = ask("k8s:secrets:shop")?;
+    let found = ask("k8s:prod:secrets:shop")?;
     assert!(found.status.success(), "{}", stderr_str(&found));
     let out: Value = serde_json::from_str(&stdout_str(&found))?;
     let ids: Vec<&str> = out["path"]
@@ -120,12 +123,16 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
         .collect();
     assert_eq!(
         ids,
-        ["k8s:user:alice", "k8s:role:shop/reader", "k8s:secrets:shop"]
+        [
+            "k8s:prod:user:alice",
+            "k8s:prod:role:shop/reader",
+            "k8s:prod:secrets:shop"
+        ]
     );
     assert!(!ask("nobody")?.status.success());
 
     fs::write(&file, "kind: [unclosed")?;
-    let broken = ask("k8s:secrets:shop")?;
+    let broken = ask("k8s:prod:secrets:shop")?;
     assert_eq!(broken.status.code(), Some(1));
     assert!(
         stderr_str(&broken).contains("the file is not valid"),
@@ -133,7 +140,7 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
         stderr_str(&broken)
     );
     fs::File::create(&file)?.set_len(workflow::MAX_IDENTITY_BYTES + 1)?;
-    let over = ask("k8s:secrets:shop")?;
+    let over = ask("k8s:prod:secrets:shop")?;
     assert_eq!(over.status.code(), Some(1));
     assert!(stdout_str(&over).is_empty());
     Ok(())

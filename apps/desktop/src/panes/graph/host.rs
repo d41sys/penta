@@ -10,7 +10,10 @@ use agent::{ScanFormat, ScanIngestionReport, ingest_scan_output};
 use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord};
 use proxy::{ApiImportResult, AssetEnrichmentResult, enrich_asset_target, import_api_schema};
 
-use workflow::{IdentityFormat, MAX_IDENTITY_BYTES, PathHop, identity_path, read_identity_file};
+use workflow::{
+    FileId, IdentityChange, IdentityFile, IdentityFiles, IdentityFormat, KeptFile,
+    MAX_IDENTITY_BYTES, PathHop,
+};
 
 use crate::host::{Host, now_ms};
 
@@ -21,20 +24,15 @@ pub enum IdentitySource {
     File(PathBuf),
 }
 
-/// What an identity file added to the graph.
-pub struct IdentityImport {
-    pub nodes: usize,
-    pub edges: usize,
-    /// Roles its bindings name that it does not hold.
-    pub missing_roles: usize,
-}
-
 /// Combined graph & hypothesis snapshot loaded from the workspace store.
 #[derive(Clone, Debug)]
 pub struct DualGraphSnapshot {
     pub asset: GraphSnapshot<AssetNode>,
     pub exploration: GraphSnapshot<ExplorationNode>,
     pub hypotheses: Vec<HypothesisRecord>,
+    /// The identity files the workspace keeps, or why they cannot be read: the rest of the
+    /// graph does not need them.
+    pub identity_files: Result<Vec<KeptFile>, String>,
 }
 
 impl Default for DualGraphSnapshot {
@@ -49,6 +47,7 @@ impl Default for DualGraphSnapshot {
                 edges: Vec::new(),
             },
             hypotheses: Vec::new(),
+            identity_files: Ok(Vec::new()),
         }
     }
 }
@@ -76,6 +75,7 @@ impl Host {
                     asset,
                     exploration,
                     hypotheses,
+                    identity_files: IdentityFiles::kept(&store),
                 })
             })
             .await
@@ -143,41 +143,51 @@ impl Host {
         }
     }
 
-    /// Reads an identity file and merges what it names into the asset graph. `principal` is
-    /// who an IAM policy is attached to.
+    /// Reads an identity file, keeps what it says with the workspace's other ones, and makes
+    /// the asset graph say what they say together. `scope` is the cluster a Kubernetes file is
+    /// from, or who an IAM policy is attached to.
     pub fn graph_import_identity(
         &self,
         format: IdentityFormat,
-        principal: String,
+        scope: String,
         source: IdentitySource,
-    ) -> impl Future<Output = Result<IdentityImport, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<IdentityChange, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let bytes = match source {
-                    IdentitySource::Pasted(text) => text.into_bytes(),
+                let (path, bytes) = match source {
+                    IdentitySource::Pasted(text) => (String::new(), text.into_bytes()),
                     IdentitySource::File(path) => {
-                        policy::read_picked_file(&path, MAX_IDENTITY_BYTES)
-                            .map_err(|e| e.to_string())?
+                        let bytes = policy::read_picked_file(&path, MAX_IDENTITY_BYTES)
+                            .map_err(|e| e.to_string())?;
+                        (path.display().to_string(), bytes)
                     }
                 };
-                let file =
-                    read_identity_file(format, &principal, &bytes).map_err(|e| e.to_string())?;
-                let (nodes, edges) = store
-                    .merge_asset_graph(&file.graph, now_ms())
-                    .map_err(|e| format!("save the graph: {e}"))?;
-                Ok(IdentityImport {
-                    nodes,
-                    edges,
-                    missing_roles: file.missing_roles,
-                })
+                let file = IdentityFile::read(format, &scope, &path, &bytes, now_ms())
+                    .map_err(|e| e.to_string())?;
+                IdentityFiles::update(&store, now_ms(), |files| files.put(file))
             })
             .await
             .map_err(|e| e.to_string())?
         }
     }
 
-    /// The shortest path from one asset to another along the graph's connections.
+    /// Takes an identity file, and what only it said, out of the workspace.
+    pub fn graph_remove_identity(
+        &self,
+        file: FileId,
+    ) -> impl Future<Output = Result<IdentityChange, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                IdentityFiles::update(&store, now_ms(), |files| files.remove(&file))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// The shortest way from one identity to another by the rights the identity files give.
     pub fn graph_path(
         &self,
         start: String,
@@ -186,10 +196,10 @@ impl Host {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let graph = store
-                    .load_asset_graph()
-                    .map_err(|e| format!("load asset graph: {e}"))?;
-                Ok(identity_path(&graph, &start, &goal))
+                let graph = IdentityFiles::load(&store)?
+                    .graph()
+                    .map_err(|e| e.to_string())?;
+                Ok(graph.path(&start, &goal))
             })
             .await
             .map_err(|e| e.to_string())?

@@ -4,7 +4,7 @@
 use weft::kit::Tone;
 use weft::{Act, ContextEvent};
 
-use super::host::{IdentityImport, IdentitySource};
+use super::host::IdentitySource;
 use super::model::{
     HypothesisError, build_http_request_for_endpoint, extract_asset_repeater_seed,
     filter_asset_snapshot_dsl, validate_hypothesis,
@@ -14,7 +14,7 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
 use proxy::{ApiImportResult, ImportNote, ImportedApiEndpoint};
-use workflow::IdentityFormat;
+use workflow::{FileId, IdentityChange, IdentityFormat, path_is_certain};
 
 pub fn run_dsl_filter(app: &mut App) {
     let q = app.graph.dsl_query.trim().to_string();
@@ -360,14 +360,18 @@ fn import_identity(app: &mut App, format: IdentityFormat, source: IdentitySource
     app.graph.ingest_busy = true;
     app.graph.import_notes.clear();
     app.graph.last_ingest_report = None;
-    let principal = app.graph.ingest_principal.trim().to_string();
+    let scope = match format {
+        IdentityFormat::Kubernetes => app.graph.ingest_cluster.clone(),
+        IdentityFormat::AwsIam => app.graph.ingest_principal.clone(),
+        IdentityFormat::BloodHound => String::new(),
+    };
     app.spawn(
-        host.graph_import_identity(format, principal, source),
+        host.graph_import_identity(format, scope, source),
         |app, _, result| {
             app.graph.ingest_busy = false;
             match result {
-                Ok(added) => {
-                    let (tone, words) = imported_words(app, &added);
+                Ok(change) => {
+                    let (tone, words) = imported_words(app, &change);
                     app.toast(tone, words);
                     refresh(app);
                 }
@@ -380,21 +384,59 @@ fn import_identity(app: &mut App, format: IdentityFormat, source: IdentitySource
     );
 }
 
-fn imported_words(app: &App, added: &IdentityImport) -> (Tone, String) {
+fn imported_words(app: &App, change: &IdentityChange) -> (Tone, String) {
     let counted = |key: &str, count: usize| app.plural(key, count as f64, &[("count", &count)]);
     let mut words = app.format(
         "graph.ingest.identity_done",
         &[
-            ("nodes", &counted("graph.count.nodes", added.nodes)),
-            ("edges", &counted("graph.count.edges", added.edges)),
+            ("nodes", &counted("graph.count.nodes", change.nodes)),
+            ("edges", &counted("graph.count.edges", change.edges)),
         ],
     );
-    if added.missing_roles == 0 {
+    if change.edges_gone > 0 {
+        words.push(' ');
+        words.push_str(&counted("graph.ingest.edges_gone", change.edges_gone));
+    }
+    if change.missing_roles == 0 {
         return (Tone::Success, words);
     }
     words.push(' ');
-    words.push_str(&counted("graph.ingest.missing_roles", added.missing_roles));
+    words.push_str(&counted("graph.ingest.missing_roles", change.missing_roles));
     (Tone::Warning, words)
+}
+
+/// Takes an identity file out of the workspace, with the rights only it gave.
+pub fn remove_identity(app: &mut App, file: FileId) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if app.graph.ingest_busy {
+        return;
+    }
+    app.graph.ingest_busy = true;
+    let name = file_name(app, &file);
+    app.spawn(host.graph_remove_identity(file), move |app, _, result| {
+        app.graph.ingest_busy = false;
+        match result {
+            Ok(_) => {
+                let words = app.format("graph.ingest.identity_removed", &[("name", &name)]);
+                app.toast(Tone::Success, words);
+                refresh(app);
+            }
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("graph.ingest.identity_not_removed", &[("error", &e)]),
+            ),
+        }
+    });
+}
+
+/// What a kept identity file is called.
+pub(super) fn file_name(app: &App, file: &FileId) -> String {
+    std::path::Path::new(&file.path).file_name().map_or_else(
+        || app.text("graph.ingest.pasted"),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Which end of the attack path a node is made.
@@ -415,6 +457,8 @@ pub fn set_path_end(app: &mut App, end: PathEnd, id: String) {
         *other = None;
     }
     *this = Some(id);
+    // The path between the ends before says nothing of these.
+    route.found = None;
     find_path(app, true);
 }
 
@@ -455,7 +499,12 @@ pub fn find_path(app: &mut App, told: bool) {
                         || app.text("graph.path.none"),
                         |hops| {
                             let steps = hops.len().saturating_sub(1);
-                            app.plural("graph.path.found", steps as f64, &[("count", &steps)])
+                            let key = if path_is_certain(hops) {
+                                "graph.path.found"
+                            } else {
+                                "graph.path.found_possible"
+                            };
+                            app.plural(key, steps as f64, &[("count", &steps)])
                         },
                     );
                     app.toast(Tone::Neutral, words);

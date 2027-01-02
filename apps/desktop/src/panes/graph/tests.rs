@@ -587,7 +587,10 @@ mod window {
         let mut w = window("lines", 3);
         w.press("graph-tabs:3");
         let kind = crate::panes::graph::IngestKind::Kubernetes;
-        w.rt.update(|app, _| app.graph.ingest_kind = kind);
+        w.rt.update(|app, _| {
+            app.graph.ingest_kind = kind;
+            app.graph.ingest_cluster = "prod".to_string();
+        });
         w.settle();
         let choose = |w: &mut Window, bytes: &[u8]| {
             let path = w._temp.path().join("rbac.yaml");
@@ -611,7 +614,10 @@ mod window {
 
         let (tone, text) = choose(&mut w, kind.sample_payload().as_bytes());
         assert_eq!(tone, Tone::Success, "{text}");
-        let (start, goal) = ("k8s:serviceaccount:shop/payments", "k8s:secrets:shop");
+        let (start, goal) = (
+            "k8s:prod:serviceaccount:shop/payments",
+            "k8s:prod:secrets:shop",
+        );
         w.until("the identities", |app| {
             app.graph.asset.nodes.iter().any(|n| n.id == goal)
         });
@@ -633,7 +639,7 @@ mod window {
                 .iter()
                 .map(|h| h.id.clone())
                 .collect();
-        assert_eq!(steps, [start, "k8s:role:shop/secret-reader", goal]);
+        assert_eq!(steps, [start, "k8s:prod:role:shop/secret-reader", goal]);
 
         // Only the path is drawn, until every node is asked for again.
         w.press("graph-path-only");
@@ -643,12 +649,19 @@ mod window {
         w.press("graph-path-step-1");
         assert_eq!(
             w.rt.state().graph.selected_asset_id.as_deref(),
-            Some("k8s:role:shop/secret-reader")
+            Some("k8s:prod:role:shop/secret-reader")
         );
         choose_end(&mut w, goal, "graph-path-start");
         choose_end(&mut w, start, "graph-path-goal");
         w.until("the answer that there is none", |app| {
             app.graph.route.found == Some(None)
+        });
+
+        // The file taken out takes its identities with it, and the path between them.
+        w.press("graph-tabs:3");
+        w.press("graph-identity-remove-0");
+        w.until("the identities gone", |app| {
+            app.graph.asset.nodes.iter().all(|n| n.id != goal) && app.graph.route.start.is_none()
         });
     }
 

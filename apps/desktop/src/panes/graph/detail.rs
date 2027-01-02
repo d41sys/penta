@@ -1,6 +1,7 @@
 //! The side part of a canvas tab: the chosen node (what it is, its metadata, what it connects
 //! to) with a close button, or, while the node list is open and no node is chosen, the list.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use domain::GraphEdgeView;
@@ -15,6 +16,7 @@ use super::model::{
 use super::{asset_message, drawn_count, marker};
 use crate::App;
 use ui::{self, FadeScroll, Kind, Parts, Surface, Tokens, grid, space, text as role};
+use workflow::{Doubt, PathHop};
 
 /// How many connections the part lists before it says how many more there are.
 const CONNECTIONS_MAX: usize = 24;
@@ -215,7 +217,11 @@ fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
     });
     Some((
         head,
-        vec![path_section(app, cx, id), metadata, connections],
+        workflow::is_identity(node)
+            .then(|| path_section(app, cx, id))
+            .into_iter()
+            .chain([metadata, connections])
+            .collect(),
         actions,
     ))
 }
@@ -307,26 +313,30 @@ fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
                     hop.id.clone(),
                 )
             }))
-            .child(on_inset(
-                cx,
-                "graph-path-show",
-                vec![
-                    row().w_full().child(
-                        ui::button(
-                            cx,
-                            "graph-path-only",
-                            cx.text(if only {
-                                "graph.path.show_all"
-                            } else {
-                                "graph.path.show_only"
-                            }),
-                            Kind::Quiet,
-                        )
-                        .on_press(move |app: &mut App, _| actions::show_path_only(app, !only))
-                        .build(cx),
-                    ),
-                ],
-            ));
+            .child(
+                on_inset(
+                    cx,
+                    "graph-path-show",
+                    vec![
+                        depends_on(cx, hops),
+                        row().w_full().child(
+                            ui::button(
+                                cx,
+                                "graph-path-only",
+                                cx.text(if only {
+                                    "graph.path.show_all"
+                                } else {
+                                    "graph.path.show_only"
+                                }),
+                                Kind::Quiet,
+                            )
+                            .on_press(move |app: &mut App, _| actions::show_path_only(app, !only))
+                            .build(cx),
+                        ),
+                    ],
+                )
+                .gap(space::MD),
+            );
     }
     section(
         cx,
@@ -335,6 +345,44 @@ fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
         count.as_deref(),
         content,
     )
+}
+
+/// What the steps of a possible path depend on, each with the steps it holds for.
+fn depends_on(cx: &Cx, hops: &[PathHop]) -> El<App> {
+    let t = cx.theme();
+    let mut steps: BTreeMap<Doubt, Vec<String>> = BTreeMap::new();
+    for (i, hop) in hops.iter().enumerate() {
+        for doubt in &hop.doubts {
+            steps.entry(*doubt).or_default().push((i + 1).to_string());
+        }
+    }
+    if steps.is_empty() {
+        return role::body(t, cx.text("graph.path.certain"))
+            .key("graph-path-doubts")
+            .w_full();
+    }
+    col()
+        .key("graph-path-doubts")
+        .w_full()
+        .gap(space::XS)
+        .child(role::body_strong(t, cx.text("graph.path.possible")))
+        .children(steps.into_iter().map(|(doubt, at)| {
+            let why = cx.text(match doubt {
+                Doubt::Condition => "graph.path.doubt.condition",
+                Doubt::Trust => "graph.path.doubt.trust",
+                Doubt::PassRole => "graph.path.doubt.pass_role",
+                Doubt::Setup => "graph.path.doubt.setup",
+                Doubt::Pod => "graph.path.doubt.pod",
+                Doubt::Certificates => "graph.path.doubt.certificates",
+                Doubt::Crack => "graph.path.doubt.crack",
+                Doubt::OtherPolicies => "graph.path.doubt.other_policies",
+            });
+            let line = cx.format(
+                "graph.path.doubt_at",
+                &[("steps", &at.join(", ")), ("why", &why)],
+            );
+            role::body(t, line).w_full()
+        }))
 }
 
 /// A row that names a node, with `lead` before it and how it is linked after it; pressing it

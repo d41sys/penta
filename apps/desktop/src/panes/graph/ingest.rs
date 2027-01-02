@@ -4,13 +4,14 @@ use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, row};
 
 use super::OpenMenu;
 use super::actions::{
-    IDENTITY_FILE, enrich_host, imported_message, open_menu, run_ingest, send_to_repeater,
-    set_auto_enrich,
+    IDENTITY_FILE, enrich_host, file_name, imported_message, open_menu, remove_identity,
+    run_ingest, send_to_repeater, set_auto_enrich,
 };
-use super::model::IngestKind;
+use super::model::{IngestKind, SAMPLE_CLUSTER, SAMPLE_PRINCIPAL};
 use crate::App;
 use crate::panes::api_file;
 use ui::{self, FadeScroll, Kind, Surface, Tokens, form, space, text as role};
+use workflow::KeptFile;
 
 /// The format of a report in the words the Format choice uses.
 fn format_words(format: &str) -> String {
@@ -18,6 +19,68 @@ fn format_words(format: &str) -> String {
         .into_iter()
         .find(|k| k.scan_format().is_some_and(|f| f.as_str() == format))
         .map_or_else(|| format.to_string(), |k| k.label().to_string())
+}
+
+/// The identity files the workspace keeps, each with a button that takes it out.
+fn identity_files(app: &App, cx: &Cx) -> Option<El<App>> {
+    let t = cx.theme();
+    let rows = match &app.graph.identity_files {
+        Ok(files) if files.is_empty() => return None,
+        Ok(files) => files
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, file)| identity_file(app, cx, i, file))
+            .collect(),
+        Err(e) => vec![role::body(t, e.clone()).w_full()],
+    };
+    Some(form::group(
+        cx,
+        "graph-ingest-identities",
+        cx.text("graph.ingest.identity_files"),
+        Some(ui::info(
+            cx,
+            "graph-ingest-identities-help",
+            cx.text("graph.ingest.identity_files_help"),
+        )),
+        rows,
+    ))
+}
+
+fn identity_file(app: &App, cx: &Cx, at: usize, file: &KeptFile) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let name = file_name(app, &file.id);
+    let about = if file.id.scope.is_empty() {
+        ui::utc_stamp(file.read_ms)
+    } else {
+        format!("{}, {}", file.id.scope, ui::utc_stamp(file.read_ms))
+    };
+    let full = if file.id.path.is_empty() {
+        name.clone()
+    } else {
+        file.id.path.clone()
+    };
+    let id = file.id.clone();
+    row()
+        .key(format!("graph-identity-file-{at}"))
+        .w_full()
+        .h(tk.row_h)
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(role::data(t, name).tooltip(full).min_w(0.0).grow(1.0))
+        .child(role::label(t, about.clone()).tooltip(about).min_w(0.0))
+        .child(
+            ui::icon_button(
+                cx,
+                &format!("graph-identity-remove-{at}"),
+                cx.text("graph.ingest.identity_remove"),
+                Builtin::Trash,
+            )
+            .disabled(app.graph.ingest_busy)
+            .on_press(move |app: &mut App, _| remove_identity(app, id.clone()))
+            .build(cx),
+        )
 }
 
 pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -75,6 +138,18 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ));
     }
+    if g.ingest_kind == IngestKind::Kubernetes {
+        let label = cx.text("graph.ingest.cluster");
+        let cluster = ui::field(cx, "graph-ingest-cluster", label, g.ingest_cluster.clone())
+            .placeholder(SAMPLE_CLUSTER)
+            .on_change(|app: &mut App, _, v| app.graph.ingest_cluster = v)
+            .build(cx)
+            .w_full();
+        cells.push((
+            form::Width::Medium,
+            form::field(cx, "graph-ingest-cluster-row", label, cluster),
+        ));
+    }
     if g.ingest_kind == IngestKind::AwsIam {
         let label = cx.text("graph.ingest.principal");
         let principal = ui::field(
@@ -83,7 +158,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             label,
             g.ingest_principal.clone(),
         )
-        .placeholder("arn:aws:iam::123456789012:role/payments")
+        .placeholder(SAMPLE_PRINCIPAL)
         .on_change(|app: &mut App, _, v| app.graph.ingest_principal = v)
         .build(cx)
         .w_full();
@@ -115,8 +190,16 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 Kind::Quiet,
             )
             .on_press(|app: &mut App, _| {
-                let sample = app.graph.ingest_kind.sample_payload();
-                app.graph.ingest_payload = sample.to_string();
+                let g = &mut app.graph;
+                g.ingest_payload = g.ingest_kind.sample_payload().to_string();
+                let (scope, sample) = match g.ingest_kind {
+                    IngestKind::Kubernetes => (&mut g.ingest_cluster, SAMPLE_CLUSTER),
+                    IngestKind::AwsIam => (&mut g.ingest_principal, SAMPLE_PRINCIPAL),
+                    _ => return,
+                };
+                if scope.trim().is_empty() {
+                    *scope = sample.to_string();
+                }
             })
             .build(cx),
         )
@@ -177,6 +260,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         [form::grid(cx, inner, cells), actions, auto],
     )];
 
+    parts.extend(identity_files(app, cx));
     if let Some(rep) = &g.last_ingest_report {
         let findings = format!(
             "+{}{}",

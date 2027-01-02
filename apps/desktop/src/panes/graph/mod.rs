@@ -30,7 +30,7 @@ use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, Search
 use proxy::ImportedApiEndpoint;
 use weft::kit::{ContextMenu, ContextMenuModel};
 use weft::{Act, Cx, El, KeyEvent, Path, Strings, col, el};
-use workflow::PathHop;
+use workflow::{KeptFile, PathHop};
 
 use crate::App;
 use crate::host::now_ms;
@@ -200,6 +200,10 @@ pub struct State {
     ingest_base_url: String,
     /// Who the IAM policy to import is attached to.
     ingest_principal: String,
+    /// The cluster the Kubernetes file to import is from.
+    ingest_cluster: String,
+    /// The identity files the workspace keeps, or why they cannot be read.
+    identity_files: Result<Vec<KeptFile>, String>,
     pub(in crate::panes) ingest_payload: String,
     ingest_busy: bool,
     imported_endpoints: Vec<ImportedApiEndpoint>,
@@ -264,6 +268,8 @@ impl Default for State {
             ingest_kind: IngestKind::ApiSchema,
             ingest_base_url: String::new(),
             ingest_principal: String::new(),
+            ingest_cluster: String::new(),
+            identity_files: Ok(Vec::new()),
             ingest_payload: IngestKind::ApiSchema.sample_payload().to_string(),
             ingest_busy: false,
             imported_endpoints: Vec::new(),
@@ -479,6 +485,7 @@ pub fn refresh(app: &mut App) {
                 g.asset = Arc::new(snap.asset);
                 g.exploration = Arc::new(snap.exploration);
                 g.hypotheses = snap.hypotheses;
+                g.identity_files = snap.identity_files;
                 if !g.dsl_query.trim().is_empty() && g.dsl_matches.is_some() {
                     match filter_asset_snapshot_dsl(&g.asset, &g.dsl_query) {
                         Ok(res) => {
@@ -501,6 +508,13 @@ pub fn refresh(app: &mut App) {
                     .is_some_and(|id| !g.exploration.nodes.iter().any(|n| n.id == id))
                 {
                     g.selected_exploration_id = None;
+                }
+                let gone = [&g.route.start, &g.route.goal]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| !g.asset.nodes.iter().any(|n| n.id == *id));
+                if gone {
+                    g.route = Route::default();
                 }
                 g.touched();
                 actions::find_path(app, false);

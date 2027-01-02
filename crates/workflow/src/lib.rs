@@ -54,7 +54,8 @@ pub use cross_plane::{
     probe_tls_endpoint_cbom,
 };
 pub use detection_coverage::{
-    Basis, DetectionCoverage, DetectionOutcome, RuleProof, TechniqueCoverage, attack_id, sigma_stub,
+    Basis, DetectionCoverage, DetectionOutcome, RuleProof, RuleResult, RunProofs,
+    TechniqueCoverage, attack_id, sigma_stub,
 };
 pub use detection_runner::{
     DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
@@ -81,8 +82,8 @@ pub use eval_inspect::{
     run_eval_suite_replay, run_eval_suite_with_backend,
 };
 pub use identity_path::{
-    IdentityFile, IdentityFileError, IdentityFormat, MAX_IDENTITY_BYTES, PathHop, identity_path,
-    read_identity_file,
+    Doubt, FileId, IdentityChange, IdentityFile, IdentityFileError, IdentityFiles, IdentityFormat,
+    IdentityGraph, KeptFile, MAX_IDENTITY_BYTES, PathHop, is_identity, path_is_certain,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,

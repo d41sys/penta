@@ -1,0 +1,804 @@
+//! AWS IAM: what policies let a user, group or role become or read. The policies of every file
+//! count together, so a Deny in one closes what another opens, and a role is assumed only when
+//! its trust policy, where a file holds it, lets the identity in.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use domain::AssetKind;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{Doubt, End, IdentityFileError, Links, MAX_POLICY_BYTES, broken, strings, text_at};
+
+/// The actions that let an identity become another one or read what it guards. Every other
+/// action of a policy is left out.
+const ACTIONS: &[&str] = &[
+    ASSUME,
+    "iam:passrole",
+    "iam:updateassumerolepolicy",
+    "iam:attachrolepolicy",
+    "iam:putrolepolicy",
+    "iam:attachuserpolicy",
+    "iam:putuserpolicy",
+    "iam:attachgrouppolicy",
+    "iam:putgrouppolicy",
+    "iam:createaccesskey",
+    "iam:createloginprofile",
+    "iam:updateloginprofile",
+    "iam:addusertogroup",
+    NEW_VERSION,
+    READ_SECRET,
+    DECRYPT,
+];
+const ASSUME: &str = "sts:assumerole";
+const WEB_IDENTITY: &str = "sts:assumerolewithwebidentity";
+const NEW_VERSION: &str = "iam:createpolicyversion";
+const READ_SECRET: &str = "secretsmanager:getsecretvalue";
+const DECRYPT: &str = "kms:decrypt";
+/// The most statements are held against identities before the files are called too many.
+const MAX_WORK: usize = 20_000_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Facts {
+    /// Users, groups and roles the file holds.
+    identities: Vec<String>,
+    statements: Vec<Statement>,
+    trusts: Vec<Trust>,
+    /// A user and a group it is in.
+    members: Vec<(String, String)>,
+}
+
+/// One statement of a policy `who` has, cut down to [`ACTIONS`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Statement {
+    who: String,
+    allow: bool,
+    conditional: bool,
+    actions: Vec<String>,
+    resources: Vec<String>,
+    not_resources: Vec<String>,
+}
+
+/// A role's trust policy: who may assume it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Trust {
+    role: String,
+    statements: Vec<TrustStatement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct TrustStatement {
+    allow: bool,
+    conditional: bool,
+    /// For `sts:AssumeRole`, and for `sts:AssumeRoleWithWebIdentity`.
+    assume: bool,
+    web: bool,
+    /// The AWS principals, as written.
+    principals: Vec<String>,
+    /// It names who it does not hold for (`NotPrincipal`).
+    all_but: bool,
+    /// It names an identity provider.
+    provider: bool,
+    /// The subjects its condition asks of a web identity; none when it asks for none.
+    subjects: Option<Vec<String>>,
+}
+
+/// Whether the policies of an identity allow an action.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Denied,
+    /// No statement speaks of it.
+    Silent,
+    Allowed {
+        conditional: bool,
+    },
+}
+
+/// Whether a trust policy lets an identity assume the role.
+enum Lets {
+    No,
+    /// It names the identity itself, which is enough within one account.
+    Named {
+        conditional: bool,
+    },
+    /// It names the account, and the identity's own policies decide.
+    Account {
+        conditional: bool,
+    },
+}
+
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut from) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            from = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(at) = star {
+            pi = at + 1;
+            from += 1;
+            ti = from;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == b'*')
+}
+
+fn matches_any(patterns: &[String], text: &str) -> bool {
+    patterns.iter().any(|p| wildcard_match_ci(p, text))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    User,
+    Group,
+    Role,
+}
+
+/// The account and kind of the one user, group or role `arn` names.
+fn identity(arn: &str) -> Option<(&str, Kind)> {
+    if arn.contains(['*', '?', '$']) {
+        return None;
+    }
+    let mut parts = arn.splitn(6, ':');
+    let (Some("arn"), Some(_), Some("iam"), Some(_), Some(account), Some(what)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    let (kind, name) = what.split_once('/')?;
+    let kind = match kind {
+        "user" => Kind::User,
+        "group" => Kind::Group,
+        "role" => Kind::Role,
+        _ => return None,
+    };
+    (!account.is_empty() && !name.is_empty()).then_some((account, kind))
+}
+
+fn account_of(arn: &str) -> &str {
+    arn.split(':').nth(4).unwrap_or("")
+}
+
+// ---- Reading ------------------------------------------------------------------------------
+
+/// Reads one policy document, bare or as `aws iam get-policy-version` and `get-role-policy`
+/// print it, which is attached to `principal`; or a file that says itself who has what, from
+/// `aws iam get-account-authorization-details` or `get-role`.
+pub(super) fn read(principal: &str, text: &str) -> Result<Facts, IdentityFileError> {
+    let value: Value = serde_json::from_str(text).map_err(broken)?;
+    let mut facts = Facts::default();
+    let lists = ["UserDetailList", "GroupDetailList", "RoleDetailList"];
+    if lists.iter().any(|l| value.get(l).is_some()) {
+        read_account(&value, &mut facts)?;
+    } else if let Some(role) = value.get("Role") {
+        read_role(role, &mut facts)?;
+    } else {
+        // Each statement is held against each other one, and AWS stops at ten kilobytes.
+        if text.len() > MAX_POLICY_BYTES {
+            return Err(IdentityFileError::TooLarge(MAX_POLICY_BYTES as u64));
+        }
+        let policy = ["/PolicyVersion/Document", "/PolicyDocument"]
+            .iter()
+            .find_map(|p| value.pointer(p))
+            .unwrap_or(&value);
+        let statements = statements_of(policy)?;
+        if identity(principal).is_none() {
+            return Err(IdentityFileError::NoPrincipal);
+        }
+        facts.identities.push(principal.to_string());
+        add_policy(principal, &statements, &mut facts);
+    }
+    if facts == Facts::default() {
+        return Err(IdentityFileError::NoIdentities);
+    }
+    Ok(facts)
+}
+
+fn statements_of(policy: &Value) -> Result<Vec<Value>, IdentityFileError> {
+    // The API hands a document out as text; the AWS CLI has already read it.
+    let parsed;
+    let policy = match policy {
+        Value::String(text) => {
+            parsed = serde_json::from_str(text).map_err(|_| {
+                broken(
+                    "a policy in it is URL-encoded; export it with the AWS CLI, which decodes it",
+                )
+            })?;
+            &parsed
+        }
+        other => other,
+    };
+    match policy.get("Statement") {
+        Some(Value::Array(list)) => Ok(list.clone()),
+        Some(one @ Value::Object(_)) => Ok(vec![one.clone()]),
+        _ => Err(broken("it has no Statement, so it is not an IAM policy")),
+    }
+}
+
+/// Whether the statement allows; none when it says neither.
+fn effect(statement: &Value) -> Option<bool> {
+    let effect = text_at(statement, "/Effect")?;
+    if effect.eq_ignore_ascii_case("Allow") {
+        Some(true)
+    } else {
+        effect.eq_ignore_ascii_case("Deny").then_some(false)
+    }
+}
+
+/// Whether the statement is about `action`.
+fn names_action(statement: &Value, action: &str) -> bool {
+    let but = strings(statement.get("NotAction"));
+    if but.is_empty() {
+        matches_any(&strings(statement.get("Action")), action)
+    } else {
+        !matches_any(&but, action)
+    }
+}
+
+fn add_policy(who: &str, statements: &[Value], facts: &mut Facts) {
+    for statement in statements {
+        let Some(allow) = effect(statement) else {
+            continue;
+        };
+        let actions: Vec<String> = ACTIONS
+            .iter()
+            .filter(|a| names_action(statement, a))
+            .map(ToString::to_string)
+            .collect();
+        if actions.is_empty() {
+            continue;
+        }
+        facts.statements.push(Statement {
+            who: who.to_string(),
+            allow,
+            conditional: statement.get("Condition").is_some(),
+            actions,
+            resources: strings(statement.get("Resource")),
+            not_resources: strings(statement.get("NotResource")),
+        });
+    }
+}
+
+fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
+    let mut policies: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for policy in list(value, "Policies") {
+        let current = list(policy, "PolicyVersionList")
+            .find(|v| v.get("IsDefaultVersion").and_then(Value::as_bool) == Some(true));
+        if let (Some(arn), Some(document)) = (
+            text_at(policy, "/Arn"),
+            current.and_then(|v| v.get("Document")),
+        ) {
+            policies.insert(arn, statements_of(document)?);
+        }
+    }
+    let groups: BTreeMap<&str, &str> = list(value, "GroupDetailList")
+        .filter_map(|g| Some((text_at(g, "/GroupName")?, text_at(g, "/Arn")?)))
+        .collect();
+    for (details, inline) in [
+        ("UserDetailList", "UserPolicyList"),
+        ("GroupDetailList", "GroupPolicyList"),
+        ("RoleDetailList", "RolePolicyList"),
+    ] {
+        for item in list(value, details) {
+            let Some(who) = text_at(item, "/Arn").filter(|arn| identity(arn).is_some()) else {
+                continue;
+            };
+            facts.identities.push(who.to_string());
+            for policy in list(item, inline) {
+                if let Some(document) = policy.get("PolicyDocument") {
+                    add_policy(who, &statements_of(document)?, facts);
+                }
+            }
+            for attached in list(item, "AttachedManagedPolicies") {
+                if let Some(statements) =
+                    text_at(attached, "/PolicyArn").and_then(|arn| policies.get(arn))
+                {
+                    add_policy(who, statements, facts);
+                }
+            }
+            for group in strings(item.get("GroupList")) {
+                if let Some(arn) = groups.get(group.as_str()) {
+                    facts.members.push((who.to_string(), (*arn).to_string()));
+                }
+            }
+            if details == "RoleDetailList" {
+                add_trust(who, item, facts)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_role(role: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
+    let arn = text_at(role, "/Arn")
+        .filter(|arn| identity(arn).is_some())
+        .ok_or_else(|| broken("its role has no ARN"))?;
+    facts.identities.push(arn.to_string());
+    add_trust(arn, role, facts)
+}
+
+fn add_trust(arn: &str, role: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
+    let Some(document) = role.get("AssumeRolePolicyDocument") else {
+        return Ok(());
+    };
+    let statements = statements_of(document)?
+        .iter()
+        .filter_map(|s| {
+            let principals = match s.get("Principal") {
+                Some(Value::String(all)) => vec![all.clone()],
+                Some(principal) => strings(principal.get("AWS")),
+                None => Vec::new(),
+            };
+            Some(TrustStatement {
+                allow: effect(s)?,
+                conditional: s.get("Condition").is_some(),
+                assume: names_action(s, ASSUME),
+                web: names_action(s, WEB_IDENTITY),
+                principals,
+                all_but: s.get("NotPrincipal").is_some(),
+                provider: s.pointer("/Principal/Federated").is_some(),
+                subjects: web_subjects(s),
+            })
+        })
+        .collect();
+    facts.trusts.push(Trust {
+        role: arn.to_string(),
+        statements,
+    });
+    Ok(())
+}
+
+/// The subjects a trust statement's condition asks for (`<provider>:sub`).
+fn web_subjects(statement: &Value) -> Option<Vec<String>> {
+    let tests = statement.get("Condition")?.as_object()?;
+    tests
+        .iter()
+        .filter(|(test, _)| {
+            test.eq_ignore_ascii_case("StringEquals") || test.eq_ignore_ascii_case("StringLike")
+        })
+        .filter_map(|(_, keys)| keys.as_object())
+        .flatten()
+        .find(|(key, _)| key.to_ascii_lowercase().ends_with(":sub"))
+        .map(|(_, subjects)| strings(Some(subjects)))
+}
+
+impl Facts {
+    /// Whether this is what one policy attached to `principal` says.
+    pub(super) fn is_of(&self, principal: &str) -> bool {
+        self.identities.len() == 1
+            && self.identities[0] == principal
+            && self.trusts.is_empty()
+            && self.members.is_empty()
+    }
+}
+
+// ---- Joining ------------------------------------------------------------------------------
+
+/// What every AWS file says, by identity.
+pub(super) struct World<'a> {
+    known: BTreeSet<&'a str>,
+    statements: BTreeMap<&'a str, Vec<&'a Statement>>,
+    trusts: BTreeMap<&'a str, &'a Trust>,
+    groups: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> World<'a> {
+    /// `files` with the newest last; `named` are roles other files name.
+    pub(super) fn new(files: &[&'a Facts], named: impl Iterator<Item = &'a str>) -> Self {
+        let mut world = Self {
+            known: named.filter(|arn| identity(arn).is_some()).collect(),
+            statements: BTreeMap::new(),
+            trusts: BTreeMap::new(),
+            groups: BTreeMap::new(),
+        };
+        for facts in files {
+            world
+                .known
+                .extend(facts.identities.iter().map(String::as_str));
+            for statement in &facts.statements {
+                let who = statement.who.as_str();
+                world.statements.entry(who).or_default().push(statement);
+                world.known.extend(
+                    statement
+                        .resources
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|r| statement.allow && identity(r).is_some()),
+                );
+            }
+            for trust in &facts.trusts {
+                world.trusts.insert(&trust.role, trust);
+                world.known.extend(
+                    trust
+                        .statements
+                        .iter()
+                        .flat_map(|s| &s.principals)
+                        .map(String::as_str)
+                        .filter(|p| identity(p).is_some()),
+                );
+            }
+            for (user, group) in &facts.members {
+                world.groups.entry(user).or_default().insert(group);
+            }
+        }
+        world
+    }
+
+    pub(super) fn end(arn: &str) -> End {
+        End::new(format!("aws:iam:{arn}"), AssetKind::IdentityPrincipal, arn)
+    }
+
+    /// What stands between the Kubernetes account `user` and `role`; none when the role's trust
+    /// policy does not let it in at all.
+    pub(super) fn web_identity(&self, role: &str, user: &str) -> Option<Doubt> {
+        let Some(trust) = self.trusts.get(role) else {
+            return Some(Doubt::Trust);
+        };
+        trust
+            .statements
+            .iter()
+            .any(|s| {
+                s.allow
+                    && s.web
+                    && s.provider
+                    && s.subjects.as_ref().is_none_or(|of| matches_any(of, user))
+            })
+            .then_some(Doubt::Condition)
+    }
+
+    /// The statements that hold for `who`: its own and its groups'.
+    fn held_by(&self, who: &str) -> Vec<&'a Statement> {
+        let groups = self.groups.get(who).into_iter().flatten().copied();
+        std::iter::once(who)
+            .chain(groups)
+            .filter_map(|of| self.statements.get(of))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    pub(super) fn join(&self, links: &mut Links) -> Result<(), IdentityFileError> {
+        let mut work = 0usize;
+        let mut admins: BTreeSet<&str> = BTreeSet::new();
+        let secrets = self.exact_secrets();
+        for &who in &self.known {
+            links.node(&Self::end(who));
+            let held = self.held_by(who);
+            work = work.saturating_add(held.len().saturating_mul(self.known.len()));
+            if work > MAX_WORK {
+                return Err(IdentityFileError::TooMany);
+            }
+            let Some((account, kind)) = identity(who) else {
+                continue;
+            };
+            for &target in self.known.iter().filter(|t| **t != who) {
+                self.reach(who, account, kind, &held, target, links);
+            }
+            if held.is_empty() {
+                continue;
+            }
+            if let Some(doubts) = self.becomes_admin(who, kind, &held) {
+                admins.insert(account);
+                links.add(&Self::end(who), &admin(account), "aws_iam_admin", &doubts);
+            }
+            read_guarded(who, account, &held, &secrets, links);
+        }
+        for account in admins {
+            let from = admin(account);
+            for &who in &self.known {
+                // AWS alone may change the roles it links to its own services.
+                if account_of(who) == account && !who.contains(":role/aws-service-role/") {
+                    links.add(&from, &Self::end(who), "aws_admin_includes", &[]);
+                }
+            }
+            for secret in secrets.iter().filter(|s| account_of(s) == account) {
+                links.add(
+                    &from,
+                    &guarded(secret, READ_SECRET),
+                    "aws_admin_includes",
+                    &[],
+                );
+            }
+            let all = all_guarded(account, "*", READ_SECRET);
+            if links.has(&all) {
+                links.add(&from, &all, "aws_admin_includes", &[]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Links `who` to `target` by each right that lets it act as that identity.
+    fn reach(
+        &self,
+        who: &str,
+        account: &str,
+        kind: Kind,
+        held: &[&Statement],
+        target: &str,
+        links: &mut Links,
+    ) {
+        let Some((home, what)) = identity(target) else {
+            return;
+        };
+        let (from, to) = (Self::end(who), Self::end(target));
+        if what == Kind::Role
+            && let Some(doubts) = self.assumes(who, account == home, held, target)
+        {
+            links.add(&from, &to, "aws_sts_assumerole", &doubts);
+        }
+        if account != home || held.is_empty() {
+            return;
+        }
+        let rights: &[(&str, &[Doubt])] = match what {
+            Kind::Role => &[
+                ("iam:updateassumerolepolicy", &[]),
+                ("iam:passrole", &[Doubt::PassRole]),
+            ],
+            Kind::User => &[
+                ("iam:createaccesskey", &[]),
+                ("iam:createloginprofile", &[Doubt::Setup]),
+                ("iam:updateloginprofile", &[Doubt::Setup]),
+            ],
+            Kind::Group if kind == Kind::User => &[("iam:addusertogroup", &[])],
+            Kind::Group => &[],
+        };
+        for (action, doubts) in rights {
+            if let Verdict::Allowed { conditional } = verdict(held, action, target) {
+                let relation = format!("aws_{}", action.replace(':', "_"));
+                links.add(&from, &to, &relation, &with(doubts, conditional));
+            }
+        }
+    }
+
+    fn assumes(
+        &self,
+        who: &str,
+        same_account: bool,
+        held: &[&Statement],
+        role: &str,
+    ) -> Option<Vec<Doubt>> {
+        let own = verdict(held, ASSUME, role);
+        let Some(trust) = self.trusts.get(role) else {
+            return match own {
+                Verdict::Allowed { conditional } => Some(with(&[Doubt::Trust], conditional)),
+                Verdict::Denied | Verdict::Silent => None,
+            };
+        };
+        match (trust.lets(who), own) {
+            (Lets::Named { conditional }, Verdict::Silent) if same_account => {
+                Some(with(&[], conditional))
+            }
+            (
+                Lets::Named { conditional } | Lets::Account { conditional },
+                Verdict::Allowed { conditional: own },
+            ) => Some(with(&[], conditional || own)),
+            _ => None,
+        }
+    }
+
+    /// What stands between `who` and every right in its account; none when it cannot get there.
+    fn becomes_admin(&self, who: &str, kind: Kind, held: &[&Statement]) -> Option<Vec<Doubt>> {
+        let own: &[&str] = match kind {
+            Kind::User => &["iam:attachuserpolicy", "iam:putuserpolicy"],
+            Kind::Role => &["iam:attachrolepolicy", "iam:putrolepolicy"],
+            Kind::Group => &[],
+        };
+        let groups: Vec<&str> = if kind == Kind::Group {
+            vec![who]
+        } else {
+            self.groups
+                .get(who)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let grants = own
+            .iter()
+            .map(|action| (*action, who))
+            .chain(groups.iter().flat_map(|group| {
+                ["iam:attachgrouppolicy", "iam:putgrouppolicy"].map(|action| (action, *group))
+            }))
+            .filter_map(|(action, target)| match verdict(held, action, target) {
+                Verdict::Allowed { conditional } => Some(with(&[], conditional)),
+                Verdict::Denied | Verdict::Silent => None,
+            });
+        // A new version of a policy it has itself; which ones those are, not every file says.
+        let rewrites = held
+            .iter()
+            .filter(|s| s.allow && s.actions.iter().any(|a| a == NEW_VERSION))
+            .flat_map(|s| s.targets())
+            .filter_map(|policy| match verdict(held, NEW_VERSION, policy) {
+                Verdict::Allowed { conditional } => Some(with(&[Doubt::Setup], conditional)),
+                Verdict::Denied | Verdict::Silent => None,
+            });
+        grants.chain(rewrites).min_by_key(Vec::len)
+    }
+
+    /// The secrets policies name one by one.
+    fn exact_secrets(&self) -> BTreeSet<&'a str> {
+        self.statements
+            .values()
+            .flatten()
+            .filter(|s| s.allow)
+            .flat_map(|s| &s.resources)
+            .map(String::as_str)
+            .filter(|r| r.contains(":secretsmanager:") && !r.contains(['*', '?', '$']))
+            .collect()
+    }
+}
+
+/// `doubts`, and that other policies may deny it, which no file can rule out.
+fn with(doubts: &[Doubt], conditional: bool) -> Vec<Doubt> {
+    let mut all = doubts.to_vec();
+    if conditional {
+        all.push(Doubt::Condition);
+    }
+    all.push(Doubt::OtherPolicies);
+    all
+}
+
+fn admin(account: &str) -> End {
+    End::new(
+        format!("aws:admin:{account}"),
+        AssetKind::IdentityPrincipal,
+        format!("AWS admin ({account})"),
+    )
+}
+
+/// One secret or key, by its ARN.
+fn guarded(arn: &str, action: &str) -> End {
+    let kind = if action == READ_SECRET {
+        AssetKind::ExposedSecret
+    } else {
+        AssetKind::CloudResource
+    };
+    End::new(format!("aws:resource:{arn}"), kind, arn)
+}
+
+/// The secrets or keys of `account` that `pattern` covers.
+fn all_guarded(account: &str, pattern: &str, action: &str) -> End {
+    let (what, kind, title) = if action == READ_SECRET {
+        ("secrets", AssetKind::ExposedSecret, "AWS secrets")
+    } else {
+        ("keys", AssetKind::CloudResource, "AWS keys")
+    };
+    End::new(
+        format!("aws:{what}:{account}:{pattern}"),
+        kind,
+        format!("{title} {pattern} ({account})"),
+    )
+}
+
+/// Links `who` to the secrets and keys it may use.
+fn read_guarded(
+    who: &str,
+    account: &str,
+    held: &[&Statement],
+    secrets: &BTreeSet<&str>,
+    links: &mut Links,
+) {
+    let from = World::end(who);
+    for action in [READ_SECRET, DECRYPT] {
+        let relation = format!("aws_{}", action.replace(':', "_"));
+        let allowed = held
+            .iter()
+            .filter(|s| s.allow && s.actions.iter().any(|a| a == action));
+        for pattern in allowed.flat_map(|s| s.targets()) {
+            let Verdict::Allowed { conditional } = verdict(held, action, pattern) else {
+                continue;
+            };
+            let to = if pattern.contains(['*', '?', '$']) {
+                all_guarded(account, pattern, action)
+            } else {
+                guarded(pattern, action)
+            };
+            links.add(&from, &to, &relation, &with(&[], conditional));
+        }
+        if action == READ_SECRET {
+            for secret in secrets {
+                if let Verdict::Allowed { conditional } = verdict(held, action, secret) {
+                    let to = guarded(secret, action);
+                    links.add(&from, &to, &relation, &with(&[], conditional));
+                }
+            }
+        }
+    }
+}
+
+impl Statement {
+    fn covers(&self, resource: &str) -> bool {
+        if !self.resources.is_empty() {
+            matches_any(&self.resources, resource)
+        } else {
+            !matches_any(&self.not_resources, resource)
+        }
+    }
+
+    /// The resources it names; all of them when it names none.
+    fn targets(&self) -> impl Iterator<Item = &str> {
+        let all = self.resources.is_empty().then_some("*");
+        self.resources.iter().map(String::as_str).chain(all)
+    }
+}
+
+/// What `held` says of `action` on `resource`: a Deny counts over every Allow, and one that
+/// holds only under a condition leaves the way open under another.
+fn verdict(held: &[&Statement], action: &str, resource: &str) -> Verdict {
+    let (mut allowed, mut free, mut doubtful) = (false, false, false);
+    for statement in held {
+        if !statement.actions.iter().any(|a| a == action) || !statement.covers(resource) {
+            continue;
+        }
+        match (statement.allow, statement.conditional) {
+            (false, false) => return Verdict::Denied,
+            (false, true) => doubtful = true,
+            (true, conditional) => {
+                allowed = true;
+                free |= !conditional;
+            }
+        }
+    }
+    if allowed {
+        Verdict::Allowed {
+            conditional: doubtful || !free,
+        }
+    } else {
+        Verdict::Silent
+    }
+}
+
+impl Trust {
+    fn lets(&self, who: &str) -> Lets {
+        let account = account_of(who);
+        let (mut named, mut whole, mut doubtful) = (None, None, false);
+        for s in self.statements.iter().filter(|s| s.assume) {
+            let by_name = s.principals.iter().any(|p| p == who);
+            let by_account = s.principals.iter().any(|p| {
+                p == "*" || p == account || (p.ends_with(":root") && account_of(p) == account)
+            });
+            if !s.allow {
+                match (by_name || by_account, s.all_but || s.conditional) {
+                    (true, false) => return Lets::No,
+                    (false, false) => {}
+                    _ => doubtful = true,
+                }
+                continue;
+            }
+            for (found, holds) in [(&mut named, by_name), (&mut whole, by_account)] {
+                if holds {
+                    *found = Some(s.conditional && found.unwrap_or(true));
+                }
+            }
+        }
+        match (named, whole) {
+            (Some(conditional), _) => Lets::Named {
+                conditional: conditional || doubtful,
+            },
+            (None, Some(conditional)) => Lets::Account {
+                conditional: conditional || doubtful,
+            },
+            (None, None) => Lets::No,
+        }
+    }
+}

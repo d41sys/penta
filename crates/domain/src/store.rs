@@ -1888,39 +1888,57 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Writes `graph` into the asset graph in one transaction: all of it, or nothing. A node
-    /// whose label is its id's own tail has no name of its own, so it never replaces a node that
-    /// has one. Returns how many nodes and edges were not there before.
+    /// Makes the assets whose metadata says they are of `plane`, and the edges between them, exactly
+    /// those of `graph`, and keeps `record` (a key and its value) with them: all in one
+    /// transaction, or nothing. Returns how many nodes and edges are new, and how many edges
+    /// are gone.
     ///
     /// # Errors
     /// When the write fails.
-    pub fn merge_asset_graph(
+    pub fn replace_asset_plane(
         &self,
+        plane: &str,
         graph: &GraphSnapshot<AssetNode>,
+        record: (&str, &str),
         timestamp_ms: i64,
-    ) -> Result<(usize, usize), StoreError> {
+    ) -> Result<(usize, usize, usize), StoreError> {
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut nodes, mut edges) = (0, 0);
+        let mut added = Vec::new();
+        let (mut edges, mut gone) = (0, 0);
         {
-            let mut insert = tx.prepare(
-                "INSERT OR IGNORE INTO assets (id, kind, label, metadata_json, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut update = tx.prepare(
-                "UPDATE assets SET kind = ?2, label = ?3, metadata_json = ?4 WHERE id = ?1",
+            let mut old_nodes: HashSet<String> = tx
+                .prepare("SELECT id FROM assets WHERE json_extract(metadata_json, '$.plane') = ?1")?
+                .query_map(params![plane], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut old_edges: HashSet<(String, String, String)> = tx
+                .prepare(
+                    "WITH plane AS
+                       (SELECT id FROM assets WHERE json_extract(metadata_json, '$.plane') = ?1)
+                     SELECT source_id, target_id, relation FROM asset_edges
+                     WHERE source_id IN plane AND target_id IN plane",
+                )?
+                .query_map(params![plane], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut write = tx.prepare(
+                "INSERT INTO assets (id, kind, label, metadata_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                   kind = excluded.kind,
+                   label = excluded.label,
+                   metadata_json = excluded.metadata_json",
             )?;
             for node in &graph.nodes {
                 let kind = serde_json::to_string(&node.kind)?;
                 let meta = serde_json::to_string(&node.metadata)?;
-                let added =
-                    insert.execute(params![node.id, kind, node.label, meta, timestamp_ms])?;
-                nodes += added;
-                if added == 0 && !node.id.ends_with(&node.label) {
-                    update.execute(params![node.id, kind, node.label, meta])?;
+                write.execute(params![node.id, kind, node.label, meta, timestamp_ms])?;
+                if !old_nodes.remove(&node.id) {
+                    added.push(node);
                 }
             }
             let mut link = tx.prepare(
@@ -1928,17 +1946,43 @@ impl WorkspaceStore {
                  VALUES (?1, ?2, ?3)",
             )?;
             for edge in &graph.edges {
-                edges += link.execute(params![edge.source, edge.target, edge.relation])?;
+                let key = (
+                    edge.source.clone(),
+                    edge.target.clone(),
+                    edge.relation.clone(),
+                );
+                if !old_edges.remove(&key) {
+                    edges += link.execute(params![key.0, key.1, key.2])?;
+                }
             }
+            let mut unlink = tx.prepare(
+                "DELETE FROM asset_edges
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+            )?;
+            for (source, target, relation) in &old_edges {
+                gone += unlink.execute(params![source, target, relation])?;
+            }
+            let mut forget = tx.prepare("DELETE FROM assets WHERE id = ?1")?;
+            for id in &old_nodes {
+                forget.execute(params![id])?;
+            }
+            tx.execute(
+                "INSERT INTO workspace_kv (key, value, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value = excluded.value,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![record.0, record.1, timestamp_ms],
+            )?;
         }
         tx.commit()?;
         if self.new_assets.receiver_count() > 0 {
-            for node in &graph.nodes {
+            for node in &added {
                 // Fails only when the last watcher has just left.
-                let _ = self.new_assets.send(node.clone());
+                let _ = self.new_assets.send((*node).clone());
             }
         }
-        Ok((nodes, edges))
+        Ok((added.len(), edges, gone))
     }
 
     pub fn load_asset_graph(&self) -> Result<AssetGraph, StoreError> {

@@ -157,6 +157,10 @@ impl IngestKind {
     }
 }
 
+/// What a sample says it is from: the cluster, or who the policy is attached to.
+pub const SAMPLE_CLUSTER: &str = "prod-eu";
+pub const SAMPLE_PRINCIPAL: &str = "arn:aws:iam::123456789012:role/payments";
+
 /// The mark a node of a group carries before its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {

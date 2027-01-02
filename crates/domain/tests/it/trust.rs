@@ -543,6 +543,7 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("weft_profile", Err("which panes show")),
     ("weft_tabs", Err("layout")),
     ("weft_tabs_unread", Err("layout")),
+    ("identity.files.v1", Err("who can become whom, to look at")),
     (
         "workflows.regression.baseline",
         Err("results later runs are compared with"),

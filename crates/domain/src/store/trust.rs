@@ -102,6 +102,7 @@ const NOT_GRANTING: &[&str] = &[
     "grc.posture.*",
     "grc.snapshot.*",
     "history-*",
+    "identity.files.v1",
     "llm_breakers_json",
     "message.wrap",
     "monitor_prefs_v1",
