@@ -464,11 +464,35 @@ async fn a_waiting_override_says_where_to_allow_it_and_holds_back_only_its_name(
     send("crawler", "localhost", addr.port(), &store, upstream).await?;
     assert_eq!(logged(&log).len(), 1);
 
+    // The list a person sees holds none of them; one added to it would drop them.
+    let mut third = overridden("127.0.0.2").host_overrides.remove(0);
+    third.id = "host-3".to_string();
+    third.host = "third.penta.test".to_string();
+    let add = || {
+        let mut settings = ListenerSettings::load(&store)?;
+        settings.host_overrides.push(third.clone());
+        settings.save(&store, SecretChanges::default())
+    };
+    let why = add().err().ok_or("saved over what waits")?;
+    assert!(why.contains("Settings > Agents"), "{why}");
+    for name in ["localhost", NAME] {
+        let again = replay_with_options(&get(name), &scope(), &store, options()).await;
+        assert!(again.is_err(), "{name}");
+    }
+    assert_eq!(logged(&log).len(), 1);
+
     for grant in store.inactive_grants()? {
         store.accept_grant(&grant.digest)?;
     }
     replay_with_options(&get(NAME), &scope(), &store, options()).await?;
     assert_eq!(logged(&log).len(), 2);
+    add()?;
+    let mut settings = ListenerSettings::load(&store)?;
+    assert_eq!(settings.host_overrides.len(), 3);
+    settings.host_overrides.remove(0);
+    settings.save(&store, SecretChanges::default())?;
+    replay_with_options(&get("localhost"), &scope(), &store, options()).await?;
+    assert_eq!(logged(&log).len(), 3);
     Ok(())
 }
 

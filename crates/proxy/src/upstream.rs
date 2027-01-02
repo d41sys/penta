@@ -322,6 +322,20 @@ impl ListenerSettings {
             .map_err(save_failed)?;
         // What is saved now; unreadable settings make every item a new one.
         let before = Self::load(store).unwrap_or_default();
+        // The list these settings were read with did not show what waits, so a new one would
+        // drop it, and its name would go where DNS says.
+        if !self.host_overrides.is_empty()
+            && let Some(waiting) = stored_waiting(store)?
+            && !waiting.iter().all(|o| self.host_overrides.contains(o))
+        {
+            return Err(
+                "host overrides that came with this workspace were not allowed on this computer, \
+                 and another cannot be added until they are: allow them in Settings > Agents, or \
+                 with `penta-cli trust`, then remove in Settings > Proxy and TLS those you do not \
+                 want"
+                    .to_string(),
+            );
+        }
         for host in self.host_overrides.iter().filter(|o| o.enabled) {
             // Two that were saved before stop no other change, and refuse their name.
             if !before.host_overrides.contains(host)
@@ -605,27 +619,30 @@ fn sort_overrides(overrides: &mut [HostOverride]) {
     overrides.sort_by_key(|(names, _)| names.breadth());
 }
 
-/// The host overrides that came with the workspace and were not allowed on this computer. Their
-/// names are refused: what DNS says is not where whoever saved them meant to send.
-fn waiting_overrides(store: &WorkspaceStore) -> Result<Vec<HostOverride>, String> {
-    let unreadable = |why: String| {
-        format!(
-            "a host override that came with this workspace cannot be read: {why}. Nothing is sent \
-             until the proxy settings are reset: `penta-cli proxy --workspace <dir> \
-             --reset-settings`"
-        )
-    };
-    let Some(stored) = store
+fn waiting_unreadable(why: impl std::fmt::Display) -> String {
+    format!(
+        "a host override that came with this workspace cannot be read: {why}. Nothing is sent \
+         until the proxy settings are reset: `penta-cli proxy --workspace <dir> --reset-settings`"
+    )
+}
+
+/// The host overrides that came with the workspace and were not allowed on this computer.
+fn stored_waiting(store: &WorkspaceStore) -> Result<Option<Vec<HostOverrideSetting>>, String> {
+    store
         .inactive_kv_field(LISTENER_SETTINGS_KEY, "/host_overrides")
         .map_err(|e| format!("cannot read the saved host overrides: {e}"))?
-    else {
-        return Ok(Vec::new());
-    };
-    let stored: Vec<HostOverrideSetting> =
-        serde_json::from_value(stored).map_err(|e| unreadable(e.to_string()))?;
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(waiting_unreadable)
+}
+
+/// What [`stored_waiting`] does meanwhile: its names are refused, because what DNS says is not
+/// where whoever saved them meant to send.
+fn waiting_overrides(store: &WorkspaceStore) -> Result<Vec<HostOverride>, String> {
+    let stored = stored_waiting(store)?.unwrap_or_default();
     let mut waiting = Vec::new();
     for host in stored.iter().filter(|o| o.enabled) {
-        let names = host.names().map_err(|e| unreadable(e.to_string()))?;
+        let names = host.names().map_err(waiting_unreadable)?;
         let why = format!(
             "the host override for '{names}' was not allowed on this computer, so nothing is sent \
              to it: allow it in Settings > Agents, or with `penta-cli trust`"

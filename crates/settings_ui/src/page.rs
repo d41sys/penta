@@ -2,7 +2,7 @@
 //! (its help and a few more) and its element, so the search filters the rows of every section
 //! from the same strings the row shows.
 
-use weft::{Act, Cx, El};
+use weft::{Act, Cx, El, col};
 
 use ui::{self, Kind, Size, Tokens, UiState, form, space, text};
 
