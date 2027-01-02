@@ -285,14 +285,14 @@ pub fn canary_sightings(store: &WorkspaceStore) -> Result<Vec<CanarySightings>, 
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let callbacks = store.all_oast_callbacks()?;
+    let callbacks = store.honeytoken_callbacks()?;
     let alarms = store.list_protection_audit_rows()?;
     Ok(rows
         .into_iter()
         .map(|row| {
             let called = callbacks
                 .iter()
-                .filter(|callback| !row.label.is_empty() && callback.label == row.label)
+                .filter(|callback| callback.label == row.label)
                 .map(|callback| {
                     let sender = callback.remote_addr.parse().map_or_else(
                         |_| callback.remote_addr.clone(),
