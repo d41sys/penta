@@ -6,13 +6,15 @@
 //! (`workflow::detection_coverage`). The rows are made off the UI thread when the tab is
 //! opened and after each change.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cursor, Cx, El, col};
 use workflow::{
-    Basis, DetectionCoverage, DetectionOutcome, RuleProof, TechniqueCoverage, attack_id, sigma_stub,
+    Basis, DetectionCoverage, DetectionOutcome, RuleResult, TechniqueCoverage, attack_id,
+    sigma_stub,
 };
 
 use super::table::{Grid, grid};
@@ -25,12 +27,23 @@ use ui::{self, FadeScroll, Held, Kind, form, grid as cells, space};
 /// The tallest the Sigma rule is before it scrolls in its own block.
 const STUB_MAX_H: f32 = 320.0;
 
+/// The most countermeasures a row holds; D3FEND may list more then.
+const SHOWN_COUNTERMEASURES: usize = 3;
+
 /// The outcomes as a person chooses among them, the best first.
 const OUTCOMES: [DetectionOutcome; 3] = [
     DetectionOutcome::Detected,
     DetectionOutcome::Logged,
     DetectionOutcome::BlindSpot,
 ];
+
+/// A change to what the workspace keeps, if there is one, after which the rows are made; `said`
+/// is told once it is stored.
+#[derive(Default)]
+struct Job {
+    change: Option<Box<dyn FnOnce(&mut DetectionCoverage) + Send>>,
+    said: Option<String>,
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -41,8 +54,9 @@ pub(super) struct State {
     chosen: Option<String>,
     /// The chosen blind spot's Sigma rule.
     stub: Option<Arc<str>>,
-    /// Counts reads so a result older than the newest is dropped.
-    generation: u64,
+    /// What is still to do, oldest first. One runs at a time, so that an older change never
+    /// lands on a newer one.
+    waiting: VecDeque<Job>,
     pub(super) busy: bool,
     error: Option<String>,
     split: ui::SplitState,
@@ -94,16 +108,28 @@ impl State {
 
 /// Makes the rows again.
 pub(super) fn refresh(app: &mut App) {
-    job(app, None::<fn(&mut DetectionCoverage)>, None);
+    queue(app, Job::default());
 }
 
-/// Keeps what rules showed when they ran.
-pub(super) fn record(app: &mut App, proofs: Vec<RuleProof>) {
-    job(
+/// Changes what the workspace keeps, and tells `said` once it is stored.
+pub(super) fn change(
+    app: &mut App,
+    said: Option<String>,
+    change: impl FnOnce(&mut DetectionCoverage) + Send + 'static,
+) {
+    queue(
         app,
-        Some(move |c: &mut DetectionCoverage| c.record(proofs)),
-        None,
+        Job {
+            change: Some(Box::new(change)),
+            said,
+        },
     );
+}
+
+/// Forgets what the rule showed: it was renamed, or is no longer used.
+fn forget(app: &mut App, rule: String) {
+    let said = app.format("blue_crypto.cov.forgotten", &[("rule", &rule)]);
+    change(app, Some(said), move |c| c.forget(&rule));
 }
 
 /// Sets or takes back the person's verdict on `id`, and says so once it is stored.
@@ -116,28 +142,28 @@ fn judge(app: &mut App, id: String, outcome: Option<DetectionOutcome>) {
         None => app.format("blue_crypto.cov.by_rules_again", &[("id", &id)]),
     };
     app.blue_crypto.coverage.chosen = Some(id.clone());
-    job(
-        app,
-        Some(move |c: &mut DetectionCoverage| c.judge(&id, outcome)),
-        Some(said),
-    );
+    change(app, Some(said), move |c| c.judge(&id, outcome));
 }
 
-/// Makes `change` to what the workspace keeps, if there is one, then the rows, off the UI
-/// thread; `said` is told when it is done.
-fn job(
-    app: &mut App,
-    change: Option<impl FnOnce(&mut DetectionCoverage) + Send + 'static>,
-    said: Option<String>,
-) {
+fn queue(app: &mut App, job: Job) {
+    let st = &mut app.blue_crypto.coverage;
+    st.waiting.push_back(job);
+    if !st.busy {
+        next(app);
+    }
+}
+
+/// Starts the oldest job, off the UI thread.
+fn next(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
     let st = &mut app.blue_crypto.coverage;
+    let Some(Job { change, said }) = st.waiting.pop_front() else {
+        return;
+    };
     st.busy = true;
     st.error = None;
-    st.generation += 1;
-    let generation = st.generation;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -161,9 +187,6 @@ fn job(
                 (Ok(_), None) => {}
             }
             let st = &mut app.blue_crypto.coverage;
-            if st.generation != generation {
-                return;
-            }
             st.busy = false;
             match result {
                 Ok(rows) => {
@@ -172,6 +195,7 @@ fn job(
                 }
                 Err(e) => st.error = Some(e),
             }
+            next(app);
         },
     );
 }
@@ -262,7 +286,7 @@ fn name_of(cx: &Cx, row: &TechniqueCoverage) -> String {
 fn decided_by(cx: &Cx, basis: &Basis) -> String {
     match basis {
         Basis::Own => cx.text("blue_crypto.cov.you").to_string(),
-        Basis::Rule { rule, .. } | Basis::Unproven { rule } => rule.clone(),
+        Basis::Rule { rule, .. } => rule.clone(),
         Basis::NoRule => cx.text("blue_crypto.cov.no_rule").to_string(),
     }
 }
@@ -271,15 +295,16 @@ fn decided_by(cx: &Cx, basis: &Basis) -> String {
 fn why(cx: &Cx, row: &TechniqueCoverage) -> String {
     match &row.basis {
         Basis::Own => cx.text("blue_crypto.cov.why_own").to_string(),
-        Basis::Rule { at_ms, .. } => cx.format(
-            if row.outcome == DetectionOutcome::Detected {
-                "blue_crypto.cov.why_fired"
-            } else {
-                "blue_crypto.cov.why_silent"
+        Basis::Rule { at_ms, result, .. } => cx.format(
+            match result {
+                RuleResult::Caught => "blue_crypto.cov.why_caught",
+                RuleResult::Traffic => "blue_crypto.cov.why_traffic",
+                RuleResult::Missed => "blue_crypto.cov.why_missed",
+                RuleResult::FalseAlarm => "blue_crypto.cov.why_false_alarm",
+                RuleResult::Nothing => "blue_crypto.cov.why_nothing",
             },
             &[("at", &ui::utc_stamp(*at_ms))],
         ),
-        Basis::Unproven { .. } => cx.text("blue_crypto.cov.why_unproven").to_string(),
         Basis::NoRule => cx.text("blue_crypto.cov.why_no_rule").to_string(),
     }
 }
@@ -443,7 +468,7 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
 
     let fact = |label: &str, value: String| form::fact(t, cx.text(label), value);
     let mut facts = col().w_full().gap(space::SM);
-    if let Basis::Rule { rule, .. } | Basis::Unproven { rule } = &row.basis {
+    if let Basis::Rule { rule, .. } = &row.basis {
         facts = facts.child(fact("blue_crypto.cov.rule", rule.clone()));
     }
     if let Some(finding) = &row.finding {
@@ -466,6 +491,13 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
     for (id, name) in &row.d3fend {
         facts = facts.child(form::fact(t, id, (*name).to_string()));
     }
+    if row.d3fend.len() == SHOWN_COUNTERMEASURES {
+        facts = facts.child(
+            ui::text::body(t, cx.text("blue_crypto.cov.some_countermeasures"))
+                .key("blue-crypto-cov-d3fend-some")
+                .w_full(),
+        );
+    }
     let mut content = ui::strip(cx, "blue-crypto-cov-facts")
         .gap(space::MD)
         .child(verdict)
@@ -475,6 +507,22 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
                 .w_full(),
         )
         .child(facts);
+    if let Basis::Rule { rule, .. } = &row.basis {
+        let rule = rule.clone();
+        content = content.child(
+            weft::row().w_full().child(
+                ui::button(
+                    cx,
+                    "blue-crypto-cov-forget",
+                    cx.text("blue_crypto.cov.forget"),
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| forget(app, rule.clone()))
+                .build(cx)
+                .tooltip(cx.text("blue_crypto.cov.forget_help")),
+            ),
+        );
+    }
     if let Some(stub) = &st.stub {
         content = content.child(
             ui::code_view(

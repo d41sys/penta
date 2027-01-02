@@ -1,7 +1,9 @@
 //! Which MITRE ATT&CK techniques a workspace would notice. Each technique its findings, its
 //! detection rules or a person names is detected, only logged, or a blind spot, from what the
-//! rules did when they were last run and from what the person says. A blind spot comes with the
-//! D3FEND countermeasures for it and the start of a Sigma rule.
+//! rules did when they were last run and from what the person says. Only a test case can show a
+//! rule detects an attack: a match on captured traffic shows the traffic left a trace, and not
+//! that it was the attack. A blind spot comes with some of the D3FEND countermeasures for it and
+//! the start of a Sigma rule.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -25,10 +27,36 @@ const MAX_RULES: usize = 1_000;
 pub enum DetectionOutcome {
     /// Nothing shows it would be seen.
     BlindSpot,
-    /// It leaves an event in a log, and no rule fires on it.
+    /// Something like it is on record, and no rule is shown to catch it.
     Logged,
-    /// A rule fires on it.
+    /// A rule is shown to catch it.
     Detected,
+}
+
+/// What its last run showed of a rule, the least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleResult {
+    /// It had nothing to fire on.
+    Nothing,
+    /// It fired on a test case it should stay quiet on.
+    FalseAlarm,
+    /// It stayed quiet on a test case it should fire on.
+    Missed,
+    /// It matched captured traffic, and no test case says what that traffic was.
+    Traffic,
+    /// It fired on a test case it should fire on, and got no other wrong.
+    Caught,
+}
+
+impl RuleResult {
+    fn outcome(self) -> DetectionOutcome {
+        match self {
+            Self::Nothing | Self::FalseAlarm | Self::Missed => DetectionOutcome::BlindSpot,
+            Self::Traffic => DetectionOutcome::Logged,
+            Self::Caught => DetectionOutcome::Detected,
+        }
+    }
 }
 
 /// What one rule showed for the techniques it names when it last ran.
@@ -38,43 +66,10 @@ pub struct RuleProof {
     pub rule: String,
     pub at_ms: i64,
     pub techniques: Vec<String>,
-    /// None when the run had nothing the rule should fire on, so it showed nothing.
-    pub outcome: Option<DetectionOutcome>,
+    pub result: RuleResult,
 }
 
 impl RuleProof {
-    /// What a run over captured traffic and its test cases showed of each rule that names a
-    /// technique. A test case the rule missed counts over the traffic it matched.
-    #[must_use]
-    pub fn of_run(run: &Run, at_ms: i64) -> Vec<Self> {
-        let mut fired: HashSet<&str> = run.matches.iter().map(|m| m.rule.as_str()).collect();
-        let mut missed: HashSet<&str> = HashSet::new();
-        for (case, outcome) in run.cases.iter().filter(|(case, _)| case.expect_match) {
-            match outcome {
-                Ok(true) => fired.insert(&case.rule),
-                Ok(false) => missed.insert(&case.rule),
-                Err(_) => false,
-            };
-        }
-        run.rules
-            .iter()
-            .map(|rule| {
-                let title = rule.title.as_str();
-                Self {
-                    language: DetectionRuleKind::Sigma,
-                    rule: rule.title.clone(),
-                    at_ms,
-                    techniques: rule.techniques.clone(),
-                    outcome: if missed.contains(title) {
-                        Some(DetectionOutcome::Logged)
-                    } else {
-                        fired.contains(title).then_some(DetectionOutcome::Detected)
-                    },
-                }
-            })
-            .collect()
-    }
-
     /// What a test run of the one rule in `source` showed.
     #[must_use]
     pub fn of_report(report: &DetectionTestReport, source: &str, at_ms: i64) -> Self {
@@ -83,13 +78,75 @@ impl RuleProof {
             rule: report.rule_name.clone(),
             at_ms,
             techniques: attack_techniques_in(source),
-            outcome: if report.fn_count > 0 {
-                Some(DetectionOutcome::Logged)
+            result: if report.fn_count > 0 {
+                RuleResult::Missed
+            } else if report.fp > 0 {
+                RuleResult::FalseAlarm
+            } else if report.tp > 0 {
+                RuleResult::Caught
             } else {
-                (report.tp > 0).then_some(DetectionOutcome::Detected)
+                RuleResult::Nothing
             },
         }
     }
+
+    /// What a run of Sigma rules over captured traffic and its test cases showed of each rule. A
+    /// test case the rule got wrong counts over everything it got right.
+    #[must_use]
+    pub fn of_run(run: &Run, at_ms: i64) -> RunProofs {
+        let in_traffic: HashSet<&str> = run.matches.iter().map(|m| m.rule.as_str()).collect();
+        let mut by_case: HashMap<&str, RuleResult> = HashMap::new();
+        for (case, outcome) in &run.cases {
+            let result = match (outcome, case.expect_match) {
+                (Ok(false), true) => RuleResult::Missed,
+                (Ok(true), false) => RuleResult::FalseAlarm,
+                (Ok(true), true) => RuleResult::Caught,
+                (Ok(false), false) | (Err(_), _) => continue,
+            };
+            let kept = by_case.entry(&case.rule).or_insert(result);
+            *kept = match (*kept, result) {
+                (RuleResult::Caught, new) => new,
+                (RuleResult::FalseAlarm, RuleResult::Missed) => RuleResult::Missed,
+                (old, _) => old,
+            };
+        }
+        let proofs =
+            run.rules
+                .iter()
+                .map(|rule| {
+                    let title = rule.title.as_str();
+                    Self {
+                        language: DetectionRuleKind::Sigma,
+                        rule: rule.title.clone(),
+                        at_ms,
+                        techniques: rule.techniques.clone(),
+                        result: by_case.get(title).copied().unwrap_or(
+                            if in_traffic.contains(title) {
+                                RuleResult::Traffic
+                            } else {
+                                RuleResult::Nothing
+                            },
+                        ),
+                    }
+                })
+                .collect();
+        RunProofs {
+            proofs,
+            whole: !(run.capped || run.timed_out || run.truncated),
+        }
+    }
+
+    fn same_rule(&self, other: &Self) -> bool {
+        self.language == other.language && self.rule == other.rule
+    }
+}
+
+/// What one run showed of every Sigma rule in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProofs {
+    proofs: Vec<RuleProof>,
+    /// It read all the traffic there is.
+    whole: bool,
 }
 
 /// Why a technique has the outcome it has.
@@ -97,10 +154,12 @@ impl RuleProof {
 pub enum Basis {
     /// The person said so.
     Own,
-    /// This rule showed it, when it ran.
-    Rule { rule: String, at_ms: i64 },
-    /// This rule names it, and its last run had nothing to fire on.
-    Unproven { rule: String },
+    /// This rule names it, and this is what its last run showed.
+    Rule {
+        rule: String,
+        at_ms: i64,
+        result: RuleResult,
+    },
     /// No rule names it.
     NoRule,
 }
@@ -116,7 +175,7 @@ pub struct TechniqueCoverage {
     /// The first finding that names it, and how many do.
     pub finding: Option<String>,
     pub findings: usize,
-    /// D3FEND countermeasures: id and name. None when D3FEND maps none to it.
+    /// At most three of its D3FEND countermeasures: id and name. None when D3FEND maps none to it.
     pub d3fend: Vec<(&'static str, &'static str)>,
 }
 
@@ -173,17 +232,38 @@ impl DetectionCoverage {
         Ok(saved)
     }
 
-    /// Takes in what rules showed, in place of what the same rules showed before.
-    pub fn record(&mut self, proofs: Vec<RuleProof>) {
-        self.rules.retain(|old| {
-            !proofs
-                .iter()
-                .any(|new| new.language == old.language && new.rule == old.rule)
-        });
+    /// Takes in what one rule's test showed, in place of what the same rule showed before.
+    pub fn record(&mut self, proof: RuleProof) {
+        self.rules.retain(|old| !old.same_rule(&proof));
+        self.keep([proof]);
+    }
+
+    /// Takes in what a run of Sigma rules showed. A run that got to the end of the traffic is all
+    /// there is to say of them: a rule that is no longer among them is dropped. One that was
+    /// stopped says nothing of a rule it has no result for.
+    pub fn record_run(&mut self, run: RunProofs) {
+        let RunProofs { mut proofs, whole } = run;
+        if whole {
+            self.rules
+                .retain(|old| old.language != DetectionRuleKind::Sigma);
+        } else {
+            proofs.retain(|p| p.result != RuleResult::Nothing);
+            self.rules
+                .retain(|old| !proofs.iter().any(|new| new.same_rule(old)));
+        }
+        self.keep(proofs);
+    }
+
+    fn keep(&mut self, proofs: impl IntoIterator<Item = RuleProof>) {
         self.rules
             .extend(proofs.into_iter().filter(|p| !p.techniques.is_empty()));
         let over = self.rules.len().saturating_sub(MAX_RULES);
         self.rules.drain(..over);
+    }
+
+    /// Forgets what the rule called `rule` showed: it was renamed, or is no longer used.
+    pub fn forget(&mut self, rule: &str) {
+        self.rules.retain(|old| old.rule != rule);
     }
 
     /// Sets the person's own verdict on `technique`, or takes it back. It counts over every
@@ -219,20 +299,17 @@ impl DetectionCoverage {
         for proof in &self.rules {
             for id in &proof.techniques {
                 let row = all.entry(id.clone()).or_insert_with(|| blank(id.clone()));
-                match proof.outcome {
-                    Some(outcome) if outcome > row.outcome => {
-                        row.outcome = outcome;
-                        row.basis = Basis::Rule {
-                            rule: proof.rule.clone(),
-                            at_ms: proof.at_ms,
-                        };
-                    }
-                    None if row.basis == Basis::NoRule => {
-                        row.basis = Basis::Unproven {
-                            rule: proof.rule.clone(),
-                        };
-                    }
-                    _ => {}
+                let better = match &row.basis {
+                    Basis::Rule { result, .. } => proof.result > *result,
+                    _ => true,
+                };
+                if better {
+                    row.outcome = proof.result.outcome();
+                    row.basis = Basis::Rule {
+                        rule: proof.rule.clone(),
+                        at_ms: proof.at_ms,
+                        result: proof.result,
+                    };
                 }
             }
         }
@@ -310,8 +387,8 @@ struct Sigma {
     level: &'static str,
 }
 
-/// The start of a Sigma rule for a technique: its tags and log source, and a detection where
-/// one holds for everybody, or else a field to replace.
+/// The start of a Sigma rule for a technique: its tags and log source, and a detection where its
+/// trace is a known event, or else a field to replace.
 ///
 /// # Errors
 /// When it cannot be written as YAML.
@@ -340,7 +417,9 @@ pub fn sigma_stub(row: &TechniqueCoverage) -> Result<String, String> {
         row.id
     );
     if !countered.is_empty() {
-        description.push_str(&format!(" D3FEND: {countered}."));
+        description.push_str(&format!(
+            " D3FEND countermeasures, among others: {countered}."
+        ));
     }
     serde_yaml_ng::to_string(&Sigma {
         title: match row.name {
@@ -361,11 +440,17 @@ pub fn sigma_stub(row: &TechniqueCoverage) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The log source and the events of a technique whose trace is the same everywhere.
+/// The log source and the events of a technique whose trace is a known event.
 fn signal(id: &str) -> Option<(Value, Value)> {
     let windows = |selection| {
         (
             json!({ "product": "windows", "service": "security" }),
+            selection,
+        )
+    };
+    let kubernetes = |selection| {
+        (
+            json!({ "product": "kubernetes", "service": "audit" }),
             selection,
         )
     };
@@ -388,10 +473,14 @@ fn signal(id: &str) -> Option<(Value, Value)> {
             json!({ "product": "aws", "service": "cloudtrail" }),
             json!({ "eventName": ["AssumeRole", "AssumeRoleWithWebIdentity", "ConsoleLogin"] }),
         ),
-        "T1611" | "T1610" | "T1609" => (
-            json!({ "product": "kubernetes", "service": "audit" }),
-            json!({ "verb": "create", "objectRef.subresource": ["exec", "attach"] }),
-        ),
+        "T1609" => kubernetes(json!({
+            "verb": "create",
+            "objectRef.resource": "pods",
+            "objectRef.subresource": ["exec", "attach"]
+        })),
+        "T1610" => kubernetes(json!({
+            "verb": "create", "objectRef.resource": "pods", "objectRef.subresource": null
+        })),
         _ => return None,
     })
 }
@@ -416,19 +505,20 @@ mod tests {
         }
     }
 
-    fn proof(rule: &str, technique: &str, outcome: Option<DetectionOutcome>) -> RuleProof {
+    fn proof(rule: &str, technique: &str, result: RuleResult) -> RuleProof {
         RuleProof {
             language: DetectionRuleKind::Sigma,
             rule: rule.to_string(),
             at_ms: 5,
             techniques: vec![technique.to_string()],
-            outcome,
+            result,
         }
     }
 
     #[test]
     fn a_technique_is_a_blind_spot_until_a_rule_or_the_person_says_otherwise() {
         use DetectionOutcome::{BlindSpot, Detected, Logged};
+        use RuleResult::{Caught, FalseAlarm, Missed, Nothing, Traffic};
         let findings = [
             finding("Injects into a process (T1055.012)", "open"),
             finding("Shell T1059.004", "open"),
@@ -436,11 +526,15 @@ mod tests {
             finding("Part number T1999", "open"),
         ];
         let mut coverage = DetectionCoverage::default();
-        coverage.record(vec![
-            proof("fires", "T1059.004", Some(Detected)),
-            proof("silent", "T1059.004", Some(Logged)),
-            proof("untested", "T1190", None),
-        ]);
+        for p in [
+            proof("fires", "T1059.004", Caught),
+            proof("seen", "T1059.004", Traffic),
+            proof("untested", "T1190", Nothing),
+            proof("misses", "T1190", Missed),
+            proof("noisy", "T1190", FalseAlarm),
+        ] {
+            coverage.record(p);
+        }
         let of = |c: &DetectionCoverage| -> Vec<(String, DetectionOutcome)> {
             c.techniques(&findings)
                 .into_iter()
@@ -456,8 +550,10 @@ mod tests {
                 row("T1059.004", Detected)
             ]
         );
+        let t1190 = coverage.techniques(&findings).swap_remove(1);
+        assert!(matches!(&t1190.basis, Basis::Rule { rule, .. } if rule == "misses"));
         // A rule's newer result replaces its older one; the person's verdict beats them all.
-        coverage.record(vec![proof("fires", "T1059.004", None)]);
+        coverage.record(proof("fires", "T1059.004", Nothing));
         coverage.judge("T1190", Some(Detected));
         assert_eq!(
             of(&coverage),
@@ -469,11 +565,92 @@ mod tests {
         );
         coverage.judge("T1190", None);
         assert!(of(&coverage).contains(&row("T1190", BlindSpot)));
+        coverage.forget("seen");
+        assert!(of(&coverage).contains(&row("T1059.004", BlindSpot)));
+    }
+
+    #[test]
+    fn a_run_proves_only_what_its_test_cases_show() {
+        use crate::traffic_detection::{Case, MatchRow};
+        let run = |rules: &[&str], in_traffic: &[&str], cases: &[(&str, bool, bool)], capped| Run {
+            rules: RuleSet::load(
+                &rules
+                    .iter()
+                    .map(|title| {
+                        format!(
+                            "title: {title}\nlogsource: {{category: webserver}}\n\
+                             tags: [attack.t1190]\n\
+                             detection: {{selection: {{method: GET}}, condition: selection}}\n"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("---\n"),
+            )
+            .map(|set| set.infos())
+            .unwrap_or_else(|e| panic!("{e}")),
+            errors: Vec::new(),
+            truncated: false,
+            scanned: 1,
+            matches: in_traffic
+                .iter()
+                .map(|rule| MatchRow {
+                    traffic_id: 1,
+                    rule: (*rule).to_string(),
+                    method: "GET".to_string(),
+                    host: "a".to_string(),
+                    path: "/".to_string(),
+                    status: 200,
+                })
+                .collect(),
+            capped,
+            timed_out: false,
+            cases: cases
+                .iter()
+                .map(|(rule, expect_match, matched)| {
+                    let case = Case {
+                        rule: (*rule).to_string(),
+                        label: String::new(),
+                        expect_match: *expect_match,
+                        exchange: None,
+                        event: None,
+                    };
+                    (case, Ok(*matched))
+                })
+                .collect(),
+        };
+        let outcome = |c: &DetectionCoverage| c.techniques(&[]).first().map(|r| r.outcome);
+        let mut c = DetectionCoverage::default();
+        // A match on ordinary traffic, and a rule that also fires on a harmless event.
+        c.record_run(RuleProof::of_run(&run(&["a"], &["a"], &[], false), 1));
+        assert_eq!(outcome(&c), Some(DetectionOutcome::Logged));
+        let everything = [("a", true, true), ("a", false, true)];
+        c.record_run(RuleProof::of_run(
+            &run(&["a"], &["a"], &everything, false),
+            2,
+        ));
+        assert_eq!(outcome(&c), Some(DetectionOutcome::BlindSpot));
+        c.record_run(RuleProof::of_run(
+            &run(&["a"], &[], &[("a", true, true)], false),
+            3,
+        ));
+        assert_eq!(outcome(&c), Some(DetectionOutcome::Detected));
+        // A scan that stopped early keeps the result; a full one without the rule drops it.
+        c.record_run(RuleProof::of_run(&run(&["a", "b"], &["b"], &[], true), 4));
+        assert_eq!(outcome(&c), Some(DetectionOutcome::Detected));
+        c.record_run(RuleProof::of_run(&run(&["b"], &[], &[], false), 5));
+        assert_eq!(outcome(&c), Some(DetectionOutcome::BlindSpot));
     }
 
     #[test]
     fn a_stub_is_a_rule_penta_can_run_and_names_real_countermeasures() {
-        for id in ["T1078.004", "T1055.012", "T1558.003", "T1595", "T1999"] {
+        for id in [
+            "T1078.004",
+            "T1055.012",
+            "T1558.003",
+            "T1610",
+            "T1595",
+            "T1999",
+        ] {
             let row = blank(id.to_string());
             let stub = sigma_stub(&row).unwrap_or_else(|e| panic!("{e}"));
             let rules = RuleSet::load(&stub).unwrap_or_else(|e| panic!("{e}"));
@@ -484,7 +661,9 @@ mod tests {
         assert_eq!(hollowing.name, Some("Process Hollowing"));
         assert!(hollowing.d3fend.iter().all(|(id, _)| id.starts_with("D3-")));
         assert_eq!(hollowing.d3fend.len(), 3);
-        // Nothing stops a scan from outside: no countermeasure is made up for it.
-        assert!(blank("T1595".to_string()).d3fend.is_empty());
+        // D3FEND maps nothing to these, though it does to the parent of the second.
+        for id in ["T1595", "T1027.006"] {
+            assert!(blank(id.to_string()).d3fend.is_empty());
+        }
     }
 }

@@ -165,7 +165,7 @@ pub(super) fn run(app: &mut App) {
                             let proofs = RuleProof::of_run(&run, crate::host::now_ms());
                             st.run = Some(Held::new(run));
                             st.new_rule = 0;
-                            super::coverage::record(app, proofs);
+                            super::coverage::change(app, None, move |c| c.record_run(proofs));
                         }
                         Err(e) => {
                             st.run = None;
@@ -215,7 +215,7 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
             match result {
                 Ok((report, proof)) => {
                     st.subset_report = Some(report);
-                    super::coverage::record(app, vec![proof]);
+                    super::coverage::change(app, None, move |c| c.record(proof));
                 }
                 Err(e) => {
                     st.subset_report = None;
