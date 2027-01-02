@@ -300,9 +300,16 @@ impl Sender<'_, '_> {
             body: req.body.clone(),
         };
         let dead = AtomicBool::new(false);
+        // Another site at this address gets nothing kept for the address.
+        let elsewhere = crate::replay::asks_elsewhere(&req.url, &req.headers);
         let options = ReplayOptions {
             sessions: self.ctx.sessions,
-            login: LoginUse::Rules,
+            login: if elsewhere {
+                LoginUse::Off
+            } else {
+                LoginUse::Rules
+            },
+            host_in_tls: elsewhere,
             dead_answer: Some(&dead),
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,

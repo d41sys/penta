@@ -76,7 +76,7 @@ pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Why [`read_picked_file`] refused a file the user picked.
+/// Why [`open_picked_file`] or [`read_picked_file`] refused a file the user picked.
 #[derive(Debug, Error)]
 pub enum PickedFileError {
     #[error("'{0}' is not an absolute path; pick the file with the file panel")]
@@ -93,7 +93,7 @@ pub enum PickedFileError {
     Io { path: String, source: io::Error },
 }
 
-/// Reads a file the user picked with the native file panel or dropped on a pane, wherever it
+/// Opens a file the user picked with the native file panel or dropped on a pane, wherever it
 /// lies: the explicit choice is the authority, so the workspace root does not confine it. It is
 /// read-only (never executed, never written), and refused unless it is:
 /// - an absolute path with a file name;
@@ -102,12 +102,10 @@ pub enum PickedFileError {
 ///   check is refused too (the open is made with no-follow on the last component, then the
 ///   handle is checked again);
 /// - a regular file: a folder, pipe, socket or device is refused before it is opened, and again
-///   on the open handle;
-/// - at most `max_bytes` long: the size is read from the open handle before any byte is, and the
-///   read stops one byte past the cap if the file grew.
+///   on the open handle.
 ///
-/// The whole file is read into memory: call it off the UI thread.
-pub fn read_picked_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PickedFileError> {
+/// It is for a file read piece by piece, of any size; [`read_picked_file`] reads a whole one.
+pub fn open_picked_file(path: &Path) -> Result<std::fs::File, PickedFileError> {
     let shown = path.display().to_string();
     let io_err = |source: io::Error| PickedFileError::Io {
         path: shown.clone(),
@@ -141,10 +139,25 @@ pub fn read_picked_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PickedFi
             _ => io_err(e),
         }
     })?;
-    let meta = file.metadata().map_err(io_err)?;
-    if let Some(refused) = kind(&meta) {
+    if let Some(refused) = kind(&file.metadata().map_err(io_err)?) {
         return Err(refused);
     }
+    Ok(file.into_std())
+}
+
+/// Reads a file the user picked, which [`open_picked_file`] has to open, and refuses one longer
+/// than `max_bytes`: the size is read from the open handle before any byte is, and the read
+/// stops one byte past the cap if the file grew.
+///
+/// The whole file is read into memory: call it off the UI thread.
+pub fn read_picked_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PickedFileError> {
+    let file = open_picked_file(path)?;
+    let shown = path.display().to_string();
+    let io_err = |source: io::Error| PickedFileError::Io {
+        path: shown.clone(),
+        source,
+    };
+    let meta = file.metadata().map_err(io_err)?;
     if meta.len() > max_bytes {
         return Err(PickedFileError::TooLarge {
             path: shown,
@@ -1338,6 +1351,13 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("tool"), b"\x7fELF-ish")?;
         assert_eq!(read_picked_file(&dir.join("tool"), 64)?, b"\x7fELF-ish");
+        let mut opened = [0; 4];
+        std::io::Read::read_exact(&mut open_picked_file(&dir.join("tool"))?, &mut opened)?;
+        assert_eq!(&opened, b"\x7fELF");
+        assert!(matches!(
+            open_picked_file(&dir),
+            Err(PickedFileError::Directory(_))
+        ));
         // A link among the folders above the file is fine (`/tmp` is one on macOS).
         let name = dir.file_name().ok_or("temp dir has no name")?;
         assert_eq!(

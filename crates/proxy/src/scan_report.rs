@@ -17,6 +17,10 @@ pub enum ScanEnding {
     Completed,
     BudgetSpent,
     Stopped,
+    /// What the server answers stopped meaning anything, so the run ended itself.
+    Halted {
+        halt: Halt,
+    },
     /// History could not record a request that was sent.
     HistoryFailed {
         reason: String,
@@ -33,7 +37,36 @@ impl ScanEnding {
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::HistoryFailed { reason } | Self::Refused { reason } => Some(reason),
-            Self::Completed | Self::BudgetSpent | Self::Stopped => None,
+            Self::Completed | Self::BudgetSpent | Self::Stopped | Self::Halted { .. } => None,
+        }
+    }
+}
+
+/// Why a run that guesses names ended itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Halt {
+    /// The server turns requests away for being too many, after waiting too.
+    RateLimited,
+    /// A name that cannot exist is now answered otherwise than before, with this status, and so
+    /// is everything else: a block page.
+    Blocked { status: u16 },
+    /// The answers to names that cannot exist follow no pattern, so nothing can be told apart.
+    Changing,
+    /// The server stopped answering.
+    NoAnswer,
+}
+
+impl std::fmt::Display for Halt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited => f.write_str("the server is limiting requests"),
+            Self::Blocked { status } => write!(
+                f,
+                "the server began to answer everything with the same page (status {status})"
+            ),
+            Self::Changing => f.write_str("the answers to names that cannot exist keep changing"),
+            Self::NoAnswer => f.write_str("the server does not answer"),
         }
     }
 }

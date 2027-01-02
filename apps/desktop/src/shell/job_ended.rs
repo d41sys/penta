@@ -41,6 +41,7 @@ pub enum Count {
     Requests(usize),
     Paths(usize),
     Parameters(usize),
+    Hosts(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +231,7 @@ impl App {
             Count::Requests(n) => ("job_ended.requests", n),
             Count::Paths(n) => ("job_ended.paths", n),
             Count::Parameters(n) => ("job_ended.parameters", n),
+            Count::Hosts(n) => ("job_ended.hosts", n),
         };
         self.plural(key, n as f64, &[("count", &n)])
     }

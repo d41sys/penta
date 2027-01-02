@@ -82,11 +82,45 @@ tick 100
 settle
 scroll-to-end scans-wizard-scroll
 settle
-== wizard-ai-app
+== wizard-param-filter
+scroll scans-wizard-scroll 420
+settle
+== wizard-virtual-hosts
 press scans-wizard-kind
 tick 100
 settle
 press scans-wizard-kind:list:9
+focus scans-host-pattern:input
+type FUZZ.shop.example
+press scans-words
+tick 100
+press scans-words:list:1
+tick 100
+settle
+scroll scans-wizard-scroll 420
+settle
+== wizard-words-file
+press scans-words
+tick 100
+press scans-words:list:2
+tick 100
+settle
+== wizard-method-changes
+press scans-method
+tick 100
+press scans-method:list:3
+tick 100
+settle
+press scans-method
+tick 100
+press scans-method:list:0
+tick 100
+settle
+== wizard-ai-app
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:10
 tick 100
 settle
 focus scans-ai-id:input
@@ -194,8 +228,115 @@ tick 8000
 press scans-detail-tabs:0
 tick 200
 settle
+# Guessed names: the echo server answers every path and names it, so only two are there.
+== guess-agree
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:3
+tick 100
+press scans-method
+tick 100
+press scans-method:list:3
+tick 100
+press scans-words
+tick 100
+press scans-words:list:4
+tick 100
+settle
+focus scans-words-typed:area
+type json
+key Enter
+type session/me
+key Enter
+type backup
+key Enter
+type uploads/2024
+key Enter
+type staff-only
+focus scans-wizard-name:input
+key a cmd
+type Shop paths
+focus scans-wizard-seeds:area
+key a cmd
+type http://127.0.0.1:{echo}/
+tick 100
+press scans-wizard-start
+tick 300
+settle
+== guess-results
+press scans-agree-primary
+tick 500
+settle
+tick 2000
+press scans-refresh
+tick 500
+settle
+tick 8000
+== guess-hidden-shown
+press scans-show-hidden
+tick 100
+settle
+== guess-filter-open
+press scans-answers-filter
+tick 200
+settle
+== guess-filtered
+focus scans-answers-hide-status:input
+type 4xx
+press scans-answers-apply
+tick 500
+settle
+tick 8000
+== guess-halted
+press scans-new
+tick 100
+settle
+focus scans-wizard-seeds:area
+key a cmd
+type http://127.0.0.1:{free1}/
+tick 100
+press scans-method
+tick 100
+press scans-method:list:0
+tick 100
+press scans-wizard-start
+tick 3000
+settle
+press scans-refresh
+tick 500
+settle
+tick 8000
+# Parameters of a request that may sign out: how many are asked about.
+== guess-agree-params
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:8
+tick 100
+focus scans-wizard-seeds:area
+key a cmd
+type http://127.0.0.1:{echo}/logout
+tick 100
+press scans-wizard-start
+tick 500
+settle
+tick 500
+settle
 # Send as: a login without a check page (cannot be used) and a whole one.
 == account-logins
+key Escape
+tick 200
+settle
+press scans-wizard-cancel
+tick 100
+settle
 key k cmd
 tick 100
 settle
@@ -384,7 +525,7 @@ settle
 press scans-wizard-kind
 tick 100
 settle
-press scans-wizard-kind:list:9
+press scans-wizard-kind:list:10
 tick 100
 settle
 focus scans-ai-id:input
@@ -427,7 +568,7 @@ settle
 press scans-wizard-kind
 tick 100
 settle
-press scans-wizard-kind:list:9
+press scans-wizard-kind:list:10
 tick 100
 settle
 focus scans-ai-id:input

@@ -40,7 +40,7 @@ pub use effect::{
 };
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
-    effective_user, read_picked_file,
+    effective_user, open_picked_file, read_picked_file,
 };
 pub use host_policy::{
     HostPolicyDecision, HostPolicyError, MAX_HOSTNAME_LEN, MAX_USERNAME_LEN, ValidatedRemoteHost,

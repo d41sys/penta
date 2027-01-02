@@ -274,6 +274,10 @@ pub struct ReplayOptions<'a> {
     /// What becomes of a `Host` header that names another host than the URL. A
     /// `typed_target` send is a person's own, whatever this says.
     pub foreign_host: ForeignHost,
+    /// A `Host` header that names another host than the URL is also the name the TLS handshake
+    /// asks for, and an HTTP upstream proxy is asked for a tunnel to the URL's host: it would
+    /// put that one into `Host` of a request it forwards itself. Opens its own connection.
+    pub host_in_tls: bool,
     /// Where logins keep their sessions. `None`: a login lives for this one send.
     pub sessions: Option<&'a SessionRegistry>,
     /// Whether the send is signed in. The session rules' cookie and header actions apply only
@@ -311,6 +315,7 @@ impl Default for ReplayOptions<'_> {
             connection: None,
             typed_target: false,
             foreign_host: ForeignHost::Refused,
+            host_in_tls: false,
             sessions: None,
             login: LoginUse::Off,
             unanswered: None,
@@ -812,9 +817,19 @@ async fn exchange(
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     let https = scheme == "https";
+    let named = wire_headers
+        .get("host")
+        .filter(|value| options.host_in_tls && !names_host(value, &host, port))
+        .and_then(|value| bare_authority(value.trim()));
+    // Nothing is opened before the name is checked below.
+    let route = match &named {
+        Some(named) => route.naming(named.host()),
+        None => route,
+    };
+    let tunnel = https || named.is_some();
     // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
     // everything else runs over a tunnel to the destination.
-    let absolute_form = route.absolute_form_proxy(https).is_some();
+    let absolute_form = route.absolute_form_proxy(tunnel).is_some();
     let (wire_uri, proxy_auth_hdr) = match route.proxy() {
         Some(proxy) if absolute_form => (
             format!("http://{host_port}{path_and_query}"),
@@ -942,7 +957,7 @@ async fn exchange(
     // A connection along the route picked above, with TLS done for https.
     let dial = async || -> Result<Dialed, ReplayError> {
         let tcp = route
-            .connect_within(REPLAY_CONNECT_TIMEOUT, https)
+            .connect_within(REPLAY_CONNECT_TIMEOUT, tunnel)
             .await
             .map_err(|e| ReplayError::of_io("connect failed", &e))?;
         let link = |io, cert_error, remote_ip| RawLink {
@@ -972,7 +987,9 @@ async fn exchange(
 
     // Everything above ran for this send whether or not a connection is reused: only the
     // socket below may be the one an earlier send of the slot left open.
-    let slot = options.connection.filter(|_| !own_writer);
+    let slot = options
+        .connection
+        .filter(|_| !own_writer && named.is_none());
     let key = ConnectionKey {
         https,
         host: host.clone(),
@@ -2184,6 +2201,16 @@ pub fn asks_for_host(headers: &HeaderList, host: &str, port: u16) -> bool {
     headers
         .get_all("host")
         .all(|value| names_host(value, host, port))
+}
+
+/// Whether `headers` ask for another site than the one `url` names: a virtual host, known by its
+/// `Host` alone.
+pub(crate) fn asks_elsewhere(url: &str, headers: &HeaderList) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.host_str()
+            .zip(url.port_or_known_default())
+            .is_some_and(|(host, port)| !asks_for_host(headers, host, port))
+    })
 }
 
 /// The sends of one run that were refused: how many, and why the first one was.

@@ -6,6 +6,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- **Guess paths, virtual hosts and parameters without the noise.** Scans learns what a server answers for names that do not exist, hides it and says how many it hid. Choose the method, a wordlist of your own and filters, filter results again without sending, and go on with a run that stopped; one that gets blocked or limited ends and says why. Results open in Repeater, the site map or a new audit.
 - **Pick a model for small jobs and one for plans and code review.** Settings › Agents has both, next to the default provider; until you choose, the chat's own model does them. `penta-cli agent` takes `--small-model`.
 - **Fork a chat.** Type `/fork` (with or without the next message), press Fork from here under a reply, or use the chat's menu: a new chat starts with the messages so far and the original stays as it was.
 - **Save a terminal's transcript.** More › Save transcript as text or as JSON writes what the terminal still holds to the workspace's `exports` folder, readable by you only, without escape sequences. Known secrets and what looks like a credential are masked; check the file before you share it.
@@ -49,6 +50,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A scan of a virtual host found at an address takes no session rule or client certificate of the address along and names the host in TLS. A server that limits or blocks a parameter search no longer stops it for the other servers, and a path search that goes on asks first for what it has not asked for yet.
+- **New scan uses what you typed or says what it cannot read.** A limit such as `1,000` or `500ms` blocks Start with the reason instead of becoming the default, a URL with a comma stays one URL, and History numbers that cannot be read are named. A scan of a held request sends its binary body as it is, and a scan says when a custom check is left out or an alert cannot be saved.
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.

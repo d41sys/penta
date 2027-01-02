@@ -6,11 +6,163 @@
 //! auth/JWT diagnostics.
 
 use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 /// Hard ceiling for the combined byte size of all embedded Layer-0 wordlists (150 KiB).
 pub const MAX_LAYER0_WORDLIST_BYTES: usize = 150 * 1024;
+
+/// The list content discovery starts with.
+pub const STARTER_WORDLIST: &str = "starter";
+
+/// The longest line of a wordlist file that is a name, in bytes; a longer one is no name.
+const MAX_LINE: usize = 4 * 1024;
+
+/// Bytes of a longer line that are read at a time.
+const MAX_PIECE: usize = 256 * 1024;
+
+/// Where a run's names come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordSource {
+    /// A list of this file, by its id.
+    Builtin(String),
+    Words(Vec<String>),
+    /// A file a person picked, one name a line. It is read as the run goes, never whole.
+    File(PathBuf),
+}
+
+impl Default for WordSource {
+    fn default() -> Self {
+        Self::Builtin(STARTER_WORDLIST.to_string())
+    }
+}
+
+/// A wordlist file as it was when a run read it: one that changed has other names at the same
+/// places.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileState {
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+impl WordSource {
+    /// The names, from the first. `#` lines and empty ones are no names.
+    pub(crate) fn open(&self) -> Result<WordReader, String> {
+        let text = |text: Box<dyn BufRead + Send>| WordReader {
+            text,
+            at_start: true,
+            in_long_line: false,
+        };
+        Ok(match self {
+            Self::Builtin(id) => {
+                let list = get_wordlist(id).ok_or_else(|| format!("no wordlist named {id}"))?;
+                text(Box::new(list.raw_payload().as_bytes()))
+            }
+            Self::Words(words) => text(Box::new(std::io::Cursor::new(
+                words.join("\n").into_bytes(),
+            ))),
+            Self::File(path) => {
+                let file = policy::open_picked_file(path).map_err(|e| unreadable(&e))?;
+                text(Box::new(BufReader::with_capacity(64 * 1024, file)))
+            }
+        })
+    }
+
+    /// The state of the file the names come from; `None` when they do not come from one.
+    pub(crate) fn state(&self) -> Result<Option<FileState>, String> {
+        match self {
+            Self::File(path) => {
+                let file = policy::open_picked_file(path).map_err(|e| unreadable(&e))?;
+                let meta = file.metadata().map_err(|e| unreadable(&e))?;
+                Ok(Some(FileState {
+                    length: meta.len(),
+                    modified: meta.modified().ok(),
+                }))
+            }
+            Self::Builtin(_) | Self::Words(_) => Ok(None),
+        }
+    }
+}
+
+pub(crate) fn unreadable(why: &dyn std::fmt::Display) -> String {
+    format!("cannot read the wordlist: {why}")
+}
+
+/// What a [`WordReader`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Word<T = Vec<u8>> {
+    Name(T),
+    /// A line that cannot be a name.
+    Unusable,
+    /// No name yet. Whoever reads on can stop here: a file may hold gigabytes without one.
+    Reading,
+}
+
+/// The names of a [`WordSource`], one at a time, as the bytes of the list: a file may hold
+/// names that are not UTF-8.
+pub(crate) struct WordReader {
+    text: Box<dyn BufRead + Send>,
+    at_start: bool,
+    /// It is in a line that is too long, which was given as [`Word::Unusable`].
+    in_long_line: bool,
+}
+
+impl WordReader {
+    fn line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let mut line = Vec::new();
+        let limit = MAX_LINE as u64 + 1;
+        if (&mut self.text).take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        self.in_long_line = line.len() > MAX_LINE && !line.ends_with(b"\n");
+        Ok(Some(line))
+    }
+
+    /// Reads a piece of a line that is too long, without keeping it.
+    fn pass_piece(&mut self) -> std::io::Result<()> {
+        let mut left = MAX_PIECE;
+        while self.in_long_line && left > 0 {
+            let held = self.text.fill_buf()?;
+            let held = &held[..held.len().min(left)];
+            let end = held.iter().position(|&b| b == b'\n');
+            let used = end.map_or(held.len(), |at| at + 1);
+            self.in_long_line = end.is_none() && used > 0;
+            left -= used;
+            self.text.consume(used);
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for WordReader {
+    type Item = std::io::Result<Word>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.in_long_line {
+            return Some(self.pass_piece().map(|()| Word::Reading));
+        }
+        let line = match self.line() {
+            Ok(line) => line?,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut word = line.as_slice();
+        if std::mem::take(&mut self.at_start) {
+            word = word.strip_prefix(b"\xef\xbb\xbf").unwrap_or(word);
+        }
+        let word = word.trim_ascii();
+        Some(Ok(if word.is_empty() || word.starts_with(b"#") {
+            Word::Reading
+        } else if self.in_long_line {
+            Word::Unusable
+        } else {
+            Word::Name(word.to_vec())
+        }))
+    }
+}
 
 /// Functional category for a curated Layer-0 diagnostic wordlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -963,7 +1115,132 @@ sso/callback
 sso/login
 ";
 
+const STARTER_PAYLOAD: &str = "\
+.env
+.git/HEAD
+.git/config
+.svn/entries
+.hg/store
+.DS_Store
+.htaccess
+.htpasswd
+.well-known/security.txt
+.well-known/openid-configuration
+admin
+administrator
+admin.php
+adminer.php
+api
+api/v1
+api/v2
+api-docs
+app
+assets
+auth
+backup
+backups
+backup.zip
+backup.tar.gz
+bin
+cgi-bin
+config
+config.json
+config.php
+config.yml
+console
+dashboard
+data
+db
+debug
+default
+dev
+docs
+download
+downloads
+dump.sql
+env
+error_log
+export
+files
+graphql
+graphiql
+health
+healthz
+home
+images
+img
+include
+includes
+index.php
+info.php
+install
+internal
+js
+lib
+log
+logs
+login
+logout
+manage
+management
+metrics
+monitor
+old
+panel
+phpinfo.php
+phpmyadmin
+portal
+private
+register
+reset
+robots.txt
+server-status
+server-info
+service
+services
+settings
+setup
+signin
+signup
+sitemap.xml
+source
+sql
+staging
+stats
+status
+storage
+swagger
+swagger.json
+swagger-ui
+openapi.json
+system
+temp
+test
+tests
+tmp
+upload
+uploads
+user
+users
+v1
+v2
+vendor
+web.config
+wp-admin
+wp-login.php
+wp-content
+www
+xmlrpc.php
+";
+
 const LAYER0_WORDLISTS: &[Wordlist] = &[
+    Wordlist {
+        id: STARTER_WORDLIST,
+        name: "Layer-0 Starter Paths",
+        category: WordlistCategory::WebPaths,
+        description: "Common application, admin, backup and metadata names to start with.",
+        payload: STARTER_PAYLOAD,
+    },
     Wordlist {
         id: "web-paths",
         name: "Layer-0 Web & Admin Paths",
@@ -1067,4 +1344,61 @@ pub fn deduplicated_entries(ids: &[&str]) -> Vec<&'static str> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wordlist_file_is_read_line_by_line_as_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("names.txt");
+        let mut text = b"\xef\xbb\xbf# a comment\r\nadmin\r\n\r\n  spaced name \n".to_vec();
+        text.extend(vec![b'x'; 3 * 1024 * 1024]);
+        text.extend_from_slice(b"\ncaf\xe9\nlast");
+        std::fs::write(&path, text)?;
+        let mut words = WordSource::File(path.clone())
+            .open()?
+            .collect::<Result<Vec<_>, _>>()?;
+        words.retain(|word| *word != Word::Reading);
+        assert_eq!(
+            words,
+            [
+                Word::Name(b"admin".to_vec()),
+                Word::Name(b"spaced name".to_vec()),
+                Word::Unusable,
+                Word::Name(b"caf\xe9".to_vec()),
+                Word::Name(b"last".to_vec())
+            ]
+        );
+        assert!(WordSource::File(dir.path().into()).open().is_err());
+        assert!(WordSource::File(dir.path().join("none")).open().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_huge_wordlist_is_not_loaded_to_give_its_first_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Endless(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for (at, byte) in buf.iter_mut().enumerate() {
+                    *byte = if at % 2 == 0 { b'a' } else { b'\n' };
+                }
+                self.0
+                    .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let read = std::sync::Arc::default();
+        let words = WordReader {
+            text: Box::new(BufReader::new(Endless(std::sync::Arc::clone(&read)))),
+            at_start: true,
+            in_long_line: false,
+        };
+        assert_eq!(words.take(1_000).count(), 1_000);
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) < 64 * 1024);
+        Ok(())
+    }
 }

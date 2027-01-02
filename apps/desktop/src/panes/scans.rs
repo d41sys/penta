@@ -1,22 +1,30 @@
-//! Scans pane: manages crawl, active audit, content discovery, API schema, HTTP desync,
-//! headless browser crawl, hidden parameter discovery and AI app test tasks backed by
-//! `penta-proxy`.
+//! Scans pane: manages crawl, active audit, content, virtual host and hidden parameter discovery,
+//! API schema, HTTP desync, headless browser crawl and AI app test tasks backed by `penta-proxy`.
 
 mod ai_app;
 mod detail;
+mod guess_form;
+mod guess_results;
+mod guess_run;
 mod host;
 pub(crate) use ai_app::open_for as test_as_ai_app;
 pub(crate) use host::{ScanRegistry, request_from_traffic};
 pub(crate) use model::check_key;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod guess_tests;
 mod model;
 mod wizard;
+pub(crate) use guess_run::spec_of_api;
+
+use std::time::{Duration, Instant};
 
 use weft::kit::{ContextMenuModel, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::{Act, Builtin, Cx, El, FileChoice, col};
 
 use crate::App;
+use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
@@ -25,6 +33,7 @@ use ui::{self, Size, grid};
 
 use proxy::active::AuditRequest;
 
+use guess_form::{Agree, FilterText};
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
     ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, ending_toast, filter_tasks,
@@ -32,11 +41,18 @@ use model::{
 };
 use wizard::WizardState;
 
+/// The least time between two reads of a running scan's results: a fast one reports many
+/// times a second.
+const DETAIL_EVERY: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct State {
     pub tasks: Vec<ScanTaskSummary>,
     pub selected_id: Option<u64>,
     pub detail: Option<ScanTaskDetail>,
+    /// When `detail` was last read while its scan ran, and whether it is to be read again.
+    pub detail_at: Option<Instant>,
+    pub detail_due: bool,
     pub detail_tab: DetailTab,
     pub detail_tabs_open: bool,
     pub selected_finding: Option<SelectedFinding>,
@@ -60,6 +76,17 @@ pub struct State {
     pub wizard_open: bool,
     pub wizard: WizardState,
     pub renaming: Option<(u64, String)>,
+    /// What waits for a person to agree that it may change data.
+    pub agree: Option<Agree>,
+    /// The scan that question is about, and how many of its requests may change data.
+    pub agree_about: Option<(ScanTaskSpec, usize)>,
+    /// The workspace whose History is read for that count.
+    pub counting: Option<u64>,
+    /// Guessed names: what was hidden is listed too.
+    pub show_hidden: bool,
+    /// The filter over the chosen scan's answers, as typed while its popover is open.
+    pub answers_filter: FilterText,
+    pub answers_filter_open: bool,
     /// The message menu over the detail's issue, request and proof rows, and what it is for.
     pub menu: ContextMenuModel,
     pub menu_msg: Option<Message>,
@@ -95,16 +122,51 @@ pub fn refresh_tasks(app: &mut App) {
     }
 }
 
+/// The chosen scan reported: a running one's results are read at most once in [`DETAIL_EVERY`].
+fn read_detail(app: &mut App, task: &ScanTaskSummary) {
+    let recent = app
+        .scans
+        .detail_at
+        .is_some_and(|at| at.elapsed() < DETAIL_EVERY);
+    if let Some(detail) = app
+        .scans
+        .detail
+        .as_mut()
+        .filter(|d| d.summary.id == task.id)
+        && task.state.is_running()
+        && recent
+    {
+        detail.summary = task.clone();
+        if !app.scans.detail_due {
+            app.scans.detail_due = true;
+            app.later(DETAIL_EVERY, |app, _| read_detail_now(app));
+        }
+        return;
+    }
+    read_detail_now(app);
+}
+
+fn read_detail_now(app: &mut App) {
+    app.scans.detail_due = false;
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    if let Some(detail) = app.scans.selected_id.and_then(|id| host.get_scan_task(id)) {
+        app.scans.detail = Some(detail);
+        app.scans.detail_at = Some(Instant::now());
+    }
+}
+
 pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
     match event {
         ScanUiEvent::Updated { task } => {
             let task_id = task.id;
             // A task of a workspace that was switched away still reports until it stops.
-            let Some(host) = app.host.as_ref().filter(|h| h.has_scan_task(task_id)) else {
+            if !app.host.as_ref().is_some_and(|h| h.has_scan_task(task_id)) {
                 return;
-            };
+            }
             if app.scans.selected_id == Some(task_id) {
-                app.scans.detail = host.get_scan_task(task_id);
+                read_detail(app, &task);
             }
             let ended = !task.state.is_running()
                 && app
@@ -114,7 +176,7 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
                     .any(|t| t.id == task_id && t.state.is_running());
             let toast = ended.then(|| ending_toast(&task)).flatten();
             let told = ended.then(|| model::ended(&task)).flatten();
-            upsert_task(&mut app.scans.tasks, task);
+            upsert_task(&mut app.scans.tasks, *task);
             if let Some((ended, took)) = told {
                 app.job_ended(ended, took);
             }
@@ -146,7 +208,14 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
 pub fn select_task(app: &mut App, task_id: u64) {
     app.scans.wizard_open = false;
     app.scans.renaming = None;
+    let guessed = |app: &App| {
+        let detail = app.scans.detail.as_ref();
+        detail.is_some_and(|detail| guess_results::shows(detail.summary.kind))
+    };
+    let was_guessed = guessed(app);
     if app.scans.selected_id != Some(task_id) {
+        app.scans.show_hidden = false;
+        app.scans.answers_filter_open = false;
         app.scans.selected_id = Some(task_id);
         app.scans.selected_finding = None;
         app.scans.proof = None;
@@ -155,6 +224,12 @@ pub fn select_task(app: &mut App, task_id: u64) {
     if let Some(host) = app.host.as_ref() {
         app.scans.detail = host.get_scan_task(task_id);
     }
+    // Guessed names are in Requests, what the other scans find in Issues.
+    app.scans.detail_tab = match (was_guessed, guessed(app), app.scans.detail_tab) {
+        (false, true, DetailTab::Overview) => DetailTab::Discovered,
+        (true, false, DetailTab::Discovered) => DetailTab::Overview,
+        (_, _, tab) => tab,
+    };
 }
 
 pub fn open_wizard(app: &mut App) {
@@ -165,20 +240,123 @@ pub fn open_wizard(app: &mut App) {
 }
 
 pub fn start_from_wizard(app: &mut App) {
+    match app.scans.wizard.build_spec() {
+        Ok(spec) => ask_first(app, Agree::Start, spec),
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// Does `what` with `spec`, after a question when it may change data.
+fn ask_first(app: &mut App, what: Agree, spec: ScanTaskSpec) {
+    if spec.kind.guesses_names() {
+        if spec.unconfirmed() || spec.is_confirmed() {
+            app.scans.agree = Some(what);
+            app.scans.agree_about = Some((spec, 0));
+        } else {
+            go_ahead(app, what, spec);
+        }
+        return;
+    }
+    let Some(host) = app
+        .host
+        .clone()
+        .filter(|_| spec.kind == ScanKind::ParamDiscovery)
+    else {
+        go_ahead(app, what, spec);
+        return;
+    };
+    // Which requests those are is in History.
+    if app.scans.counting == Some(app.workspace_epoch) {
+        return;
+    }
+    app.scans.counting = Some(app.workspace_epoch);
+    app.spawn(host.scan_asks_first(spec.clone()), move |app, _, count| {
+        app.scans.counting = None;
+        match count {
+            Ok(0) => go_ahead(app, what, spec),
+            Ok(count) => {
+                app.scans.agree = Some(what);
+                app.scans.agree_about = Some((spec, count));
+            }
+            Err(err) => app.toast(Tone::Danger, err),
+        }
+    });
+}
+
+/// The person agreed that data may change: what waited for it goes ahead.
+fn agreed(app: &mut App) {
+    let about = app.scans.agree_about.take();
+    if let (Some(what), Some((mut spec, _))) = (app.scans.agree.take(), about) {
+        if spec.kind == ScanKind::ParamDiscovery {
+            spec.params.confirmed = true;
+        } else {
+            spec.discovery.confirmed = true;
+        }
+        go_ahead(app, what, spec);
+    }
+}
+
+fn go_ahead(app: &mut App, what: Agree, spec: ScanTaskSpec) {
+    match what {
+        Agree::Start => start(app, spec),
+        Agree::Rerun(id) => rerun(app, id),
+        Agree::GoOn(id) => go_on(app, id),
+    }
+}
+
+/// The chosen task `id` is sent again or goes on. A person who agreed to what it may change is
+/// asked again.
+fn again(app: &mut App, id: u64, what: Agree) {
+    let detail = app.scans.detail.as_ref().filter(|d| d.summary.id == id);
+    match detail.filter(|detail| detail.spec.is_confirmed()) {
+        Some(detail) => {
+            let spec = detail.spec.clone();
+            ask_first(app, what, spec);
+        }
+        None => match what {
+            Agree::Start => {}
+            Agree::Rerun(id) => rerun(app, id),
+            Agree::GoOn(id) => go_on(app, id),
+        },
+    }
+}
+
+/// The chosen task goes on where it ended early.
+pub fn go_on_task(app: &mut App, id: u64) {
+    again(app, id, Agree::GoOn(id));
+}
+
+fn go_on(app: &mut App, id: u64) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    match host.go_on_scan_task(id, app.ui.clone()) {
+        Ok(()) => {
+            app.may_notify();
+            app.scans.answers_filter_open = false;
+            refresh_tasks(app);
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// A native file panel's answer.
+pub fn on_file_choice(app: &mut App, choice: &FileChoice) {
+    guess_form::on_file_choice(app, choice);
+}
+
+fn start(app: &mut App, spec: ScanTaskSpec) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, app.text("scans.not_open"));
         return;
     };
-    let spec = match app.scans.wizard.build_spec() {
-        Ok(s) => s,
-        Err(err) => {
-            app.toast(Tone::Danger, err);
-            return;
-        }
-    };
     let ui = app.ui.clone();
+    let guesses = guess_results::shows(spec.kind);
     match host.start_scan_task(spec, ui) {
         Ok(id) => {
+            if guesses && app.headless() {
+                wait_for_end(&host, id);
+            }
             app.may_notify();
             app.scans.wizard_open = false;
             app.scans.tasks = host.list_scan_tasks();
@@ -193,6 +371,24 @@ pub fn start_from_wizard(app: &mut App) {
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
+}
+
+/// Holds a headless run until the guesses are in, as [`App::spawn`] does for other work: a
+/// script's clock is simulated, and the pace of the requests is not.
+fn wait_for_end(host: &Host, id: u64) {
+    let runs = || {
+        let tasks = host.list_scan_tasks();
+        tasks.iter().any(|t| t.id == id && t.state.is_running())
+    };
+    host.runtime().block_on(async {
+        let ended = async {
+            while runs() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // One that does not end is shown as it is then.
+        let _ = tokio::time::timeout(Duration::from_secs(30), ended).await;
+    });
 }
 
 /// The task that scans one message (the message menu's Scan ›): an active audit of its request
@@ -236,6 +432,11 @@ fn raw_request(msg: &Message) -> Result<AuditRequest, String> {
     }
     let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
     let skip = ["host", "content-length", "transfer-encoding", "connection"];
+    // A body that is not text is only described in the raw request.
+    let body = match &msg.request_body {
+        Some(bytes) => bytes.clone(),
+        None => raw.body.as_bytes().to_vec(),
+    };
     Ok(AuditRequest {
         method: msg.method.clone(),
         url: msg.url.clone(),
@@ -245,7 +446,7 @@ fn raw_request(msg: &Message) -> Result<AuditRequest, String> {
             .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect(),
-        body: raw.body.into_bytes(),
+        body,
     })
 }
 
@@ -309,6 +510,10 @@ pub fn delete_task(app: &mut App, task_id: u64) {
 }
 
 pub fn rerun_task(app: &mut App, task_id: u64) {
+    again(app, task_id, Agree::Rerun(task_id));
+}
+
+fn rerun(app: &mut App, task_id: u64) {
     let Some(host) = app.host.clone() else {
         return;
     };
@@ -473,7 +678,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         body.w_full().h_full()
     };
 
-    col().key("scans-pane").w_full().h_full().child(body)
+    col()
+        .key("scans-pane")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children(guess_form::dialogs(app, cx))
 }
 
 /// What a scan's Status cell says: the state, and how far it got while it runs.
@@ -571,6 +781,7 @@ mod tests {
     use policy::{EgressPacer, NoiseProfile, ScopePolicy};
     use proxy::browser::{BrowserCrawlReport, CrawledPage, MarkedRequest, PageForm, ScriptRequest};
     use proxy::crawler::{CrawlReport, DiscoveredForm};
+    use proxy::wordlists::WordSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -581,11 +792,12 @@ mod tests {
     };
     use super::model::{
         ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
-        parse_seeds, requests_from_browser_crawl, requests_from_crawl, validate_spec,
+        parse_seeds, parse_traffic_ids, requests_from_browser_crawl, requests_from_crawl,
+        validate_spec,
     };
     use super::wizard::WizardState;
 
-    fn test_deps(policy: ScopePolicy) -> (ScanDeps, std::path::PathBuf) {
+    pub(super) fn test_deps(policy: ScopePolicy) -> (ScanDeps, std::path::PathBuf) {
         // Two tests can start in one millisecond, and one of them locks its blobs.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -618,6 +830,27 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_stopped_itself_was_stopped_by_its_signed_scope() {
+        let registry = ScanRegistry::new();
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Discovery);
+        spec.seeds = vec!["https://shop.test/".into()];
+        let (id, _, _) = registry.insert_task(spec).unwrap();
+        let mut told = Vec::new();
+        registry.update(id, |e| {
+            told.push(e.stopped_by_scope());
+            e.end(
+                proxy::scan_report::ScanEnding::Stopped,
+                proxy::scan_report::Untested::default(),
+            );
+            told.push(e.stopped_by_scope());
+            e.control.stop();
+            told.push(e.stopped_by_scope());
+        });
+        // Running, ended by itself, stopped by the person.
+        assert_eq!(told, [false, true, false]);
+    }
+
+    #[test]
     fn a_scan_that_ended_is_told_by_its_kind_end_count_and_time() {
         use crate::shell::job_ended::{Count, End, Ended, Job};
 
@@ -626,7 +859,9 @@ mod tests {
         let (_, mut task, _) = ScanRegistry::new().insert_task(spec).unwrap();
         assert_eq!(super::model::ended(&task), None);
         task.state = ScanState::Failed;
-        task.finished_at_ms = Some(task.created_at_ms + 31_000);
+        // It was made long ago and went on just now.
+        task.created_at_ms -= 3_600_000;
+        task.finished_at_ms = Some(task.started_at_ms + 31_000);
         task.requests_sent = 7;
         task.issue_counts = [("High".to_string(), 2), ("Low".to_string(), 1)].into();
         let crawl = Ended {
@@ -653,6 +888,8 @@ mod tests {
         assert_eq!(count(&task), Some(Count::Paths(120)));
         task.kind = ScanKind::ParamDiscovery;
         assert_eq!(count(&task), Some(Count::Parameters(120)));
+        task.kind = ScanKind::VirtualHosts;
+        assert_eq!(count(&task), Some(Count::Hosts(120)));
 
         // The person stopped it, so they know.
         task.state = ScanState::Stopped;
@@ -723,7 +960,7 @@ mod tests {
 
         let mut discovery = ScanTaskSpec::default_for(ScanKind::Discovery);
         discovery.seeds = vec![format!("http://{addr}/a/"), format!("http://{addr}/b/")];
-        discovery.discovery.wordlist = vec!["admin".into()];
+        discovery.discovery.wordlist = WordSource::Words(vec!["admin".into()]);
         discovery.discovery.concurrency = 1;
         let mut api = ScanTaskSpec::default_for(ScanKind::Api);
         api.requests = vec![proxy::active::AuditRequest {
@@ -1004,16 +1241,59 @@ mod tests {
     #[test]
     fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
         let (seeds, rejected) = parse_seeds(
-            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app, ftp://bad.test/file, not a url",
+            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app\nhttps://a.test/x?ids=1,2\r\nftp://bad.test/file\nnot a url\na.test,b.test\nhttps://c.test/,https://d.test/",
         );
         assert_eq!(
             seeds,
             vec![
                 "https://example.test/".to_string(),
-                "http://127.0.0.1:8080/app".to_string()
+                "http://127.0.0.1:8080/app".to_string(),
+                "https://a.test/x?ids=1,2".to_string()
             ]
         );
-        assert_eq!(rejected, vec!["ftp://bad.test/file", "not a url"]);
+        assert_eq!(
+            rejected,
+            vec![
+                "ftp://bad.test/file",
+                "not a url",
+                "a.test,b.test",
+                "https://c.test/,https://d.test/"
+            ]
+        );
+        assert_eq!(
+            parse_traffic_ids("#12, 15-20\n12 -3,7"),
+            (vec![12, 7], vec!["15-20".to_string(), "-3".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_read_blocks_only_the_scan_it_is_for() {
+        let form = |kind| WizardState {
+            kind,
+            seeds_text: "https://shop.test/?q=1".into(),
+            ..WizardState::default()
+        };
+        type Mistype = fn(&mut WizardState);
+        let wrong: [(ScanKind, Mistype); 4] = [
+            (ScanKind::Discovery, |w| {
+                w.discovery_max_requests = "1,000".into();
+            }),
+            (ScanKind::Crawl, |w| w.crawl_timeout_ms = "500ms".into()),
+            (ScanKind::ParamDiscovery, |w| {
+                w.param_batch_size = String::new();
+            }),
+            (ScanKind::Audit, |w| w.audit_max_requests = "1,000".into()),
+        ];
+        for (kind, mistype) in wrong {
+            let mut w = form(kind);
+            assert!(w.build_spec().is_ok(), "{kind:?}");
+            mistype(&mut w);
+            let why = w.build_spec().unwrap_err();
+            assert!(why.contains("whole number"), "{kind:?}: {why}");
+            // Another kind does not show the field, so it does not ask for it either.
+            w.kind = ScanKind::Desync;
+            assert!(w.build_spec().is_ok(), "{kind:?}");
+        }
     }
 
     #[test]
@@ -1702,7 +1982,8 @@ mod tests {
         let mut disc_spec = ScanTaskSpec::default_for(ScanKind::Discovery);
         disc_spec.name = "Loopback Discovery".into();
         disc_spec.seeds = vec![format!("http://{addr}/")];
-        disc_spec.discovery.wordlist = vec!["secret".into(), "missing-path".into()];
+        disc_spec.discovery.wordlist =
+            WordSource::Words(vec!["secret".into(), "missing-path".into()]);
         disc_spec.discovery.max_depth = 0;
         disc_spec.discovery.concurrency = 2;
         let (did, _, d_ctrl) = reg.insert_task(disc_spec.clone()).unwrap();
@@ -1723,11 +2004,11 @@ mod tests {
             disc_detail
                 .discovered
                 .iter()
-                .any(|p| p.url.ends_with("/secret") && p.status == 200)
+                .any(|p| p.url.ends_with("/secret") && p.shape.status == 200)
         );
 
         // 3. Enabled active YAML template helper loads cleanly from workspace store
-        assert!(enabled_active_checks(&deps.store).is_empty());
+        assert!(enabled_active_checks(&deps.store).0.is_empty());
 
         let active_yaml = proxy::templates::sample_active_template_yaml();
         deps.store
@@ -1740,7 +2021,7 @@ mod tests {
                 updated_at_ms: 1,
             })
             .unwrap();
-        assert_eq!(enabled_active_checks(&deps.store).len(), 1);
+        assert_eq!(enabled_active_checks(&deps.store).0.len(), 1);
 
         // 4. Real Active Audit + Desync tasks run through operator scope & pacer
         let mut audit_spec = ScanTaskSpec::default_for(ScanKind::Audit);
@@ -1872,6 +2153,12 @@ mod tests {
         assert_eq!(req.headers.get("content-length"), None);
         assert!(validate_spec(&spec).is_ok());
 
+        // Intercept gives the bytes of a body that is not text.
+        let mut binary = held(None);
+        binary.request_body = Some(vec![0x00, 0xff, 0xfe]);
+        let spec = super::message_spec(&binary, true).unwrap();
+        assert_eq!(spec.requests[0].body, [0x00, 0xff, 0xfe]);
+
         // A passive scan reads the response: a held message without one has nothing to read.
         assert!(super::message_spec(&held(None), false).is_err());
     }
@@ -1906,6 +2193,57 @@ mod tests {
                 .iter()
                 .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_a_scan_cannot_save_or_read_from_the_workspace_is_said() {
+        let (mut deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], false));
+        let db = dir.join("workspace.sqlite");
+        deps.store = WorkspaceStore::open(&db).unwrap();
+        deps.store
+            .upsert_audit_template(&domain::AuditTemplateRecord {
+                id: "broken".into(),
+                name: "Broken check".into(),
+                severity: "low".into(),
+                enabled: true,
+                yaml_text: "id: [".into(),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        let (checks, skipped) = enabled_active_checks(&deps.store);
+        assert!(checks.is_empty());
+        assert!(skipped[0].contains("Broken check"), "{skipped:?}");
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TABLE audit_templates; DROP TABLE passive_alerts;")
+            .unwrap();
+
+        let reg = Arc::new(ScanRegistry::new());
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\n\r\n<html>hi</html>";
+        let spec = super::message_spec(&held(Some(response)), false).unwrap();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            id,
+            spec,
+            Vec::new(),
+            control,
+        )
+        .await;
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.summary.state, ScanState::Failed);
+        for (level, words) in [
+            ("warn", "Custom checks were left out"),
+            ("error", "could not be saved"),
+        ] {
+            let said = detail
+                .log
+                .iter()
+                .any(|line| line.level == level && line.message.contains(words));
+            assert!(said, "{words}: {:?}", detail.log);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

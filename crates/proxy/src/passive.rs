@@ -8,7 +8,7 @@ mod csp;
 
 use std::sync::OnceLock;
 
-use domain::{HeaderList, PassiveAlertRecord, SseEventRecord, WorkspaceStore};
+use domain::{HeaderList, PassiveAlertRecord, SseEventRecord, StoreError, WorkspaceStore};
 use regex::Regex;
 use url::Url;
 
@@ -39,7 +39,8 @@ pub struct PassiveScanContext<'a> {
 }
 
 /// Run context-aware passive security checks and declarative YAML audit templates against an
-/// HTTP exchange, persisting deduplicated alerts into `WorkspaceStore`.
+/// HTTP exchange, persisting deduplicated alerts into `WorkspaceStore`. With them comes how
+/// [`persist_passive_alerts`] went.
 pub fn scan_and_persist_passive_alerts_with_context(
     store: &WorkspaceStore,
     traffic_id: i64,
@@ -48,7 +49,7 @@ pub fn scan_and_persist_passive_alerts_with_context(
     resp_headers: &HeaderList,
     resp_body_text: &str,
     ctx: &PassiveScanContext<'_>,
-) -> Vec<PassiveAlertRecord> {
+) -> (Vec<PassiveAlertRecord>, Result<(), StoreError>) {
     let mut alerts = analyze_response_with_context(
         Some(traffic_id),
         host,
@@ -85,10 +86,23 @@ pub fn scan_and_persist_passive_alerts_with_context(
             }
         }
     }
-    for a in &alerts {
-        let _ = store.record_passive_alert(a);
+    let stored = persist_passive_alerts(store, &alerts);
+    (alerts, stored)
+}
+
+/// Stores each of `alerts`.
+///
+/// # Errors
+/// The first one that could not be stored; the others are tried all the same.
+pub fn persist_passive_alerts(
+    store: &WorkspaceStore,
+    alerts: &[PassiveAlertRecord],
+) -> Result<(), StoreError> {
+    let mut stored = Ok(());
+    for alert in alerts {
+        stored = stored.and(store.record_passive_alert(alert));
     }
-    alerts
+    stored
 }
 
 /// Pure passive scanner returning findings for one HTTP response with default context.
@@ -938,7 +952,7 @@ mod tests {
             timestamp_ms: 1000,
             ..PassiveScanContext::default()
         };
-        let alerts_500 = scan_and_persist_passive_alerts_with_context(
+        let (alerts_500, stored) = scan_and_persist_passive_alerts_with_context(
             &store,
             1,
             "lab.local",
@@ -947,6 +961,7 @@ mod tests {
             "boom",
             &ctx_500,
         );
+        stored?;
         assert!(
             alerts_500
                 .iter()
@@ -958,7 +973,7 @@ mod tests {
             timestamp_ms: 1001,
             ..PassiveScanContext::default()
         };
-        let alerts_200 = scan_and_persist_passive_alerts_with_context(
+        let (alerts_200, stored) = scan_and_persist_passive_alerts_with_context(
             &store,
             2,
             "lab.local",
@@ -967,6 +982,7 @@ mod tests {
             "ok",
             &ctx_200,
         );
+        stored?;
         assert!(
             !alerts_200
                 .iter()

@@ -12,9 +12,10 @@ use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
 
 use super::ai_app;
+use super::guess_results;
 use super::model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
-    SelectedFinding, evidence_snippets, format_param_location, insertion_kind_label, issue_total,
+    SelectedFinding, evidence_snippets, halt_words, insertion_kind_label, issue_total,
     progress_fraction, severity_name_from_api, state_tone, untested_key,
 };
 use crate::App;
@@ -59,7 +60,7 @@ pub fn select_finding(app: &mut App, sel: SelectedFinding, traffic_id: Option<i6
 }
 
 /// The recorded exchange `id`, read when a menu item needs it.
-fn recorded(method: &str, url: &str, id: i64) -> Message {
+pub(super) fn recorded(method: &str, url: &str, id: i64) -> Message {
     Message {
         method: method.to_string(),
         host: Message::from_raw(url, String::new(), None, "Scans").host,
@@ -71,7 +72,7 @@ fn recorded(method: &str, url: &str, id: i64) -> Message {
 }
 
 /// `el` opens the message menu for `msg` on a right press.
-fn with_menu(el: El<App>, msg: Message) -> El<App> {
+pub(super) fn with_menu(el: El<App>, msg: Message) -> El<App> {
     el.on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
         app.scans.menu_msg = Some(msg.clone());
         app.scans.menu_url = None;
@@ -116,44 +117,8 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
     let mut rows = Vec::new();
     let mut summary = String::new();
     match detail.summary.kind {
-        ScanKind::Discovery => {
-            for p in &detail.discovered {
-                let kind = cx.text(if p.is_directory {
-                    "scans.disc.directory"
-                } else {
-                    "scans.disc.file"
-                });
-                let mut note = cx.format(
-                    "scans.disc.bytes",
-                    &[("kind", &kind), ("length", &p.length)],
-                );
-                if let Some(loc) = &p.location {
-                    note = cx.format(
-                        "scans.disc.redirects",
-                        &[("note", &note), ("location", loc)],
-                    );
-                }
-                rows.push(get(&p.url, p.status.to_string(), note));
-            }
-        }
-        ScanKind::ParamDiscovery => {
-            for p in &detail.params {
-                rows.push(RequestRow {
-                    method: p.method.clone(),
-                    url: p.url.clone(),
-                    status: String::new(),
-                    note: cx.format(
-                        "scans.disc.parameter",
-                        &[
-                            ("location", &format_param_location(p.location)),
-                            ("name", &p.name),
-                            ("reason", &p.reason),
-                        ],
-                    ),
-                    record: None,
-                });
-            }
-        }
+        // `guess_results` lists these.
+        ScanKind::Discovery | ScanKind::VirtualHosts | ScanKind::ParamDiscovery => {}
         ScanKind::Crawl | ScanKind::CrawlAndAudit => {
             if let Some(c) = &detail.crawl {
                 summary = cx.format(
@@ -405,6 +370,18 @@ fn controls(cx: &Cx, summary: &ScanTaskSummary) -> Vec<El<App>> {
             .build(cx)
     };
     let mut out = Vec::new();
+    if summary.can_go_on {
+        out.push(
+            ui::icon_button(
+                cx,
+                "scans-task-go-on",
+                cx.text("scans.go_on"),
+                Builtin::Play,
+            )
+            .on_press(move |app: &mut App, _| super::go_on_task(app, task_id))
+            .build(cx),
+        );
+    }
     if summary.state == ScanState::Paused {
         out.push(control(
             "scans-task-resume",
@@ -519,11 +496,15 @@ fn scan_part(
     if size != Size::Compact {
         for c in [
             cx.format("scans.progress.pages", &[("count", &summary.pages_crawled)]),
-            cx.plural(
-                "scans.progress.paths",
-                summary.paths_found as f64,
-                &[("count", &summary.paths_found)],
-            ),
+            if guess_results::shows(summary.kind) {
+                cx.format("scans.progress.found", &[("count", &summary.paths_found)])
+            } else {
+                cx.plural(
+                    "scans.progress.paths",
+                    summary.paths_found as f64,
+                    &[("count", &summary.paths_found)],
+                )
+            },
             cx.format(
                 "scans.progress.requests",
                 &[("count", &summary.requests_sent)],
@@ -587,6 +568,17 @@ fn scan_part(
                 ),
         );
     }
+    if let Some(halt) = summary.halt {
+        top = top.child(
+            row().w_full().pad_edges(edges).child(
+                role::label(t, halt_words(halt))
+                    .key("scans-halt")
+                    .color(t.colors.warning)
+                    .w_full()
+                    .max_lines(3),
+            ),
+        );
+    }
     let error = detail
         .and_then(|d| d.ai_none.as_ref())
         .map(|why| ai_app::no_baseline_words(cx, why))
@@ -604,7 +596,11 @@ fn scan_part(
         d.issues.len() + d.endpoint_findings.len()
     });
     let requests = detail.map(|d| request_rows(cx, d));
-    let requests_n = requests.as_ref().map_or(0, |(r, _)| r.len());
+    let guessed = detail.filter(|d| guess_results::shows(d.summary.kind));
+    let requests_n = match guessed {
+        Some(detail) => detail.summary.paths_found,
+        None => requests.as_ref().map_or(0, |(r, _)| r.len()),
+    };
     let log_n = detail.map_or(0, |d| d.log.len());
     let tab_idx = DetailTab::ALL
         .iter()
@@ -640,11 +636,19 @@ fn scan_part(
     let table_w = width;
     let body = match s.detail_tab {
         DetailTab::Overview => issues_view(cx, detail, table_w),
-        DetailTab::Discovered => requests_view(cx, requests, table_w),
+        DetailTab::Discovered => match guessed {
+            Some(detail) => guess_results::view(app, cx, detail, table_w),
+            None => requests_view(cx, requests, table_w),
+        },
         DetailTab::Log => log_view(cx, detail),
     };
     let items = match (&s.menu_msg, &s.menu_url) {
-        (Some(m), _) => message::menu(app, cx, m, MenuKind::default()),
+        (Some(m), _) => {
+            let extra = guessed.zip(m.record).map_or_else(Vec::new, |(detail, id)| {
+                guess_results::menu(app, detail, id)
+            });
+            message::menu(app, cx, m, MenuKind::default().extra(extra))
+        }
         (None, Some(url)) => {
             let url = url.clone();
             vec![

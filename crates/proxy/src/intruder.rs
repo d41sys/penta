@@ -328,6 +328,17 @@ impl AttackControl {
         self.stopped.load(Ordering::SeqCst) || self.ticket.is_stopped()
     }
 
+    /// Why what runs under `policy` was stopped, unless the person stopped this run alone.
+    pub(crate) fn stopped_because(&self, policy: &ScopePolicy) -> Option<String> {
+        policy
+            .signed_refusal()
+            .map(|why| format!("Stopped: {why}"))
+            .or_else(|| {
+                let stopped = self.ticket.is_stopped();
+                stopped.then(|| policy::stop::Stopped.to_string())
+            })
+    }
+
     /// Whether it was stopped because its signed scope no longer holds, and not by a person.
     #[must_use]
     pub fn stopped_by_scope(&self) -> bool {

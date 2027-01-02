@@ -15,7 +15,7 @@ use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::active::AuditRequest;
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{ParamLocation, ParamMinerConfig, run_param_miner};
-use proxy::scan_report::{ScanEnding, UntestedReason};
+use proxy::scan_report::{Halt, ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -73,10 +73,11 @@ async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
                         }
                         // Echoes the whole query string, so every name changes the response.
                         "/echo" => (200, format!("<p>{}</p>", query.replace('<', ""))),
-                        "/flaky" if FLAKY.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) => {
-                            (429, String::new())
+                        // Another status every time.
+                        "/flaky" => {
+                            let n = FLAKY.fetch_add(1, Ordering::Relaxed) % 80;
+                            (210 + u16::try_from(n).unwrap_or_default(), String::new())
                         }
-                        "/flaky" => (200, String::new()),
                         "/strict" if query.is_empty() => (200, String::new()),
                         "/strict" => (400, String::new()),
                         _ => (404, String::new()),
@@ -133,16 +134,19 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
     ];
     let report = run_param_miner(
         &requests,
-        &ParamMinerConfig::default(),
+        &ParamMinerConfig {
+            confirmed: true,
+            ..ParamMinerConfig::default()
+        },
         ctx,
         &AttackControl::default(),
         |_| {},
     )
     .await;
     assert_eq!(report.ending, ScanEnding::Completed);
-    // /echo changes with any name, so its query cannot be mined.
-    assert_eq!(report.items_done, 2);
-    assert_eq!(report.untested.count(UntestedReason::Unstable), 1);
+    // /echo repeats any name, which is told from a name that does something.
+    assert_eq!(report.items_done, requests.len());
+    assert_eq!(report.untested.total(), 0);
     let mut found: Vec<(String, ParamLocation, String, String)> = report
         .discovered
         .iter()
@@ -216,7 +220,12 @@ async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestRes
         |_| {},
     )
     .await;
-    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(
+        report.ending,
+        ScanEnding::Halted {
+            halt: Halt::NoAnswer
+        }
+    );
     assert_eq!(report.items_done, 1);
     assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
     assert!(report.untested.is_incomplete());
@@ -242,7 +251,8 @@ async fn a_request_whose_answers_cannot_be_compared_is_listed_as_not_tested() ->
         body: false,
         ..ParamMinerConfig::default()
     };
-    // One path's status changes between identical requests, the other refuses any parameter.
+    // One path's status changes between identical requests. The other refuses any parameter it
+    // does not know, so one that it knows would show.
     let requests = ["flaky", "strict"].map(|path| AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}/{path}"),
@@ -251,8 +261,9 @@ async fn a_request_whose_answers_cannot_be_compared_is_listed_as_not_tested() ->
     });
     let report = run_param_miner(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!(report.ending, ScanEnding::Completed);
-    assert_eq!(report.items_done, 0);
-    assert_eq!(report.untested.count(UntestedReason::Unstable), 2);
+    assert_eq!(report.items_done, 1);
+    assert_eq!(report.untested.count(UntestedReason::Unstable), 1);
+    assert!(report.untested.listed()[0].url.ends_with("/flaky"));
     assert!(report.untested.is_incomplete());
     Ok(())
 }

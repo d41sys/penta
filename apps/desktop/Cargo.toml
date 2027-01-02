@@ -32,7 +32,7 @@ pty = { path = "../../crates/pty" }
 workflow = { path = "../../crates/workflow" }
 lab = { path = "../../crates/lab" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 base64.workspace = true
 rand = "0.9"

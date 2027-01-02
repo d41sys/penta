@@ -50,7 +50,8 @@ use crate::login::{
 use crate::oast::generate_oast_identifier;
 use crate::oast_server::{CallbackServer, ServerZone, Unheard};
 use crate::replay::{
-    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, asks_elsewhere,
+    replay_with_options,
 };
 use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 use crate::sql_error::{self, SqlErrorKind};
@@ -783,7 +784,7 @@ impl<'a> Scan<'a, '_> {
     }
 
     /// [`Self::failure`] for a test whose report has no place to list a request as untested:
-    /// a dead session is said, not read as "nothing accepted".
+    /// a dead session and a stop that cut it short are said, not read as "nothing accepted".
     pub(crate) fn dead_failure(&self) -> Option<String> {
         if self.dead {
             return Some(
@@ -792,7 +793,14 @@ impl<'a> Scan<'a, '_> {
                     .into(),
             );
         }
-        self.failure()
+        self.failure().or_else(|| self.stopped_because())
+    }
+
+    /// Why the scan was stopped, unless the person stopped it alone.
+    fn stopped_because(&self) -> Option<String> {
+        (self.ending() == ScanEnding::Stopped)
+            .then(|| self.control.stopped_because(self.ctx.policy))
+            .flatten()
     }
 
     /// What went wrong, when History failed or the run was refused.
@@ -864,6 +872,17 @@ impl<'a> Scan<'a, '_> {
         }
     }
 
+    /// The scope refused a request with `reason`. A signed scope that no longer holds refuses
+    /// every other too: the scan stops where it is, as it does when that stops all that sends.
+    fn denied(&mut self, reason: String) -> UntestedReason {
+        self.refused = Some(reason);
+        if self.ctx.policy.signed_refusal().is_none() {
+            return UntestedReason::NotSent;
+        }
+        self.halted = Some(ScanEnding::Stopped);
+        UntestedReason::Stopped
+    }
+
     async fn answer(&mut self, req: &AuditRequest) -> Result<Probe, UntestedReason> {
         if let Some(reason) = self.over() {
             return Err(reason);
@@ -886,8 +905,7 @@ impl<'a> Scan<'a, '_> {
         if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
             self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active)
         {
-            self.refused = Some(reason);
-            return Err(UntestedReason::NotSent);
+            return Err(self.denied(reason));
         }
         let host = Url::parse(&req.url)
             .ok()
@@ -917,17 +935,22 @@ impl<'a> Scan<'a, '_> {
         self.sent += 1;
         let dead = AtomicBool::new(false);
         let unanswered = AtomicI64::new(0);
+        // A virtual host found at an address is another site: nothing kept for the address goes
+        // to it, neither a session rule nor a client certificate. An account goes only because it
+        // was chosen for this run.
+        let elsewhere = asks_elsewhere(&req.url, &req.headers);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
             foreign_host: ForeignHost::IfInScope,
             sessions: self.ctx.sessions,
-            login: if self.anonymous {
+            login: if self.anonymous || elsewhere {
                 LoginUse::Off
             } else {
                 LoginUse::Rules
             },
+            host_in_tls: elsewhere,
             unanswered: Some(&unanswered),
             tested: &self.tested,
             dead_answer: Some(&dead),
@@ -1006,10 +1029,7 @@ impl<'a> Scan<'a, '_> {
                 }
                 return Err(UntestedReason::SignInFailed);
             }
-            Err(ReplayError::PolicyDenied(reason)) => {
-                self.refused = Some(reason);
-                return Err(UntestedReason::NotSent);
-            }
+            Err(ReplayError::PolicyDenied(reason)) => return Err(self.denied(reason)),
             Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
                 return Err(UntestedReason::NotSent);
             }
@@ -3268,6 +3288,12 @@ where
             Some(warning.map_or_else(|| lost.clone(), |w| format!("{w} {lost}")))
         }
     };
+    if let Some(because) = scan.stopped_because() {
+        report.warning = Some(match report.warning.take() {
+            Some(warning) => format!("{because}. {warning}"),
+            None => because,
+        });
+    }
     if let Some(why) = unheard {
         let why = format!("Out-of-band checks were not tested to the end: {why}.");
         report.warning = Some(match report.warning.take() {

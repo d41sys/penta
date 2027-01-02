@@ -13,11 +13,12 @@ use proxy::authz::{AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, che
 use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::jwt_attack::run_jwt_attack;
-use proxy::param_miner::{ParamMinerConfig, run_param_miner};
+use proxy::param_miner::{ParamMinerConfig, resume_param_miner, run_param_miner};
 use proxy::scan_report::UntestedReason;
 use proxy::session_rules::{SessionRule, load_session_rules, save_session_rules};
 use proxy::suite::ToolSource;
 use proxy::templates::{parse_yaml_template, sample_active_template_yaml};
+use proxy::wordlists::WordSource;
 use proxy::{
     AccountSend, Caller, HookHttpRequest, HookHttpResponse, LoginContext, LoginState, LoginUse,
     Proof, ProxyPipelineControls, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -159,6 +160,9 @@ impl Server {
                 ("429 Too Many Requests", String::new(), "slow down")
             }
             _ if signed_in && path == "/me" => ("200 OK", String::new(), "signed in"),
+            _ if signed_in && path.contains("debug=") => {
+                ("500 Internal Server Error", String::new(), "trace")
+            }
             _ if signed_in => ("200 OK", String::new(), "items"),
             ("POST", _) => ("302 Found", "Location: /login\r\n".to_string(), ""),
             _ => ("401 Unauthorized", String::new(), "no session"),
@@ -637,6 +641,72 @@ async fn login_steps_get_no_vault_from_a_sender_that_is_not_the_person() -> Test
 }
 
 #[tokio::test]
+async fn names_tried_with_a_dead_session_are_tried_again_when_mining_goes_on() -> TestResult {
+    let mut rig = Rig::new(false, true).await?;
+    // The login passes and its session opens nothing.
+    rig.server.state().wrong = true;
+    rig.server.state().error_page = true;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let requests = [AuditRequest {
+        method: "GET".into(),
+        url: rig.url("/api?a=1"),
+        headers: HeaderList::new(),
+        body: Vec::new(),
+    }];
+    let names = [
+        "debug", "q", "page", "sort", "lang", "view", "mode", "next", "file", "path", "cb", "x",
+    ];
+    let cfg = ParamMinerConfig {
+        headers: false,
+        body: false,
+        wordlist: Some(WordSource::Words(names.map(str::to_string).to_vec())),
+        batch_size: 4,
+        max_requests: 6,
+        ..ParamMinerConfig::default()
+    };
+    let control = AttackControl::default();
+    let ctx = AttackContext {
+        policy: &rig.policy,
+        pacer: &pacer,
+        store: &rig.store,
+        blobs: None,
+        bus: None,
+        sessions: Some(&rig.registry),
+    };
+    let first = run_param_miner(&requests, &cfg, ctx, &control, |_| {}).await;
+    assert_eq!(first.untested.count(UntestedReason::SignInFailed), 1);
+    assert_eq!(first.untested.total(), 1, "the request is listed once");
+    assert!(first.warning.is_some());
+    assert_eq!((first.tally.tried, first.items_done), (0, 0));
+    let checkpoint = first.checkpoint.ok_or("the run cannot go on")?;
+
+    // The password works again, and nothing holds the login back.
+    rig.server.state().wrong = false;
+    rig.store = WorkspaceStore::open_in_memory()?;
+    save_session_rules(&rig.store, &[rule(rig.addr, false, true)?])?;
+    rig.registry = SessionRegistry::new();
+    let ctx = AttackContext {
+        policy: &rig.policy,
+        pacer: &pacer,
+        store: &rig.store,
+        blobs: None,
+        bus: None,
+        sessions: Some(&rig.registry),
+    };
+    let cfg = ParamMinerConfig {
+        max_requests: 100,
+        ..cfg
+    };
+    let rest = resume_param_miner(&requests, &cfg, Some(*checkpoint), ctx, &control, |_| {}).await;
+    let found: Vec<&str> = rest.discovered.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(found, ["debug"]);
+    assert_eq!(rest.untested.total(), 0);
+    assert_eq!((rest.tally.tried, rest.items_done), (names.len(), 1));
+    assert!(rest.checkpoint.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn dead_answers_leave_the_miner_and_the_audit_incomplete() -> TestResult {
     let rig = Rig::new(false, true).await?;
     // The login passes and its session opens nothing.
@@ -798,11 +868,11 @@ async fn senders_that_are_off_sign_in_for_nobody() -> TestResult {
     let _ = run_content_discovery(
         &DiscoveryConfig {
             base_url: rig.url("/"),
-            wordlist: vec!["api".into()],
-            extensions: Vec::new(),
+            wordlist: WordSource::Words(vec!["api".into()]),
             max_depth: 0,
             max_requests: 5,
             concurrency: 1,
+            ..DiscoveryConfig::default()
         },
         ctx,
         &AttackControl::default(),
