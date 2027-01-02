@@ -91,6 +91,8 @@ pub struct App {
     pub message: panes::message::State,
     /// The dialog editing a selection decoded, while it is open.
     pub decoded: Option<panes::editor::decoded::Open>,
+    /// The dialog showing a tagged request as it is sent, while it is open.
+    pub tag_preview: Option<panes::editor::tags::Preview>,
     pub sessions: sessions::State,
     pub authz: authz::State,
     pub collaborator: collaborator::State,
@@ -195,6 +197,7 @@ impl App {
             organizer: organizer::State::default(),
             message: panes::message::State::default(),
             decoded: None,
+            tag_preview: None,
             sessions: sessions::State::default(),
             authz: authz::State::default(),
             collaborator: collaborator::State::default(),
@@ -918,6 +921,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
         .chain(panes::editor::decoded::dialog(app, cx))
+        .chain(panes::editor::tags::dialog(app, cx))
         .chain(shell::palette(app, cx))
         .chain(crash_notice::dialog(app, cx))
         .collect();
