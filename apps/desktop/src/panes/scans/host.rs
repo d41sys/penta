@@ -50,7 +50,6 @@ use crate::host::Host;
 
 pub const MAX_TASKS: usize = 64;
 pub const MAX_LOG_LINES: usize = 500;
-const COLLABORATOR_SETTINGS_KV: &str = "collaborator_settings";
 const POC_HOST: &str = "penta-poc.localhost";
 
 #[derive(Debug, Default, Deserialize)]
@@ -241,6 +240,7 @@ impl ScanRegistry {
             current_url: None,
             issue_counts: BTreeMap::new(),
             untested: 0,
+            stopped_by_scope: false,
             error: None,
         };
         let mut guard = self.lock();
@@ -424,7 +424,7 @@ async fn collaborator_callback_base(
     let guard = active_oast.lock().await;
     let catcher = guard.as_ref()?;
     let public_base = store
-        .get_kv(COLLABORATOR_SETTINGS_KV)
+        .get_kv(domain::COLLABORATOR_SETTINGS_KEY)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<CollaboratorPublicSettings>(&raw).ok())
@@ -456,8 +456,8 @@ fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<Stri
 }
 
 /// A chosen History row the scan leaves out, and what the log says of it.
-struct LeftOut {
-    request: AuditRequest,
+pub(crate) struct LeftOut {
+    pub(crate) request: AuditRequest,
     reason: UntestedReason,
     why: String,
 }
@@ -505,7 +505,7 @@ fn history_record(store: &WorkspaceStore, id: i64) -> Result<TrafficRecord, Box<
 }
 
 /// The request History holds under `id`.
-fn request_from_traffic(
+pub(crate) fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
@@ -602,6 +602,8 @@ pub(crate) struct ScanDeps {
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    /// The callback server new payloads name in place of this computer's listeners.
+    pub(crate) callback_server: Option<proxy::oast_server::CallbackServer>,
 }
 
 impl ScanDeps {
@@ -618,6 +620,7 @@ impl ScanDeps {
             proxy: Arc::clone(&host.proxy),
             active_oast: Arc::clone(&host.active_oast),
             active_oast_dns: Arc::clone(&host.active_oast_dns),
+            callback_server: Some(host.callback_server.clone()),
         }
     }
 }
@@ -739,6 +742,15 @@ fn passive_from_traffic(
     let record = history_record(store, id)?;
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    if record.answered_by_penta() {
+        return Err(LeftOut::new(
+            record.method.clone(),
+            crate::host::record_url(&record),
+            request_headers,
+            UntestedReason::NoAnswer,
+            "a match and replace rule answered it, not the server",
+        ));
+    }
     let raw_body = match record.response_blob_hash.as_deref().map(|h| blobs.get(h)) {
         Some(Ok(body)) => body,
         None => Vec::new(),
@@ -1459,7 +1471,15 @@ pub(crate) async fn run_task_in_registry(
         });
         audit.custom_checks = enabled_active_checks(&deps.store);
         audit.form_requests = form_requests;
-        if spec.use_oast {
+        // As it is set now: the crawl before may have taken long.
+        let callback_server = deps
+            .callback_server
+            .clone()
+            .filter(|server| spec.use_oast && server.zone_for_new().is_some());
+        let silent = callback_server.as_ref().and_then(|server| server.silent());
+        if callback_server.is_some() {
+            audit.oast_server = callback_server;
+        } else if spec.use_oast {
             audit.oast_callback_base =
                 collaborator_callback_base(&deps.store, &deps.active_oast).await;
             audit.oast_dns_zone = collaborator_dns_zone(&deps.active_oast_dns).await;
@@ -1479,11 +1499,22 @@ pub(crate) async fn run_task_in_registry(
                     audit.custom_checks.len()
                 ),
             );
-            if spec.use_oast && audit.oast_callback_base.is_none() && audit.oast_dns_zone.is_none()
+            if let Some(why) = &silent {
+                e.log(
+                    "warn",
+                    format!(
+                        "Callbacks are not being fetched now: {why}. Out-of-band checks count as not tested unless they are fetched when the scan ends"
+                    ),
+                );
+            }
+            if spec.use_oast
+                && audit.oast_server.is_none()
+                && audit.oast_callback_base.is_none()
+                && audit.oast_dns_zone.is_none()
             {
                 e.log(
                     "warn",
-                    "Out-of-band probes skipped: neither the HTTP nor DNS Collaborator catcher is running",
+                    "Out-of-band probes skipped: neither the HTTP nor DNS Collaborator catcher is running, and no callback server is set",
                 );
             }
         });
@@ -1565,6 +1596,7 @@ pub(crate) async fn run_task_in_registry(
         e.summary.current_url = None;
         e.summary.finished_at_ms = Some(now_ms());
         e.summary.state = e.final_state();
+        e.summary.stopped_by_scope = e.control.stopped_by_scope();
         let final_state = e.summary.state;
         e.log(
             "info",

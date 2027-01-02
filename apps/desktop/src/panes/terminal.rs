@@ -30,6 +30,7 @@ mod paint;
 mod replay;
 mod screen;
 mod session;
+mod transcript;
 mod view;
 
 pub use self::actions::footer_info;
@@ -42,7 +43,7 @@ use std::sync::atomic::Ordering;
 use domain::{Actor, EventKind, WorkspaceStore};
 use policy::{PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy};
 use pty::{Checking, Integration, Unchecked, validate_command_for_review};
-use weft::kit::Tone;
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Mods, Point, Role, col, row};
 
 use self::keys::{Button, Pointer, PointerKind, mouse_bytes};
@@ -803,22 +804,26 @@ fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, Stri
     }
 }
 
-/// The decision on the command line `cmd`: the scope's passive-only lock and signed dates (as
-/// agents' commands get them) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
-/// stricter of the two, so the lock is never loosened by a saved allow rule. The decision lands
-/// in the command audit.
+/// What the scope's passive-only lock and signed dates say of the command line `cmd`, as agents'
+/// commands get them.
+fn scope_decision(scope: &ScopePolicy, cmd: &str) -> PolicyDecision {
+    if scope.passive_only_lock() || scope.signed_refusal().is_some() {
+        evaluate_shell_command_with_policy(cmd, scope)
+    } else {
+        PolicyDecision::Allow
+    }
+}
+
+/// The decision on the command line `cmd`: the scope ([`scope_decision`]) and the saved rules
+/// with the built-in policy (`approval_gate::decide_command`), the stricter of the two, so the
+/// lock is never loosened by a saved allow rule. The decision lands in the command audit.
 fn decide_command(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
     cmd: &str,
     actor: &str,
 ) -> PolicyDecision {
-    let gate = approval_gate::decide_command(store, cmd);
-    let decision = if scope.passive_only_lock() || scope.signed_refusal().is_some() {
-        evaluate_shell_command_with_policy(cmd, scope).strictest(gate)
-    } else {
-        gate
-    };
+    let decision = scope_decision(scope, cmd).strictest(approval_gate::decide_command(store, cmd));
     approval_gate::audit(store, cmd.to_string(), Some(&decision), actor);
     decision
 }
@@ -932,8 +937,8 @@ pub fn select_section(app: &mut App, pane: u32, index: usize) {
 }
 
 /// The island header's tools (`panes::header_actions`): the previous and next prompt, New
-/// session, Clear and Close. A tool acts on its own pane's session, whichever pane had the
-/// keys.
+/// session, Clear and Close, and Save transcript behind More. A tool acts on its own pane's
+/// session, whichever pane had the keys.
 pub fn header_tools(app: &App, pane: u32) -> ui::HeaderTools<App> {
     let st = &app.terminal;
     let of = Of(pane);
@@ -994,6 +999,24 @@ pub fn header_tools(app: &App, pane: u32) -> ui::HeaderTools<App> {
                 app.terminal.make_current(pane);
                 close_tab(app, app.terminal.active_idx);
             },
+        )
+        .more(
+            MenuOption::new(app.text("terminal.transcript.save_text"))
+                .icon(Builtin::Download)
+                .disabled(!has_tab)
+                .on_press(move |app: &mut App, _| {
+                    app.terminal.make_current(pane);
+                    transcript::save(app, transcript::Format::Text);
+                }),
+        )
+        .more(
+            MenuOption::new(app.text("terminal.transcript.save_json"))
+                .icon(Builtin::Download)
+                .disabled(!has_tab)
+                .on_press(move |app: &mut App, _| {
+                    app.terminal.make_current(pane);
+                    transcript::save(app, transcript::Format::Json);
+                }),
         )
 }
 

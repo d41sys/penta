@@ -1,8 +1,7 @@
-use pty::{BoundedTranscriptLog, TranscriptDirection};
+use pty::clean_transcript;
 
 #[test]
-fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dyn std::error::Error>>
-{
+fn a_transcript_holds_no_credential_and_no_control_character() {
     let raw_secrets = [
         [
             "eyJ",
@@ -119,44 +118,19 @@ fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dy
         ),
     ];
 
-    let mut log = BoundedTranscriptLog::default();
-    for (idx, line) in lines.iter().enumerate() {
-        let dir = if idx % 2 == 0 {
-            TranscriptDirection::Input
-        } else {
-            TranscriptDirection::Output
-        };
-        let entry = log.record_chunk(dir, (idx as u64 + 1) * 100, line);
-        assert!(
-            entry.redacted_secret_count > 0,
-            "expected at least one redaction for line {idx}: {line}"
-        );
-    }
-
-    let plain_export = log.export_plain_text();
-    let json_export = log.export_json()?;
-    let debug_export = format!("{log:?}");
-
+    let plain_export = clean_transcript(&format!(
+        "\x1b[31mred\x1b[0m \u{9b}2J \u{202e}txt.exe\n{}",
+        lines.join("\n")
+    ));
     for secret in &raw_secrets {
-        assert!(
-            !plain_export.contains(secret.as_str()),
-            "raw secret leaked in export_plain_text: {secret}"
-        );
-        assert!(
-            !json_export.contains(secret.as_str()),
-            "raw secret leaked in export_json: {secret}"
-        );
-        assert!(
-            !debug_export.contains(secret.as_str()),
-            "raw secret leaked in Debug output: {secret}"
-        );
-        for entry in log.entries() {
-            assert!(
-                !entry.text.contains(secret.as_str()),
-                "raw secret leaked in stored TranscriptEntry: {secret}"
-            );
-        }
+        assert!(!plain_export.contains(secret.as_str()), "{secret} is left");
     }
+    assert!(
+        !plain_export.contains(
+            |c: char| c.is_control() && c != '\n' || ('\u{202a}'..='\u{202e}').contains(&c)
+        ),
+        "{plain_export:?}"
+    );
 
     // Verify key names and URL structure are preserved cleanly.
     assert!(plain_export.contains("Authorization: Bearer [REDACTED]"));
@@ -173,13 +147,22 @@ fn redacts_all_supported_secret_classes_with_zero_leakage() -> Result<(), Box<dy
     assert!(plain_export.contains("https://<redacted>@api.example.com/v1"));
     assert!(plain_export.contains("postgres://<redacted>@db.internal:5432/prod"));
     assert!(plain_export.contains("after_pem"));
+}
 
-    // Verify JSON export is structurally valid and reflects redaction counts.
-    let parsed: serde_json::Value = serde_json::from_str(&json_export)?;
-    assert_eq!(
-        parsed["entries"].as_array().map(Vec::len),
-        Some(lines.len())
-    );
-    assert!(log.stats().total_redacted_secrets >= raw_secrets.len() as u64);
-    Ok(())
+#[test]
+fn a_private_key_with_an_end_missing_is_masked_and_what_is_around_it_stays() {
+    let kind = ["PRIVATE", " KEY"].concat();
+    let body = "MIIEpAIBAAKCAQEA0Z3VS5JJ\n  7\tcds3xfnygWyF8PbnGy0AHB7M\nQw==\n";
+    for cut in [
+        // The first line left the scrollback.
+        format!("$ cat old notes\n{body}-----END RSA {kind}-----\n$ echo still here\n"),
+        // `head key.pem`.
+        format!("$ cat old notes\n-----BEGIN RSA {kind}-----\n{body}$ echo still here\n"),
+    ] {
+        let clean = clean_transcript(&cut);
+        assert_eq!(
+            clean,
+            "$ cat old notes\n[REDACTED_PRIVATE_KEY]\n$ echo still here\n"
+        );
+    }
 }

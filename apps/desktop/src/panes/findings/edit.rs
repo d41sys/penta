@@ -90,10 +90,14 @@ impl Draft {
         } else {
             format!("{} {}", msg.method, msg.url)
         };
-        let evidence = msg.record.map_or_else(
+        let mut evidence = msg.record.map_or_else(
             || format!("Request from {}.", msg.source),
             |id| format!("Request and response: exchange #{id} ({}).", msg.source),
         );
+        if msg.remade {
+            evidence.push_str("\n\n");
+            evidence.push_str(&crate::i18n::text("findings.edit.remade"));
+        }
         Draft {
             host: if msg.host.is_empty() {
                 String::new()

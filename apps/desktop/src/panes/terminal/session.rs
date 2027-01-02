@@ -28,7 +28,10 @@ use weft::Proxy;
 use weft::kit::Tone;
 
 use super::blocks::{self, Git, Prompt};
-use super::{Life, MIN_PTY_GRID, decide_command, validate_session_capacity, validate_write_size};
+use super::{
+    Life, MIN_PTY_GRID, decide_command, scope_decision, validate_session_capacity,
+    validate_write_size,
+};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::host::Host;
@@ -198,7 +201,8 @@ impl Foreground for PtyIo {
 }
 
 /// The check the shell's hook asks for: the scope's lock and the saved rules decide; a command
-/// that needs approval waits for the operator in the pane.
+/// that needs approval waits for the operator in the pane, and is then held to the scope as it
+/// is when they answer.
 struct PaneGate {
     store: WorkspaceStore,
     scope: Arc<Mutex<ScopePolicy>>,
@@ -256,17 +260,24 @@ impl CommandGate for PaneGate {
                         app.terminal.pending_approval = None;
                     }
                 });
-                if approved {
-                    approval_gate::audit(
-                        &self.store,
-                        command.to_string(),
-                        Some(&PolicyDecision::Allow),
-                        "operator_approved",
-                    );
-                    Verdict::Allow
-                } else {
-                    Verdict::Refuse("You did not approve it.".into())
+                if !approved {
+                    return Verdict::Refuse("You did not approve it.".into());
                 }
+                let Some(scope) = self.scope() else {
+                    return Verdict::Refuse("the scope could not be read".into());
+                };
+                let now = scope_decision(&scope, command);
+                if let PolicyDecision::Deny { reason } = &now {
+                    approval_gate::audit(&self.store, command.to_string(), Some(&now), "operator");
+                    return Verdict::Refuse(format!("Blocked by policy: {reason}"));
+                }
+                approval_gate::audit(
+                    &self.store,
+                    command.to_string(),
+                    Some(&PolicyDecision::Allow),
+                    "operator_approved",
+                );
+                Verdict::Allow
             }
         }
     }

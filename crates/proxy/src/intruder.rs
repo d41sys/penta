@@ -328,6 +328,13 @@ impl AttackControl {
         self.stopped.load(Ordering::SeqCst) || self.ticket.is_stopped()
     }
 
+    /// Whether it was stopped because its signed scope no longer holds, and not by a person.
+    #[must_use]
+    pub fn stopped_by_scope(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+            && self.ticket.stopped_by() == Some(policy::stop::Reach::Sending)
+    }
+
     /// Resolves once stopped.
     pub(crate) async fn stopped(&self) {
         loop {
@@ -1097,7 +1104,7 @@ fn validate_header_pair(name: &str, value: &str) -> Result<(), String> {
         ));
     }
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-        || HeaderValue::from_str(value).is_err()
+        || HeaderValue::from_bytes(value.as_bytes()).is_err()
     {
         return Err(format!(
             "invalid expanded HTTP header value for '{name}': contains forbidden CR/LF/NUL or invalid header characters"

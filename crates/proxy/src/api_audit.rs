@@ -1902,7 +1902,7 @@ async fn send_bounded_probe_request(
 ) -> Result<BoundedProbeResponse, ApiAuditError> {
     let mut builder = client.request(method, target_url);
     for (k, v) in headers.iter() {
-        builder = builder.header(k, v);
+        builder = builder.header(k, v.as_bytes());
     }
     if !body.is_empty() {
         builder = builder.body(body.to_vec());

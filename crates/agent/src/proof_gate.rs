@@ -1071,6 +1071,9 @@ fn control_mismatch(
     if row.state != TrafficState::Complete || row.status_code == 0 || row.response_body_cut() {
         return mismatch("it got no complete answer");
     }
+    if row.answered_by_penta() {
+        return mismatch("a rule in Penta answered it, not the server");
+    }
     let mut headers = HeaderList::from_json(&row.request_headers_json)?;
     let body = match (&row.request_blob_hash, ctx.blobs) {
         (None, _) => Vec::new(),
@@ -1904,6 +1907,14 @@ mod tests {
         assert!(
             !take(&as_a, &anonymous, (failed, ""), other).await?,
             "unanswered"
+        );
+        let ours = TrafficRecord {
+            state_reason: format!("{}: rule 'Forged'", domain::ANSWERED_REASON),
+            ..sent("GET", &[])
+        };
+        assert!(
+            !take(&as_a, &anonymous, (ours, ""), other).await?,
+            "answered by Penta"
         );
 
         // Percent-encoding reads the same in either case.

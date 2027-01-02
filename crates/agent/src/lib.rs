@@ -68,7 +68,7 @@ pub use cti_refresh::{
     CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
     refresh_kev,
 };
-pub use effect_gate::{tool_call_deletes, tool_call_doubt};
+pub use effect_gate::{call_requests, tool_call_deletes, tool_call_doubt};
 pub use egress::ModelGate;
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
@@ -105,10 +105,7 @@ pub use proof_gate::{
     Counterevidence, DraftError, FindingDraft, GateContext, GateError, GateOutcome,
     ParsedSubmission, parse_submission, submit_finding,
 };
-pub use routing::{
-    BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
-    ProposalState, SessionBranch, SessionBranchTree,
-};
+pub use routing::{ModelRole, ModelRoleRouting};
 pub use self_debug::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
     DIAGNOSTIC_ASSISTANT_PREFS_KV, DIAGNOSTIC_SCHEDULE_KV, DiagnosticSchedule, DiagnosticTask,

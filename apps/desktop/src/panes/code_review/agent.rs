@@ -8,7 +8,7 @@ use domain::SentRefs;
 use std::sync::Arc;
 
 use ::agent::{
-    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, estimate_request_tokens,
+    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, ModelRole, estimate_request_tokens,
     request_body,
 };
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
@@ -207,6 +207,11 @@ pub(super) fn finding_of(
     }
 }
 
+/// The provider as the dialog names it.
+fn provider_words(cfg: &settings::LlmConfigPayload) -> String {
+    format!("{} ({})", cfg.name, cfg.base_url)
+}
+
 /// Opens the dialog on the selected lines of the open file and prepares its request. Refused
 /// with a reason when the file is excluded or nothing is selected.
 pub(super) fn open(app: &mut App) {
@@ -257,7 +262,8 @@ pub(super) fn open(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let cfg = settings::llm_config(&host, None)?
+                let model = settings::role_provider(&host, ModelRole::Reasoning)?;
+                let cfg = settings::llm_config(&host, model.as_deref())?
                     .ok_or_else(|| words.get("code.agent.no_model_link").to_string())?;
                 let entry = LlmPoolEntry {
                     id: cfg.id.clone(),
@@ -285,7 +291,7 @@ pub(super) fn open(app: &mut App) {
                     shown: shown_words(&messages),
                     tokens: estimate_request_tokens(&body),
                     bytes,
-                    provider: format!("{} ({})", cfg.name, cfg.base_url),
+                    provider: provider_words(&cfg),
                     model: cfg.model,
                     messages,
                 })
@@ -307,7 +313,8 @@ pub(super) fn open(app: &mut App) {
     );
 }
 
-/// One request, the one the dialog shows. A second press while it runs does nothing.
+/// One request, the one the dialog shows, to the model it shows. A second press while it runs
+/// does nothing.
 pub(super) fn send(app: &mut App) {
     let r = &mut app.code_review.review;
     if r.agent.running || r.agent.preparing {
@@ -341,6 +348,7 @@ pub(super) fn send(app: &mut App) {
     let gen_ = r.agent.gen_;
     let range = preview.lines;
     let messages = Arc::new(preview.messages);
+    let (provider, model) = (preview.provider, preview.model);
     let words = crate::i18n::words();
     let sent = SentRefs {
         files: [preview.file.clone()].into(),
@@ -354,7 +362,8 @@ pub(super) fn send(app: &mut App) {
             let cfg = tokio::task::spawn_blocking({
                 let host = Arc::clone(&host);
                 move || {
-                    let cfg = settings::llm_config(&host, None)?.ok_or(unlinked)?;
+                    let model = settings::role_provider(&host, ModelRole::Reasoning)?;
+                    let cfg = settings::llm_config(&host, model.as_deref())?.ok_or(unlinked)?;
                     let entry = LlmPoolEntry {
                         id: cfg.id.clone(),
                         name: cfg.name.clone(),
@@ -372,13 +381,17 @@ pub(super) fn send(app: &mut App) {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
+            // The settings may have changed since the preview was made, in another Penta too.
+            if provider_words(&cfg) != provider || cfg.model != model {
+                return Ok(None);
+            }
             let gate = ModelGate::for_workspace(&host.store, "code review", "");
             let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
             pool.put_in(sent);
             // No tools: the model can read the lines it was given and nothing else.
             pool.complete_with_telemetry(&messages, &[])
                 .await
-                .map(|(turn, _)| turn.content)
+                .map(|(turn, _)| Some(turn.content))
                 .map_err(|e| {
                     words.format("code.agent.no_answer", &[("name", &cfg.name), ("e", &e)])
                 })
@@ -390,7 +403,12 @@ pub(super) fn send(app: &mut App) {
             }
             a.running = false;
             match res {
-                Ok(text) => {
+                Ok(None) => {
+                    open(app);
+                    let changed = app.text("code.agent.changed");
+                    app.code_review.review.agent.error.get_or_insert(changed);
+                }
+                Ok(Some(text)) => {
                     a.suggestions = parse_suggestions(&text, range);
                     a.reply = Some(text);
                 }
