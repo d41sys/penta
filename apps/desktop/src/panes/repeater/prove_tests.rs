@@ -158,6 +158,121 @@ fn prove_makes_a_finding_against_the_other_tab_and_says_so() {
 }
 
 #[test]
+fn prove_sends_what_the_tabs_tags_make() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.text = tab
+            .text
+            .replace("%27", "<@url_encode_all>'</@url_encode_all>");
+        tab.tags = true;
+    });
+    fill(&mut rt, |_| {});
+    press(&mut rt, "repeater-prove-primary");
+    until(&mut rt, "the proof", settled);
+    let error = form(rt.state()).error.clone();
+    assert!(
+        matches!(form(rt.state()).step, Step::Done { .. }),
+        "{error:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+}
+
+/// A proof sends a request again, so neither side can have a value that is new each time.
+#[test]
+fn prove_refuses_a_tag_that_makes_a_new_value_each_time() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    for (at, varies) in [(0, ATTACK_VARIES), (1, CONTROL_VARIES)] {
+        rt.update(|app, _| {
+            let tab = &mut app.repeater.tabs[at];
+            tab.text = tab.text.replacen("\n\n", "\nX-N: <@uuid/>\n\n", 1);
+            tab.tags = true;
+        });
+        // The first round has it in the attack, the second in the control alone.
+        rt.update(|app, _| app.repeater.tabs[0].tags = at == 0);
+        fill(&mut rt, |form| {
+            let other = Control::Tab("rep-2".to_string());
+            form.control = form.controls.iter().position(|c| *c == other).unwrap();
+        });
+        press(&mut rt, "repeater-prove-primary");
+        until(&mut rt, "the refusal", |app| {
+            settled(app) && form(app).error.is_some()
+        });
+        assert_eq!(
+            form(rt.state()).error,
+            Some(crate::i18n::format(varies, &[("tag", &"uuid")]))
+        );
+        rt.update(|app, _| close(app));
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+/// Once the tag is replaced by a fixed value, the send that still has it is not offered first.
+#[test]
+fn a_send_with_a_new_value_each_time_is_not_the_first_control() {
+    let (port, seen) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.text = tab.text.replacen("\n\n", "\nX-N: <@uuid/>\n\n", 1);
+        tab.tags = true;
+    });
+    answered(&mut rt, "no results");
+    rt.update(|app, _| {
+        let tab = &mut app.repeater.tabs[0];
+        tab.sends[0].tags = true;
+        tab.text = tab.text.replace("<@uuid/>", "1");
+    });
+    let first = |app: &App| form(app).controls[form(app).control].clone();
+    opened(&mut rt, |app| open(app, "results.tpl failed"));
+    assert_eq!(first(rt.state()), Control::Tab("rep-2".to_string()));
+    rt.update(|app, _| {
+        close(app);
+        app.repeater.tabs.truncate(1);
+    });
+    opened(&mut rt, |app| open(app, "results.tpl failed"));
+    assert_eq!(first(rt.state()), Control::NoLogin);
+    rt.update(|app, _| close(app));
+
+    // It can still be chosen, and the refusal names the control.
+    fill(&mut rt, |form| {
+        form.control = form
+            .controls
+            .iter()
+            .position(|c| matches!(c, Control::Send(_)))
+            .unwrap();
+    });
+    press(&mut rt, "repeater-prove-primary");
+    until(&mut rt, "the refusal", |app| {
+        settled(app) && form(app).error.is_some()
+    });
+    assert_eq!(
+        form(rt.state()).error,
+        Some(crate::i18n::format(CONTROL_VARIES, &[("tag", &"uuid")]))
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn prove_does_not_open_over_another_dialog() {
+    let (port, _) = target(Duration::ZERO);
+    let (_temp, mut rt) = window(port, "GET");
+    rt.update(|app, _| {
+        app.repeater.curl = Some(String::new());
+        open(app, "results.tpl failed");
+    });
+    for _ in 0..40 {
+        rt.run_proxied();
+        rt.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rt.state().repeater.prove.is_none());
+    assert!(rt.state().repeater.curl.is_some());
+}
+
+#[test]
 fn a_write_is_asked_before_anything_is_sent() {
     let (port, seen) = target(Duration::ZERO);
     let (_temp, mut rt) = window(port, "POST");
@@ -287,6 +402,7 @@ fn answered(rt: &mut Runtime<App>, body: &str) {
             sent_at_ms: 0,
             target: tab.target.clone(),
             raw: tab.text.clone(),
+            tags: false,
             hops: vec![Arc::new(hop)],
             stop: RedirectStop::Final,
             error: None,

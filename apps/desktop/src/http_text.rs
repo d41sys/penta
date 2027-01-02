@@ -62,7 +62,42 @@ pub struct RawRequest {
 /// blank line, then the body. Blank lines before the request line are skipped; without a blank
 /// line the body is empty.
 pub fn parse_request(text: &str) -> Result<RawRequest, ParseError> {
-    let ((method, target, version), headers, body) = parse_message(text, request_line)?;
+    read_request(text, text.split_inclusive('\n'), |line| {
+        request_line(line.split_ascii_whitespace(), is_token)
+    })
+}
+
+/// [`parse_request`] of a request whose conversion tags have not run: lines and the words of the
+/// request line end where no tag is, and a tag may stand in the method.
+pub fn parse_tagged_request(text: &str) -> Result<RawRequest, ParseError> {
+    let (head, _) = head_and_body(text);
+    read_request(text, proxy::tags::lines(head).into_iter(), |line| {
+        request_line(proxy::tags::words(line).into_iter(), |method| {
+            is_token(method) || proxy::tags::names_tag(method)
+        })
+    })
+}
+
+/// The head of a request's text, through the blank line that ends it, and the body after it.
+/// Blank lines before the request line are left out, as [`parse_request`] skips them.
+pub fn head_and_body(text: &str) -> (&str, &str) {
+    let text = text.trim_start_matches(['\r', '\n']);
+    let mut used = 0;
+    for line in text.split_inclusive('\n') {
+        used += line.len();
+        if trim_eol(line).is_empty() {
+            break;
+        }
+    }
+    text.split_at(used)
+}
+
+fn read_request<'a>(
+    text: &'a str,
+    lines: impl Iterator<Item = &'a str>,
+    line: impl FnOnce(&'a str) -> Result<(&'a str, &'a str, &'a str), ParseError>,
+) -> Result<RawRequest, ParseError> {
+    let ((method, target, version), headers, body) = parse_message(text, lines, line)?;
     Ok(RawRequest {
         method: method.to_string(),
         target: target.to_string(),
@@ -85,7 +120,8 @@ pub struct RawResponse {
 /// Parse a response: the status line `HTTP/x 200 Reason` (the reason may be left out), header
 /// lines up to the first blank line, then the body, as [`parse_request`] does.
 pub fn parse_response(text: &str) -> Result<RawResponse, ParseError> {
-    let ((version, status), headers, body) = parse_message(text, status_line)?;
+    let ((version, status), headers, body) =
+        parse_message(text, text.split_inclusive('\n'), status_line)?;
     Ok(RawResponse {
         version: version.to_string(),
         status,
@@ -95,13 +131,14 @@ pub fn parse_response(text: &str) -> Result<RawResponse, ParseError> {
 }
 
 /// The start line as `start` reads it, the headers up to the first blank line, and the body
-/// after it.
+/// after it. `lines` are those of `text`, each with its line break.
 fn parse_message<'a, T>(
     text: &'a str,
+    lines: impl Iterator<Item = &'a str>,
     start: impl FnOnce(&'a str) -> Result<T, ParseError>,
 ) -> Result<(T, HeaderList, &'a str), ParseError> {
     let text = text.trim_start_matches(['\r', '\n']);
-    let mut lines = text.split_inclusive('\n');
+    let mut lines = lines.skip_while(|line| trim_eol(line).is_empty());
     let line = lines.next().unwrap_or_default();
     let mut used = line.len();
     let first = start(trim_eol(line))?;
@@ -150,19 +187,22 @@ fn status_line(line: &str) -> Result<(&str, u16), ParseError> {
     Ok((version, status))
 }
 
-fn request_line(line: &str) -> Result<(&str, &str, &str), ParseError> {
+fn is_token(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn request_line<'a>(
+    mut parts: impl Iterator<Item = &'a str>,
+    is_method: impl FnOnce(&str) -> bool,
+) -> Result<(&'a str, &'a str, &'a str), ParseError> {
     let invalid = || ParseError::RequestLine;
-    let mut parts = line.split_ascii_whitespace();
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(invalid());
     };
-    let token = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-    };
-    if !token(method) || !version.starts_with("HTTP/") {
+    if !is_method(method) || !version.starts_with("HTTP/") {
         return Err(invalid());
     }
     Ok((method, target, version))
