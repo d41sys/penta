@@ -459,20 +459,21 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         Some(small) => format!("{tip}\n{small}"),
         None => tip,
     };
-    let others = |p: &ProviderView| {
-        let count = linked.endpoints(Some(p)).map_or(0, |all| all.len() - 1);
-        if count == 0 {
-            String::new()
-        } else {
-            format!(" +{count}")
-        }
+    // The number of the others takes its room from the name: the row gets no wider.
+    let shown = |model: &str, first: Option<&ProviderView>| {
+        let all = first.and_then(|p| linked.endpoints(Some(p)));
+        let others = match all.map_or(0, |all| all.len() - 1) {
+            0 => String::new(),
+            count => format!(" +{count}"),
+        };
+        shorten(model, model_max.saturating_sub(others.len())) + &others
     };
     bar = if let Some(p) = linked.mode_provider(setup) {
         // Settings say who answers in this mode: a pick made here would change nothing.
         bar.child(unavailable(
             cx,
             "agent-model",
-            &format!("{}{}", shorten(&p.model, model_max), others(p)),
+            &shown(&p.model, Some(p)),
             &with_small(cx.format(
                 "agent.models.plan_role",
                 &[(
@@ -492,11 +493,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         bar.child(picker(
             cx,
             ("agent-model", cx.text("agent.models.label")),
-            &format!(
-                "{}{}",
-                shorten(&model, model_max),
-                first.map_or_else(String::new, others)
-            ),
+            &shown(&model, first),
             &if acp_chat { tip } else { with_small(tip) },
             Picker::Model,
             c.open == Some(Picker::Model),
