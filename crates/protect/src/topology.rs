@@ -1,11 +1,12 @@
-//! Secret Blast-Radius Topology Mapper (TruffleHog 2026 Topology pattern) and Optional
-//! Infisical Sync Adapter (`Infisical/infisical` Universal Auth interop).
+//! Secret Blast-Radius Topology Mapper (TruffleHog 2026 Topology pattern) and the import of
+//! secrets from an Infisical server into the vault.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use domain::{AssetGraph, AssetKind, AssetNode};
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -13,6 +14,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::scanner::{FindingCategory, SecretScanHit};
+use crate::vault::{AccessBundle, ProtectVaultError, SecretVault, normalize_secret_key};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlastRadiusNode {
@@ -142,14 +144,68 @@ fn infer_blast_radius_targets(hit: &SecretScanHit) -> (Vec<String>, AssetKind, &
 
 #[derive(Debug, Error)]
 pub enum InfisicalSyncError {
-    #[error("Infisical endpoint denied by ScopePolicy: {0}")]
+    #[error("the Infisical server may not be connected to: {0}")]
     ScopeDenied(String),
-    #[error("invalid Infisical configuration: {0}")]
+    #[error(
+        "this workspace's data stays local, so only an Infisical server on this computer can be used"
+    )]
+    LocalOnly,
+    #[error("{0}")]
     InvalidConfig(String),
-    #[error("Infisical HTTP transport error: {0}")]
+    #[error("Infisical: {0}")]
     Http(String),
-    #[error("Infisical Vault storage error: {0}")]
-    Vault(String),
+    #[error("the import was stopped")]
+    Stopped,
+    #[error(transparent)]
+    Vault(#[from] ProtectVaultError),
+}
+
+/// The policy an import connects under: the server the person typed and nothing else, so that it
+/// need not be made a target of the workspace. What the workspace denies stays denied, and only
+/// an address typed as this computer's reaches this computer. With `local_only` no other does.
+///
+/// # Errors
+/// `base_url` is no address, or not on this computer though it has to be, or the signed scope of
+/// the workspace lets nothing be sent now.
+pub fn infisical_policy(
+    base_url: &str,
+    workspace: &ScopePolicy,
+    local_only: bool,
+) -> Result<ScopePolicy, InfisicalSyncError> {
+    let url = parse_server(base_url)?;
+    let host = url.host_str().unwrap_or_default();
+    if local_only && !is_loopback(host) {
+        return Err(InfisicalSyncError::LocalOnly);
+    }
+    if let Some(why) = workspace.signed_refusal() {
+        return Err(InfisicalSyncError::ScopeDenied(why));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    Ok(ScopePolicy::new(
+        vec![format!("{host}:{port}")],
+        workspace.deny_hosts().to_vec(),
+        is_loopback(host),
+    ))
+}
+
+fn parse_server(base_url: &str) -> Result<Url, InfisicalSyncError> {
+    let url = Url::parse(base_url.trim()).map_err(|e| {
+        InfisicalSyncError::InvalidConfig(format!("the server is not a web address: {e}"))
+    })?;
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(InfisicalSyncError::InvalidConfig(
+            "the server address has no host".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Configuration for optional interop with an existing self-hosted or cloud `Infisical/infisical` instance.
@@ -163,58 +219,54 @@ pub struct InfisicalSyncConfig {
 
 /// Validated, scope-checked request plan for Infisical Universal Auth + secret sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InfisicalSyncPlan {
-    pub auth_endpoint: String,
-    pub secrets_endpoint: String,
-    pub project_id: String,
-    pub environment: String,
-    pub secret_path: String,
+struct InfisicalSyncPlan {
+    auth_endpoint: String,
+    secrets_endpoint: String,
+    environment: String,
+    secret_path: String,
 }
 
 /// Validate and build an Infisical Universal Auth sync plan strictly gated by `ScopePolicy`
 /// and SSRF IP checks, with strict RFC 3986 query percent-encoding.
-pub fn build_infisical_sync_plan(
+fn build_infisical_sync_plan(
     cfg: &InfisicalSyncConfig,
     policy: &ScopePolicy,
 ) -> Result<InfisicalSyncPlan, InfisicalSyncError> {
     let raw_base = cfg.base_url.trim();
     let project_id = cfg.project_id.trim();
     let environment = cfg.environment.trim();
-    if raw_base.is_empty() || project_id.is_empty() || environment.is_empty() {
+    if project_id.is_empty() || environment.is_empty() {
         return Err(InfisicalSyncError::InvalidConfig(
-            "base_url, project_id, and environment are required".to_string(),
+            "the project and the environment are required".to_string(),
         ));
     }
 
-    let parsed_base = Url::parse(raw_base)
-        .map_err(|e| InfisicalSyncError::InvalidConfig(format!("invalid base_url: {e}")))?;
-    if !matches!(parsed_base.scheme(), "http" | "https") {
-        return Err(InfisicalSyncError::InvalidConfig(format!(
-            "unsupported base_url scheme '{}'",
-            parsed_base.scheme()
-        )));
-    }
+    let parsed_base = parse_server(raw_base)?;
     if !parsed_base.username().is_empty()
         || parsed_base.password().is_some()
         || parsed_base.query().is_some()
         || parsed_base.fragment().is_some()
     {
         return Err(InfisicalSyncError::InvalidConfig(
-            "base_url must not contain embedded credentials, query parameters, or fragments"
-                .to_string(),
+            "the server address must not hold a password, a query or a fragment".to_string(),
         ));
     }
-    let host = parsed_base
-        .host_str()
-        .ok_or_else(|| InfisicalSyncError::InvalidConfig("base_url missing host".to_string()))?;
+    let host = parsed_base.host_str().unwrap_or_default();
 
     // Reject literal SSRF/private/metadata IP targets immediately before any transport step.
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
         && !policy.is_dial_ip_allowed(ip)
     {
         return Err(InfisicalSyncError::ScopeDenied(format!(
-            "Infisical target IP {ip} is forbidden by SSRF/egress policy"
+            "{ip} is a private or reserved address"
         )));
+    }
+    if parsed_base.scheme() != "https" && !(parsed_base.scheme() == "http" && is_loopback(host)) {
+        return Err(InfisicalSyncError::InvalidConfig(
+            "the server address must be https: the credentials and secrets would be readable on \
+             the way"
+                .to_string(),
+        ));
     }
 
     let base_path = parsed_base.path().trim_end_matches('/').to_string();
@@ -246,7 +298,6 @@ pub fn build_infisical_sync_plan(
     Ok(InfisicalSyncPlan {
         auth_endpoint: auth_url.to_string(),
         secrets_endpoint: secrets_url.to_string(),
-        project_id: project_id.to_string(),
         environment: environment.to_string(),
         secret_path: path.to_string(),
     })
@@ -254,18 +305,54 @@ pub fn build_infisical_sync_plan(
 
 const MAX_INFISICAL_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-async fn read_bounded_infisical_json(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginAnswer {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct SecretsAnswer {
+    secrets: Vec<SentSecret>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentSecret {
+    secret_key: String,
+    #[serde(default)]
+    secret_value: String,
+    /// The signed-in identity may see the name only.
+    #[serde(default)]
+    secret_value_hidden: bool,
+}
+
+/// The body of a successful answer; what it says when it is another one is not told, for it may
+/// repeat what was sent.
+async fn read_bounded_infisical_json<T: DeserializeOwned>(
     mut resp: reqwest::Response,
+    what: &str,
     max_bytes: usize,
-) -> Result<serde_json::Value, InfisicalSyncError> {
+) -> Result<T, InfisicalSyncError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(InfisicalSyncError::Http(format!(
+            "the {what} was answered with a redirect ({status}), which is not followed"
+        )));
+    }
+    if !status.is_success() {
+        return Err(InfisicalSyncError::Http(format!(
+            "the {what} was refused ({status})"
+        )));
+    }
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
         return Err(InfisicalSyncError::Http(format!(
-            "Infisical JSON response Content-Length ({len} bytes) exceeded maximum limit of {max_bytes} bytes"
+            "the answer to the {what} is {len} bytes, over the maximum limit of {max_bytes}"
         )));
     }
-    let mut raw = Vec::new();
+    let mut raw = Zeroizing::new(Vec::new());
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -273,31 +360,145 @@ async fn read_bounded_infisical_json(
     {
         if raw.len().saturating_add(chunk.len()) > max_bytes {
             return Err(InfisicalSyncError::Http(format!(
-                "Infisical JSON response exceeded maximum limit of {max_bytes} bytes"
+                "the answer to the {what} is over the maximum limit of {max_bytes} bytes"
             )));
         }
         raw.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&raw).map_err(|e| InfisicalSyncError::Http(e.to_string()))
+    // The error of a JSON parser can quote what it read.
+    serde_json::from_slice(&raw).map_err(|_| {
+        InfisicalSyncError::Http(format!("the answer to the {what} is not what was expected"))
+    })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InfisicalSyncOutcome {
-    pub synced_count: usize,
-    pub synced_keys: Vec<String>,
+/// What an import would do with one secret of the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportChange {
+    New,
+    /// The vault holds another value: a new version.
+    Changed,
+    Unchanged,
+    /// Why it cannot be stored.
+    Skipped(String),
 }
 
-/// Live Universal Auth HTTP sync from a self-hosted or cloud `Infisical/infisical` server into
-/// Penta's encrypted `SecretVault`, strictly gated by `ScopePolicy`, dial-time DNS pinning,
-/// zero-redirect transport, and sealed under `default_bundle`.
-pub async fn sync_from_infisical(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportItem {
+    /// The name on the server.
+    pub name: String,
+    /// The vault key it goes to; empty when it has none.
+    pub vault_key: String,
+    pub change: ImportChange,
+}
+
+/// The secrets read from a server, held in memory until the person says to store them.
+pub struct InfisicalSecrets {
+    environment: String,
+    folder: String,
+    /// Name, and the value unless the server keeps it back.
+    secrets: Vec<(String, Option<Zeroizing<String>>)>,
+}
+
+impl std::fmt::Debug for InfisicalSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InfisicalSecrets")
+            .field("count", &self.secrets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InfisicalSecrets {
+    /// What [`Self::store`] would do to `vault`: names only.
+    #[must_use]
+    pub fn plan(&self, vault: &SecretVault) -> Vec<ImportItem> {
+        let mut taken = BTreeSet::new();
+        self.secrets
+            .iter()
+            .map(|(name, value)| {
+                let skipped = |vault_key: String, why: &str| ImportItem {
+                    name: name.clone(),
+                    vault_key,
+                    change: ImportChange::Skipped(why.to_string()),
+                };
+                let key = match normalize_secret_key(&self.environment, &self.folder, name) {
+                    Ok((.., key)) => key,
+                    Err(err) => return skipped(String::new(), &err.to_string()),
+                };
+                let Some(value) = value.as_ref().filter(|value| !value.is_empty()) else {
+                    return skipped(key, "the server gave no value for it");
+                };
+                if !taken.insert(key.clone()) {
+                    return skipped(key, "another secret has this name in lower case");
+                }
+                let change = match vault.get_record(&key) {
+                    None => ImportChange::New,
+                    Some(held) if held.revoked => {
+                        return skipped(key, "it was revoked in this vault");
+                    }
+                    Some(_) => match vault.unseal_active(&key) {
+                        Ok(held) if *held == **value => ImportChange::Unchanged,
+                        _ => ImportChange::Changed,
+                    },
+                };
+                ImportItem {
+                    name: name.clone(),
+                    vault_key: key,
+                    change,
+                }
+            })
+            .collect()
+    }
+
+    /// Store what is new or changed. A secret the vault holds keeps where it may be sent; a new
+    /// one gets `new_bundle`. Returns the vault keys written.
+    ///
+    /// # Errors
+    /// A value could not be sealed.
+    pub fn store(
+        &self,
+        vault: &mut SecretVault,
+        new_bundle: &AccessBundle,
+    ) -> Result<Vec<String>, InfisicalSyncError> {
+        let mut stored = Vec::new();
+        for (item, (name, value)) in self.plan(vault).into_iter().zip(&self.secrets) {
+            let (ImportChange::New | ImportChange::Changed, Some(value)) = (&item.change, value)
+            else {
+                continue;
+            };
+            let bundle = vault
+                .get_record(&item.vault_key)
+                .map_or_else(|| new_bundle.clone(), |held| held.bundle.clone());
+            vault.put_secret(&self.environment, &self.folder, name, value, bundle)?;
+            stored.push(item.vault_key);
+        }
+        Ok(stored)
+    }
+}
+
+/// Sign in to an Infisical server as a machine identity of it (Universal Auth) and read the
+/// secrets of one folder. Nothing is stored. The connection goes only where `policy` allows, to
+/// an address checked and pinned first, and follows no redirect.
+///
+/// # Errors
+/// The server may not be reached, refused, or answered something else.
+pub async fn fetch_from_infisical(
     cfg: &InfisicalSyncConfig,
     client_id: &str,
     client_secret: &str,
     policy: &ScopePolicy,
-    vault: &mut crate::vault::SecretVault,
-    default_bundle: &crate::vault::AccessBundle,
-) -> Result<InfisicalSyncOutcome, InfisicalSyncError> {
+) -> Result<InfisicalSecrets, InfisicalSyncError> {
+    let work = policy::stop::begin(policy::stop::WorkKind::Request);
+    work.unless_stopped(fetch(cfg, client_id, client_secret, policy))
+        .await
+        .unwrap_or(Err(InfisicalSyncError::Stopped))
+}
+
+async fn fetch(
+    cfg: &InfisicalSyncConfig,
+    client_id: &str,
+    client_secret: &str,
+    policy: &ScopePolicy,
+) -> Result<InfisicalSecrets, InfisicalSyncError> {
     let plan = build_infisical_sync_plan(cfg, policy)?;
     let parsed_auth = Url::parse(&plan.auth_endpoint)
         .map_err(|e| InfisicalSyncError::InvalidConfig(e.to_string()))?;
@@ -318,6 +519,8 @@ pub async fn sync_from_infisical(
 
     let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy from the environment would resolve the host itself, past the check above.
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(20));
     if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
         client_builder = client_builder.resolve_to_addrs(host, &pinned_addrs);
@@ -335,78 +538,37 @@ pub async fn sync_from_infisical(
         .send()
         .await
         .map_err(|e| InfisicalSyncError::Http(e.to_string()))?;
-    if login_resp.status().is_redirection() {
-        return Err(InfisicalSyncError::Http(format!(
-            "Universal Auth login redirect refused (HTTP {})",
-            login_resp.status()
-        )));
-    }
-    if !login_resp.status().is_success() {
-        return Err(InfisicalSyncError::Http(format!(
-            "Universal Auth login failed with HTTP {}",
-            login_resp.status()
-        )));
-    }
-    let login_json =
-        read_bounded_infisical_json(login_resp, MAX_INFISICAL_JSON_RESPONSE_BYTES).await?;
-    let access_token = Zeroizing::new(
-        login_json
-            .get("accessToken")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                InfisicalSyncError::Http("missing accessToken in login response".to_string())
-            })?
-            .to_string(),
-    );
+    let login: LoginAnswer =
+        read_bounded_infisical_json(login_resp, "sign-in", MAX_INFISICAL_JSON_RESPONSE_BYTES)
+            .await?;
+    let access_token = Zeroizing::new(login.access_token);
 
-    let sec_resp = client
+    let secrets_resp = client
         .get(&plan.secrets_endpoint)
         .bearer_auth(access_token.as_str())
         .send()
         .await
         .map_err(|e| InfisicalSyncError::Http(e.to_string()))?;
-    if sec_resp.status().is_redirection() {
-        return Err(InfisicalSyncError::Http(format!(
-            "secret fetch redirect refused (HTTP {})",
-            sec_resp.status()
-        )));
-    }
-    if !sec_resp.status().is_success() {
-        return Err(InfisicalSyncError::Http(format!(
-            "secret fetch failed with HTTP {}",
-            sec_resp.status()
-        )));
-    }
-    let sec_json = read_bounded_infisical_json(sec_resp, MAX_INFISICAL_JSON_RESPONSE_BYTES).await?;
-    let secrets = sec_json
-        .get("secrets")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| InfisicalSyncError::Http("missing secrets array in response".to_string()))?;
-
-    let mut synced_keys = Vec::new();
-    for item in secrets {
-        let Some(key_name) = item.get("secretKey").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(val) = item.get("secretValue").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let folder = plan.secret_path.trim_matches('/');
-        let meta = vault
-            .put_secret(
-                &plan.environment,
-                folder,
-                key_name,
-                val,
-                default_bundle.clone(),
-            )
-            .map_err(|e| InfisicalSyncError::Vault(e.to_string()))?;
-        synced_keys.push(meta.canonical_key);
-    }
-
-    Ok(InfisicalSyncOutcome {
-        synced_count: synced_keys.len(),
-        synced_keys,
+    let answer: SecretsAnswer = read_bounded_infisical_json(
+        secrets_resp,
+        "request for the secrets",
+        MAX_INFISICAL_JSON_RESPONSE_BYTES,
+    )
+    .await?;
+    Ok(InfisicalSecrets {
+        environment: plan.environment,
+        folder: plan.secret_path.trim_matches('/').to_string(),
+        secrets: answer
+            .secrets
+            .into_iter()
+            .map(|secret| {
+                let value = Zeroizing::new(secret.secret_value);
+                (
+                    secret.secret_key,
+                    (!secret.secret_value_hidden).then_some(value),
+                )
+            })
+            .collect(),
     })
 }
 
@@ -414,7 +576,6 @@ pub async fn sync_from_infisical(
 mod tests {
     use super::*;
     use crate::scanner::{ScanSurface, SecretScanner};
-    use crate::vault::{AccessBundle, SecretVault};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -532,8 +693,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_import_leaves_out_what_it_cannot_store_and_keeps_what_a_secret_allows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let value = |v: &str| Some(Zeroizing::new(v.to_string()));
+        let fetched = InfisicalSecrets {
+            environment: "prod".to_string(),
+            folder: "api".to_string(),
+            secrets: vec![
+                ("NEW_KEY".to_string(), value("n")),
+                ("new_key".to_string(), value("other")),
+                ("held".to_string(), value("second")),
+                ("same".to_string(), value("same")),
+                ("bad name".to_string(), value("b")),
+                ("hidden".to_string(), None),
+            ],
+        };
+        let mut vault = SecretVault::from_master_key([1_u8; 32]);
+        let own = AccessBundle::for_http(vec!["a.example".to_string()], vec![], vec![]);
+        vault.put_secret("prod", "api", "held", "first", own.clone())?;
+        vault.put_secret("prod", "api", "same", "same", own.clone())?;
+
+        let stored = fetched.store(&mut vault, &AccessBundle::deny_all())?;
+        assert_eq!(stored, ["prod/api/new_key", "prod/api/held"]);
+        assert_eq!(vault.unseal_active("prod/api/new_key")?.as_str(), "n");
+        assert_eq!(vault.unseal_active("prod/api/held")?.as_str(), "second");
+        let bundle = |key: &str| vault.get_record(key).map(|held| held.bundle.clone());
+        assert_eq!(bundle("prod/api/held"), Some(own));
+        assert_eq!(bundle("prod/api/new_key"), Some(AccessBundle::deny_all()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_is_reached_only_over_https_or_on_this_computer() {
+        let workspace = ScopePolicy::new(vec![], vec!["denied.example".to_string()], true);
+        let reached = |base_url: &str, local_only: bool| {
+            let cfg = InfisicalSyncConfig {
+                base_url: base_url.to_string(),
+                project_id: "p".to_string(),
+                environment: "dev".to_string(),
+                secret_path: "/".to_string(),
+            };
+            infisical_policy(base_url, &workspace, local_only)
+                .and_then(|policy| build_infisical_sync_plan(&cfg, &policy))
+                .is_ok()
+        };
+        let allowed = |base_url: &str| reached(base_url, false);
+        assert!(allowed("https://infisical.example"));
+        assert!(allowed("http://127.0.0.1:8080"));
+        assert!(!allowed("http://infisical.example"));
+        assert!(!allowed("https://denied.example"));
+        assert!(!allowed("https://10.0.0.4"));
+        assert!(!allowed("https://169.254.169.254"));
+        assert!(!reached("https://infisical.example", true));
+        assert!(reached("http://127.0.0.1:8080", true));
+        let held = workspace.clone().with_signed_scope(
+            &std::env::temp_dir(),
+            Err::<Option<String>, _>("unreadable"),
+        );
+        assert!(infisical_policy("https://infisical.example", &held, false).is_err());
+    }
+
     #[tokio::test]
-    async fn sync_from_infisical_refuses_http_redirects_to_prevent_credential_leakage()
+    async fn a_fetch_refuses_http_redirects_to_prevent_credential_leakage()
     -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -553,21 +775,14 @@ mod tests {
             environment: "staging".to_string(),
             secret_path: "/".to_string(),
         };
-        let mut vault = SecretVault::generate_ephemeral();
-        let bundle = AccessBundle::for_http(
-            vec!["127.0.0.1".to_string()],
-            vec!["GET".to_string()],
-            vec!["/".to_string()],
-        );
-        let err = sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
+        let err = fetch_from_infisical(&cfg, "cid", "csec", &policy).await;
         srv.await?;
         assert!(matches!(err, Err(InfisicalSyncError::Http(msg)) if msg.contains("redirect")));
         Ok(())
     }
 
     #[tokio::test]
-    async fn sync_from_infisical_rejects_oversized_json_responses()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_fetch_rejects_oversized_json_responses() -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let srv = tokio::spawn(async move {
@@ -614,21 +829,13 @@ mod tests {
             environment: "staging".to_string(),
             secret_path: "/".to_string(),
         };
-        let mut vault = SecretVault::generate_ephemeral();
-        let bundle = AccessBundle::for_http(
-            vec!["127.0.0.1".to_string()],
-            vec!["GET".to_string()],
-            vec!["/".to_string()],
-        );
-
-        let login_err =
-            sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
+        let login_err = fetch_from_infisical(&cfg, "cid", "csec", &policy).await;
         assert!(
             matches!(login_err, Err(InfisicalSyncError::Http(ref msg)) if msg.contains("maximum limit")),
             "expected oversized login JSON rejection, got {login_err:?}"
         );
 
-        let sec_err = sync_from_infisical(&cfg, "cid", "csec", &policy, &mut vault, &bundle).await;
+        let sec_err = fetch_from_infisical(&cfg, "cid", "csec", &policy).await;
         assert!(
             matches!(sec_err, Err(InfisicalSyncError::Http(ref msg)) if msg.contains("maximum limit")),
             "expected oversized secrets JSON rejection, got {sec_err:?}"

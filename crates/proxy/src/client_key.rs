@@ -1,13 +1,41 @@
 //! The key a client gives to have the vault fill the handles it writes. A page open in a browser
 //! writes requests too, and nothing in a request tells the two apart but what a script cannot
-//! set: `Proxy-Authorization`.
+//! set: `Proxy-Authorization`. A program that is not the person's own signs in there as a machine
+//! identity instead and has the secrets lent to it.
+
+use std::sync::Arc;
 
 use base64::Engine as _;
 use hyper::HeaderMap;
 use hyper::header::{HeaderValue, PROXY_AUTHORIZATION};
+use protect::{AgentVaultBroker, LeaseBroker};
+use zeroize::Zeroizing;
 
 /// The name in the proxy address; a client has to send one, and any is taken.
 const USER: &str = "penta";
+
+/// Who a request is from, as far as the vault is concerned.
+#[derive(Clone)]
+pub(crate) enum Sender {
+    /// Anyone: a page in a browser, say. Its handles are not filled.
+    Unknown,
+    /// It gave the key of this run.
+    Person,
+    /// It signed in as a machine identity: the vault, as far as it is lent to that one.
+    Machine(Arc<AgentVaultBroker>),
+    /// It names a machine identity and may not sign in as that: it was revoked, say. Taken for
+    /// anyone, it would get what a rule fills in for everyone.
+    Refused(NotSignedIn),
+}
+
+/// Why a machine identity does not sign in.
+#[derive(Clone, Copy)]
+pub(crate) enum NotSignedIn {
+    /// It was revoked, is not known, or its secret is wrong.
+    Credentials,
+    /// The workspace could not be read, so nobody can say.
+    Unreadable,
+}
 
 /// The key of one run of a proxy that has a vault.
 #[derive(Clone)]
@@ -34,18 +62,49 @@ impl ClientKey {
         format!("http://{USER}:{}@{addr}", self.0)
     }
 
-    /// Whether the client that sent `headers` gave this key.
-    pub(crate) fn is_in(&self, headers: &HeaderMap) -> bool {
-        headers
+    /// Who sent `headers` to a proxy with `vault`.
+    pub(crate) async fn sender(
+        &self,
+        headers: &HeaderMap,
+        vault: Option<&AgentVaultBroker>,
+    ) -> Sender {
+        let mut named = None;
+        for (user, password) in headers
             .get_all(PROXY_AUTHORIZATION)
             .iter()
-            .filter_map(password)
+            .filter_map(credentials)
+        {
             // Hashes compare in constant time.
-            .any(|given| blake3::hash(&given) == blake3::hash(self.0.as_bytes()))
+            if blake3::hash(&password) == blake3::hash(self.0.as_bytes()) {
+                return Sender::Person;
+            }
+            if let (Ok(id), Ok(secret)) = (String::from_utf8(user), String::from_utf8(password))
+                && LeaseBroker::is_client_id(&id)
+            {
+                named = Some((id, Zeroizing::new(secret)));
+            }
+        }
+        let (Some((id, secret)), Some(vault)) = (named, vault.filter(|v| v.leases().is_some()))
+        else {
+            return Sender::Unknown;
+        };
+        let vault = vault.clone();
+        // Reads the workspace.
+        match tokio::task::spawn_blocking(move || vault.for_machine(&id, &secret)).await {
+            Ok(Ok(Some(lent))) => Sender::Machine(Arc::new(lent)),
+            Ok(Ok(None)) => Sender::Refused(NotSignedIn::Credentials),
+            Ok(Err(_)) | Err(_) => Sender::Refused(NotSignedIn::Unreadable),
+        }
     }
 }
 
+/// The password of a Basic credential.
 pub(crate) fn password(value: &HeaderValue) -> Option<Vec<u8>> {
+    credentials(value).map(|(_, password)| password)
+}
+
+/// The name and the password of a Basic credential.
+fn credentials(value: &HeaderValue) -> Option<(Vec<u8>, Vec<u8>)> {
     let (scheme, encoded) = value.to_str().ok()?.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -54,5 +113,5 @@ pub(crate) fn password(value: &HeaderValue) -> Option<Vec<u8>> {
         .decode(encoded.trim())
         .ok()?;
     let colon = pair.iter().position(|byte| *byte == b':')?;
-    Some(pair[colon + 1..].to_vec())
+    Some((pair[..colon].to_vec(), pair[colon + 1..].to_vec()))
 }

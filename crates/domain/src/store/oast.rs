@@ -835,6 +835,17 @@ impl WorkspaceStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every kept callback that is filed under the label of a saved honeytoken.
+    pub fn honeytoken_callbacks(&self) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CALLBACK_COLUMNS} FROM oast_callbacks
+             WHERE label <> '' AND label IN (SELECT label FROM honeytokens)"
+        ))?;
+        let rows = stmt.query_map([], callback_of)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The newest `limit` callbacks written after the one with id `after`, newest first.
     pub fn list_oast_hits(&self, after: i64, limit: usize) -> Result<Vec<OastHit>, StoreError> {
         self.oast_hits(

@@ -4,20 +4,24 @@
 //! 1. Defensive honeytokens planted in `.env`, staging configs, or repos (wired to OAST callback URLs).
 //! 2. Deterministic AI red-team canary proofs (Suite 5: OWASP LLM01/LLM02/ASI prompt-injection exfil).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use domain::{
-    Actor, EventBus, EventKind, HoneytokenRow, ProtectionAuditRow, StoreError, WorkspaceStore,
-};
+use domain::{Actor, EventBus, EventKind, HoneytokenRow, StoreError, WorkspaceStore};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::audit::{AuditDecision, ProtectionAuditEntry, now_ms};
+use crate::audit::{AuditDecision, append_to_store, now_ms};
+
+/// What an alarm is called in the audit log.
+const CANARY_ACTION: &str = "canary_triggered";
+
+/// The place of a hit that came in as a callback to Penta's collaborator.
+pub const CALLBACK_SURFACE: &str = "oast_callback";
 
 /// How long after an alarm further hits on the same canary are only counted.
 const ALARM_QUIET: Duration = Duration::from_secs(60);
@@ -31,6 +35,19 @@ pub enum HoneytokenKind {
     OastCallbackUrl,
 }
 
+impl HoneytokenKind {
+    /// Its name in the store and in JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericCanary => "generic_canary",
+            Self::BearerToken => "bearer_token",
+            Self::AwsStyleKey => "aws_style_key",
+            Self::OastCallbackUrl => "oast_callback_url",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoneytokenRecord {
     pub id: String,
@@ -41,6 +58,21 @@ pub struct HoneytokenRecord {
     pub placement: String,
     pub created_at_ms: u64,
     pub trigger_count: u64,
+}
+
+/// As it is saved in a workspace.
+impl From<HoneytokenRecord> for HoneytokenRow {
+    fn from(minted: HoneytokenRecord) -> Self {
+        Self {
+            id: minted.id,
+            label: minted.label,
+            kind: minted.kind.as_str().to_string(),
+            decoy_value: minted.decoy_value,
+            placement: minted.placement,
+            created_at_ms: i64::try_from(minted.created_at_ms).unwrap_or(i64::MAX),
+            trigger_count: i64::try_from(minted.trigger_count).unwrap_or(i64::MAX),
+        }
+    }
 }
 
 /// Mints decoy credentials & canary markers.
@@ -102,6 +134,33 @@ impl HoneytokenRegistry {
     }
 }
 
+/// A canary saved in a workspace, with every form it may be seen in.
+#[derive(Debug)]
+pub struct SavedCanary {
+    row: HoneytokenRow,
+    forms: Vec<String>,
+}
+
+impl SavedCanary {
+    fn new(row: HoneytokenRow) -> Self {
+        let mut forms = canary_forms(&row.decoy_value);
+        // Longest first: the whole URL before the path token inside it.
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        Self { row, forms }
+    }
+
+    #[must_use]
+    pub fn row(&self) -> &HoneytokenRow {
+        &self.row
+    }
+
+    /// Whether `text` holds the canary: raw, URL-encoded or Base64-encoded on its own.
+    #[must_use]
+    pub fn is_in(&self, text: &str) -> bool {
+        carries(text, &self.forms)
+    }
+}
+
 /// The canaries saved in a workspace, as a listener checks them: read afresh on every call, so
 /// one minted meanwhile counts and a deleted one no longer does. Hits are kept in the store.
 #[derive(Debug)]
@@ -133,28 +192,38 @@ impl StoredHoneytokens {
         parts: &mut [&mut String],
         surface: &str,
     ) -> Result<Vec<String>, StoreError> {
-        let rows = self.store.list_honeytoken_rows()?;
         let mut labels = Vec::new();
-        for row in rows {
-            let mut forms = canary_forms(&row.decoy_value);
-            if !parts.iter().any(|part| carries(part, &forms)) {
+        for canary in self.saved()? {
+            if !parts.iter().any(|part| canary.is_in(part)) {
                 continue;
             }
-            // Longest first: the whole URL before the path token inside it.
-            forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
             for part in parts.iter_mut() {
-                for form in &forms {
+                for form in &canary.forms {
                     if part.contains(form.as_str()) {
                         **part = part.replace(form.as_str(), "[canary]");
                     }
                 }
             }
-            // A store that cannot be written must not hide the hit: the alarm is still raised.
-            let _ = self.store.count_honeytoken_hit(&row.id);
-            self.alarm(&row, surface);
-            labels.push(row.label);
+            self.hit(&canary.row, surface);
+            labels.push(canary.row.label);
         }
         Ok(labels)
+    }
+
+    /// The canaries saved now.
+    ///
+    /// # Errors
+    /// They cannot be read.
+    pub fn saved(&self) -> Result<Vec<SavedCanary>, StoreError> {
+        let rows = self.store.list_honeytoken_rows()?;
+        Ok(rows.into_iter().map(SavedCanary::new).collect())
+    }
+
+    /// Count one hit on a canary and raise the alarm, as [`Self::catch`] does.
+    pub fn hit(&self, row: &HoneytokenRow, surface: &str) {
+        // A store that cannot be written must not hide the hit: the alarm is still raised.
+        let _ = self.store.count_honeytoken_hit(&row.id);
+        self.alarm(row, surface);
     }
 
     fn alarm(&self, row: &HoneytokenRow, surface: &str) {
@@ -169,34 +238,12 @@ impl StoredHoneytokens {
         if matches!(raised, Some((_, true))) {
             return;
         }
-        let audited = self.store.append_protection_audit_row(|last| {
-            let tip = last.map(|r| {
-                (
-                    u64::try_from(r.seq).unwrap_or(0),
-                    u64::try_from(r.timestamp_ms).unwrap_or(0),
-                    r.entry_hash.as_str(),
-                )
-            });
-            let entry = ProtectionAuditEntry::after(
-                tip,
-                "honeytoken".to_string(),
-                "canary_triggered".to_string(),
-                row.id.clone(),
-                AuditDecision::Detected,
-                trigger_detail(&row.label, surface),
-            );
-            ProtectionAuditRow {
-                seq: i64::try_from(entry.seq).unwrap_or(i64::MAX),
-                timestamp_ms: i64::try_from(entry.timestamp_ms).unwrap_or(i64::MAX),
-                actor: entry.actor,
-                action: entry.action,
-                resource: entry.resource,
-                decision: entry.decision.as_canonical_str().to_string(),
-                detail: entry.detail,
-                prev_hash: entry.prev_hash,
-                entry_hash: entry.entry_hash,
-            }
-        });
+        let audited = append_to_store(
+            &self.store,
+            ("honeytoken", CANARY_ACTION, &row.id),
+            AuditDecision::Detected,
+            &trigger_detail(&row.label, surface),
+        );
         // An entry that could not be written is tried again on the next hit; the event is not
         // raised again.
         let at = raised.map_or_else(Instant::now, |(at, _)| at);
@@ -208,7 +255,80 @@ impl StoredHoneytokens {
 }
 
 fn trigger_detail(label: &str, surface: &str) -> String {
-    format!("Canary '{label}' seen on surface '{surface}'")
+    format!("Canary '{label}' {SEEN_ON}{surface}'")
+}
+
+/// What stands before the place in an alarm's audit entry.
+const SEEN_ON: &str = "seen on surface '";
+
+/// Where and when one canary was seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CanarySightings {
+    pub id: String,
+    pub label: String,
+    pub placement: String,
+    pub hits: i64,
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    /// The addresses that called back with it and the other places it turned up in.
+    pub seen_at: BTreeSet<String>,
+}
+
+/// Every saved canary with what the workspace recorded of its hits: callbacks by their sender,
+/// alarms by their place. Callbacks are filed by the canary's label, so canaries of one name
+/// share them.
+///
+/// # Errors
+/// The workspace cannot be read.
+pub fn canary_sightings(store: &WorkspaceStore) -> Result<Vec<CanarySightings>, StoreError> {
+    let rows = store.list_honeytoken_rows()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let callbacks = store.honeytoken_callbacks()?;
+    let alarms = store.list_protection_audit_rows()?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let called = callbacks
+                .iter()
+                .filter(|callback| callback.label == row.label)
+                .map(|callback| {
+                    let sender = callback.remote_addr.parse().map_or_else(
+                        |_| callback.remote_addr.clone(),
+                        |addr: std::net::SocketAddr| addr.ip().to_string(),
+                    );
+                    (callback.timestamp_ms, Some(sender))
+                });
+            let alarmed = alarms
+                .iter()
+                .filter(|entry| entry.action == CANARY_ACTION && entry.resource == row.id)
+                .map(|entry| {
+                    let place = entry
+                        .detail
+                        .rsplit_once(SEEN_ON)
+                        .map(|(_, place)| place.trim_end_matches('\''))
+                        // The callbacks above say who sent it.
+                        .filter(|place| *place != CALLBACK_SURFACE);
+                    (entry.timestamp_ms, place.map(str::to_string))
+                });
+            let mut sightings = CanarySightings {
+                id: row.id.clone(),
+                label: row.label.clone(),
+                placement: row.placement.clone(),
+                hits: row.trigger_count,
+                first_ms: None,
+                last_ms: None,
+                seen_at: BTreeSet::new(),
+            };
+            for (at, place) in called.chain(alarmed) {
+                sightings.first_ms = Some(sightings.first_ms.map_or(at, |first| first.min(at)));
+                sightings.last_ms = sightings.last_ms.max(Some(at));
+                sightings.seen_at.extend(place);
+            }
+            sightings
+        })
+        .collect())
 }
 
 fn publish_trigger(bus: &EventBus, id: &str, label: &str, placement: &str, surface: &str) {

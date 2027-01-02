@@ -108,6 +108,8 @@ pub struct Host {
     auto_enrich: enrich::AutoEnrich,
     /// Turns that switch off at a stop.
     _enrich_stop: policy::stop::HookGuard,
+    /// Raises the alarm for a saved honeytoken in traffic or in a model's answer.
+    _canary_watch: proxy::canary_watch::CanaryWatch,
     /// The server outside that callbacks are fetched from, when the person set one.
     pub(crate) callback_server: proxy::oast_server::CallbackServer,
     /// Pauses that at a stop.
@@ -281,10 +283,15 @@ impl Host {
             runtime.handle(),
         );
         let enrich_stop = auto_enrich.off_at_stop();
+        let canary_watch = {
+            let _on_runtime = runtime.enter();
+            proxy::canary_watch::CanaryWatch::start(store.clone(), blobs.clone(), &bus)
+        };
         let host = Host {
             _stop: stop,
             auto_enrich,
             _enrich_stop: enrich_stop,
+            _canary_watch: canary_watch,
             callback_server,
             _callbacks_stop: callbacks_stop,
             runtime,

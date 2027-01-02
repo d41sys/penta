@@ -9,7 +9,9 @@ use base64::Engine as _;
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, SessionCookieRecord, WorkspaceStore};
 use policy::ScopePolicy;
-use protect::{AccessBundle, AgentVaultBroker, SecretVault};
+use protect::{
+    AccessBundle, AgentVaultBroker, LeaseBroker, ProtectionAuditLog, SealedState, SecretVault,
+};
 use proxy::{
     PhoneCapture, PhoneEnded, PhoneError, PhoneOptions, ProxyConfig, ProxyError,
     ProxyPipelineControls, ProxyStartOptions, RewriteAction, RewriteMatcher, RewritePhase,
@@ -594,11 +596,16 @@ async fn a_phone_gets_saved_sessions_and_vault_values_only_when_let() -> TestRes
         "key",
         "s3cretvalue",
         AccessBundle::for_http(
-            vec!["127.0.0.1".to_string()],
+            vec!["127.0.0.1".to_string(), "localhost".to_string()],
             vec!["GET".to_string()],
             vec!["/".to_string()],
         ),
     )?;
+    let store = WorkspaceStore::open_in_memory()?;
+    vault.save_to_store(&store)?;
+    let leases = LeaseBroker::open(SealedState::open(&vault, &store, ProtectionAuditLog::new()))?;
+    let (program, secret) = leases.register("runner")?;
+    leases.grant(&vault, &program.client_id, "e/api/key", 60)?;
     let jar = SessionJarStore::with_cookies(vec![SessionCookieRecord {
         id: "127.0.0.1:/:sid".to_string(),
         domain: "127.0.0.1".to_string(),
@@ -615,13 +622,18 @@ async fn a_phone_gets_saved_sessions_and_vault_values_only_when_let() -> TestRes
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
-        ScopePolicy::new(vec![origin.to_string()], vec![], true).for_operator(),
-        WorkspaceStore::open_in_memory()?,
+        ScopePolicy::new(
+            vec![origin.to_string(), "localhost".to_string()],
+            vec![],
+            true,
+        )
+        .for_operator(),
+        store,
         BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "phone",
         ProxyStartOptions::default()
-            .with_vault(AgentVaultBroker::new(vault))
+            .with_vault(AgentVaultBroker::new(vault).with_leases(leases))
             .with_pipeline(ProxyPipelineControls::default().with_saved_session_jar(Arc::new(jar))),
     )
     .await?;
@@ -684,6 +696,34 @@ async fn a_phone_gets_saved_sessions_and_vault_values_only_when_let() -> TestRes
     assert!(running.rewrite.remove_rule("key"));
     let refused = ask(at, get(&target, &written)).await?;
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    // Nor inside a tunnel, where it gives this computer's key or a program's lease.
+    let key = running.vault_url();
+    let key = key
+        .strip_prefix("http://")
+        .and_then(|url| url.split_once('@'))
+        .ok_or("no key")?
+        .0;
+    let lent = format!("{}:{}", program.client_id, secret.as_str());
+    for given in [key, &lent] {
+        let given = base64::engine::general_purpose::STANDARD.encode(given);
+        let mut tls = tunnel(at, &running.ca_pem, origin.port(), &auth)
+            .await?
+            .map_err(|head| format!("CONNECT refused: {head}"))?;
+        tls.write_all(
+            format!(
+                "GET /x HTTP/1.1\r\nHost: localhost:{}\r\nProxy-Authorization: Basic {given}\r\n\
+                 X-Key: {{{{vault:e/api/key}}}}\r\nConnection: close\r\n\r\n",
+                origin.port()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        let mut answer = Vec::new();
+        let _ = tls.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
+    assert!(heard.try_recv().is_err(), "a refused request left");
     running.shutdown().await;
     Ok(())
 }

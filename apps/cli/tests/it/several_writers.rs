@@ -256,7 +256,12 @@ impl Proxy {
     }
 
     pub(crate) fn start(bench: &Bench) -> Result<Proxy, Box<dyn Error>> {
-        let mut proc = Proc::spawn(Proxy::command(bench))?;
+        Proxy::run(Proxy::command(bench))
+    }
+
+    /// Start the proxy `command` is.
+    pub(crate) fn run(command: Command) -> Result<Proxy, Box<dyn Error>> {
+        let mut proc = Proc::spawn(command)?;
         let line = proc.line()?;
         let addr = line
             .split_once("listening on http://")

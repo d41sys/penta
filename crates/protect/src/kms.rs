@@ -1,8 +1,8 @@
-//! Local Rust Key Management Service (KMS) — Infisical KMS parity in zero-dependency pure Rust.
+//! Named keys that never leave the workspace: AES-256-GCM envelope encryption (a fresh data key
+//! for each file, wrapped by the named key) and Ed25519 signatures.
 //!
-//! Provides versioned Key Encryption Keys (KEKs), AES-256-GCM envelope encryption (fresh per-payload
-//! Data Encryption Key wrapped by KEK), key rotation, and Ed25519 digital signing/verification
-//! without ever exposing raw master key bytes to callers or logs.
+//! Each key has versions. A rotation makes a new one for what comes next and keeps the old ones,
+//! so what they encrypted still opens and what they signed still verifies.
 
 use std::collections::BTreeMap;
 
@@ -10,90 +10,149 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::audit::{AuditDecision, ProtectionAuditLog, now_ms};
+use crate::audit::{AuditDecision, now_ms};
+use crate::sealed::{SealedError, SealedState};
+
+const DOCUMENT: &str = "encryption and signing keys";
+const MAX_KEY_ID_CHARS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum KmsError {
-    #[error("KMS key ID must not be empty")]
-    InvalidKeyId,
-    #[error("KMS key '{0}' not found")]
+    #[error("a key name is 1 to {MAX_KEY_ID_CHARS} letters, digits, `.`, `_` or `-`, not '{0}'")]
+    InvalidKeyId(String),
+    #[error("there is no key '{0}'")]
     KeyNotFound(String),
-    #[error("KMS key '{0}' already exists; use explicit rotation instead")]
+    #[error("there is a key '{0}' already; rotate it to get a new version")]
     KeyAlreadyExists(String),
-    #[error("KMS key '{0}' version {1} not found")]
+    #[error("key '{0}' has no version {1}")]
     KeyVersionNotFound(String, u32),
-    #[error("KMS key '{0}' version counter exhausted")]
+    #[error("key '{0}' cannot be rotated any more")]
     VersionExhausted(String),
-    #[error("KMS key '{0}' is disabled")]
+    #[error("key '{0}' is disabled")]
     KeyDisabled(String),
-    #[error("envelope crypto failure")]
+    #[error("key '{0}' is for {1}")]
+    WrongKind(String, KeyKind),
+    #[error("this was not encrypted with key '{0}' of this workspace, or it was changed")]
+    CannotOpen(String),
+    #[error("the encryption failed")]
     CryptoFailed,
-    #[error("base64 decode error: {0}")]
-    Base64(#[from] base64::DecodeError),
-    #[error("signature verification failed")]
+    #[error("the signature does not match: the file or the signature was changed")]
     SignatureInvalid,
-    #[error("persistence store error: {0}")]
-    Store(String),
-    #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    #[error(transparent)]
+    Sealed(#[from] SealedError),
 }
 
-fn build_wrap_aad(key_id: &str, key_version: u32, aad_context: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(38 + key_id.len() + aad_context.len());
-    aad.extend_from_slice(b"penta.kms.wrap.v2\0");
-    aad.extend_from_slice(&(key_id.len() as u64).to_be_bytes());
-    aad.extend_from_slice(key_id.as_bytes());
-    aad.extend_from_slice(&key_version.to_be_bytes());
-    aad.extend_from_slice(&(aad_context.len() as u64).to_be_bytes());
-    aad.extend_from_slice(aad_context.as_bytes());
-    aad
+/// What a key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    Encryption,
+    Signing,
 }
 
-fn build_store_aad(key_kind: &str, key_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(34 + key_kind.len() + key_id.len());
-    aad.extend_from_slice(b"penta.kms.store.v2\0");
-    aad.extend_from_slice(&(key_kind.len() as u64).to_be_bytes());
-    aad.extend_from_slice(key_kind.as_bytes());
-    aad.extend_from_slice(&(key_id.len() as u64).to_be_bytes());
-    aad.extend_from_slice(key_id.as_bytes());
-    aad
+impl std::fmt::Display for KeyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Encryption => "encryption",
+            Self::Signing => "signing",
+        })
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SealedKmsPayload {
-    nonce_b64: String,
-    ciphertext_b64: String,
+/// 32 secret bytes: an AES-256 key or an Ed25519 seed.
+struct KeyBytes(Zeroizing<[u8; 32]>);
+
+impl KeyBytes {
+    fn random() -> Self {
+        let mut bytes = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(bytes.as_mut());
+        Self(bytes)
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new((&*self.0).into())
+    }
+
+    fn signing_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.0)
+    }
+}
+
+impl Serialize for KeyBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&Zeroizing::new(STANDARD.encode(self.0.as_slice())))
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        let raw = Zeroizing::new(
+            STANDARD
+                .decode(text.as_bytes())
+                .map_err(serde::de::Error::custom)?,
+        );
+        let mut bytes = Zeroizing::new([0_u8; 32]);
+        if raw.len() != bytes.len() {
+            return Err(serde::de::Error::custom("a key is 32 bytes"));
+        }
+        bytes.copy_from_slice(&raw);
+        Ok(Self(bytes))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
-struct PlainSymmetricKeyMaterial {
-    versions_b64: BTreeMap<u32, String>,
+#[serde(deny_unknown_fields)]
+struct Key {
+    kind: KeyKind,
+    versions: BTreeMap<u32, KeyBytes>,
     active_version: u32,
     enabled: bool,
     created_at_ms: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PlainEd25519KeyMaterial {
-    seed_b64: String,
+type Keys = BTreeMap<String, Key>;
+
+impl Key {
+    fn version(&self, key_id: &str, version: u32) -> Result<&KeyBytes, KmsError> {
+        self.versions
+            .get(&version)
+            .ok_or_else(|| KmsError::KeyVersionNotFound(key_id.to_string(), version))
+    }
+
+    fn metadata(&self, key_id: &str) -> KmsKeyMetadata {
+        KmsKeyMetadata {
+            key_id: key_id.to_string(),
+            kind: self.kind,
+            active_version: self.active_version,
+            enabled: self.enabled,
+            created_at_ms: self.created_at_ms,
+            public_key_hex: (self.kind == KeyKind::Signing)
+                .then(|| self.versions.get(&self.active_version))
+                .flatten()
+                .map(|key| hex::encode(key.signing_key().verifying_key().to_bytes())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KmsKeyMetadata {
     pub key_id: String,
+    pub kind: KeyKind,
     pub active_version: u32,
-    pub version_count: usize,
     pub enabled: bool,
     pub created_at_ms: u64,
+    /// Of the active version of a signing key, for someone else to verify with.
+    pub public_key_hex: Option<String>,
 }
 
-/// Envelope-encrypted payload (fresh random DEK encrypts data; KEK wraps DEK with versioned AAD).
+/// An encrypted file: a fresh data key encrypts the content, the named key wraps the data key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvelopeCiphertext {
     pub key_id: String,
@@ -104,685 +163,417 @@ pub struct EnvelopeCiphertext {
     pub data_nonce_b64: String,
 }
 
-#[derive(Clone)]
-struct KeyMaterial {
-    versions: BTreeMap<u32, Zeroizing<[u8; 32]>>,
-    active_version: u32,
-    enabled: bool,
-    created_at_ms: u64,
+/// A signature, with the key it says it was made by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub key_version: u32,
+    pub signature_hex: String,
 }
 
-/// Local-first pure-Rust KMS managing symmetric envelope keys and Ed25519 signing keys.
-#[derive(Default)]
+/// The named keys of one workspace.
+#[derive(Debug, Clone)]
 pub struct LocalKms {
-    symmetric_keys: BTreeMap<String, KeyMaterial>,
-    signing_keys: BTreeMap<String, SigningKey>,
-    audit: ProtectionAuditLog,
-}
-
-impl std::fmt::Debug for LocalKms {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalKms")
-            .field("symmetric_key_count", &self.symmetric_keys.len())
-            .field("signing_key_count", &self.signing_keys.len())
-            .finish_non_exhaustive()
-    }
+    state: SealedState,
 }
 
 impl LocalKms {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(state: SealedState) -> Self {
+        Self { state }
     }
 
-    #[must_use]
-    pub fn audit_log(&self) -> &ProtectionAuditLog {
-        &self.audit
+    /// # Errors
+    /// The stored keys cannot be opened.
+    pub fn list(&self) -> Result<Vec<KmsKeyMetadata>, KmsError> {
+        let keys: Keys = self.state.read(DOCUMENT)?;
+        Ok(keys.iter().map(|(id, key)| key.metadata(id)).collect())
     }
 
-    /// Create (or rotate if already present and enabled) a named 256-bit AES-GCM Key Encryption Key (KEK).
-    /// Fails closed if the key is currently disabled (call [`Self::enable_key`] explicitly first)
-    /// or if the version counter would overflow `u32::MAX`.
-    pub fn create_or_rotate_key(&mut self, key_id: &str) -> Result<KmsKeyMetadata, KmsError> {
-        if key_id.trim().is_empty() {
-            return Err(KmsError::InvalidKeyId);
+    /// Make a key. A name that is taken is refused, whatever its kind.
+    ///
+    /// # Errors
+    /// The name cannot be used, or the key not stored.
+    pub fn create(&self, key_id: &str, kind: KeyKind) -> Result<KmsKeyMetadata, KmsError> {
+        let fits = (1..=MAX_KEY_ID_CHARS).contains(&key_id.len())
+            && key_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !fits {
+            return Err(KmsError::InvalidKeyId(key_id.to_string()));
         }
-        if let Some(existing) = self.symmetric_keys.get(key_id) {
-            if !existing.enabled {
+        let made = self.state.update(DOCUMENT, |keys: &mut Keys| {
+            if keys.contains_key(key_id) {
+                return Err(KmsError::KeyAlreadyExists(key_id.to_string()));
+            }
+            let key = Key {
+                kind,
+                versions: BTreeMap::from([(1, KeyBytes::random())]),
+                active_version: 1,
+                enabled: true,
+                created_at_ms: now_ms(),
+            };
+            let made = key.metadata(key_id);
+            keys.insert(key_id.to_string(), key);
+            Ok(made)
+        })?;
+        self.record(
+            "create_key",
+            key_id,
+            AuditDecision::Allowed,
+            format!("Made a key for {kind}"),
+        );
+        Ok(made)
+    }
+
+    /// Make a new version of an enabled key, used from now on.
+    ///
+    /// # Errors
+    /// There is no such key, it is disabled, or the change cannot be stored.
+    pub fn rotate(&self, key_id: &str) -> Result<KmsKeyMetadata, KmsError> {
+        let rotated = self.change(key_id, |key| {
+            if !key.enabled {
                 return Err(KmsError::KeyDisabled(key_id.to_string()));
             }
-            if existing.active_version.checked_add(1).is_none() {
-                return Err(KmsError::VersionExhausted(key_id.to_string()));
-            }
-        }
-
-        let mut raw = Zeroizing::new([0_u8; 32]);
-        rand::rng().fill_bytes(raw.as_mut());
-        let ts = now_ms();
-        let entry = self
-            .symmetric_keys
-            .entry(key_id.to_string())
-            .or_insert_with(|| KeyMaterial {
-                versions: BTreeMap::new(),
-                active_version: 0,
-                enabled: true,
-                created_at_ms: ts,
-            });
-        let next_ver = entry
-            .active_version
-            .checked_add(1)
-            .ok_or_else(|| KmsError::VersionExhausted(key_id.to_string()))?;
-        entry.versions.insert(next_ver, raw);
-        entry.active_version = next_ver;
-
-        self.audit.record(
-            "kms",
+            let next = key
+                .active_version
+                .checked_add(1)
+                .ok_or_else(|| KmsError::VersionExhausted(key_id.to_string()))?;
+            key.versions.insert(next, KeyBytes::random());
+            key.active_version = next;
+            Ok(())
+        })?;
+        self.record(
             "rotate_key",
             key_id,
             AuditDecision::Rotated,
-            format!("Activated KEK version v{next_ver}"),
+            format!("Version {} is in use now", rotated.active_version),
         );
-
-        Ok(KmsKeyMetadata {
-            key_id: key_id.to_string(),
-            active_version: next_ver,
-            version_count: entry.versions.len(),
-            enabled: entry.enabled,
-            created_at_ms: entry.created_at_ms,
-        })
+        Ok(rotated)
     }
 
-    /// Disable a key so new encryptions/decryptions/rotations fail closed.
-    pub fn disable_key(&mut self, key_id: &str) -> Result<(), KmsError> {
-        let entry = self
-            .symmetric_keys
-            .get_mut(key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
-        entry.enabled = false;
-        self.audit.record(
-            "kms",
-            "disable_key",
-            key_id,
-            AuditDecision::Revoked,
-            "Disabled KEK",
-        );
-        Ok(())
+    /// Switch a key off or on. A disabled one neither encrypts, opens, signs nor rotates; what
+    /// it signed before still verifies.
+    ///
+    /// # Errors
+    /// There is no such key, or the change cannot be stored.
+    pub fn set_enabled(&self, key_id: &str, enabled: bool) -> Result<KmsKeyMetadata, KmsError> {
+        let changed = self.change(key_id, |key| {
+            key.enabled = enabled;
+            Ok(())
+        })?;
+        if enabled {
+            self.record("enable_key", key_id, AuditDecision::Allowed, "Switched on");
+        } else {
+            self.record(
+                "disable_key",
+                key_id,
+                AuditDecision::Revoked,
+                "Switched off",
+            );
+        }
+        Ok(changed)
     }
 
-    /// Explicitly re-enable a previously disabled KEK.
-    pub fn enable_key(&mut self, key_id: &str) -> Result<(), KmsError> {
-        let entry = self
-            .symmetric_keys
-            .get_mut(key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
-        entry.enabled = true;
-        self.audit.record(
-            "kms",
-            "enable_key",
-            key_id,
-            AuditDecision::Allowed,
-            "Enabled KEK",
-        );
-        Ok(())
-    }
-
-    /// Envelope-encrypt `plaintext` using a freshly generated 256-bit DEK wrapped by `key_id`.
-    pub fn envelope_encrypt(
+    fn change(
         &self,
         key_id: &str,
-        aad_context: &str,
-        plaintext: &[u8],
-    ) -> Result<EnvelopeCiphertext, KmsError> {
-        let km = self
-            .symmetric_keys
-            .get(key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
-        if !km.enabled {
-            return Err(KmsError::KeyDisabled(key_id.to_string()));
+        mut change: impl FnMut(&mut Key) -> Result<(), KmsError>,
+    ) -> Result<KmsKeyMetadata, KmsError> {
+        self.state.update(DOCUMENT, |keys: &mut Keys| {
+            let key = keys
+                .get_mut(key_id)
+                .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
+            change(key)?;
+            Ok(key.metadata(key_id))
+        })
+    }
+
+    /// The enabled key `key_id`, for a use of `kind`.
+    fn usable(&self, key_id: &str, kind: KeyKind) -> Result<Key, KmsError> {
+        let key = self.of_kind(key_id, kind)?;
+        if key.enabled {
+            Ok(key)
+        } else {
+            Err(KmsError::KeyDisabled(key_id.to_string()))
         }
-        let kek = km
-            .versions
-            .get(&km.active_version)
-            .ok_or_else(|| KmsError::KeyVersionNotFound(key_id.to_string(), km.active_version))?;
+    }
 
-        let mut dek = Zeroizing::new([0_u8; 32]);
-        rand::rng().fill_bytes(dek.as_mut());
+    fn of_kind(&self, key_id: &str, kind: KeyKind) -> Result<Key, KmsError> {
+        let mut keys: Keys = self.state.read(DOCUMENT)?;
+        let key = keys
+            .remove(key_id)
+            .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
+        if key.kind == kind {
+            Ok(key)
+        } else {
+            Err(KmsError::WrongKind(key_id.to_string(), key.kind))
+        }
+    }
 
-        // 1. Encrypt payload with fresh DEK
-        let mut data_nonce_bytes = [0_u8; 12];
-        rand::rng().fill_bytes(&mut data_nonce_bytes);
-        let data_cipher = Aes256Gcm::new((&*dek).into());
-        let data_ct = data_cipher
-            .encrypt(
-                Nonce::from_slice(&data_nonce_bytes),
-                Payload {
-                    msg: plaintext,
-                    aad: aad_context.as_bytes(),
-                },
-            )
-            .map_err(|_| KmsError::CryptoFailed)?;
-
-        // 2. Wrap DEK with KEK bound to length-prefixed (key_id, version, aad_context)
-        let mut wrap_nonce_bytes = [0_u8; 12];
-        rand::rng().fill_bytes(&mut wrap_nonce_bytes);
-        let wrap_aad = build_wrap_aad(key_id, km.active_version, aad_context);
-        let kek_cipher = Aes256Gcm::new((&**kek).into());
-        let wrapped_dek = kek_cipher
-            .encrypt(
-                Nonce::from_slice(&wrap_nonce_bytes),
-                Payload {
-                    msg: dek.as_slice(),
-                    aad: &wrap_aad,
-                },
-            )
-            .map_err(|_| KmsError::CryptoFailed)?;
-
-        self.audit.record(
-            "kms",
-            "envelope_encrypt",
+    /// Encrypt `plaintext` with a new data key, wrapped by the active version of `key_id`.
+    ///
+    /// # Errors
+    /// The key cannot be used.
+    pub fn encrypt(&self, key_id: &str, plaintext: &[u8]) -> Result<EnvelopeCiphertext, KmsError> {
+        let key = self.usable(key_id, KeyKind::Encryption)?;
+        let data_key = KeyBytes::random();
+        let (data_nonce_b64, data_ciphertext_b64) = encrypt(&data_key, b"", plaintext)?;
+        let version = key.active_version;
+        let (wrap_nonce_b64, wrapped_dek_b64) = encrypt(
+            key.version(key_id, version)?,
+            &wrap_aad(key_id, version),
+            data_key.0.as_slice(),
+        )?;
+        self.record(
+            "encrypt",
             key_id,
             AuditDecision::Allowed,
-            format!(
-                "Envelope-encrypted {} bytes with v{}",
-                plaintext.len(),
-                km.active_version
-            ),
+            format!("Encrypted {} bytes with version {version}", plaintext.len()),
         );
-
         Ok(EnvelopeCiphertext {
             key_id: key_id.to_string(),
-            key_version: km.active_version,
-            wrapped_dek_b64: STANDARD.encode(wrapped_dek),
-            wrap_nonce_b64: STANDARD.encode(wrap_nonce_bytes),
-            data_ciphertext_b64: STANDARD.encode(data_ct),
-            data_nonce_b64: STANDARD.encode(data_nonce_bytes),
+            key_version: version,
+            wrapped_dek_b64,
+            wrap_nonce_b64,
+            data_ciphertext_b64,
+            data_nonce_b64,
         })
     }
 
-    fn unwrap_dek(
-        &self,
-        envelope: &EnvelopeCiphertext,
-        aad_context: &str,
-    ) -> Result<Zeroizing<[u8; 32]>, KmsError> {
-        let km = self
-            .symmetric_keys
-            .get(&envelope.key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(envelope.key_id.clone()))?;
-        if !km.enabled {
-            return Err(KmsError::KeyDisabled(envelope.key_id.clone()));
-        }
-        let kek = km.versions.get(&envelope.key_version).ok_or_else(|| {
-            KmsError::KeyVersionNotFound(envelope.key_id.clone(), envelope.key_version)
-        })?;
-
-        let wrapped_dek = STANDARD.decode(&envelope.wrapped_dek_b64)?;
-        let wrap_nonce = STANDARD.decode(&envelope.wrap_nonce_b64)?;
-        if wrap_nonce.len() != 12 {
-            return Err(KmsError::CryptoFailed);
-        }
-
-        let wrap_aad = build_wrap_aad(&envelope.key_id, envelope.key_version, aad_context);
-        let kek_cipher = Aes256Gcm::new((&**kek).into());
-        let dek_vec = Zeroizing::new(
-            kek_cipher
-                .decrypt(
-                    Nonce::from_slice(&wrap_nonce),
-                    Payload {
-                        msg: &wrapped_dek,
-                        aad: &wrap_aad,
-                    },
-                )
-                .map_err(|_| KmsError::CryptoFailed)?,
-        );
-        if dek_vec.len() != 32 {
-            return Err(KmsError::CryptoFailed);
-        }
-        let mut dek = Zeroizing::new([0_u8; 32]);
-        dek.copy_from_slice(dek_vec.as_slice());
-        Ok(dek)
-    }
-
-    /// Envelope-decrypt ciphertext using the exact historical KEK version recorded in the envelope.
-    pub fn envelope_decrypt(
-        &self,
-        envelope: &EnvelopeCiphertext,
-        aad_context: &str,
-    ) -> Result<Zeroizing<Vec<u8>>, KmsError> {
-        let dek = self.unwrap_dek(envelope, aad_context)?;
-        let data_ct = STANDARD.decode(&envelope.data_ciphertext_b64)?;
-        let data_nonce = STANDARD.decode(&envelope.data_nonce_b64)?;
-        if data_nonce.len() != 12 {
-            return Err(KmsError::CryptoFailed);
-        }
-
-        let data_cipher = Aes256Gcm::new((&*dek).into());
-        let plain = data_cipher
-            .decrypt(
-                Nonce::from_slice(&data_nonce),
-                Payload {
-                    msg: &data_ct,
-                    aad: aad_context.as_bytes(),
-                },
-            )
-            .map_err(|_| KmsError::CryptoFailed)?;
-
-        Ok(Zeroizing::new(plain))
-    }
-
-    /// Re-wrap an existing envelope's DEK under the key's current active KEK version without
-    /// re-encrypting the underlying payload ciphertext.
-    pub fn rewrap_envelope(
-        &self,
-        envelope: &EnvelopeCiphertext,
-        aad_context: &str,
-    ) -> Result<EnvelopeCiphertext, KmsError> {
-        let dek = self.unwrap_dek(envelope, aad_context)?;
-        let km = self
-            .symmetric_keys
-            .get(&envelope.key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(envelope.key_id.clone()))?;
-        let active_kek = km.versions.get(&km.active_version).ok_or_else(|| {
-            KmsError::KeyVersionNotFound(envelope.key_id.clone(), km.active_version)
-        })?;
-
-        let mut new_wrap_nonce = [0_u8; 12];
-        rand::rng().fill_bytes(&mut new_wrap_nonce);
-        let new_wrap_aad = build_wrap_aad(&envelope.key_id, km.active_version, aad_context);
-        let kek_cipher = Aes256Gcm::new((&**active_kek).into());
-        let wrapped_dek = kek_cipher
-            .encrypt(
-                Nonce::from_slice(&new_wrap_nonce),
-                Payload {
-                    msg: dek.as_slice(),
-                    aad: &new_wrap_aad,
-                },
-            )
-            .map_err(|_| KmsError::CryptoFailed)?;
-
-        self.audit.record(
-            "kms",
-            "rewrap_envelope",
+    /// Open `envelope` with the version of the key that wrapped it.
+    ///
+    /// # Errors
+    /// The key cannot be used, or it does not open the envelope.
+    pub fn decrypt(&self, envelope: &EnvelopeCiphertext) -> Result<Zeroizing<Vec<u8>>, KmsError> {
+        let key = self.usable(&envelope.key_id, KeyKind::Encryption)?;
+        let plain = decrypt(
+            &unwrap_data_key(&key, envelope)?,
+            b"",
+            &envelope.data_nonce_b64,
+            &envelope.data_ciphertext_b64,
+        )
+        .ok_or_else(|| KmsError::CannotOpen(envelope.key_id.clone()))?;
+        self.record(
+            "decrypt",
             &envelope.key_id,
-            AuditDecision::Rotated,
-            format!(
-                "Rewrapped envelope DEK from v{} to v{}",
-                envelope.key_version, km.active_version
-            ),
+            AuditDecision::Allowed,
+            format!("Opened {} bytes", plain.len()),
         );
+        Ok(plain)
+    }
 
+    /// Wrap the data key of `envelope` with the active version, leaving the content as it is.
+    ///
+    /// # Errors
+    /// The key cannot be used, or it does not open the envelope.
+    pub fn rewrap(&self, envelope: &EnvelopeCiphertext) -> Result<EnvelopeCiphertext, KmsError> {
+        let key_id = &envelope.key_id;
+        let key = self.usable(key_id, KeyKind::Encryption)?;
+        let data_key = unwrap_data_key(&key, envelope)?;
+        let version = key.active_version;
+        let (wrap_nonce_b64, wrapped_dek_b64) = encrypt(
+            key.version(key_id, version)?,
+            &wrap_aad(key_id, version),
+            data_key.0.as_slice(),
+        )?;
+        self.record(
+            "rewrap",
+            key_id,
+            AuditDecision::Rotated,
+            format!("From version {} to {version}", envelope.key_version),
+        );
         Ok(EnvelopeCiphertext {
-            key_id: envelope.key_id.clone(),
-            key_version: km.active_version,
-            wrapped_dek_b64: STANDARD.encode(wrapped_dek),
-            wrap_nonce_b64: STANDARD.encode(new_wrap_nonce),
-            data_ciphertext_b64: envelope.data_ciphertext_b64.clone(),
-            data_nonce_b64: envelope.data_nonce_b64.clone(),
+            key_version: version,
+            wrapped_dek_b64,
+            wrap_nonce_b64,
+            ..envelope.clone()
         })
     }
 
-    /// Create a new Ed25519 asymmetric signing key and return its lowercase hex public key.
-    /// Rejects duplicate key IDs to prevent silent key overwrite (use [`Self::rotate_signing_key`]).
-    pub fn create_signing_key(&mut self, key_id: &str) -> Result<String, KmsError> {
-        if key_id.trim().is_empty() {
-            return Err(KmsError::InvalidKeyId);
-        }
-        if self.signing_keys.contains_key(key_id) {
-            return Err(KmsError::KeyAlreadyExists(key_id.to_string()));
-        }
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        rand::rng().fill_bytes(seed.as_mut());
-        let sk = SigningKey::from_bytes(&seed);
-        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
-        self.signing_keys.insert(key_id.to_string(), sk);
-        self.audit.record(
-            "kms",
-            "create_signing_key",
+    /// Sign `message` with the active version of `key_id`.
+    ///
+    /// # Errors
+    /// The key cannot be used.
+    pub fn sign(&self, key_id: &str, message: &[u8]) -> Result<DetachedSignature, KmsError> {
+        let key = self.usable(key_id, KeyKind::Signing)?;
+        let version = key.active_version;
+        let signature = key.version(key_id, version)?.signing_key().sign(message);
+        self.record(
+            "sign",
             key_id,
             AuditDecision::Allowed,
-            "Generated Ed25519 signing key",
+            format!("Signed {} bytes with version {version}", message.len()),
         );
-        Ok(pk_hex)
+        Ok(DetachedSignature {
+            algorithm: "ed25519".to_string(),
+            key_id: key_id.to_string(),
+            key_version: version,
+            signature_hex: hex::encode(signature.to_bytes()),
+        })
     }
 
-    /// Explicitly rotate an existing Ed25519 signing key and return its new lowercase hex public key.
-    pub fn rotate_signing_key(&mut self, key_id: &str) -> Result<String, KmsError> {
-        if !self.signing_keys.contains_key(key_id) {
-            return Err(KmsError::KeyNotFound(key_id.to_string()));
-        }
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        rand::rng().fill_bytes(seed.as_mut());
-        let sk = SigningKey::from_bytes(&seed);
-        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
-        self.signing_keys.insert(key_id.to_string(), sk);
-        self.audit.record(
-            "kms",
-            "rotate_signing_key",
-            key_id,
-            AuditDecision::Rotated,
-            "Rotated Ed25519 signing key",
-        );
-        Ok(pk_hex)
-    }
-
-    /// Sign arbitrary bytes (e.g., report/plugin/SBOM attestation) with a named Ed25519 KMS key.
-    pub fn sign_ed25519(&self, key_id: &str, message: &[u8]) -> Result<String, KmsError> {
-        let sk = self
-            .signing_keys
-            .get(key_id)
-            .ok_or_else(|| KmsError::KeyNotFound(key_id.to_string()))?;
-        let sig = sk.sign(message);
-        self.audit.record(
-            "kms",
-            "sign_ed25519",
-            key_id,
-            AuditDecision::Allowed,
-            format!("Signed {} bytes with Ed25519 key", message.len()),
-        );
-        Ok(hex::encode(sig.to_bytes()))
-    }
-
-    /// Verify an Ed25519 hex signature against a hex public key.
-    pub fn verify_ed25519(
-        public_key_hex: &str,
-        message: &[u8],
-        signature_hex: &str,
-    ) -> Result<(), KmsError> {
-        let pk_bytes = hex::decode(public_key_hex).map_err(|_| KmsError::SignatureInvalid)?;
-        let sig_bytes = hex::decode(signature_hex).map_err(|_| KmsError::SignatureInvalid)?;
-        let pk_arr: [u8; 32] = pk_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| KmsError::SignatureInvalid)?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| KmsError::SignatureInvalid)?;
-        let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| KmsError::SignatureInvalid)?;
-        let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(message, &sig)
+    /// Whether `signature` is of `message` by the key it names, which is one of this workspace:
+    /// the public key is the stored one, never one that comes with the signature.
+    ///
+    /// # Errors
+    /// It is not, or there is no such key.
+    pub fn verify(&self, signature: &DetachedSignature, message: &[u8]) -> Result<(), KmsError> {
+        let key = self.of_kind(&signature.key_id, KeyKind::Signing)?;
+        let public: VerifyingKey = key
+            .version(&signature.key_id, signature.key_version)?
+            .signing_key()
+            .verifying_key();
+        let bytes: [u8; 64] = hex::decode(&signature.signature_hex)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .filter(|_| signature.algorithm == "ed25519")
+            .ok_or(KmsError::SignatureInvalid)?;
+        public
+            .verify_strict(message, &Signature::from_bytes(&bytes))
             .map_err(|_| KmsError::SignatureInvalid)
     }
 
-    /// Persist all symmetric KEK versions and Ed25519 signing keys into `WorkspaceStore`
-    /// (`kms_keys` table), AES-256-GCM encrypted under `master_key` with per-key AAD.
-    pub fn save_to_store(
+    fn record(
         &self,
-        master_key: &[u8; 32],
-        store: &domain::WorkspaceStore,
-    ) -> Result<usize, KmsError> {
-        let ts = i64::try_from(now_ms()).unwrap_or(0);
-        let cipher = Aes256Gcm::new(master_key.into());
-        let mut count = 0usize;
-
-        for (key_id, km) in &self.symmetric_keys {
-            let versions_b64: BTreeMap<u32, String> = km
-                .versions
-                .iter()
-                .map(|(&ver, bytes)| (ver, STANDARD.encode(bytes.as_slice())))
-                .collect();
-            let plain = Zeroizing::new(serde_json::to_vec(&PlainSymmetricKeyMaterial {
-                versions_b64,
-                active_version: km.active_version,
-                enabled: km.enabled,
-                created_at_ms: km.created_at_ms,
-            })?);
-            let mut nonce_bytes = [0_u8; 12];
-            rand::rng().fill_bytes(&mut nonce_bytes);
-            let aad = build_store_aad("symmetric_kek", key_id);
-            let ct = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: plain.as_slice(),
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| KmsError::CryptoFailed)?;
-            let sealed_json = serde_json::to_string(&SealedKmsPayload {
-                nonce_b64: STANDARD.encode(nonce_bytes),
-                ciphertext_b64: STANDARD.encode(ct),
-            })?;
-            store
-                .upsert_kms_key_row(&domain::KmsKeyRow {
-                    key_id: key_id.clone(),
-                    key_kind: "symmetric_kek".to_string(),
-                    active_version: km.active_version,
-                    enabled: km.enabled,
-                    sealed_material_json: sealed_json,
-                    updated_at_ms: ts,
-                })
-                .map_err(|e| KmsError::Store(e.to_string()))?;
-            count += 1;
-        }
-
-        for (key_id, sk) in &self.signing_keys {
-            let seed = Zeroizing::new(sk.to_bytes());
-            let plain = Zeroizing::new(serde_json::to_vec(&PlainEd25519KeyMaterial {
-                seed_b64: STANDARD.encode(seed.as_slice()),
-            })?);
-            let mut nonce_bytes = [0_u8; 12];
-            rand::rng().fill_bytes(&mut nonce_bytes);
-            let aad = build_store_aad("ed25519_signing", key_id);
-            let ct = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: plain.as_slice(),
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| KmsError::CryptoFailed)?;
-            let sealed_json = serde_json::to_string(&SealedKmsPayload {
-                nonce_b64: STANDARD.encode(nonce_bytes),
-                ciphertext_b64: STANDARD.encode(ct),
-            })?;
-            store
-                .upsert_kms_key_row(&domain::KmsKeyRow {
-                    key_id: key_id.clone(),
-                    key_kind: "ed25519_signing".to_string(),
-                    active_version: 1,
-                    enabled: true,
-                    sealed_material_json: sealed_json,
-                    updated_at_ms: ts,
-                })
-                .map_err(|e| KmsError::Store(e.to_string()))?;
-            count += 1;
-        }
-
-        Ok(count)
+        action: &str,
+        key_id: &str,
+        decision: AuditDecision,
+        detail: impl Into<String>,
+    ) {
+        self.state.record("kms", action, key_id, decision, detail);
     }
+}
 
-    /// Restore encrypted KMS keys from `WorkspaceStore` (`kms_keys` table).
-    /// Fails closed on wrong `master_key` or AAD/ciphertext tampering.
-    pub fn load_from_store(
-        master_key: &[u8; 32],
-        store: &domain::WorkspaceStore,
-    ) -> Result<Self, KmsError> {
-        let rows = store
-            .list_kms_key_rows()
-            .map_err(|e| KmsError::Store(e.to_string()))?;
-        let cipher = Aes256Gcm::new(master_key.into());
-        let mut kms = Self::new();
-
-        for row in rows {
-            let sealed: SealedKmsPayload = serde_json::from_str(&row.sealed_material_json)?;
-            let nonce = STANDARD.decode(&sealed.nonce_b64)?;
-            let ct = STANDARD.decode(&sealed.ciphertext_b64)?;
-            if nonce.len() != 12 {
-                return Err(KmsError::CryptoFailed);
-            }
-            match row.key_kind.as_str() {
-                "symmetric_kek" => {
-                    let aad = build_store_aad("symmetric_kek", &row.key_id);
-                    let plain = Zeroizing::new(
-                        cipher
-                            .decrypt(
-                                Nonce::from_slice(&nonce),
-                                Payload {
-                                    msg: &ct,
-                                    aad: &aad,
-                                },
-                            )
-                            .map_err(|_| KmsError::CryptoFailed)?,
-                    );
-                    let parsed: PlainSymmetricKeyMaterial = serde_json::from_slice(&plain)?;
-                    let mut versions = BTreeMap::new();
-                    for (ver, b64) in parsed.versions_b64 {
-                        let raw = Zeroizing::new(STANDARD.decode(b64)?);
-                        if raw.len() != 32 {
-                            return Err(KmsError::CryptoFailed);
-                        }
-                        let mut arr = Zeroizing::new([0_u8; 32]);
-                        arr.copy_from_slice(raw.as_slice());
-                        versions.insert(ver, arr);
-                    }
-                    kms.symmetric_keys.insert(
-                        row.key_id,
-                        KeyMaterial {
-                            versions,
-                            active_version: parsed.active_version,
-                            enabled: parsed.enabled,
-                            created_at_ms: parsed.created_at_ms,
-                        },
-                    );
-                }
-                "ed25519_signing" => {
-                    let aad = build_store_aad("ed25519_signing", &row.key_id);
-                    let plain = Zeroizing::new(
-                        cipher
-                            .decrypt(
-                                Nonce::from_slice(&nonce),
-                                Payload {
-                                    msg: &ct,
-                                    aad: &aad,
-                                },
-                            )
-                            .map_err(|_| KmsError::CryptoFailed)?,
-                    );
-                    let parsed: PlainEd25519KeyMaterial = serde_json::from_slice(&plain)?;
-                    let raw = Zeroizing::new(STANDARD.decode(parsed.seed_b64)?);
-                    if raw.len() != 32 {
-                        return Err(KmsError::CryptoFailed);
-                    }
-                    let mut seed = Zeroizing::new([0_u8; 32]);
-                    seed.copy_from_slice(raw.as_slice());
-                    kms.signing_keys
-                        .insert(row.key_id, SigningKey::from_bytes(&seed));
-                }
-                _ => return Err(KmsError::CryptoFailed),
-            }
-        }
-
-        Ok(kms)
+fn unwrap_data_key(key: &Key, envelope: &EnvelopeCiphertext) -> Result<KeyBytes, KmsError> {
+    let cannot_open = || KmsError::CannotOpen(envelope.key_id.clone());
+    let raw = decrypt(
+        key.version(&envelope.key_id, envelope.key_version)?,
+        &wrap_aad(&envelope.key_id, envelope.key_version),
+        &envelope.wrap_nonce_b64,
+        &envelope.wrapped_dek_b64,
+    )
+    .ok_or_else(cannot_open)?;
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    if raw.len() != bytes.len() {
+        return Err(cannot_open());
     }
+    bytes.copy_from_slice(&raw);
+    Ok(KeyBytes(bytes))
+}
+
+fn wrap_aad(key_id: &str, version: u32) -> Vec<u8> {
+    let mut aad = b"penta.kms.wrap.v3\0".to_vec();
+    aad.extend_from_slice(&version.to_be_bytes());
+    aad.extend_from_slice(key_id.as_bytes());
+    aad
+}
+
+/// The nonce and the ciphertext, in base64.
+fn encrypt(key: &KeyBytes, aad: &[u8], msg: &[u8]) -> Result<(String, String), KmsError> {
+    let mut nonce = [0_u8; 12];
+    rand::rng().fill_bytes(&mut nonce);
+    let ciphertext = key
+        .cipher()
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg, aad })
+        .map_err(|_| KmsError::CryptoFailed)?;
+    Ok((STANDARD.encode(nonce), STANDARD.encode(ciphertext)))
+}
+
+fn decrypt(key: &KeyBytes, aad: &[u8], nonce: &str, msg: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let nonce: [u8; 12] = STANDARD.decode(nonce).ok()?.try_into().ok()?;
+    let msg = STANDARD.decode(msg).ok()?;
+    key.cipher()
+        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &msg, aad })
+        .ok()
+        .map(Zeroizing::new)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::ProtectionAuditLog;
+    use crate::vault::SecretVault;
+
+    fn kms() -> Result<LocalKms, domain::StoreError> {
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let vault = SecretVault::from_master_key([7_u8; 32]);
+        let log = ProtectionAuditLog::new();
+        Ok(LocalKms::new(SealedState::open(&vault, &store, log)))
+    }
 
     #[test]
-    fn envelope_encryption_survives_key_rotation_and_enforces_aad()
+    fn what_an_old_version_encrypted_opens_after_a_rotation_and_a_rewrap()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut kms = LocalKms::new();
-        let m1 = kms.create_or_rotate_key("workspace-blobs")?;
-        assert_eq!(m1.active_version, 1);
+        let kms = kms()?;
+        kms.create("files", KeyKind::Encryption)?;
+        let first = kms.encrypt("files", b"evidence")?;
+        kms.rotate("files")?;
+        assert_eq!(kms.decrypt(&first)?.as_slice(), b"evidence");
 
-        let env = kms.envelope_encrypt("workspace-blobs", "blob:abc", b"sensitive-evidence")?;
-        // Rotate to v2 -> historical v1 envelope must still decrypt cleanly!
-        let m2 = kms.create_or_rotate_key("workspace-blobs")?;
-        assert_eq!(m2.active_version, 2);
-
-        let plain = kms.envelope_decrypt(&env, "blob:abc")?;
-        assert_eq!(plain.as_slice(), b"sensitive-evidence");
-
-        // Rewrap DEK under v2 without touching payload ciphertext
-        let rewrapped = kms.rewrap_envelope(&env, "blob:abc")?;
+        let rewrapped = kms.rewrap(&first)?;
         assert_eq!(rewrapped.key_version, 2);
-        assert_eq!(rewrapped.data_ciphertext_b64, env.data_ciphertext_b64);
-        assert_ne!(rewrapped.wrapped_dek_b64, env.wrapped_dek_b64);
-        let plain_rewrapped = kms.envelope_decrypt(&rewrapped, "blob:abc")?;
-        assert_eq!(plain_rewrapped.as_slice(), b"sensitive-evidence");
+        assert_eq!(rewrapped.data_ciphertext_b64, first.data_ciphertext_b64);
+        assert_eq!(kms.decrypt(&rewrapped)?.as_slice(), b"evidence");
 
-        // Wrong AAD context fails closed
-        assert!(kms.envelope_decrypt(&env, "blob:wrong").is_err());
-
-        // Ed25519 sign & verify + audit recording
-        let pk = kms.create_signing_key("report-signer")?;
-        let sig = kms.sign_ed25519("report-signer", b"penta-sarif-report")?;
-        LocalKms::verify_ed25519(&pk, b"penta-sarif-report", &sig)?;
-        assert!(LocalKms::verify_ed25519(&pk, b"tampered", &sig).is_err());
-        assert!(
-            kms.audit_log()
-                .snapshot()
-                .iter()
-                .any(|e| e.action == "sign_ed25519" && e.resource == "report-signer")
-        );
-        assert!(kms.audit_log().verify_chain());
-
-        // Persist encrypted KMS state to SQLite WAL and verify reload + wrong-key fail-closed
-        let store = domain::WorkspaceStore::open_in_memory()?;
-        let master = [0x77_u8; 32];
-        assert_eq!(kms.save_to_store(&master, &store)?, 2);
-
-        let restored = LocalKms::load_from_store(&master, &store)?;
-        let plain2 = restored.envelope_decrypt(&env, "blob:abc")?;
-        assert_eq!(plain2.as_slice(), b"sensitive-evidence");
-        let sig2 = restored.sign_ed25519("report-signer", b"reloaded-doc")?;
-        LocalKms::verify_ed25519(&pk, b"reloaded-doc", &sig2)?;
-
-        assert!(LocalKms::load_from_store(&[0x99_u8; 32], &store).is_err());
+        let relabelled = EnvelopeCiphertext {
+            key_version: 2,
+            ..first
+        };
+        assert!(matches!(
+            kms.decrypt(&relabelled),
+            Err(KmsError::CannotOpen(_))
+        ));
         Ok(())
     }
 
     #[test]
-    fn disabled_key_cannot_silently_reenable_and_signing_key_rejects_duplicate()
+    fn a_signature_from_before_a_rotation_verifies_and_a_changed_one_does_not()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut kms = LocalKms::new();
-        kms.create_or_rotate_key("kek-1")?;
-        kms.disable_key("kek-1")?;
+        let kms = kms()?;
+        kms.create("reports", KeyKind::Signing)?;
+        let signature = kms.sign("reports", b"report")?;
+        kms.rotate("reports")?;
+        kms.verify(&signature, b"report")?;
+        assert!(kms.verify(&signature, b"another report").is_err());
+        let relabelled = DetachedSignature {
+            key_version: 2,
+            ..signature
+        };
+        assert!(kms.verify(&relabelled, b"report").is_err());
+        Ok(())
+    }
 
-        // Rotating a disabled key must fail closed instead of silently re-enabling
-        assert!(matches!(
-            kms.create_or_rotate_key("kek-1"),
-            Err(KmsError::KeyDisabled(_))
-        ));
-        assert!(matches!(
-            kms.envelope_encrypt("kek-1", "ctx", b"data"),
-            Err(KmsError::KeyDisabled(_))
-        ));
+    #[test]
+    fn a_key_of_a_later_penta_is_not_written_over() -> Result<(), Box<dyn std::error::Error>> {
+        let kms = kms()?;
+        kms.create("files", KeyKind::Encryption)?;
+        let rotate = || kms.rotate("files").map(drop).map_err(|e| e.to_string());
+        crate::sealed::assert_a_later_field_is_kept(&kms.state, DOCUMENT, &["/files"], rotate)
+    }
 
-        // Explicit enable_key restores rotation & encryption
-        kms.enable_key("kek-1")?;
-        let rotated = kms.create_or_rotate_key("kek-1")?;
-        assert_eq!(rotated.active_version, 2);
-        assert!(kms.envelope_encrypt("kek-1", "ctx", b"data").is_ok());
+    #[test]
+    fn a_disabled_key_does_nothing_until_it_is_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        let kms = kms()?;
+        kms.create("files", KeyKind::Encryption)?;
+        let sealed = kms.encrypt("files", b"x")?;
+        kms.set_enabled("files", false)?;
+        let refused = |r: Result<(), KmsError>| matches!(r, Err(KmsError::KeyDisabled(_)));
+        assert!(refused(kms.encrypt("files", b"x").map(drop)));
+        assert!(refused(kms.decrypt(&sealed).map(drop)));
+        assert!(refused(kms.rotate("files").map(drop)));
+        kms.set_enabled("files", true)?;
+        assert_eq!(kms.decrypt(&sealed)?.as_slice(), b"x");
 
-        // Version overflow fails closed via checked_add
-        if let Some(km) = kms.symmetric_keys.get_mut("kek-1") {
-            km.active_version = u32::MAX;
-        }
         assert!(matches!(
-            kms.create_or_rotate_key("kek-1"),
-            Err(KmsError::VersionExhausted(_))
-        ));
-
-        // Duplicate create_signing_key rejected; explicit rotate_signing_key succeeds
-        let pk1 = kms.create_signing_key("attest-key")?;
-        assert!(matches!(
-            kms.create_signing_key("attest-key"),
+            kms.create("files", KeyKind::Signing),
             Err(KmsError::KeyAlreadyExists(_))
         ));
-        let pk2 = kms.rotate_signing_key("attest-key")?;
-        assert_ne!(pk1, pk2);
-
-        // Length-prefixed wrap AAD cannot collide across dot-delimited ".v" key IDs
-        assert_ne!(
-            build_wrap_aad("foo.v1", 2, "bar"),
-            build_wrap_aad("foo", 1, "v2.bar")
-        );
-        assert_ne!(build_wrap_aad("a.b", 1, "c"), build_wrap_aad("a", 1, "b.c"));
-        assert!(kms.audit_log().verify_chain());
+        assert!(matches!(
+            kms.sign("files", b"x"),
+            Err(KmsError::WrongKind(..))
+        ));
         Ok(())
     }
 }

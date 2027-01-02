@@ -46,7 +46,7 @@ flate2.workspace = true
 pdf-extract.workspace = true
 proptest.workspace = true
 tokio.workspace = true
-x509-parser.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 os = { path = "../os", features = ["test-home"] }
 
 [lints]

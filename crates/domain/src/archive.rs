@@ -825,6 +825,7 @@ fn restore_with_limits(
                 create_private_file(&dest).map(Some)
             },
         )?;
+        mark_restored_database(&staged)?;
         File::create(work.join(MOVING))?.sync_all()?;
         move_into_place(&unpacked.manifest, &staged, &work.join("old"), target_dir)?;
         Ok::<_, ArchiveError>(unpacked)
@@ -847,6 +848,27 @@ fn restore_with_limits(
         total_bytes,
         archive_blake3,
     })
+}
+
+fn mark_restored_database(staged: &Path) -> Result<(), ArchiveError> {
+    let db = crate::store::workspace_database(staged);
+    let mut magic = [0_u8; 16];
+    match File::open(&db).and_then(|mut file| file.read_exact(&mut magic)) {
+        Ok(()) if &magic == b"SQLite format 3\0" => {
+            crate::store::mark_restored(&db).map_err(|err| ArchiveError::Io(io::Error::other(err)))
+        }
+        Ok(()) => Ok(()),
+        // An archive without a database, or with a file too short to be one.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Move the files under `staged` over those of `target_dir`, keeping what they replace under
@@ -1268,6 +1290,8 @@ mod tests {
         restore_workspace_archive(&tar_path, &dst)?;
         let restored = crate::store::WorkspaceStore::open(dst.join("workspace.db"))?;
         assert!(restored.get_traffic_by_id(row)?.is_some());
+        // What was lent out of this copy may have been taken back since it was made.
+        assert_ne!(restored.restored_copy()?, "");
         drop(restored);
         assert!(dst.join("blobs").join(&live[..2]).join(&live).exists());
         let leftovers = fs::read_dir(&src)?

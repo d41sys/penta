@@ -19,7 +19,9 @@
 //! a time (`State::busy`), and the screen changes only after the step has succeeded: what is
 //! shown is what is stored.
 
+mod import;
 mod io;
+mod lists;
 mod view;
 
 use std::time::SystemTime;
@@ -27,7 +29,7 @@ use std::time::SystemTime;
 use protect::keychain::KdfCost;
 use protect::keychain::KdfUpgrade;
 use protect::{
-    AccessBundle, AuditDecision, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
+    AccessBundle, AuditDecision, AuditWrite, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
 };
 use weft::kit::Tone;
 use weft::{Act, El, el};
@@ -37,6 +39,7 @@ use crate::App;
 use crate::panes::Pane;
 use io::{Failure, Mode, Target};
 
+pub(super) use lists::{header_tools, on_file_choice};
 pub(super) use view::{dialogs, view};
 
 /// The shortest passphrase a new vault takes.
@@ -170,6 +173,17 @@ pub(super) enum Dialog {
     Delete(String),
     /// The key typed in Add belongs to a revoked secret: it is brought back only by choice.
     Restore(String),
+    Import,
+    /// A new program (machine identity).
+    Program,
+    Lend,
+    Certificate,
+    /// Which of several CAs a revocation list, or else a CA certificate, is saved of.
+    CaFile {
+        crl: bool,
+    },
+    NewCa,
+    End(lists::Ending),
 }
 
 /// What an unlocked vault holds.
@@ -196,6 +210,11 @@ pub(super) struct State {
     pub shown: Option<Shown>,
     pub dialog: Option<Dialog>,
     pub add: AddDraft,
+    /// Which list is shown.
+    section: lists::Section,
+    books: lists::Books,
+    draft: lists::Draft,
+    import: import::State,
     /// The policy rows' draft, for the secret `policy_for`.
     pub policy: PolicyDraft,
     pub policy_for: Option<String>,
@@ -211,6 +230,8 @@ pub(super) struct State {
     used: SystemTime,
     open: Option<Open>,
     audit: ProtectionAuditLog,
+    /// Entries of `audit` that the workspace does not hold yet ([`write_audit`]).
+    unwritten: Vec<AuditWrite>,
 }
 
 impl Default for State {
@@ -228,6 +249,10 @@ impl Default for State {
             shown: None,
             dialog: None,
             add: AddDraft::default(),
+            section: lists::Section::default(),
+            books: lists::Books::default(),
+            draft: lists::Draft::default(),
+            import: import::State::default(),
             policy: PolicyDraft::default(),
             policy_for: None,
             idle_lock: IdleLock::Min15,
@@ -237,6 +262,7 @@ impl Default for State {
             used: SystemTime::now(),
             open: None,
             audit: ProtectionAuditLog::new(),
+            unwritten: Vec::new(),
         }
     }
 }
@@ -301,6 +327,9 @@ impl State {
             }
         }
         if self.phase == Phase::Unlocked {
+            changed |= self
+                .books
+                .tick(u64::try_from(crate::host::now_ms()).unwrap_or(0));
             self.idle += seconds;
             // The longer of the two counts: awake time, and wall time (which includes sleep).
             let by_wall = now
@@ -326,6 +355,9 @@ impl State {
         self.passphrase = Zeroizing::default();
         self.repeat = Zeroizing::default();
         self.add = AddDraft::default();
+        self.books = lists::Books::default();
+        self.draft = lists::Draft::default();
+        self.import = import::State::default();
         self.policy = PolicyDraft::default();
         self.dialog = None;
         self.secrets.clear();
@@ -336,13 +368,20 @@ impl State {
         self.idle_locked = false;
     }
 
+    /// Logs what the person did; [`write_audit`] then writes it to the workspace.
+    fn note(&mut self, action: &str, resource: &str, why: &str) {
+        let entry = self
+            .audit
+            .note(ACTOR, action, resource, AuditDecision::Allowed, why);
+        self.unwritten.push(entry);
+    }
+
     /// Locks an open vault.
     fn lock_now(&mut self, why: &str) {
         if self.phase != Phase::Unlocked {
             return;
         }
-        self.audit
-            .record(ACTOR, "vault_lock", "vault", AuditDecision::Allowed, why);
+        self.note("vault_lock", "vault", why);
         self.forget();
         self.phase = Phase::Locked;
         self.error = None;
@@ -459,6 +498,7 @@ fn work<T: Send + 'static>(
         },
         move |app, _, result| {
             app.protect.vault.busy = false;
+            say_lost(app);
             match result {
                 Ok(v) => ok(app, v),
                 Err(e) => {
@@ -560,29 +600,32 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
                     Some(app.format("protect.vault.upgrade_failed", &[("error", why)]))
                 }
             };
+            // The secrets open all the same when a list beside them does not; that list says why
+            // itself when it is the one shown.
+            let error = opened
+                .books
+                .unread()
+                .filter(|_| app.protect.vault.section == lists::Section::Secrets)
+                .map(|e| ui::text::sanitize_display(e.say(app)));
             let v = &mut app.protect.vault;
-            v.audit.record(
-                ACTOR,
-                if mode == Mode::Create {
-                    "vault_create"
-                } else {
-                    "vault_unlock"
-                },
-                "vault",
-                AuditDecision::Allowed,
-                "opened with the workspace key file",
-            );
+            let action = match mode {
+                Mode::Create => "vault_create",
+                Mode::Open => "vault_unlock",
+            };
+            v.note(action, "vault", "opened with the workspace key file");
             v.secrets = rows_of(&opened.vault, &opened.bad);
             v.open = Some(Open {
                 vault: opened.vault,
                 key: opened.key,
             });
             v.phase = Phase::Unlocked;
-            v.error = None;
+            v.books = opened.books;
+            v.error = error;
             v.notice = notice;
             v.selected = v.secrets.first().map(|r| r.key.clone());
             v.policy_for = None;
             v.follow_selection();
+            write_audit(app);
         },
     );
 }
@@ -604,11 +647,12 @@ pub(in crate::panes) fn clock(app: &App) -> Option<El<App>> {
         el().key(format!("protect-vault-clock-{step}"))
             .on_interval_with(step, |s: &mut App, a: &mut Act| {
                 let on_screen = on_screen(s);
-                if !s
+                let changed = s
                     .protect
                     .vault
-                    .tick(a.elapsed(), on_screen, SystemTime::now())
-                {
+                    .tick(a.elapsed(), on_screen, SystemTime::now());
+                write_audit(s);
+                if !changed {
                     a.view_unchanged();
                 }
             }),
@@ -624,8 +668,12 @@ fn on_screen(app: &App) -> bool {
             .is_some_and(|t| t.root.contains(Pane::Protect.into()))
 }
 
-/// Reads the idle time saved for this workspace; a missing or unknown value is the default.
+/// Reads the idle time saved for this workspace; a missing or unknown value is the default. The
+/// vault's audit log is this workspace's from here on.
 pub(super) fn load_settings(app: &mut App) {
+    if let Some(host) = app.host.as_ref() {
+        app.protect.vault.audit = ProtectionAuditLog::kept_in(host.store.clone());
+    }
     let saved = app
         .host
         .as_ref()
@@ -657,6 +705,34 @@ pub(super) fn set_idle_lock(app: &mut App, lock: IdleLock) {
 /// Locks the vault: everything decrypted is dropped.
 pub(super) fn lock(app: &mut App) {
     app.protect.vault.lock_now("locked");
+    write_audit(app);
+}
+
+/// Writes the entries the log holds only in memory to the workspace, off the UI thread.
+fn write_audit(app: &mut App) {
+    let unwritten = std::mem::take(&mut app.protect.vault.unwritten);
+    if unwritten.is_empty() {
+        return;
+    }
+    let audit = app.protect.vault.audit.clone();
+    app.spawn(
+        async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for entry in unwritten {
+                    entry.write();
+                }
+                audit.write_left_out();
+            })
+            .await;
+        },
+        |app, _, ()| say_lost(app),
+    );
+}
+
+fn say_lost(app: &mut App) {
+    if app.protect.vault.audit.take_lost() {
+        app.toast(Tone::Danger, app.text("protect.vault.audit_lost"));
+    }
 }
 
 /// The Vault tab or the pane was left: nothing stays shown.
@@ -664,19 +740,30 @@ pub(super) fn leave(app: &mut App) {
     app.protect.vault.hide();
 }
 
-/// The step wrote the store and the new vault is what is stored: the screen follows it.
-fn adopt(app: &mut App, vault: SecretVault, bad: Vec<String>, select: Option<String>) {
+/// The step wrote the store and the new vault is what is stored: the screen follows it. `books`
+/// are the lists as the change left them; whether it ended a lease.
+fn adopt(
+    app: &mut App,
+    vault: SecretVault,
+    bad: Vec<String>,
+    books: Option<lists::Books>,
+    select: Option<String>,
+) -> bool {
     let v = &mut app.protect.vault;
     if v.phase != Phase::Unlocked {
         // Locked while the step ran: the vault it made is dropped, not put back.
-        return;
+        return false;
     }
     v.secrets = rows_of(&vault, &bad);
     let key = v.open.as_ref().map(|o| o.key.clone());
     let Some(key) = key else {
-        return;
+        return false;
     };
     v.open = Some(Open { vault, key });
+    let ended = books.is_some_and(|books| {
+        let before = std::mem::replace(&mut v.books, books);
+        before.leases_unread.is_none() && v.books.changed_secrets() > before.changed_secrets()
+    });
     if let Some(key) = select {
         v.selected = Some(key);
     }
@@ -685,6 +772,16 @@ fn adopt(app: &mut App, vault: SecretVault, bad: Vec<String>, select: Option<Str
     }
     v.policy_for = None;
     v.follow_selection();
+    ended
+}
+
+/// `words`, with one on the leases that the change `ended`.
+fn with_ended(app: &App, words: String, ended: bool) -> String {
+    if ended {
+        format!("{words} {}", app.text("protect.vault.leases_ended"))
+    } else {
+        words
+    }
 }
 
 /// Seals the secret the Add dialog holds (a new one, or a new version of one that is there).
@@ -742,15 +839,17 @@ pub(super) fn add_secret(app: &mut App) {
                 Some((ACTOR, &audit)),
             )?;
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            Ok(Ok((vault, bad, summary.canonical_key)))
+            let books = Some(io::books(&target, &vault, &audit));
+            Ok(Ok((vault, bad, books, summary.canonical_key)))
         },
         |app, stored| match stored {
-            Ok((vault, bad, key)) => {
+            Ok((vault, bad, books, key)) => {
                 app.protect.vault.add = AddDraft::default();
                 app.protect.vault.dialog = None;
                 app.protect.vault.hide();
-                adopt(app, vault, bad, Some(key));
-                app.toast(Tone::Success, app.text("protect.vault.saved"));
+                let ended = adopt(app, vault, bad, books, Some(key));
+                let words = with_ended(app, app.text("protect.vault.saved"), ended);
+                app.toast(Tone::Success, words);
             }
             Err(key) => app.protect.vault.dialog = Some(Dialog::Restore(key)),
         },
@@ -774,18 +873,13 @@ pub(super) fn reveal(app: &mut App, key: &str) {
         Ok(value) => {
             let v = &mut app.protect.vault;
             v.touch();
-            v.audit.record(
-                ACTOR,
-                "vault_reveal",
-                key,
-                AuditDecision::Allowed,
-                "showed the value",
-            );
+            v.note("vault_reveal", key, "showed the value");
             v.shown = Some(Shown {
                 key: key.to_string(),
                 value,
                 left: REVEAL_SECS,
             });
+            write_audit(app);
         }
         Err(e) => app.toast(
             Tone::Danger,
@@ -806,18 +900,13 @@ pub(super) fn copy(app: &mut App, act: &mut Act, key: &str) {
             act.copy(value.to_string());
             let v = &mut app.protect.vault;
             v.touch();
-            v.audit.record(
-                ACTOR,
-                "vault_copy",
-                key,
-                AuditDecision::Allowed,
-                "copied the value",
-            );
+            v.note("vault_copy", key, "copied the value");
             let name = v
                 .row(key)
                 .map_or_else(|| key.to_string(), |r| r.name.clone());
             let words = app.format("protect.vault.copied", &[("name", &name)]);
             app.toast(Tone::Success, words);
+            write_audit(app);
         }
         Err(e) => app.toast(
             Tone::Danger,
@@ -880,7 +969,7 @@ pub(super) fn save_policy(app: &mut App) {
             Ok((vault, bad, key))
         },
         |app, (vault, bad, key)| {
-            adopt(app, vault, bad, Some(key));
+            adopt(app, vault, bad, None, Some(key));
             app.toast(Tone::Success, app.text("protect.vault.policy_saved"));
         },
     );
@@ -907,10 +996,11 @@ pub(super) fn delete_secret(app: &mut App, key: &str) {
             let (mut vault, mut bad) = io::fresh(&target, &master, &audit)?;
             io::remove(&target, &mut vault, &key, &audit)?;
             bad.retain(|k| *k != key);
-            Ok((vault, bad))
+            let books = Some(io::books(&target, &vault, &audit));
+            Ok((vault, bad, books))
         },
-        |app, (vault, bad)| {
-            adopt(app, vault, bad, None);
+        |app, (vault, bad, books)| {
+            adopt(app, vault, bad, books, None);
             app.toast(Tone::Success, app.text("protect.vault.deleted"));
         },
     );
@@ -958,12 +1048,13 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
             )?;
             // The key the vault holds it under, not the one the dialog was given.
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            Ok((vault, bad, summary.canonical_key))
+            let books = Some(io::books(&target, &vault, &audit));
+            Ok((vault, bad, books, summary.canonical_key))
         },
-        |app, (vault, bad, key)| {
+        |app, (vault, bad, books, key)| {
             app.protect.vault.dialog = None;
             app.protect.vault.add = AddDraft::default();
-            adopt(app, vault, bad, Some(key));
+            adopt(app, vault, bad, books, Some(key));
             app.toast(Tone::Success, app.text("protect.vault.restored"));
         },
     );

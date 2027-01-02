@@ -39,6 +39,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::client_key::Sender;
 use crate::relay::{ProxyBody, full};
 use crate::upstream::is_interface_address;
 use crate::{ProxyState, client_key, dial, pool};
@@ -1122,7 +1123,8 @@ async fn serve(stream: Counted, shared: Arc<Shared>, peer: SocketAddr) {
             if request.method() == Method::CONNECT {
                 Ok(crate::handle_connect(request, state, peer).await)
             } else {
-                Ok(crate::forward_http_request(request, state, &pool, None, false, false).await)
+                let sender = Sender::Unknown;
+                Ok(crate::forward_http_request(request, state, &pool, None, false, sender).await)
             }
         }
     });

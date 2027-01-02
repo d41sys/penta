@@ -981,3 +981,172 @@ fn a_row_that_fails_verification_is_listed_as_unreadable_and_only_deleting_is_of
             .all(|r| r.canonical_key != token)
     );
 }
+
+fn pick(rt: &mut Runtime<App>, tag: &str, path: &std::path::Path) {
+    let choice = weft::FileChoice {
+        tag: tag.into(),
+        kind: weft::PanelKind::Save,
+        paths: vec![path.to_path_buf()],
+    };
+    rt.update(|app, act| crate::panes::on_file_choice(app, act, &choice));
+    settle(rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+}
+
+/// Presses the button that ends the row, then confirms.
+fn end_row(rt: &mut Runtime<App>, id: &str) {
+    scene(rt);
+    assert!(rt.press_key(&format!("protect-vault-end-{id}")));
+    scene(rt);
+    assert!(rt.press_key("protect-vault-end-primary"));
+    settle(rt);
+    assert_eq!(rt.state().protect.vault.error, None);
+}
+
+#[test]
+fn a_secret_is_lent_and_a_certificate_issued_and_both_are_taken_back() {
+    let (temp, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-section:1"));
+    settle(&mut rt);
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-program-add"));
+    rt.update(|app, _| app.protect.vault.draft.name = "runner".into());
+    let credentials = temp.path().join("runner.txt");
+    pick(&mut rt, lists::PROGRAM_FILE, &credentials);
+    let written = std::fs::read_to_string(&credentials).unwrap();
+    let id = rt.state().protect.vault.books.programs[0].client_id.clone();
+    let secret = written.trim().split_once(':').unwrap().1.to_string();
+    assert!(written.starts_with(&id));
+    assert!(!scene(&mut rt).contains(&secret));
+
+    assert!(rt.press_key("protect-vault-section:2"));
+    settle(&mut rt);
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-lend"));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-lend-dialog-primary"));
+    settle(&mut rt);
+    let lease = rt.state().protect.vault.books.leases[0].clone();
+    assert_eq!(lease.state(lease.issued_at_ms), protect::LeaseState::Active);
+    end_row(&mut rt, &lease.lease_id);
+    let lease = rt.state().protect.vault.books.leases[0].clone();
+    assert_eq!(
+        lease.state(lease.issued_at_ms),
+        protect::LeaseState::Revoked
+    );
+    // Another value under the same name is not what was lent.
+    assert!(rt.press_key("protect-vault-lend"));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-lend-dialog-primary"));
+    settle(&mut rt);
+    add(&mut rt, "token", "another-value-5521");
+    let lease = rt.state().protect.vault.books.leases[0].clone();
+    assert_eq!(
+        lease.state(lease.issued_at_ms),
+        protect::LeaseState::SecretChanged
+    );
+    scene(&mut rt);
+
+    assert!(rt.press_key("protect-vault-section:3"));
+    settle(&mut rt);
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-cert-new"));
+    rt.update(|app, _| app.protect.vault.draft.name = "api.test".into());
+    pick(&mut rt, lists::CERT_FOLDER, temp.path());
+    let serial = rt.state().protect.vault.books.certs[0].serial.clone();
+    assert!(temp.path().join(format!("{serial}.key")).is_file());
+    end_row(&mut rt, &serial);
+    assert_eq!(
+        rt.state().protect.vault.books.certs[0].state(0),
+        protect::CertState::Revoked
+    );
+    let crl = temp.path().join("revoked.crl");
+    pick(&mut rt, lists::CRL_FILE, &crl);
+    assert!(
+        std::fs::read_to_string(&crl)
+            .unwrap()
+            .contains("BEGIN X509 CRL")
+    );
+
+    // A new CA issues from now on; the old one's list is still to be had, by choosing it.
+    rt.update(|app, _| app.protect.vault.dialog = Some(Dialog::NewCa));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-ca-new-dialog-primary"));
+    settle(&mut rt);
+    let cas = rt.state().protect.vault.books.cas.clone();
+    assert_eq!(cas.len(), 2);
+    assert!(cas[0].current && cas[0].name != cas[1].name);
+    let saved_of = |rt: &mut Runtime<App>, authority: usize| {
+        let file = temp.path().join(format!("ca-{authority}.crt"));
+        rt.update(|app, _| app.protect.vault.draft.authority = authority);
+        pick(rt, lists::CA_FILE, &file);
+        std::fs::read_to_string(&file).unwrap()
+    };
+    let old = std::fs::read_to_string(temp.path().join("penta-ca.crt")).unwrap();
+    assert_eq!(saved_of(&mut rt, 1), old);
+    assert_ne!(saved_of(&mut rt, 0), old);
+}
+
+#[test]
+fn a_record_that_cannot_be_read_leaves_the_other_list_in_use() {
+    const LEASES: &str = "machine identities and leases";
+    const CA: &str = "private certificate authority";
+    let (temp, mut rt) = window();
+    create_vault(&mut rt);
+    let store = rt.state().host.as_ref().unwrap().store.clone();
+    // As a newer Penta may write it; what was stored is given back.
+    let swap = |name: &str, with: &str| {
+        let old = store.sealed_document(name).unwrap().unwrap();
+        assert!(
+            store
+                .swap_sealed_document(name, Some(&old), with, 1)
+                .unwrap()
+        );
+        old
+    };
+    let issue = |rt: &mut Runtime<App>| {
+        rt.update(|app, _| {
+            app.protect.vault.dialog = Some(Dialog::Certificate);
+            app.protect.vault.draft.name = "api.test".into();
+        });
+        pick(rt, lists::CERT_FOLDER, temp.path());
+        assert!(rt.state().protect.vault.dialog.is_none());
+    };
+    let show = |rt: &mut Runtime<App>, section: usize| {
+        scene(rt);
+        assert!(rt.press_key(&format!("protect-vault-section:{section}")));
+        settle(rt);
+        scene(rt).contains("protect-vault-unread")
+    };
+    rt.update(|app, _| app.protect.vault.draft.name = "runner".into());
+    pick(
+        &mut rt,
+        lists::PROGRAM_FILE,
+        &temp.path().join("runner.txt"),
+    );
+
+    let leases = swap(LEASES, r#"{"later":1}"#);
+    assert!(show(&mut rt, 2));
+    assert!(!show(&mut rt, 3));
+    // A certificate that was issued does not look as if it was not.
+    issue(&mut rt);
+    let serial = rt.state().protect.vault.books.certs[0].serial.clone();
+    end_row(&mut rt, &serial);
+    assert_eq!(
+        rt.state().protect.vault.books.certs[0].state(0),
+        protect::CertState::Revoked
+    );
+
+    swap(LEASES, &leases);
+    swap(CA, r#"{"later":1}"#);
+    assert!(show(&mut rt, 3));
+    assert!(!show(&mut rt, 1));
+    let id = rt.state().protect.vault.books.programs[0].client_id.clone();
+    end_row(&mut rt, &id);
+    let program = &rt.state().protect.vault.books.programs[0];
+    assert!(program.revoked_at_ms.is_some());
+}

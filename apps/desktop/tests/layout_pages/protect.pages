@@ -54,7 +54,43 @@ press protect-vault-delete-dismiss
 tick 200
 settle
 expect protect-vault-row-engagement/api/token w > 0
+== vault-import-dialog
+press protect-vault-import
+tick 200
+settle
+expect protect-vault-import-dialog-primary role = button
+== vault-leases-first
+press protect-vault-import-dialog-dismiss
+tick 200
+press protect-vault-section:2
+tick 300
+settle
+expect protect-vault-leases-empty w > 0
+== vault-programs-empty
+press protect-vault-section:1
+tick 300
+settle
+expect protect-vault-programs-empty w > 0
+== vault-program-dialog
+press protect-vault-program-add
+tick 200
+settle
+expect protect-vault-program-primary role = button
+== vault-certs-empty
+press protect-vault-program-dismiss
+tick 200
+press protect-vault-section:3
+tick 300
+settle
+expect protect-vault-certs-empty w > 0
+== vault-cert-dialog
+press protect-vault-cert-new
+tick 200
+settle
+expect protect-vault-cert-primary role = button
 == vault-locked
+press protect-vault-cert-dismiss
+tick 200
 press protect-vault-lock
 tick 300
 settle

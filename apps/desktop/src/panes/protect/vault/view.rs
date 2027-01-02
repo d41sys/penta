@@ -4,7 +4,8 @@
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
-use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, State};
+use super::lists::{self, Section};
+use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, State, import};
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, form, space};
@@ -16,13 +17,14 @@ pub(super) const HIDDEN: &str = "••••••••";
 
 pub(in crate::panes::protect) fn view(app: &App, cx: &Cx) -> El<App> {
     match app.protect.vault.phase {
+        Phase::Unlocked if app.protect.vault.section != Section::Secrets => lists::view(app, cx),
         Phase::Unlocked => unlocked(app, cx),
         _ => closed(app, cx),
     }
 }
 
 /// What the last step said: the notice, and its error when no dialog shows it.
-fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
+pub(super) fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
     let t = cx.theme();
     let note = st
         .notice
@@ -38,7 +40,7 @@ fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
     let error = st
         .error
         .as_ref()
-        .filter(|_| !matches!(st.dialog, Some(Dialog::Add | Dialog::Restore(_))))
+        .filter(|_| st.dialog.is_none())
         .map(|err| {
             ui::text::body(t, err.as_str())
                 .key("protect-vault-error")
@@ -202,15 +204,20 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
             cx.text("protect.vault.empty.title"),
             Some(cx.text("protect.vault.empty.body")),
             Some(
-                ui::button(
-                    cx,
-                    "protect-vault-add-empty",
-                    cx.text("protect.add_secret"),
-                    Kind::Quiet,
-                )
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
-                .build(cx),
+                row()
+                    .gap(tk.gap)
+                    .child(
+                        ui::button(
+                            cx,
+                            "protect-vault-add-empty",
+                            cx.text("protect.add_secret"),
+                            Kind::Quiet,
+                        )
+                        .icon(Builtin::Plus)
+                        .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
+                        .build(cx),
+                    )
+                    .child(lists::import_button(cx)),
             ),
         );
         return col()
@@ -561,15 +568,12 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 /// What the last failed step said, inside the dialog it came from.
-fn dialog_error(cx: &Cx, st: &State) -> El<App> {
-    st.error
-        .as_ref()
-        .map(|e| {
-            ui::text::body(cx.theme(), e.as_str())
-                .color(cx.theme().colors.danger)
-                .w_full()
-        })
-        .unwrap_or_else(|| el().h(0.0))
+pub(super) fn dialog_error(cx: &Cx, st: &State) -> Option<El<App>> {
+    st.error.as_ref().map(|e| {
+        ui::text::body(cx.theme(), e.as_str())
+            .color(cx.theme().colors.danger)
+            .w_full()
+    })
 }
 
 /// The dialogs the section has open: Add secret, and the confirmation of a delete.
@@ -577,6 +581,13 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.protect.vault;
     match &st.dialog {
         None => Vec::new(),
+        Some(Dialog::Import) => import::dialog(cx, st),
+        Some(Dialog::Program) => lists::program_dialog(cx, st),
+        Some(Dialog::Lend) => lists::lend_dialog(cx, st),
+        Some(Dialog::Certificate) => lists::certificate_dialog(cx, st),
+        Some(Dialog::CaFile { crl }) => lists::ca_file_dialog(cx, st, *crl),
+        Some(Dialog::NewCa) => lists::new_ca_dialog(cx, st),
+        Some(Dialog::End(ending)) => lists::end_dialog(cx, st, ending),
         Some(Dialog::Add) => {
             let field = |key: &str,
                          label: &str,
@@ -631,7 +642,7 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                     |s, v| s.protect.vault.add.value = Zeroizing::new(v),
                     true,
                 ))
-                .field(dialog_error(cx, st))
+                .notice(dialog_error(cx, st))
                 .focus("protect-vault-add-name:input")
                 .primary_enabled(
                     !st.busy && !st.add.name.trim().is_empty() && !st.add.value.is_empty(),
@@ -664,7 +675,7 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 )
                 .w_full(),
             )
-            .field(dialog_error(cx, st))
+            .notice(dialog_error(cx, st))
             .primary_enabled(!st.busy)
             .primary(
                 cx.text("protect.vault.restore.ok"),
@@ -682,8 +693,13 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .find(|r| &r.key == key)
                 .map_or_else(|| key.clone(), |r| r.name.clone());
+            let lent = if st.books.leases_unread.is_some() {
+                Some("protect.vault.delete.lent_unknown")
+            } else {
+                lists::lent(st, key).then_some("protect.vault.delete.lent")
+            };
             let key = key.clone();
-            ui::dialog(
+            let mut dialog = ui::dialog(
                 "protect-vault-delete",
                 cx.text("protect.vault.delete.title"),
             )
@@ -699,14 +715,18 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ),
                 )
                 .w_full(),
-            )
-            .danger(true)
-            .primary_enabled(!st.busy)
-            .primary(cx.text("ui.delete"), move |s: &mut App, _| {
-                super::delete_secret(s, &key)
-            })
-            .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
-            .build(cx)
+            );
+            if let Some(lent) = lent {
+                dialog = dialog.field(ui::text::body(cx.theme(), cx.text(lent)).w_full());
+            }
+            dialog
+                .danger(true)
+                .primary_enabled(!st.busy)
+                .primary(cx.text("ui.delete"), move |s: &mut App, _| {
+                    super::delete_secret(s, &key)
+                })
+                .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
+                .build(cx)
         }
     }
 }

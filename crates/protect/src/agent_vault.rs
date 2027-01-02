@@ -32,6 +32,7 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::audit::{AuditDecision, ProtectionAuditLog, now_ms};
+use crate::pam::{LeaseBroker, LeaseRefusal};
 use crate::vault::{
     AccessBundle, ProtectVaultError, SecretMetadataSummary, SecretVault, canonicalize_lookup_key,
 };
@@ -104,8 +105,12 @@ pub enum HostCertificate {
 pub const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
 const REDACTED_HEADER_NAME_MARKER: &str = "REDACTED_VAULT_SECRET";
 
+type LeaseCheck = Result<(), AgentVaultError>;
+
 #[derive(Debug, Error)]
 pub enum AgentVaultError {
+    #[error("secret '{0}' is not lent to this client: {1}")]
+    NotLent(String, String),
     #[error("invalid target URL '{0}': {1}")]
     InvalidUrl(String, String),
     #[error("scope policy denied secret injection: {0}")]
@@ -546,6 +551,9 @@ pub struct AgentVaultBroker {
     operator: bool,
     /// The role handles this copy of the vault fills in: those of a call that named the role.
     granted: Arc<BTreeSet<String>>,
+    leases: Option<LeaseBroker>,
+    /// The machine identity this copy fills handles for: only those lent to it.
+    machine: Option<Arc<str>>,
     /// Keys the stand-ins of masked values, when they are to be told apart.
     mask_key: Option<Arc<Zeroizing<[u8; 32]>>>,
 }
@@ -561,7 +569,7 @@ impl std::fmt::Debug for AgentVaultBroker {
 impl AgentVaultBroker {
     #[must_use]
     pub fn new(mut vault: SecretVault) -> Self {
-        let audit = ProtectionAuditLog::new();
+        let audit = vault.audit_log().cloned().unwrap_or_default();
         vault.set_audit_log(Some(audit.clone()));
         Self {
             vault: Arc::new(Mutex::new(vault)),
@@ -569,8 +577,115 @@ impl AgentVaultBroker {
             bindings: Arc::default(),
             operator: false,
             granted: Arc::default(),
+            leases: None,
+            machine: None,
             mask_key: None,
         }
+    }
+
+    /// The machine identities this vault lends its secrets to. Each secret is then also read from
+    /// their workspace again when it is used, as another process may have revoked or changed it.
+    #[must_use]
+    pub fn with_leases(mut self, leases: LeaseBroker) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// What machine identities are lent here; without it none can sign in.
+    #[must_use]
+    pub fn leases(&self) -> Option<&LeaseBroker> {
+        self.leases.as_ref()
+    }
+
+    /// Have `vault` hold the secret `handle` as it is stored now; one that cannot be read is not
+    /// used.
+    fn follow_stored(
+        &self,
+        vault: &mut SecretVault,
+        target: &AuditTarget<'_>,
+        bus: Option<&EventBus>,
+    ) -> Result<(), AgentVaultError> {
+        let Some(leases) = &self.leases else {
+            return Ok(());
+        };
+        vault
+            .follow_stored(target.handle, leases.store())
+            .map_err(|why| {
+                self.record_block(target, &why.to_string(), bus);
+                AgentVaultError::Vault(why)
+            })
+    }
+
+    /// The same vault for the machine identity `client_id`, if `secret` is its secret: each
+    /// handle then needs a lease of that identity, also one a rule of the person's adds.
+    ///
+    /// # Errors
+    /// The identities cannot be read, so nobody can say whose secret it is.
+    pub fn for_machine(&self, client_id: &str, secret: &str) -> Result<Option<Self>, LeaseRefusal> {
+        let Some(leases) = &self.leases else {
+            return Ok(None);
+        };
+        Ok(leases.authenticate(client_id, secret)?.then(|| Self {
+            operator: false,
+            granted: Arc::default(),
+            machine: Some(client_id.into()),
+            ..self.clone()
+        }))
+    }
+
+    /// Whether `handles`, filled into a request for `path` at `host` before, may still be used
+    /// by the machine identity this copy is for. It reads the workspace.
+    ///
+    /// # Errors
+    /// One may not: its lease is over, or the secret was revoked or deleted.
+    pub fn still_lent(
+        &self,
+        handles: &[String],
+        method: &str,
+        host: &str,
+        path: &str,
+    ) -> Result<(), AgentVaultError> {
+        let Some(actor) = self.machine() else {
+            return Ok(());
+        };
+        let mut vault = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in handles {
+            let target = AuditTarget {
+                actor,
+                handle,
+                target: host,
+                method,
+                path,
+            };
+            self.follow_stored(&mut vault, &target, None)?;
+            if vault.get_record(handle).is_none_or(|rec| rec.revoked) {
+                self.record_block(&target, "secret has been revoked or deleted", None);
+                return Err(AgentVaultError::SecretRevoked(handle.clone()));
+            }
+            self.check_lease(&target, None)?;
+        }
+        Ok(())
+    }
+
+    /// The machine identity this copy of the vault is for.
+    #[must_use]
+    pub fn machine(&self) -> Option<&str> {
+        self.machine.as_deref()
+    }
+
+    /// Refuses a handle the machine identity this copy is for holds no lease on at this moment.
+    fn check_lease(&self, target: &AuditTarget<'_>, bus: Option<&EventBus>) -> LeaseCheck {
+        let (Some(client_id), Some(leases)) = (&self.machine, &self.leases) else {
+            return Ok(());
+        };
+        leases.check(client_id, target.handle).map_err(|refusal| {
+            let reason = refusal.to_string();
+            self.record_block(target, &reason, bus);
+            AgentVaultError::NotLent(target.handle.to_string(), reason)
+        })
     }
 
     /// Masked values read as stand-ins keyed by `key`: the same value gives the same one, and
@@ -616,6 +731,8 @@ impl AgentVaultBroker {
             bindings: Arc::default(),
             operator: false,
             granted: Arc::default(),
+            leases: None,
+            machine: None,
             mask_key: None,
         }
     }
@@ -1167,6 +1284,17 @@ impl AgentVaultBroker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Validate ALL referenced handles before mutating use counters or unsealing
             for handle in &handles {
+                self.follow_stored(
+                    &mut guard,
+                    &AuditTarget {
+                        actor: actor_label,
+                        handle,
+                        target: &host_port,
+                        method,
+                        path: &path,
+                    },
+                    bus,
+                )?;
                 let Some(rec) = guard.get_record(handle) else {
                     let msg = format!("secret '{handle}' not found");
                     self.record_block(
@@ -1197,6 +1325,16 @@ impl AgentVaultBroker {
                     );
                     return Err(AgentVaultError::SecretRevoked(handle.clone()));
                 }
+                self.check_lease(
+                    &AuditTarget {
+                        actor: actor_label,
+                        handle,
+                        target: &host_port,
+                        method,
+                        path: &path,
+                    },
+                    bus,
+                )?;
                 if header_bound.contains_key(handle) {
                     continue;
                 }
@@ -1310,6 +1448,7 @@ impl AgentVaultBroker {
             method: "MCP",
             path: tool_id,
         };
+        self.follow_stored(&mut guard, &target, bus)?;
         let Some(rec) = guard.get_record(&normalized) else {
             self.record_block(&target, "secret not found", bus);
             return Err(AgentVaultError::SecretNotFound(normalized));
@@ -1318,6 +1457,7 @@ impl AgentVaultBroker {
             self.record_block(&target, "secret revoked", bus);
             return Err(AgentVaultError::SecretRevoked(normalized));
         }
+        self.check_lease(&target, bus)?;
         if let Err(reason) = rec.bundle.evaluate_mcp_tool(tool_id, now, rec.use_count) {
             self.record_block(&target, &reason, bus);
             return Err(AgentVaultError::BindingDenied(normalized, reason));
@@ -1331,11 +1471,9 @@ impl AgentVaultBroker {
     }
 
     fn record_block(&self, ctx: &AuditTarget<'_>, reason: &str, bus: Option<&EventBus>) {
-        self.audit.record(
-            ctx.actor,
-            "agent_vault_inject",
-            ctx.handle,
-            AuditDecision::Blocked,
+        self.audit.record_refusal(
+            (ctx.actor, "agent_vault_inject", ctx.handle),
+            &format!("{}\n{reason}", ctx.target),
             format!("{} {}{} denied: {reason}", ctx.method, ctx.target, ctx.path),
         );
         if let Some(bus) = bus {
@@ -1592,6 +1730,88 @@ fn replace_vault_handles(input: &str, resolved: &BTreeMap<String, Zeroizing<Stri
 mod tests {
     use super::*;
     use crate::vault::AccessBundle;
+
+    /// The refusal holds at the send, for the lease as it is stored then: each step is done
+    /// through another handle on the workspace, as another window or command would.
+    #[test]
+    fn a_machine_identity_has_a_secret_filled_only_while_its_lease_lasts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let mut vault = SecretVault::from_master_key([9_u8; 32]);
+        for name in ["lent", "kept"] {
+            let bundle = AccessBundle::for_http(
+                vec!["127.0.0.1:3000".to_string()],
+                vec!["GET".to_string()],
+                vec![],
+            );
+            vault.put_secret("prod", "", name, "tok-5Rw8Zk", bundle)?;
+        }
+        vault.save_to_store(&store)?;
+        let open = || {
+            LeaseBroker::open(crate::sealed::SealedState::open(
+                &vault,
+                &store,
+                ProtectionAuditLog::new(),
+            ))
+        };
+        let outside = open()?;
+        let (identity, secret) = outside.register("runner")?;
+        let broker = AgentVaultBroker::new(vault.clone()).with_leases(open()?);
+        assert!(broker.for_machine(&identity.client_id, "wrong")?.is_none());
+        let machine = broker
+            .for_machine(&identity.client_id, &secret)?
+            .ok_or("not signed in")?;
+
+        let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        let send = |by: &AgentVaultBroker, name: &str| {
+            let url = "http://127.0.0.1:3000/";
+            let handle = format!("{{{{vault:prod/{name}}}}}");
+            let headers: HeaderList = [("X-Key".to_string(), handle)].into_iter().collect();
+            by.inject_http_request(
+                "test",
+                "GET",
+                url,
+                &headers,
+                b"",
+                &policy,
+                None,
+                &WrittenHandles::of(url, &headers, b""),
+            )
+        };
+        let refused = |why: &str| {
+            matches!(send(&machine, "lent"), Err(AgentVaultError::NotLent(_, reason))
+                if reason.contains(why))
+        };
+        assert!(refused("no lease"));
+
+        let first = outside.grant(&vault, &identity.client_id, "prod/lent", 60)?;
+        assert_eq!(
+            send(&machine, "lent")?.headers.get("X-Key"),
+            Some("tok-5Rw8Zk")
+        );
+        assert!(send(&machine, "kept").is_err());
+        outside.expire_for_test(&first.lease_id)?;
+        assert!(refused("expired"));
+
+        let second = outside.grant(&vault, &identity.client_id, "prod/lent", 60)?;
+        assert!(send(&machine, "lent").is_ok());
+        outside.revoke_lease(&second.lease_id)?;
+        assert!(refused("lease of machine identity"));
+
+        outside.grant(&vault, &identity.client_id, "prod/lent", 60)?;
+        outside.revoke_identity(&identity.client_id)?;
+        assert!(refused("has been revoked"));
+        // The person's own sends need no lease, but not even they use what was revoked elsewhere.
+        assert!(send(&broker, "lent").is_ok());
+        let mut other = SecretVault::load_from_store([9_u8; 32], &store)?;
+        other.revoke_secret("prod/lent")?;
+        other.save_to_store(&store)?;
+        assert!(matches!(
+            send(&broker, "lent"),
+            Err(AgentVaultError::SecretRevoked(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn a_role_credential_is_sent_only_as_its_own_header_to_a_scoped_host()

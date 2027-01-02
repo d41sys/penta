@@ -13,6 +13,7 @@ mod js_cmd;
 mod local_cmd;
 pub mod openapi_cmd;
 pub mod proof_verifier;
+mod protect_cmd;
 mod re_cmd;
 mod recording_notes;
 mod restore_notes;
@@ -70,9 +71,8 @@ use policy::{
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
 use protect::{
-    AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
-    ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
-    verify_audit_entries,
+    AccessBundle, AgentVaultBroker, HoneytokenKind, HoneytokenRegistry, LeaseBroker, SealedState,
+    SecretScanner, SecretVault, map_secret_blast_radius,
 };
 use proxy::{
     ForeignHost, LoginBudget, ProxyConfig, ProxyStartOptions, RaceConfig, ReplayOptions,
@@ -824,28 +824,49 @@ enum ProtectCommands {
     },
     /// Mint a zero-false-positive canary / honeytoken credential.
     Honeytoken {
+        /// Save it in this workspace, so that Penta raises an alarm where it turns up: a callback,
+        /// recorded traffic, a model's answer.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         #[arg(long)]
         label: String,
         #[arg(long, value_enum, default_value = "generic")]
         kind: CliHoneytokenKind,
+        /// Where you put it. A host named here may show it without an alarm.
         #[arg(long, default_value = "staging/.env")]
         placement: String,
         #[arg(long)]
         oast_url: Option<String>,
+    },
+    /// List the honeytokens saved in a workspace: how often, when and where each was seen.
+    Honeytokens {
+        #[arg(long)]
+        workspace: PathBuf,
     },
     /// Scan a path for secrets and map their cross-plane Blast-Radius Topology.
     Topology {
         /// File or directory path to scan.
         path: PathBuf,
     },
-    /// Issue an X.509 certificate from a local pure-Rust Private PKI CA.
-    PkiIssue {
-        #[arg(long)]
-        cn: String,
-        #[arg(long, default_value = "mtls")]
-        template: String,
-        #[arg(long, default_value_t = 24)]
-        ttl_hours: u64,
+    /// Issue certificates from the workspace's private CA, revoke them and write its CRL.
+    Pki {
+        #[command(subcommand)]
+        action: protect_cmd::PkiCommands,
+    },
+    /// Encrypt, decrypt, sign and verify files with named keys kept in the workspace.
+    Kms {
+        #[command(subcommand)]
+        action: protect_cmd::KmsCommands,
+    },
+    /// Register programs that may be lent vault secrets through `penta-cli proxy --vault`.
+    Identity {
+        #[command(subcommand)]
+        action: protect_cmd::IdentityCommands,
+    },
+    /// Lend a vault secret to a machine identity for a limited time.
+    Lease {
+        #[command(subcommand)]
+        action: protect_cmd::LeaseCommands,
     },
     /// Manage AES-256-GCM encrypted workspace Vault secrets and verify hash-chained audit logs.
     Vault {
@@ -889,7 +910,7 @@ enum VaultCommands {
         #[arg(long = "max-uses")]
         max_uses: Option<u64>,
     },
-    /// Rotate an existing secret to a new version while preserving its AccessBundle.
+    /// Rotate an existing secret to a new version while preserving its AccessBundle. Its leases end.
     Rotate {
         #[arg(long)]
         workspace: PathBuf,
@@ -919,7 +940,8 @@ enum VaultCommands {
         #[arg(long)]
         version: u32,
     },
-    /// Immediately revoke an existing secret so future broker injections fail closed.
+    /// Immediately revoke an existing secret so future broker injections fail closed. Its leases
+    /// end, and restoring it does not bring them back.
     Revoke {
         #[arg(long)]
         workspace: PathBuf,
@@ -937,12 +959,27 @@ enum VaultCommands {
         #[arg(long)]
         env: Option<String>,
     },
-    /// Verify a BLAKE3 hash-chained protection audit log JSON array (exits non-zero on tamper).
-    AuditVerify {
+    /// Import the secrets of an Infisical project; shows the plan, and stores with --yes.
+    ImportInfisical(protect_cmd::ImportInfisical),
+    /// Look for the vault's own secrets in plain text in folders. Fails when one is found; names
+    /// the secret, the file and the line, never the value.
+    Exposure {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Folder to look in (repeatable).
+        #[arg(long = "folder", required = true)]
+        folders: Vec<PathBuf>,
+    },
+    /// Check the workspace's audit log: entries changed, removed or added in it, and entries cut
+    /// from its end since this computer last wrote one. Who can write both the workspace and
+    /// Penta's own folder can hide a cut; keep the printed `tip` elsewhere for that.
+    AuditVerify(protect_cmd::AuditVerify),
+    /// Write the audit log to a JSON file.
+    AuditExport {
         #[arg(long)]
         workspace: PathBuf,
         #[arg(long)]
-        file: PathBuf,
+        out: PathBuf,
     },
 }
 
@@ -2036,7 +2073,13 @@ fn open_workspace_vault(
     keyfile_passphrase_env: Option<&str>,
 ) -> Result<SecretVault, String> {
     let workspace_id = resolve_vault_workspace_id(layout);
-    if let Some(env_var) = keyfile_passphrase_env {
+    // Two commands at once must not each make a key for a new vault.
+    let opening = policy::WorkspaceRoot::open(&layout.root)
+        .and_then(|root| {
+            root.lock_exclusive(".penta-vault.lock", std::time::Duration::from_secs(10))
+        })
+        .map_err(|e| format!("the vault could not be opened: {e}"))?;
+    let vault = if let Some(env_var) = keyfile_passphrase_env {
         let key_path = layout.root.join(".penta-vault.key.enc");
         let sealer =
             EncryptedFileKeySealer::from_env(&key_path, env_var).map_err(|e| e.to_string())?;
@@ -2048,11 +2091,18 @@ fn open_workspace_vault(
                 sealer.key_file_path().display()
             );
         }
-        vault
+        vault?
     } else {
         SecretVault::load_or_create_with_os_keychain(&workspace_id, store)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?
+    };
+    drop(opening);
+    let audit = protect_cmd::audit_log(store);
+    // Leases that ran out meanwhile end now. The vault opens without: whoever uses one asks again.
+    if let Err(e) = LeaseBroker::open(SealedState::open(&vault, store, audit.clone())) {
+        eprintln!("warning: {e}");
     }
+    Ok(vault.with_audit_log(audit))
 }
 
 fn resolve_cli_secret_value(
@@ -2096,7 +2146,7 @@ fn masked_active_fingerprint(vault: &SecretVault, canonical_key: &str) -> String
         .unwrap_or_else(|| "blake3:unknown".to_string())
 }
 
-fn execute_vault_cmd(
+async fn execute_vault_cmd(
     keyfile_passphrase_env: Option<&str>,
     action: VaultCommands,
 ) -> Result<(), String> {
@@ -2261,37 +2311,18 @@ fn execute_vault_cmd(
             println!("{text}");
             Ok(())
         }
-        VaultCommands::AuditVerify { workspace, file } => {
-            if !workspace.exists() {
-                return Err(format!(
-                    "workspace directory '{}' does not exist",
-                    workspace.display()
-                ));
-            }
-            let raw = read_bounded_utf8_file(&file, MAX_AUDIT_FILE_BYTES)
-                .map_err(|e| format!("failed to read audit log '{}': {e}", file.display()))?;
-            let entries: Vec<ProtectionAuditEntry> = serde_json::from_str(&raw).map_err(|e| {
-                format!(
-                    "invalid protection audit log JSON in '{}': {e}",
-                    file.display()
-                )
-            })?;
-            if verify_audit_entries(&entries) {
-                let out = serde_json::json!({
-                    "verified": true,
-                    "entry_count": entries.len(),
-                    "file": file.display().to_string(),
-                });
-                let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-                println!("{text}");
-                Ok(())
-            } else {
-                Err(format!(
-                    "audit log integrity verification failed for '{}' ({} entries): tampering or hash chain break detected",
-                    file.display(),
-                    entries.len()
-                ))
-            }
+        VaultCommands::ImportInfisical(args) => {
+            protect_cmd::import_infisical(keyfile_passphrase_env, args).await
+        }
+        VaultCommands::Exposure { workspace, folders } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let store = open_store(&layout.db_file)?;
+            let vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
+            protect_cmd::exposure(&vault, &folders)
+        }
+        VaultCommands::AuditVerify(args) => protect_cmd::audit_verify(&args),
+        VaultCommands::AuditExport { workspace, out } => {
+            protect_cmd::audit_export(&workspace, &out)
         }
     }
 }
@@ -3458,16 +3489,32 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         Commands::SearchFiles {
             workspace, apply, ..
         } => apply.then_some(Existing(workspace)),
-        // Opening a vault may create its key, so every vault command writes.
-        Commands::Protect {
-            action: ProtectCommands::Vault { action, .. },
-        } => match action {
-            VaultCommands::Put { workspace, .. }
-            | VaultCommands::Rotate { workspace, .. }
-            | VaultCommands::Rollback { workspace, .. }
-            | VaultCommands::Revoke { workspace, .. }
-            | VaultCommands::List { workspace, .. }
-            | VaultCommands::AuditVerify { workspace, .. } => Some(Existing(workspace)),
+        // Opening a vault may create its key, so every command that does writes.
+        Commands::Protect { action } => match action {
+            ProtectCommands::Vault { action, .. } => match action {
+                VaultCommands::Put { workspace, .. }
+                | VaultCommands::Rotate { workspace, .. }
+                | VaultCommands::Rollback { workspace, .. }
+                | VaultCommands::Revoke { workspace, .. }
+                | VaultCommands::List { workspace, .. }
+                | VaultCommands::ImportInfisical(protect_cmd::ImportInfisical {
+                    workspace, ..
+                })
+                | VaultCommands::Exposure { workspace, .. }
+                | VaultCommands::AuditVerify(protect_cmd::AuditVerify { workspace, .. }) => {
+                    Some(Existing(workspace))
+                }
+                VaultCommands::AuditExport { .. } => None,
+            },
+            ProtectCommands::Pki { action } => Some(Existing(action.workspace())),
+            ProtectCommands::Kms { action } => Some(Existing(action.workspace())),
+            ProtectCommands::Identity { action } => Some(Existing(action.workspace())),
+            ProtectCommands::Lease { action } => Some(Existing(action.workspace())),
+            ProtectCommands::Honeytoken { workspace, .. } => workspace.as_deref().map(Existing),
+            ProtectCommands::Scan { .. }
+            | ProtectCommands::Redact { .. }
+            | ProtectCommands::Honeytokens { .. }
+            | ProtectCommands::Topology { .. } => None,
         },
         Commands::Workflow { action } => match action {
             WorkflowCommands::Run { workspace, .. } | WorkflowCommands::Race { workspace, .. } => {
@@ -3509,7 +3556,6 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Js { .. }
         | Commands::Review(_)
         | Commands::VerifyIntegrity { .. }
-        | Commands::Protect { .. }
         | Commands::Suite { .. }
         | Commands::Archive { .. }
         | Commands::Doctor { .. }
@@ -3734,7 +3780,10 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Script { .. }
         | Commands::AiTest(_)
         | Commands::Ingest { .. }
-        | Commands::ImportApi { .. } => Entry::Guest,
+        | Commands::ImportApi { .. }
+        // A lease or a secret is revoked while the proxy that fills it in runs. What is changed
+        // is compared with what is stored, so two changes at once do not undo each other.
+        | Commands::Protect { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
         Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
             Entry::Alone
@@ -4079,8 +4128,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             if vault {
                 let secrets =
                     open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;
-                options = options.with_vault(AgentVaultBroker::new(secrets));
+                let leases = LeaseBroker::open(SealedState::open(
+                    &secrets,
+                    &store,
+                    protect_cmd::audit_log(&store),
+                ))
+                .map_err(|e| e.to_string())?;
+                options = options.with_vault(AgentVaultBroker::new(secrets).with_leases(leases));
             }
+            let canaries =
+                proxy::canary_watch::CanaryWatch::start(store.clone(), blobs.clone(), &bus);
             let recording = recording_notes::watch(store.clone());
             let watched = store.clone();
             let backups = backup_cmd::watch(store.clone(), layout.db_file.clone());
@@ -4128,6 +4185,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                                 );
                             }
                         }
+                        Ok(event) if event.kind == domain::EventKind::HoneytokenTriggered => {
+                            println!("Alarm: {}", event.summary);
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Ok(_) | Err(_) => {}
                     }
@@ -4145,6 +4205,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 );
             }
             running.shutdown().await;
+            canaries.finish().await;
+            protect_cmd::finish_audit();
             drop(serving);
             recording.abort();
             backups.abort();
@@ -4509,6 +4571,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 vault: &vault,
                 proxy: None,
             };
+            let canaries =
+                proxy::canary_watch::CanaryWatch::start(store.clone(), blobs.clone(), &bus);
 
             let summary = if let Some(replay_id) = replay_session {
                 cfg.record_turns = false;
@@ -4545,6 +4609,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     .await
                     .map_err(|e| e.to_string())?
             };
+            canaries.finish().await;
+            for event in bus.snapshot() {
+                if event.kind == domain::EventKind::HoneytokenTriggered {
+                    eprintln!("Alarm: {}", event.summary);
+                }
+            }
             // A run cut short is not a finished one.
             if interrupted().is_some() || STARTED.is_stopped() {
                 return Err(format!(
@@ -4635,6 +4705,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             ProtectCommands::Honeytoken {
+                workspace,
                 label,
                 kind,
                 placement,
@@ -4649,9 +4720,15 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 };
                 let rec = reg.mint(label, ht_kind, placement, oast_url.as_deref());
                 let text = serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?;
+                if let Some(workspace) = workspace {
+                    open_store(&WorkspaceLayout::from_root(&workspace).db_file)?
+                        .upsert_honeytoken_row(&rec.into())
+                        .map_err(|e| e.to_string())?;
+                }
                 println!("{text}");
                 Ok(())
             }
+            ProtectCommands::Honeytokens { workspace } => protect_cmd::honeytokens(&workspace),
             ProtectCommands::Topology { path } => {
                 let hits = SecretScanner::new()
                     .scan_path(&path, None, None)
@@ -4662,31 +4739,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 println!("{text}");
                 Ok(())
             }
-            ProtectCommands::PkiIssue {
-                cn,
-                template,
-                ttl_hours,
-            } => {
-                let mut ca = PrivatePkiCa::initialize("Penta Local Private CA")
-                    .map_err(|e| e.to_string())?;
-                let tpl = match template.to_ascii_lowercase().as_str() {
-                    "server" => CertTemplate::ServerTls,
-                    "runner" => CertTemplate::RemoteRunner,
-                    _ => CertTemplate::ClientMtls,
-                };
-                let issued = ca
-                    .issue_cert(&cn, vec![cn.clone()], tpl, ttl_hours)
-                    .map_err(|e| e.to_string())?;
-                let text =
-                    serde_json::to_string_pretty(&issued.record).map_err(|e| e.to_string())?;
-                println!("{text}");
-                Ok(())
-            }
+            ProtectCommands::Pki { action } => protect_cmd::pki(action),
+            ProtectCommands::Kms { action } => protect_cmd::kms(action),
+            ProtectCommands::Identity { action } => protect_cmd::identity(action),
+            ProtectCommands::Lease { action } => protect_cmd::lease(action),
             ProtectCommands::Vault {
                 keyfile_passphrase_env,
                 action,
-            } => execute_vault_cmd(keyfile_passphrase_env.as_deref(), action),
-        },
+            } => execute_vault_cmd(keyfile_passphrase_env.as_deref(), action).await,
+        }
+        .inspect(|()| protect_cmd::finish_audit()),
         Commands::Workflow { action } => match action {
             WorkflowCommands::List => {
                 let workflows = builtin_workflows();

@@ -815,6 +815,433 @@ fn protect_vault_does_not_create_a_key_for_a_workspace_with_sealed_secrets()
     Ok(())
 }
 
+const PASS_ENV: &str = "PENTA_TEST_KEYFILE_PASS";
+const PASS: &str = "ci-headless-vault-passphrase-99";
+
+/// One workspace whose vault opens with [`PASS`].
+struct Vaulted {
+    dir: PathBuf,
+}
+
+impl Vaulted {
+    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = unique_temp_dir(label);
+        let out = run_penta(&["init", &path_str(&dir), "--scope", "127.0.0.1"], &[])?;
+        assert!(out.status.success(), "init failed: {}", stderr_str(&out));
+        Ok(Self { dir })
+    }
+
+    /// `protect <command> --workspace .. --keyfile-passphrase-env ..` with `args` after it.
+    async fn protect(
+        &self,
+        command: &str,
+        args: &[&str],
+    ) -> Result<Output, Box<dyn std::error::Error>> {
+        let workspace = path_str(&self.dir);
+        let mut all = vec!["protect"];
+        all.extend(command.split(' '));
+        all.extend(["--workspace", &workspace]);
+        all.extend(["--keyfile-passphrase-env", PASS_ENV]);
+        all.extend(args);
+        run_penta_async(
+            &all,
+            &[(PASS_ENV, PASS), ("PENTA_TEST_VALUE", "tok-9Kd2Vn6Qz")],
+        )
+        .await
+    }
+
+    /// The same for a command that must work and prints JSON.
+    async fn json(
+        &self,
+        command: &str,
+        args: &[&str],
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let out = self.protect(command, args).await?;
+        assert!(
+            out.status.success(),
+            "{command} failed: {}",
+            stderr_str(&out)
+        );
+        Ok(serde_json::from_str(&stdout_str(&out))?)
+    }
+
+    async fn put(&self, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.json(
+            "vault put",
+            &[
+                "--env",
+                "prod",
+                "--name",
+                name,
+                "--value-env",
+                "PENTA_TEST_VALUE",
+                "--allow-host",
+                "127.0.0.1",
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(unix)]
+    fn path(&self, name: &str) -> String {
+        path_str(&self.dir.join(name))
+    }
+}
+
+impl Drop for Vaulted {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn assert_owner_only(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{path} is {mode:o}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::cli()
+        .get_envs()
+        .find(|(name, _)| *name == "PENTA_HOME")
+        .and_then(|(_, home)| home.map(PathBuf::from))
+        .ok_or("no PENTA_HOME")?;
+    let anchors = || -> Vec<PathBuf> {
+        fs::read_dir(home.join("audit-anchors"))
+            .map(|found| found.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    // Other tests may have kept theirs there.
+    let others = anchors();
+    let ws = Vaulted::new("audit-cut")?;
+    ws.put("first").await?;
+    ws.put("second").await?;
+    let workspace = path_str(&ws.dir);
+    let verify = |more: &'static [&'static str]| {
+        let mut args = vec![
+            "protect",
+            "vault",
+            "audit-verify",
+            "--workspace",
+            &workspace,
+        ];
+        args.extend(more);
+        run_penta(&args, &[])
+    };
+    let whole = verify(&[])?;
+    assert!(whole.status.success(), "{}", stderr_str(&whole));
+
+    let db = rusqlite::Connection::open(WorkspaceLayout::from_root(&ws.dir).db_file)?;
+    let cut = db.execute(
+        "DELETE FROM protection_audit_log WHERE seq = (SELECT MAX(seq) FROM protection_audit_log)",
+        [],
+    )?;
+    assert_eq!(cut, 1);
+    drop(db);
+
+    let short = verify(&[])?;
+    assert!(!short.status.success(), "{}", stdout_str(&short));
+    assert!(stderr_str(&short).contains("missing or was replaced"));
+    // Work that goes on after the cut does not hide it.
+    ws.put("third").await?;
+    assert!(!verify(&[])?.status.success());
+    assert!(verify(&["--accept"])?.status.success());
+    assert!(verify(&[])?.status.success());
+
+    // What the computer keeps about the log can be damaged itself; that is said and put right.
+    let own: Vec<_> = anchors()
+        .into_iter()
+        .filter(|anchor| !others.contains(anchor))
+        .collect();
+    assert_eq!(own.len(), 1);
+    fs::write(&own[0], "{")?;
+    assert!(stderr_str(&verify(&[])?).contains("damaged"));
+    assert!(verify(&["--accept"])?.status.success());
+    assert!(verify(&[])?.status.success());
+    Ok(())
+}
+
+/// Leases are made and ended, and secrets revoked, with the command line while the proxy that
+/// fills them in runs; its next request follows.
+#[tokio::test]
+async fn a_running_proxy_follows_what_other_commands_lend_and_revoke()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::several_writers::{DEADLINE, Proxy};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let target = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let mut buf = [0_u8; 8192];
+            let n = client.read(&mut buf).unwrap_or(0);
+            let status = match String::from_utf8_lossy(&buf[..n]).contains("tok-9Kd2Vn6Qz") {
+                true => "200 OK",
+                false => "500 No Secret",
+            };
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = client.write_all(answer.as_bytes());
+        }
+    });
+
+    let ws = Vaulted::new("lease-proxy")?;
+    let host = target.to_string();
+    for name in ["lent", "gone"] {
+        let put = ["--env", "prod", "--name", name];
+        let value = ["--value-env", "PENTA_TEST_VALUE", "--allow-host", &host];
+        let args = [&put[..], &value[..], &["--allow-method", "GET"][..]].concat();
+        ws.json("vault put", &args).await?;
+    }
+    let mut command = crate::cli();
+    command
+        .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])
+        .arg(&ws.dir)
+        .args(["--vault", "--keyfile-passphrase-env", PASS_ENV])
+        .env(PASS_ENV, PASS);
+    let proxy = Proxy::run(command)?;
+
+    let file = path_str(&ws.dir.join("runner.txt"));
+    let added = ws
+        .json("identity add", &["--name", "runner", "--out", &file])
+        .await?;
+    let id = added["identity"]["client_id"].as_str().ok_or("no id")?;
+    let credentials = proxy::encode_body_b64(fs::read_to_string(&file)?.trim().as_bytes());
+    let ask = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let mut client = TcpStream::connect(proxy.addr)?;
+        client.set_read_timeout(Some(DEADLINE))?;
+        write!(
+            client,
+            "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\
+             Proxy-Authorization: Basic {credentials}\r\n\
+             X-Key: {{{{vault:prod/{name}}}}}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut answer = String::new();
+        client.read_to_string(&mut answer)?;
+        Ok(answer.lines().next().unwrap_or_default().to_string())
+    };
+    let mut leases = Vec::new();
+    for name in ["lent", "gone"] {
+        let secret = format!("prod/{name}");
+        let args = ["--identity", id, "--secret", &secret];
+        leases.push(ws.json("lease grant", &args).await?);
+        assert_eq!(ask(name)?, "HTTP/1.1 200 OK");
+    }
+
+    let lease = leases[0]["lease_id"].as_str().ok_or("no lease id")?;
+    ws.json("lease revoke", &["--id", lease]).await?;
+    assert!(!ask("lent")?.contains(" 200 "));
+    let gone = ws
+        .protect("vault revoke", &["--env", "prod", "--name", "gone"])
+        .await?;
+    assert!(gone.status.success(), "{}", stderr_str(&gone));
+    assert!(!ask("gone")?.contains(" 200 "));
+    Ok(())
+}
+
+/// The paths a server was asked for.
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// An Infisical server with one secret; it keeps the path of each request. With `redirects` it
+/// answers the sign-in with a redirect to itself.
+async fn infisical(redirects: bool) -> Result<(String, Asked), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let server = format!("http://{}", listener.local_addr()?);
+    let asked = Asked::default();
+    let seen = std::sync::Arc::clone(&asked);
+    let to = format!("{server}/elsewhere");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+            let login = path.contains("/universal-auth/login");
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(path);
+            }
+            let (head, body) = if redirects {
+                (format!("307 Temporary Redirect\r\nLocation: {to}"), "")
+            } else if login {
+                ("200 OK".to_string(), r#"{"accessToken":"short-lived"}"#)
+            } else {
+                (
+                    "200 OK".to_string(),
+                    r#"{"secrets":[{"secretKey":"stripe","secretValue":"inf-7Hq3Xw9Lm"}]}"#,
+                )
+            };
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {head}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    Ok((server, asked))
+}
+
+#[tokio::test]
+async fn an_infisical_import_shows_names_then_stores_and_follows_no_redirect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws = Vaulted::new("infisical")?;
+    ws.put("seed").await?;
+    let import = async |server: &str, yes: bool| {
+        let mut args = vec![
+            "--server",
+            server,
+            "--project",
+            "p1",
+            "--environment",
+            "prod",
+            "--client-id",
+            "id-1",
+            "--client-secret-env",
+            "PENTA_TEST_VALUE",
+        ];
+        if yes {
+            args.push("--yes");
+        }
+        ws.protect("vault import-infisical", &args).await
+    };
+    let stored = async || -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(ws
+            .json("vault list", &[])
+            .await?
+            .to_string()
+            .contains("prod/stripe"))
+    };
+
+    let (bouncing, asked) = infisical(true).await?;
+    assert!(!import(&bouncing, true).await?.status.success());
+    let asked = asked.lock().map_err(|_| "lock")?.clone();
+    assert_eq!(asked.len(), 1, "a redirect was followed: {asked:?}");
+    assert!(!stored().await?);
+
+    let (server, _) = infisical(false).await?;
+    let look = import(&server, false).await?;
+    assert!(look.status.success(), "{}", stderr_str(&look));
+    assert!(stdout_str(&look).contains("prod/stripe"));
+    assert!(!stored().await?, "looking stored something");
+
+    let done = import(&server, true).await?;
+    assert!(done.status.success(), "{}", stderr_str(&done));
+    assert!(stored().await?);
+    for out in [look, done] {
+        for text in [stdout_str(&out), stderr_str(&out)] {
+            assert!(!text.contains("inf-7Hq3Xw9Lm") && !text.contains("tok-9Kd2Vn6Qz"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rotated_key_still_opens_old_files_and_a_disabled_one_opens_none()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws = Vaulted::new("kms")?;
+    let (plain, sealed, back) = (ws.path("plain"), ws.path("sealed"), ws.path("back"));
+    fs::write(&plain, "quarterly numbers")?;
+    ws.json("kms create", &["--key", "files"]).await?;
+    let run = async |command: &str, args: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(ws.protect(command, args).await?.status.success())
+    };
+    assert!(
+        run(
+            "kms encrypt",
+            &["--key", "files", "--in", &plain, "--out", &sealed]
+        )
+        .await?
+    );
+    assert!(!fs::read_to_string(&sealed)?.contains("quarterly"));
+    ws.json("kms rotate", &["--key", "files"]).await?;
+    assert!(run("kms decrypt", &["--in", &sealed, "--out", &back]).await?);
+    assert_eq!(fs::read_to_string(&back)?, "quarterly numbers");
+    assert_owner_only(&back)?;
+    let before = fs::read_to_string(&sealed)?;
+    assert!(run("kms rewrap", &["--in", &sealed, "--out", &sealed]).await?);
+    assert_ne!(fs::read_to_string(&sealed)?, before);
+    assert!(run("kms decrypt", &["--in", &sealed, "--out", &back]).await?);
+    ws.json("kms disable", &["--key", "files"]).await?;
+    assert!(!run("kms decrypt", &["--in", &sealed, "--out", &back]).await?);
+
+    let signature = ws.path("signature");
+    ws.json("kms create", &["--key", "release", "--for", "signing"])
+        .await?;
+    assert!(
+        run(
+            "kms sign",
+            &["--key", "release", "--in", &plain, "--out", &signature]
+        )
+        .await?
+    );
+    let check = ["--in", &plain, "--signature", &signature];
+    assert!(run("kms verify", &check).await?);
+    fs::write(&plain, "quarterly numbers, changed")?;
+    assert!(!run("kms verify", &check).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_certificate_is_written_for_its_owner_only_and_a_revoked_one_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws = Vaulted::new("pki")?;
+    let folder = ws.path("certs");
+    let issued = ws
+        .json(
+            "pki issue",
+            &["--cn", "api.test", "--for", "server", "--out-dir", &folder],
+        )
+        .await?;
+    let file = |name: &str| {
+        issued["files"][name]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    for name in ["certificate", "private_key", "authority"] {
+        assert_owner_only(&file(name))?;
+    }
+    assert!(!issued.to_string().contains("PRIVATE KEY"));
+    let certificate = file("certificate");
+    ws.json("pki verify", &["--cert", &certificate]).await?;
+    let serial = issued["certificate"]["serial"]
+        .as_str()
+        .ok_or("no serial")?;
+    ws.json("pki revoke", &["--serial", serial]).await?;
+    let verify = ws.protect("pki verify", &["--cert", &certificate]).await?;
+    assert!(!verify.status.success());
+    let crl = ws.path("revoked.crl");
+    let wrote = ws.protect("pki crl", &["--out", &crl]).await?;
+    assert!(wrote.status.success(), "{}", stderr_str(&wrote));
+    assert!(fs::read_to_string(&crl)?.contains("BEGIN X509 CRL"));
+
+    // A new CA is made only when that is said, and the old one's list can still be written.
+    let asked = ws.protect("pki new-ca", &[]).await?;
+    assert!(!asked.status.success());
+    let old = ws.json("pki list-cas", &[]).await?;
+    assert_eq!(old.as_array().map(Vec::len), Some(1));
+    let new = ws.json("pki new-ca", &["--yes"]).await?;
+    assert_ne!(new["name"], old[0]["name"]);
+    let name = old[0]["name"].as_str().ok_or("no name")?;
+    let wrote = ws
+        .protect("pki crl", &["--ca", name, "--out", &crl])
+        .await?;
+    assert!(wrote.status.success(), "{}", stderr_str(&wrote));
+    Ok(())
+}
+
 /// `penta-cli scope`: a scope signed for later stops `replay` of its own host, one for now lets
 /// it through, and a file changed after it was signed is not taken over. With nobody to ask, no
 /// new key is trusted and no signed scope is replaced.

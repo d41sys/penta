@@ -224,7 +224,7 @@ async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
 #[tokio::test]
 async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
 -> Result<(), Box<dyn std::error::Error>> {
-    use protect::{InfisicalSyncConfig, sync_from_infisical};
+    use protect::{InfisicalSyncConfig, fetch_from_infisical, infisical_policy};
     use proxy::{ProxyConfig, start_proxy_with_vault};
 
     // 1. Mock local Infisical server (Universal Auth login + raw secrets endpoint)
@@ -307,18 +307,18 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
         environment: "prod".to_string(),
         secret_path: "/payments".to_string(),
     };
-    let synced = sync_from_infisical(
+    let fetched = fetch_from_infisical(
         &sync_cfg,
         "client-id-demo",
         "client-secret-demo",
-        &policy,
-        &mut vault,
-        &bundle,
+        &infisical_policy(&sync_cfg.base_url, &policy, true)?,
     )
     .await?;
     inf_srv.await?;
-    assert_eq!(synced.synced_count, 1);
-    assert_eq!(synced.synced_keys, vec!["prod/payments/stripe_prod"]);
+    assert_eq!(
+        fetched.store(&mut vault, &bundle)?,
+        vec!["prod/payments/stripe_prod"]
+    );
 
     // Boot LIVE MITM Proxy wired with AgentVaultBroker!
     let broker = AgentVaultBroker::new(vault);

@@ -22,6 +22,7 @@ const VAULT_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const FINGERPRINT_KEY_CONTEXT: &str = "penta.vault.v1.secret-fingerprint";
 const RECORD_MAC_KEY_CONTEXT: &str = "penta.vault.v1.record-mac";
 const SNAPSHOT_MAC_KEY_CONTEXT: &str = "penta.vault.v1.snapshot-mac";
+const SEALED_STATE_KEY_CONTEXT: &str = "penta.protect.v1.sealed-state";
 
 #[derive(Debug, Error)]
 pub enum ProtectVaultError {
@@ -50,7 +51,7 @@ pub enum ProtectVaultError {
     #[error("secret '{0}' was changed elsewhere since this vault was opened; reopen the vault")]
     ChangedElsewhere(String),
     #[error(
-        "the workspace store holds {0} sealed secret(s) but no master key was found; not creating a new key that could never open them (is the key file or passphrase environment for another workspace?)"
+        "the workspace store holds {0} sealed item(s) but no master key was found; not creating a new key that could never open them (is the key file or passphrase environment for another workspace?)"
     )]
     OrphanedSecrets(usize),
 }
@@ -239,6 +240,17 @@ pub struct SealedSecretRecord {
     pub integrity_mac: Option<String>,
 }
 
+impl SealedSecretRecord {
+    /// Which of its values may be used now, `None` once it is revoked. Each is sealed with a nonce
+    /// of its own, so the same words stored again are another value.
+    pub(crate) fn live_value(&self) -> Option<&str> {
+        self.versions
+            .iter()
+            .find(|v| !self.revoked && v.version == self.active_version)
+            .map(|v| v.nonce_b64.as_str())
+    }
+}
+
 /// Safe public summary of a secret record (guaranteed zero ciphertext and zero plaintext).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMetadataSummary {
@@ -311,6 +323,11 @@ impl SecretVault {
         let mut key = Zeroizing::new([0_u8; 32]);
         rand::rng().fill_bytes(key.as_mut());
         Self::from_master_key(key)
+    }
+
+    /// The key of what is sealed beside the secrets ([`crate::sealed`]).
+    pub(crate) fn sealed_state_key(&self) -> Zeroizing<[u8; 32]> {
+        derive_subkey(SEALED_STATE_KEY_CONTEXT, &self.master_key)
     }
 
     /// Attach a tamper-evident [`ProtectionAuditLog`] so vault mutations emit chained audit entries.
@@ -692,6 +709,14 @@ impl SecretVault {
         self.unseal_version(&rec.canonical_key, ver)
     }
 
+    /// [`Self::unseal_active`] for a value about to be used: a revoked one is refused.
+    pub fn unseal_live(&self, canonical_key: &str) -> Result<Zeroizing<String>, ProtectVaultError> {
+        match self.get_record(canonical_key) {
+            Some(rec) if rec.revoked => Err(ProtectVaultError::Revoked(rec.canonical_key.clone())),
+            _ => self.unseal_active(canonical_key),
+        }
+    }
+
     pub(crate) fn increment_use_count(&mut self, canonical_key: &str) {
         let normalized = canonicalize_lookup_key(canonical_key);
         let master_key_snapshot = self.master_key.clone();
@@ -756,27 +781,80 @@ impl SecretVault {
     ///
     /// Only records this handle changed since it loaded or last saved them are written, and each
     /// write is a compare-and-swap against the stored row (retried a few times), so nothing landing
-    /// in between is overwritten. If the stored record was changed elsewhere in a way beyond a revoke
-    /// or a larger `use_count` (both of which are merged: a revoke stands unless this handle
-    /// explicitly revived the secret), or was deleted elsewhere, the save fails with
-    /// [`ProtectVaultError::ChangedElsewhere`] before anything is written. Unchanged records
-    /// deleted elsewhere are skipped, never re-created. In-memory records are not changed by a save:
+    /// in between is overwritten. All are written or none. If the stored record was changed
+    /// elsewhere in a way beyond a revoke or a larger `use_count` (both of which are merged: a
+    /// revoke stands unless this handle explicitly revived the secret), or was deleted elsewhere,
+    /// the save fails with [`ProtectVaultError::ChangedElsewhere`] before anything is written.
+    /// Unchanged records deleted elsewhere are skipped, never re-created. In-memory records are not changed by a save:
     /// reload to see the merged state. Returns the number of rows written.
     pub fn save_to_store(
         &self,
         store: &domain::WorkspaceStore,
     ) -> Result<usize, ProtectVaultError> {
-        for key in self.entries.keys() {
-            let snap = self.stored_row(store, key)?;
-            self.plan_save(key, snap.as_ref().map(|(_, r)| r), true)?;
-        }
-        let mut written = 0;
-        for key in self.entries.keys() {
-            if self.save_one(key, store, true)? {
-                written += 1;
+        for _ in 0..SAVE_ATTEMPTS {
+            let mut stored: BTreeMap<String, domain::VaultSecretRow> = store
+                .list_vault_secret_rows()
+                .map_err(|e| ProtectVaultError::Store(e.to_string()))?
+                .into_iter()
+                .map(|row| (row.canonical_key.clone(), row))
+                .collect();
+            let mut changes = Vec::new();
+            for key in self.entries.keys() {
+                let row = stored.remove(key);
+                let snap = row
+                    .as_ref()
+                    .map(|row| verified_row_record(&self.master_key, row))
+                    .transpose()?;
+                if let Some(rec) = self.plan_save(key, snap.as_ref(), true)? {
+                    changes.push((row.map(|row| row.sealed_record_json), row_of(&rec)?));
+                }
+            }
+            if changes.is_empty() {
+                return Ok(0);
+            }
+            if store
+                .swap_vault_secret_rows(&changes)
+                .map_err(|e| ProtectVaultError::Store(e.to_string()))?
+            {
+                for (_, row) in &changes {
+                    self.mark_synced(&row.canonical_key);
+                }
+                return Ok(changes.len());
             }
         }
-        Ok(written)
+        Err(ProtectVaultError::Store(
+            "another process keeps changing the vault; try again".to_string(),
+        ))
+    }
+
+    /// Take over what is stored under `key` now, so that a secret revoked, changed or deleted by
+    /// another process is so here too. One that was never stored is left as it is. Uses counted
+    /// here stay counted.
+    pub(crate) fn follow_stored(
+        &mut self,
+        key: &str,
+        store: &domain::WorkspaceStore,
+    ) -> Result<(), ProtectVaultError> {
+        let stored = self.stored_row(store, key)?.map(|(_, rec)| rec);
+        let known = self.synced_map().get(key).cloned();
+        if stored == known {
+            return Ok(());
+        }
+        let Some(stored) = stored else {
+            self.entries.remove(key);
+            self.synced_map().remove(key);
+            return Ok(());
+        };
+        let mut rec = stored.clone();
+        if let Some(used) = self.entries.get(key).map(|ours| ours.use_count)
+            && used > rec.use_count
+        {
+            rec.use_count = used;
+            rec.integrity_mac = Some(compute_record_mac(&self.master_key, &rec));
+        }
+        self.entries.insert(key.to_string(), rec);
+        self.synced_map().insert(key.to_string(), stored);
+        Ok(())
     }
 
     /// Persist one record with the same rules as [`Self::save_to_store`], leaving every other
@@ -790,7 +868,7 @@ impl SecretVault {
         if !self.entries.contains_key(&normalized) {
             return Err(ProtectVaultError::NotFound(normalized));
         }
-        self.save_one(&normalized, store, false).map(|_| ())
+        self.save_one(&normalized, store)
     }
 
     fn synced_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, SealedSecretRecord>> {
@@ -806,11 +884,9 @@ impl SecretVault {
         store: &domain::WorkspaceStore,
         key: &str,
     ) -> Result<Option<(String, SealedSecretRecord)>, ProtectVaultError> {
-        let rows = store
-            .list_vault_secret_rows()
-            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
-        rows.into_iter()
-            .find(|r| r.canonical_key == key)
+        store
+            .vault_secret_row(key)
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?
             .map(|row| {
                 let rec = verified_row_record(&self.master_key, &row)?;
                 Ok((row.sealed_record_json, rec))
@@ -872,18 +948,12 @@ impl SecretVault {
         Ok(Some(rec))
     }
 
-    /// Read, merge and compare-and-swap one record; `true` when a row was written.
-    fn save_one(
-        &self,
-        key: &str,
-        store: &domain::WorkspaceStore,
-        whole_vault: bool,
-    ) -> Result<bool, ProtectVaultError> {
+    /// Read, merge and compare-and-swap one record.
+    fn save_one(&self, key: &str, store: &domain::WorkspaceStore) -> Result<(), ProtectVaultError> {
         for _ in 0..SAVE_ATTEMPTS {
             let snap = self.stored_row(store, key)?;
-            match self.try_save_once(key, store, snap, whole_vault)? {
-                SaveStep::Wrote => return Ok(true),
-                SaveStep::Skipped => return Ok(false),
+            match self.try_save_once(key, store, snap)? {
+                SaveStep::Wrote | SaveStep::Unchanged => return Ok(()),
                 SaveStep::Lost => {}
             }
         }
@@ -895,19 +965,11 @@ impl SecretVault {
         key: &str,
         store: &domain::WorkspaceStore,
         snap: Option<(String, SealedSecretRecord)>,
-        whole_vault: bool,
     ) -> Result<SaveStep, ProtectVaultError> {
-        let Some(rec) = self.plan_save(key, snap.as_ref().map(|(_, r)| r), whole_vault)? else {
-            return Ok(SaveStep::Skipped);
+        let Some(rec) = self.plan_save(key, snap.as_ref().map(|(_, r)| r), false)? else {
+            return Ok(SaveStep::Unchanged);
         };
-        let row = domain::VaultSecretRow {
-            canonical_key: rec.canonical_key.clone(),
-            env: rec.env.clone(),
-            folder: rec.folder.clone(),
-            name: rec.name.clone(),
-            sealed_record_json: serde_json::to_string(&rec)?,
-            updated_at_ms: i64::try_from(now_ms()).unwrap_or(0),
-        };
+        let row = row_of(&rec)?;
         let expected = snap.as_ref().map(|(raw, _)| raw.as_str());
         let swapped = store
             .swap_vault_secret_row(expected, &row)
@@ -915,10 +977,15 @@ impl SecretVault {
         if !swapped {
             return Ok(SaveStep::Lost);
         }
+        self.mark_synced(key);
+        Ok(SaveStep::Wrote)
+    }
+
+    /// The record `key` is stored as it is held here.
+    fn mark_synced(&self, key: &str) {
         if let Some(ours) = self.entries.get(key) {
             self.synced_map().insert(key.to_string(), ours.clone());
         }
-        Ok(SaveStep::Wrote)
     }
 
     /// Restore a `SecretVault` from `WorkspaceStore` (`vault_secrets` table) using the caller's master key,
@@ -1004,16 +1071,15 @@ impl SecretVault {
     }
 
     /// Generate a master key and seal it through the no-clobber path, refusing when the store
-    /// already holds sealed secrets (a new key could never open them).
+    /// already holds something sealed (a new key could never open it).
     fn new_sealed_key(
         workspace_id: &str,
         sealer: &dyn MasterKeySealer,
         store: &domain::WorkspaceStore,
     ) -> Result<Zeroizing<[u8; 32]>, ProtectVaultError> {
         let held = store
-            .list_vault_secret_rows()
-            .map_err(|e| ProtectVaultError::Store(e.to_string()))?
-            .len();
+            .sealed_item_count()
+            .map_err(|e| ProtectVaultError::Store(e.to_string()))?;
         if held > 0 {
             return Err(ProtectVaultError::OrphanedSecrets(held));
         }
@@ -1180,7 +1246,7 @@ const SAVE_ATTEMPTS: usize = 4;
 
 enum SaveStep {
     Wrote,
-    Skipped,
+    Unchanged,
     /// The stored row changed between the read and the write; read again.
     Lost,
 }
@@ -1193,6 +1259,17 @@ fn same_content(a: &SealedSecretRecord, b: &SealedSecretRecord) -> bool {
         r
     };
     strip(a) == strip(b)
+}
+
+fn row_of(rec: &SealedSecretRecord) -> Result<domain::VaultSecretRow, ProtectVaultError> {
+    Ok(domain::VaultSecretRow {
+        canonical_key: rec.canonical_key.clone(),
+        env: rec.env.clone(),
+        folder: rec.folder.clone(),
+        name: rec.name.clone(),
+        sealed_record_json: serde_json::to_string(rec)?,
+        updated_at_ms: i64::try_from(now_ms()).unwrap_or(0),
+    })
 }
 
 /// Parse a stored row, check it against its columns and verify its integrity MAC.
@@ -1307,7 +1384,7 @@ pub(crate) fn normalize_secret_key(
     if !is_safe_segment(&clean_env) {
         return Err(ProtectVaultError::InvalidRef(
             env.to_string(),
-            "env must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "an environment has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     if !clean_folder.is_empty()
@@ -1317,13 +1394,13 @@ pub(crate) fn normalize_secret_key(
     {
         return Err(ProtectVaultError::InvalidRef(
             folder.to_string(),
-            "folder segments must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "each part of a folder has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     if !is_safe_segment(&clean_name) {
         return Err(ProtectVaultError::InvalidRef(
             name.to_string(),
-            "secret name must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "a name has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     let canonical = if clean_folder.is_empty() {
@@ -1980,7 +2057,7 @@ mod tests {
         // ... and a revoke lands before its write
         revoker.revoke_secret("prod/api/a")?;
         revoker.save_record("prod/api/a", &store)?;
-        let step = writer.try_save_once("prod/api/a", &store, snap, false)?;
+        let step = writer.try_save_once("prod/api/a", &store, snap)?;
         assert!(matches!(step, SaveStep::Lost), "the swap must lose");
         assert!(
             SecretVault::load_from_store(key, &store)?

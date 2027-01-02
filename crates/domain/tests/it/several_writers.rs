@@ -153,7 +153,7 @@ fn the_protection_audit_chain_holds_when_three_processes_append_at_once() -> Tes
         "the_protection_audit_chain_holds_when_three_processes_append_at_once",
         dir.path(),
     )?;
-    let rows = store.list_protection_audit_rows(1000)?;
+    let rows = store.list_protection_audit_rows()?;
     assert_eq!(rows.len(), WRITERS * (EACH + 1));
     let mut prev = "start".to_string();
     for (at, row) in rows.iter().enumerate() {

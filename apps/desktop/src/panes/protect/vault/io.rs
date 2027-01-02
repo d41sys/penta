@@ -7,10 +7,14 @@ use std::path::PathBuf;
 use domain::{WorkspaceLayout, WorkspaceStore, load_manifest};
 use protect::keychain::EncryptedFileKeySealer;
 use protect::keychain::{KdfCost, KdfUpgrade, KeyFileState};
-use protect::{ProtectVaultError, ProtectionAuditLog, SecretVault};
+use protect::{
+    InfisicalSyncError, LeaseBroker, LeaseError, PkiError, PrivatePkiCa, ProtectVaultError,
+    ProtectionAuditLog, SealedError, SealedState, SecretVault,
+};
 use zeroize::Zeroizing;
 
 use super::Phase;
+use super::lists::Books;
 use crate::App;
 
 /// The key file's name: the one `penta vault` uses.
@@ -62,6 +66,8 @@ pub(super) struct Opened {
     pub bad: Vec<String>,
     /// Whether the key file was upgraded to the current format, or could not be: said once.
     pub upgrade: KdfUpgrade,
+    /// The programs, leases and certificates, or why they cannot be read.
+    pub books: Books,
 }
 
 /// Why a step did not work. The step runs off the UI thread; [`Failure::say`] puts it in words
@@ -76,6 +82,34 @@ pub(super) enum Failure {
 impl From<ProtectVaultError> for Failure {
     fn from(e: ProtectVaultError) -> Self {
         Self::Vault(e)
+    }
+}
+
+impl From<LeaseError> for Failure {
+    fn from(e: LeaseError) -> Self {
+        match e {
+            LeaseError::Sealed(SealedError::Unknown(_)) => {
+                Self::Said("protect.vault.err.newer_leases")
+            }
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
+impl From<PkiError> for Failure {
+    fn from(e: PkiError) -> Self {
+        match e {
+            PkiError::Sealed(SealedError::Unknown(_)) => {
+                Self::Said("protect.vault.err.newer_certs")
+            }
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
+impl From<InfisicalSyncError> for Failure {
+    fn from(e: InfisicalSyncError) -> Self {
+        Self::Other(e.to_string())
     }
 }
 
@@ -136,12 +170,12 @@ pub(super) fn probe(t: &Target) -> Result<Phase, Failure> {
     let sealer = t
         .sealer(Zeroizing::new("probe".to_string()))
         .map_err(Failure::Other)?;
-    let rows = t
+    let sealed = t
         .store
-        .list_vault_secret_rows()
+        .sealed_item_count()
         .map_err(|e| Failure::Other(e.to_string()))?;
     match sealer.probe() {
-        KeyFileState::Missing if rows.is_empty() => Ok(Phase::Missing),
+        KeyFileState::Missing if sealed == 0 => Ok(Phase::Missing),
         KeyFileState::Missing => Err(Failure::Said("protect.vault.err.keychain")),
         KeyFileState::Present { .. } => Ok(Phase::Locked),
         KeyFileState::Unusable(why) => Err(Failure::Other(why)),
@@ -179,12 +213,34 @@ pub(super) fn open(
             (vault, bad, key, unlocked.upgrade.clone())
         }
     };
+    let books = books(t, &vault, &audit);
     Ok(Opened {
         vault: vault.with_audit_log(audit),
         key,
         bad,
         upgrade,
+        books,
     })
+}
+
+/// The programs, leases and certificates as they are stored now; leases that ran out end here.
+/// A record that cannot be read does not keep the other one from being shown.
+pub(super) fn books(t: &Target, vault: &SecretVault, audit: &ProtectionAuditLog) -> Books {
+    let sealed = SealedState::open(vault, &t.store, audit.clone());
+    let mut books = Books {
+        now_ms: u64::try_from(crate::host::now_ms()).unwrap_or(0),
+        ..Books::default()
+    };
+    match LeaseBroker::open(sealed.clone()).and_then(|broker| broker.list()) {
+        Ok((programs, leases)) => (books.programs, books.leases) = (programs, leases),
+        Err(e) => books.leases_unread = Some(e.into()),
+    }
+    let ca = PrivatePkiCa::new(sealed);
+    match ca.list().and_then(|certs| Ok((certs, ca.authorities()?))) {
+        Ok((certs, cas)) => (books.certs, books.cas) = (certs, cas),
+        Err(e) => books.certs_unread = Some(e.into()),
+    }
+    books
 }
 
 /// Reads the store again with the master key: the vault as it is stored now, with the audit
@@ -206,16 +262,32 @@ pub(super) fn save_record(
     key: &str,
     audit: &ProtectionAuditLog,
 ) -> Result<(), Failure> {
-    vault.save_record(key, &t.store).map_err(|e| {
-        audit.record(
-            super::ACTOR,
-            "vault_save_failed",
-            key,
-            protect::AuditDecision::Blocked,
-            describe(&e),
-        );
-        Failure::Vault(e)
-    })
+    vault
+        .save_record(key, &t.store)
+        .map_err(|e| not_saved(key, e, audit))
+}
+
+/// Writes every record of `vault` that changed, or none.
+pub(super) fn save_all(
+    t: &Target,
+    vault: &SecretVault,
+    audit: &ProtectionAuditLog,
+) -> Result<(), Failure> {
+    vault
+        .save_to_store(&t.store)
+        .map(|_| ())
+        .map_err(|e| not_saved("vault", e, audit))
+}
+
+fn not_saved(resource: &str, e: ProtectVaultError, audit: &ProtectionAuditLog) -> Failure {
+    audit.record(
+        super::ACTOR,
+        "vault_save_failed",
+        resource,
+        protect::AuditDecision::Blocked,
+        describe(&e),
+    );
+    Failure::Vault(e)
 }
 
 /// Removes `key` from the store and from `vault`; if the store refuses, nothing changes.

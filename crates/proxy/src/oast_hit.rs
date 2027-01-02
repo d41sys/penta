@@ -73,7 +73,7 @@ pub(crate) fn record_of(
             &mut arrived.headers_json,
             &mut arrived.body,
         ],
-        "oast_callback",
+        protect::honeytokens::CALLBACK_SURFACE,
     );
     let canary = match caught {
         Ok(labels) => labels.into_iter().next().unwrap_or_default(),
