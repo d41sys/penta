@@ -354,7 +354,7 @@
   "settings.show_settings_json": "Show settings.json",
   "settings.default_session": "Default session",
   "settings.local": "Local",
-  "settings.network.proxy_settings_were_reset": "Proxy settings reset: no upstream proxy, client certificate or host override (names go where DNS says), built-in time limits, TLS 1.2 and 1.3.",
+  "settings.network.proxy_settings_were_reset": "Proxy settings reset. Certificates of targets need not verify, every host is decrypted, and there is no upstream proxy, client certificate or host override. Listener address, ports, time limits and TLS versions are the defaults.",
   "settings.network.reset_proxy_settings": "Reset proxy settings",
   "settings.settings": "Settings",
   "settings.close_settings": "Close settings",

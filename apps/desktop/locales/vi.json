@@ -694,7 +694,7 @@
   "settings.show_settings_json": "Mở settings.json",
   "settings.default_session": "Phiên mặc định",
   "settings.local": "Cục bộ",
-  "settings.network.proxy_settings_were_reset": "Đã đặt lại cài đặt proxy: không có proxy thượng nguồn, chứng chỉ máy khách hay địa chỉ riêng (tên máy theo DNS), giới hạn thời gian có sẵn, TLS 1.2 và 1.3.",
+  "settings.network.proxy_settings_were_reset": "Đã đặt lại cài đặt proxy. Chứng chỉ của mục tiêu không cần hợp lệ, mọi tên máy đều được giải mã, không còn proxy thượng nguồn, chứng chỉ máy khách hay địa chỉ riêng. Địa chỉ nghe, cổng, giới hạn thời gian và phiên bản TLS về mặc định.",
   "settings.network.reset_proxy_settings": "Đặt lại cài đặt proxy",
   "settings.settings": "Cài đặt",
   "settings.close_settings": "Đóng cài đặt",

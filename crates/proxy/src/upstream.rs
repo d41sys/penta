@@ -166,6 +166,10 @@ pub struct ListenerSettings {
     pub host_overrides: Vec<HostOverrideSetting>,
     pub timeouts: TargetTimeouts,
     pub tls_versions: TlsVersions,
+    /// The host overrides that were off here when these were read: they came with the workspace
+    /// and wait to be allowed, so `host_overrides` shows none of them. Never written.
+    #[serde(skip)]
+    pub waiting_overrides: Vec<HostOverrideSetting>,
 }
 
 impl Default for ListenerSettings {
@@ -181,6 +185,7 @@ impl Default for ListenerSettings {
             host_overrides: Vec::new(),
             timeouts: TargetTimeouts::default(),
             tls_versions: TlsVersions::default(),
+            waiting_overrides: Vec::new(),
         }
     }
 }
@@ -210,19 +215,29 @@ impl ListenerSettings {
     /// # Errors
     /// The store cannot be read, or what it holds is not listener settings.
     pub fn load(store: &WorkspaceStore) -> Result<Self, String> {
+        // Before the settings: what is allowed between the two reads then shows in them.
+        let waited = stored_waiting(store)?;
         let raw = store
             .get_kv(LISTENER_SETTINGS_KEY)
             .map_err(|e| format!("cannot read the saved proxy listener settings: {e}"))?;
-        match raw {
-            Some(raw) => serde_json::from_str(&raw).map_err(|e| {
-                format!(
-                    "saved proxy listener settings are unreadable: {e}. Nothing is sent until \
-                     they are reset: Settings > Proxy and TLS > Reset, or `penta-cli proxy \
-                     --workspace <dir> --reset-settings`"
-                )
-            }),
-            None => Ok(Self::default()),
+        let mut settings: Self = match raw {
+            Some(raw) => serde_json::from_str(&raw).map_err(unreadable)?,
+            None => Self::default(),
+        };
+        if settings.host_overrides.is_empty() {
+            settings.waiting_overrides = match waited {
+                Some(waited) => waited,
+                None => stored_waiting(store)?.unwrap_or_default(),
+            };
         }
+        // One whose host cannot be read leaves open which name to refuse, so all are.
+        let overrides = settings.host_overrides.iter();
+        for host in overrides.chain(&settings.waiting_overrides) {
+            if host.enabled {
+                host.names().map_err(unreadable)?;
+            }
+        }
+        Ok(settings)
     }
 
     /// What the enabled rules and certificates need that no saved secret holds for the
@@ -310,22 +325,16 @@ impl ListenerSettings {
             HostPattern::parse(&cert.destination)?;
         }
         check_ids(self.host_overrides.iter().map(|o| o.id.as_str()))?;
-        for host in &self.host_overrides {
-            host.parse().map_err(|e| e.to_string())?;
-        }
 
-        // Refused before any secret is touched. Rules and certificates that are off are not in
-        // `self`, so their secrets are not taken for leftovers while any part is off.
-        let json = self.merged_json(store)?;
-        let some_off = store
-            .check_kv_write(LISTENER_SETTINGS_KEY, &json)
-            .map_err(save_failed)?;
-        // What is saved now; unreadable settings make every item a new one.
-        let before = Self::load(store).unwrap_or_default();
-        // The list these settings were read with did not show what waits, so a new one would
-        // drop it, and its name would go where DNS says.
+        // The list a person was shown holds none of those that wait: a new one written over
+        // them, or an empty one once they are allowed, would drop them, and their names would
+        // go where DNS says.
+        let waiting = stored_waiting(store)?;
+        if !self.waiting_overrides.is_empty() && waiting.is_none() {
+            return Err(OVERRIDES_CHANGED.to_string());
+        }
         if !self.host_overrides.is_empty()
-            && let Some(waiting) = stored_waiting(store)?
+            && let Some(waiting) = &waiting
             && !waiting.iter().all(|o| self.host_overrides.contains(o))
         {
             return Err(
@@ -336,9 +345,21 @@ impl ListenerSettings {
                     .to_string(),
             );
         }
-        for host in self.host_overrides.iter().filter(|o| o.enabled) {
-            // Two that were saved before stop no other change, and refuse their name.
-            if !before.host_overrides.contains(host)
+        // Refused before any secret is touched. Rules and certificates that are off are not in
+        // `self`, so their secrets are not taken for leftovers while any part is off.
+        let json = self.merged_json(store)?;
+        let some_off = store
+            .check_kv_write(LISTENER_SETTINGS_KEY, &json)
+            .map_err(save_failed)?;
+        // What is saved now; unreadable settings make every item a new one.
+        let before = Self::load(store).unwrap_or_default();
+        for host in &self.host_overrides {
+            // One that was saved before stops no other change, and refuses its name.
+            if before.host_overrides.contains(host) {
+                continue;
+            }
+            host.parse().map_err(|e| e.to_string())?;
+            if host.enabled
                 && let Some(other) = self.other_override(host)
             {
                 return Err(format!(
@@ -412,14 +433,20 @@ impl ListenerSettings {
         };
         // Written back empty, what waits to be allowed stays stored and goes on waiting.
         if self.host_overrides.is_empty() {
-            upstream.host_overrides = waiting_overrides(store)?;
+            upstream.host_overrides = refused_overrides(waiting.as_deref().unwrap_or_default())?;
         }
+        let write = || {
+            if waiting.is_some() && stored_waiting(store)?.is_none() {
+                return Err(OVERRIDES_CHANGED.to_string());
+            }
+            write_kv(store, &json)
+        };
 
         let Some(files) = files else {
             if !passwords.is_empty() || !imported.is_empty() {
                 return Err("this workspace has no folder to keep secrets in".to_string());
             }
-            write_kv(store, &json)?;
+            write()?;
             return Ok(upstream);
         };
         // Refused before anything is removed.
@@ -441,7 +468,7 @@ impl ListenerSettings {
                 files.write(PROXY_PASSWORDS, &json)?;
             }
         }
-        write_kv(store, &json)?;
+        write()?;
         for (id, identity) in &imported {
             files.write(&cert_file(id), identity.to_combined_pem().as_bytes())?;
         }
@@ -589,18 +616,24 @@ impl ListenerSettings {
             }
         }
         for host in self.host_overrides.iter().filter(|o| o.enabled) {
-            let (names, ip) = host.parse().map_err(|e| format!("host override: {e}"))?;
+            let names = host.names().map_err(unreadable)?;
+            let to = host.parse().map(|(_, ip)| ip).map_err(|_| {
+                format!(
+                    "the host override for '{names}' has no valid address, so nothing is sent to \
+                     it: remove it in Settings > Proxy and TLS"
+                )
+            });
             let mut saved = upstream.host_overrides.iter_mut();
             match saved.find(|(other, _)| *other == names) {
                 // Which one was meant is not for Penta to guess.
-                Some((_, to)) if *to != Ok(ip) => {
-                    *to = Err(format!(
+                Some((_, other)) if *other != to => {
+                    *other = Err(format!(
                         "two host overrides send '{names}' to different addresses, so nothing is \
                          sent to it: turn one off in Settings > Proxy and TLS"
                     ));
                 }
                 Some(_) => {}
-                None => upstream.host_overrides.push((names, Ok(ip))),
+                None => upstream.host_overrides.push((names, to)),
             }
         }
         sort_overrides(&mut upstream.host_overrides);
@@ -619,10 +652,14 @@ fn sort_overrides(overrides: &mut [HostOverride]) {
     overrides.sort_by_key(|(names, _)| names.breadth());
 }
 
-fn waiting_unreadable(why: impl std::fmt::Display) -> String {
+const OVERRIDES_CHANGED: &str = "the host overrides that came with this workspace were allowed or \
+                                 removed in the meantime, so nothing was saved: try again";
+
+fn unreadable(why: impl std::fmt::Display) -> String {
     format!(
-        "a host override that came with this workspace cannot be read: {why}. Nothing is sent \
-         until the proxy settings are reset: `penta-cli proxy --workspace <dir> --reset-settings`"
+        "saved proxy listener settings are unreadable: {why}. Nothing is sent until they are \
+         reset: Settings > Proxy and TLS > Reset, or `penta-cli proxy --workspace <dir> \
+         --reset-settings`"
     )
 }
 
@@ -633,19 +670,19 @@ fn stored_waiting(store: &WorkspaceStore) -> Result<Option<Vec<HostOverrideSetti
         .map_err(|e| format!("cannot read the saved host overrides: {e}"))?
         .map(serde_json::from_value)
         .transpose()
-        .map_err(waiting_unreadable)
+        .map_err(unreadable)
 }
 
-/// What [`stored_waiting`] does meanwhile: its names are refused, because what DNS says is not
-/// where whoever saved them meant to send.
-fn waiting_overrides(store: &WorkspaceStore) -> Result<Vec<HostOverride>, String> {
-    let stored = stored_waiting(store)?.unwrap_or_default();
+/// What overrides that wait to be allowed do meanwhile: their names are refused, because what
+/// DNS says is not where whoever saved them meant to send.
+fn refused_overrides(stored: &[HostOverrideSetting]) -> Result<Vec<HostOverride>, String> {
     let mut waiting = Vec::new();
     for host in stored.iter().filter(|o| o.enabled) {
-        let names = host.names().map_err(waiting_unreadable)?;
+        let names = host.names().map_err(unreadable)?;
         let why = format!(
             "the host override for '{names}' was not allowed on this computer, so nothing is sent \
-             to it: allow it in Settings > Agents, or with `penta-cli trust`"
+             to it: allow it in Settings > Agents, or with `penta-cli trust`. One you do not want \
+             can then be removed in Settings > Proxy and TLS"
         );
         waiting.push((names, Err(why)));
     }
@@ -763,7 +800,7 @@ impl Upstream {
         };
         // They are off as one, so none is in force beside them.
         if settings.host_overrides.is_empty() {
-            upstream.host_overrides = waiting_overrides(store)?;
+            upstream.host_overrides = refused_overrides(&settings.waiting_overrides)?;
         }
         Ok(upstream)
     }
@@ -1102,7 +1139,8 @@ fn read_identity(
 
 #[cfg(test)]
 mod tests {
-    use super::is_own_listener;
+    use super::{Upstream, is_own_listener};
+    use domain::WorkspaceStore;
 
     /// Whether `done` comes true within a moment. A process another test starts holds copies of
     /// this one's locks and sockets until it runs its own program.
@@ -1113,6 +1151,48 @@ mod tests {
                 false
             }
         })
+    }
+
+    #[test]
+    fn an_allow_during_a_read_never_leaves_the_name_to_dns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        for last in 1..=20 {
+            let json = serde_json::json!({"host_overrides": [{
+                "id": "host-1", "enabled": true, "host": "shop.example",
+                "address": format!("10.0.0.{last}"),
+            }]});
+            // As another person's Penta wrote it.
+            rusqlite::Connection::open(&db)?.execute(
+                "INSERT OR REPLACE INTO workspace_kv (key, value, updated_at_ms)
+                 VALUES ('proxy_listener_json', ?1, 1)",
+                [json.to_string()],
+            )?;
+            let waits = store.inactive_grants()?;
+            let goes_to = || {
+                Upstream::load(&store).map(|upstream| {
+                    upstream
+                        .host_override("shop.example", 80)
+                        .map_err(str::to_string)
+                })
+            };
+            assert!(goes_to()?.is_err());
+            std::thread::scope(|scope| {
+                let allow = scope.spawn(|| {
+                    waits
+                        .iter()
+                        .all(|g| store.accept_grant(&g.digest).is_ok_and(|found| found))
+                });
+                while !allow.is_finished() {
+                    assert_ne!(goes_to(), Ok(Ok(None)));
+                }
+                assert!(allow.join().is_ok_and(|allowed| allowed));
+            });
+            assert!(goes_to()?.is_ok_and(|to| to.is_some()));
+        }
+        Ok(())
     }
 
     #[test]

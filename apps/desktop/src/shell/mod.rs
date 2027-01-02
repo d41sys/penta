@@ -13,7 +13,7 @@ mod actions;
 pub mod appearance;
 mod backups;
 pub mod browser;
-mod elsewhere;
+pub(crate) mod elsewhere;
 pub mod find;
 pub mod footer;
 pub mod host;

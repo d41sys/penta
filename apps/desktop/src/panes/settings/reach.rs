@@ -19,7 +19,7 @@ const TLS: [TlsVersions; 3] = [TlsVersions::All, TlsVersions::Tls12, TlsVersions
 
 #[derive(Debug, Default)]
 pub(super) struct ReachState {
-    host: String,
+    pub(super) host: String,
     pub(super) address: String,
     /// Why the last Add was refused.
     error: Option<AddError>,

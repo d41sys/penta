@@ -474,16 +474,21 @@ async fn a_waiting_override_says_where_to_allow_it_and_holds_back_only_its_name(
         settings.save(&store, SecretChanges::default())
     };
     let why = add().err().ok_or("saved over what waits")?;
-    assert!(why.contains("Settings > Agents"), "{why}");
+    assert!(why.contains("another cannot be added"), "{why}");
     for name in ["localhost", NAME] {
         let again = replay_with_options(&get(name), &scope(), &store, options()).await;
         assert!(again.is_err(), "{name}");
     }
     assert_eq!(logged(&log).len(), 1);
 
+    // Allowed between the read and the save of something else, they are not written away.
+    let mut stale = ListenerSettings::load(&store)?;
+    stale.timeouts.idle = Some(91);
     for grant in store.inactive_grants()? {
         store.accept_grant(&grant.digest)?;
     }
+    assert!(stale.save(&store, SecretChanges::default()).is_err());
+    assert_eq!(ListenerSettings::load(&store)?.host_overrides.len(), 2);
     replay_with_options(&get(NAME), &scope(), &store, options()).await?;
     assert_eq!(logged(&log).len(), 2);
     add()?;
@@ -493,6 +498,42 @@ async fn a_waiting_override_says_where_to_allow_it_and_holds_back_only_its_name(
     settings.save(&store, SecretChanges::default())?;
     replay_with_options(&get("localhost"), &scope(), &store, options()).await?;
     assert_eq!(logged(&log).len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_broken_override_says_how_to_get_rid_of_it() -> TestResult {
+    let broken = |host: &str, address: &str| {
+        let store = WorkspaceStore::open_in_memory()?;
+        let mut settings = overridden(address);
+        settings.host_overrides[0].host = host.to_string();
+        store.set_kv("proxy_listener_json", &serde_json::to_string(&settings)?, 1)?;
+        Ok::<_, Box<dyn Error>>(store)
+    };
+    // Without a name nobody can tell what to refuse, so all is, and Reset is offered.
+    let store = broken("not a name", "127.0.0.1")?;
+    let why = Upstream::load(&store).err().ok_or("loaded")?;
+    assert!(why.contains("Settings > Proxy and TLS > Reset"), "{why}");
+    ListenerSettings::reset(&store)?;
+    Upstream::load(&store)?;
+
+    // Without an address only its name is refused, and it can be removed.
+    let (addr, log) = plain(OK).await?;
+    let store = broken("localhost", "nowhere")?;
+    let url = |name: &str| get(format!("http://{name}:{}/", addr.port()));
+    let options = ReplayOptions::default;
+    let refused = replay_with_options(&url("localhost"), &scope(), &store, options()).await;
+    let why = refused.err().ok_or("sent")?.to_string();
+    assert!(
+        why.contains("remove it in Settings > Proxy and TLS"),
+        "{why}"
+    );
+    replay_with_options(&url("127.0.0.1"), &scope(), &store, options()).await?;
+    let mut settings = ListenerSettings::load(&store)?;
+    settings.host_overrides.clear();
+    settings.save(&store, SecretChanges::default())?;
+    replay_with_options(&url("localhost"), &scope(), &store, options()).await?;
+    assert_eq!(logged(&log).len(), 2);
     Ok(())
 }
 

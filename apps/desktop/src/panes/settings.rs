@@ -645,6 +645,7 @@ pub fn settings_changed(app: &mut App, drop_edits: bool) {
     }
 }
 
+pub(crate) use self::network::network_changed;
 pub use self::network::on_file_choice;
 
 fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
@@ -1163,6 +1164,93 @@ mod tests {
             store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap(),
             saved
         );
+    }
+
+    /// `penta-cli trust` and `--reset-settings` beside the app reach its running proxy and the
+    /// page that lists the overrides.
+    #[test]
+    fn network_settings_allowed_or_reset_in_another_process_are_taken() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        let host = rt.state().host.clone().unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = origin.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in origin.incoming().flatten() {
+                let _ = stream.read(&mut [0; 2048]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin",
+                );
+            }
+        });
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        // Written as another person's Penta left it.
+        let db = host.workspace_dir.join("workspace.sqlite");
+        let json = serde_json::json!({"port": port, "host_overrides": [{
+            "id": "host-1", "enabled": true, "host": "app.penta.test", "address": "127.0.0.1",
+        }]});
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO workspace_kv (key, value, updated_at_ms)
+                 VALUES ('proxy_listener_json', ?1, 1)",
+                [json.to_string()],
+            )
+            .unwrap();
+        let addr = host.runtime().block_on(async {
+            let hosts = ["app.penta.test", "127.0.0.1"].map(str::to_string);
+            *host.scope.lock().await = policy::ScopePolicy::new(hosts.to_vec(), vec![], true);
+            host.start_proxy().await.unwrap()
+        });
+        let arrives = || {
+            let mut stream = TcpStream::connect(&addr).unwrap();
+            write!(
+                stream,
+                "GET http://app.penta.test:{to}/ HTTP/1.1\r\nHost: app.penta.test:{to}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer.ends_with("origin")
+        };
+        let until = |rt: &mut Runtime<App>, what: &str, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(rt.state()) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                rt.run_proxied();
+                rt.advance(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let listed = |app: &App| {
+            let page = app.scope.proxy.as_ref();
+            page.map(|page| page.saved.host_overrides.len())
+        };
+
+        open_on(&mut rt, Section::Proxy);
+        until(&mut rt, "the page", &|app| listed(app) == Some(0));
+        assert!(!arrives());
+        let ui = rt.proxy();
+        crate::shell::elsewhere::watch(&host, &ui, rt.state().workspace_epoch);
+
+        let there = domain::WorkspaceStore::open(&db).unwrap();
+        for grant in there.inactive_grants().unwrap() {
+            assert!(there.accept_grant(&grant.digest).unwrap());
+        }
+        until(&mut rt, "the allowed override", &|app| {
+            listed(app) == Some(1)
+        });
+        until(&mut rt, "the proxy to follow it", &|_| arrives());
+
+        proxy::ListenerSettings::reset(&there).unwrap();
+        until(&mut rt, "the reset", &|app| listed(app) == Some(0));
+        until(&mut rt, "the proxy to forget it", &|_| !arrives());
     }
 
     #[test]

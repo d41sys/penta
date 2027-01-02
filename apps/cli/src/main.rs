@@ -3906,9 +3906,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 proxy::ListenerSettings::reset(&store)?;
                 println!(
-                    "Proxy settings reset to the defaults: no upstream proxy, client certificate \
-                     or host override (names go where DNS says), built-in time limits, TLS 1.2 \
-                     and 1.3."
+                    "Proxy settings reset. Certificates of targets need not verify, every host is \
+                     decrypted, and there is no upstream proxy, client certificate or host \
+                     override. Listener address, ports, time limits and TLS versions are the \
+                     defaults."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
