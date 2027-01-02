@@ -1664,7 +1664,7 @@
   "history.values.unreadable": {"one": "{count} body could not be read", "other": "{count} bodies could not be read"},
   "history.values.unparsed": {"one": "{count} body is not valid JSON", "other": "{count} bodies are not valid JSON"},
   "history.values.params_cut": {"one": "{count} exchange had too many parameters", "other": "{count} exchanges had too many parameters"},
-  "history.note.answered": "answered by Penta",
+  "history.note.answered": "by Penta",
   "agent.unreadable_body": "Penta cannot tell what this body does.",
   "agent.starter.map": "Map what History has seen",
   "agent.starter.map_prompt": "List the in-scope hosts and the endpoints History has seen for each.",

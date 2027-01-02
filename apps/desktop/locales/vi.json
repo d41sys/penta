@@ -225,7 +225,7 @@
   "history.values.unreadable": {"other": "Không đọc được {count} body"},
   "history.values.unparsed": {"other": "{count} body không phải JSON hợp lệ"},
   "history.values.params_cut": {"other": "{count} trao đổi có quá nhiều tham số"},
-  "history.note.answered": "Penta tự trả lời",
+  "history.note.answered": "do Penta",
   "menu.about": "Giới thiệu về {app}",
   "menu.services": "Dịch vụ",
   "menu.hide": "Ẩn {app}",

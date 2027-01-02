@@ -49,7 +49,7 @@ pub(crate) fn status_of(
             }
         }
         Which::Response => {
-            // First, so it shows in the narrowest strip: no server said this.
+            // First and short, so it shows in a narrow strip: no server said this.
             if r.state_reason.starts_with(domain::ANSWERED_REASON) {
                 facts.push(cx.text("history.note.answered").to_string());
             }
