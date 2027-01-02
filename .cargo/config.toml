@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --package xtask --"
+
+# Every test binary, from `cargo nextest` and `cargo test` alike, gets a TMPDIR of its own that is
+# removed when it ends. Not on Windows, which runs them as they are.
+[target.'cfg(unix)']
+runner = "scripts/test-tmp"

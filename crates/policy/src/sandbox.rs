@@ -2096,7 +2096,7 @@ mod tests {
                 return Ok(());
             }
             let dir = temp_dir("unix")?;
-            let sock = PathBuf::from(format!("/tmp/penta-us-{}.sock", std::process::id()));
+            let sock = std::env::temp_dir().join(format!("penta-us-{}.sock", std::process::id()));
             let _ = std::fs::remove_file(&sock);
             let listener = std::os::unix::net::UnixListener::bind(&sock)?;
             let path = sock.display().to_string();
