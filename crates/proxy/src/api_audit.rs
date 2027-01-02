@@ -29,6 +29,7 @@ use url::Url;
 
 use crate::audit_config::action_risk_for_method;
 use crate::dial::{self, RouteError};
+use crate::reach::TargetTimeouts;
 use crate::upstream::Upstream;
 
 /// Maximum request or response body bytes inspected during passive API auditing (`512 KiB`).
@@ -1814,7 +1815,7 @@ pub async fn run_api_active_probes_with_resolver(
             .into_iter()
             .collect();
         let resp = send_bounded_probe_request(
-            &client,
+            (&client, route.timeouts()),
             Method::GET,
             target_url,
             &headers,
@@ -1835,7 +1836,7 @@ pub async fn run_api_active_probes_with_resolver(
         .into_iter()
         .collect();
         let resp = send_bounded_probe_request(
-            &client,
+            (&client, route.timeouts()),
             Method::POST,
             target_url,
             &headers,
@@ -1891,7 +1892,7 @@ struct BoundedProbeResponse {
 }
 
 async fn send_bounded_probe_request(
-    client: &reqwest::Client,
+    (client, limits): (&reqwest::Client, TargetTimeouts),
     method: Method,
     target_url: &str,
     headers: &HeaderList,
@@ -1908,19 +1909,20 @@ async fn send_bounded_probe_request(
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut resp = match tokio::time::timeout_at(deadline, builder.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) if err.is_timeout() => {
+    let sent = limits.answer(builder.send());
+    let mut resp = match tokio::time::timeout_at(deadline, sent).await {
+        Ok(Ok(Ok(r))) => r,
+        Ok(Ok(Err(err))) if err.is_timeout() => {
             return Err(ApiAuditError::Timeout {
                 url: sanitize_url_for_display(target_url),
             });
         }
-        Err(_) => {
+        Err(_) | Ok(Err(_)) => {
             return Err(ApiAuditError::Timeout {
                 url: sanitize_url_for_display(target_url),
             });
         }
-        Ok(Err(err)) => {
+        Ok(Ok(Err(err))) => {
             return Err(ApiAuditError::Transport {
                 url: sanitize_url_for_display(target_url),
                 reason: err.to_string(),
@@ -1933,8 +1935,8 @@ async fn send_bounded_probe_request(
 
     let mut resp_body = Vec::new();
     loop {
-        match tokio::time::timeout_at(deadline, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
+        match tokio::time::timeout_at(deadline, limits.more(resp.chunk())).await {
+            Ok(Ok(Ok(Some(chunk)))) => {
                 let remaining = max_response_bytes.saturating_sub(resp_body.len());
                 if remaining == 0 {
                     break;
@@ -1945,18 +1947,18 @@ async fn send_bounded_probe_request(
                 }
                 resp_body.extend_from_slice(&chunk);
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(err)) if err.is_timeout() => {
+            Ok(Ok(Ok(None))) => break,
+            Ok(Ok(Err(err))) if err.is_timeout() => {
                 return Err(ApiAuditError::Timeout {
                     url: sanitize_url_for_display(target_url),
                 });
             }
-            Err(_) => {
+            Err(_) | Ok(Err(_)) => {
                 return Err(ApiAuditError::Timeout {
                     url: sanitize_url_for_display(target_url),
                 });
             }
-            Ok(Err(err)) => {
+            Ok(Ok(Err(err))) => {
                 return Err(ApiAuditError::Transport {
                     url: sanitize_url_for_display(target_url),
                     reason: err.to_string(),

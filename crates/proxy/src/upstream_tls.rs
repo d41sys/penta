@@ -17,6 +17,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::ca::ClientIdentity;
+use crate::reach::TlsVersions;
 use crate::routing::RouteStream;
 
 /// Tag put on History items whose upstream certificate failed verification.
@@ -31,18 +32,19 @@ pub struct UpstreamTls {
 
 /// TLS to `host` over `tcp` offering `alpn` protocols (e.g. `h2`, `http/1.1`), presenting
 /// `identity` when the server asks for a client certificate. The server's certificate is checked
-/// against the Mozilla roots; a failure is fatal only when `strict`.
+/// against the Mozilla roots; a failure is fatal only when `strict`. Only `versions` are offered.
 pub(crate) async fn connect_upstream_tls(
     tcp: RouteStream,
     host: &str,
     alpn: &[&[u8]],
     identity: Option<&ClientIdentity>,
     strict: bool,
+    versions: TlsVersions,
 ) -> Result<UpstreamTls, std::io::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let webpki = verifier(public_roots(), &provider)?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions.offered())
         .map_err(std::io::Error::other)?;
     let cert_error = Arc::new(OnceLock::new());
     let builder = if strict {

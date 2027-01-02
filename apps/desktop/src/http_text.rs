@@ -78,6 +78,11 @@ pub fn parse_tagged_request(text: &str) -> Result<RawRequest, ParseError> {
     })
 }
 
+/// `body` with each line break as `\r\n`, as a request sent as it is typed has them.
+pub fn crlf_body(body: &str) -> String {
+    body.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 /// The head of a request's text, through the blank line that ends it, and the body after it.
 /// Blank lines before the request line are left out, as [`parse_request`] skips them.
 pub fn head_and_body(text: &str) -> (&str, &str) {

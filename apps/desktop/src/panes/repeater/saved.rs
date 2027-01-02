@@ -255,6 +255,7 @@ fn read_hop(value: &Value) -> Option<Hop> {
         duration_ms: num("durationMs").unwrap_or(0.0) as u64,
         version,
         reused: row.get("connectionReused").and_then(Value::as_bool),
+        cut: None,
         restored: Restored::Pending,
     })
 }

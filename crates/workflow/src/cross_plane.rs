@@ -648,9 +648,13 @@ pub async fn probe_tls_endpoint_cbom(
     let connector = TlsConnector::from(Arc::new(cfg));
     let timeout_dur = Duration::from_secs(10);
 
-    let tcp = tokio::time::timeout(timeout_dur, route.connect(true))
+    let tcp = route
+        .connect_within(timeout_dur, true)
         .await
-        .map_err(|_| TlsProbeError::Timeout)??;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => TlsProbeError::Timeout,
+            _ => e.into(),
+        })?;
     let resolved_ip = route.remote_ip(&tcp);
     let tls_stream = tokio::time::timeout(timeout_dur, connector.connect(server_name, tcp))
         .await

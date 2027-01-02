@@ -26,7 +26,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::egress::{typed_request_target, uri_carries};
-use crate::raw_http::{MAX_RAW_RESPONSE_BYTES, RawIo, RawResponse, RawTarget, host_header};
+use crate::raw_http::{
+    MAX_RAW_RESPONSE_BYTES, RawIo, RawLink, RawResponse, RawTarget, host_header,
+};
+use crate::reach::AnswerBy;
 use crate::replay::{HttpVersion, ReplayError, ReplayRequest, bare_authority};
 
 /// Time the server's application gets with everything but the final frames.
@@ -155,14 +158,19 @@ struct Stream {
     last: Bytes,
 }
 
-/// Send `planned` over `io`, a fresh connection that agreed on HTTP/2, and release their
+/// Send `planned` over `link`, a fresh connection that agreed on HTTP/2, and release their
 /// final frames together. An error means nothing was released.
 pub(crate) async fn run(
-    io: Box<dyn RawIo>,
-    cert_error: Option<String>,
+    link: RawLink,
     planned: Vec<Planned>,
     timeout: Duration,
 ) -> Result<Released, ReplayError> {
+    let RawLink {
+        io,
+        cert_error,
+        remote_ip,
+        timeouts,
+    } = link;
     let failed = ReplayError::Http2;
     let (gate, watch) = Gate::new(io);
     // Aborts the connection when the race is over or stopped.
@@ -229,22 +237,22 @@ pub(crate) async fn run(
         .await
         .ok_or_else(|| failed("the connection was lost before the release".into()))?;
     let released = release.at;
+    let by = AnswerBy::new(timeouts, timeout);
 
     let answers = futures_util::future::join_all(streams.into_iter().zip(head_only).map(
         |(stream, head_only)| {
             let cert_error = cert_error.clone();
+            let remote_ip = remote_ip.clone();
             async move {
                 let answer = match stream {
-                    Ok(s) => match tokio::time::timeout(timeout, read(s, head_only)).await {
-                        Ok(answer) => answer,
-                        Err(_) => Err("no response before the timeout".into()),
-                    },
+                    Ok(s) => read(s, head_only, by).await,
                     Err(why) => Err(why),
                 };
                 let ms = u64::try_from(released.elapsed().as_millis()).unwrap_or(u64::MAX);
                 (
                     answer.map(|mut r| {
                         r.cert_error = cert_error;
+                        r.remote_ip = remote_ip;
                         r
                     }),
                     ms,
@@ -364,15 +372,23 @@ async fn written(s: &mut Stream, watch: &Watch, prefix: usize) {
 }
 
 /// The response on `s`, its body cut at [`MAX_RAW_RESPONSE_BYTES`].
-async fn read(s: Stream, head_only: bool) -> Result<RawResponse, String> {
+async fn read(s: Stream, head_only: bool, by: AnswerBy) -> Result<RawResponse, String> {
+    let late = |_| "no response before the timeout".to_string();
     let response = match s.early {
         Some(early) => early,
-        None => s.response.await,
+        None => tokio::time::timeout(by.head().next_read(), s.response)
+            .await
+            .map_err(late)?,
     }
     .map_err(|e| said(&e))?;
     let (parts, mut body) = response.into_parts();
+    let by = by.body();
     let mut bytes = Vec::new();
-    while !head_only && let Some(chunk) = body.data().await {
+    while !head_only
+        && let Some(chunk) = tokio::time::timeout(by.next_read(), body.data())
+            .await
+            .map_err(late)?
+    {
         let chunk = chunk.map_err(|e| said(&e))?;
         let room = MAX_RAW_RESPONSE_BYTES - bytes.len();
         bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
@@ -387,8 +403,10 @@ async fn read(s: Stream, head_only: bool) -> Result<RawResponse, String> {
         headers: crate::capture_headers(&parts.headers),
         body: bytes,
         cert_error: None,
+        remote_ip: String::new(),
         reusable: false,
         version: HttpVersion::Http2,
+        cut: None,
     })
 }
 

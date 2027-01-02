@@ -377,6 +377,17 @@ fn evaluate_single_endpoint(
     let port_decision = scope.evaluate_host(&authority, ActionRisk::Active);
     let bare_decision = scope.evaluate_host(clean_host, ActionRisk::Active);
 
+    // A private lab address is let through below without being in scope; one that is in scope
+    // is held to the signed scope's dates.
+    if (scope.in_scope(&authority) || scope.in_scope(clean_host))
+        && let Some(reason) = scope.signed_refusal()
+    {
+        return Err(HostPolicyError::ScopeDenied {
+            host: authority,
+            reason,
+        });
+    }
+
     let is_explicit_deny = |d: &PolicyDecision| match d {
         PolicyDecision::Deny { reason } => {
             let lower = reason.to_ascii_lowercase();

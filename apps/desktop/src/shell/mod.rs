@@ -13,13 +13,14 @@ mod actions;
 pub mod appearance;
 mod backups;
 pub mod browser;
-mod elsewhere;
+pub(crate) mod elsewhere;
 pub mod find;
 pub mod footer;
 pub mod host;
 pub mod icons;
 #[cfg(test)]
 mod idle;
+pub mod job_ended;
 pub mod keymap;
 mod launcher;
 pub mod layout_state;
@@ -160,6 +161,7 @@ struct Drag {
 
 #[derive(Debug, Default)]
 pub struct State {
+    pub job_ended: job_ended::State,
     pub tabs: Vec<Tab>,
     /// The tab groups, in no order of their own: a group sits where its first tab does.
     pub groups: Vec<tabs::TabGroup>,

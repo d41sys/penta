@@ -1069,6 +1069,50 @@ async fn a_global_stop_names_the_command_it_ended_while_another_hook_is_slow() -
     Ok(())
 }
 
+/// A stop of what sends ends a network program in front, and leaves an editor or a build alone.
+#[tokio::test]
+async fn a_stop_of_what_sends_ends_only_a_network_program_in_front() -> TestResult {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fetch = format!("curl -s http://{}/\r", listener.local_addr()?);
+    let piped = format!("sleep 600 | {fetch}");
+    for shell in shells() {
+        let mut t = Term::start(Start::new("sending-stop", shell)).await?;
+        t.next_prompt().await?;
+        for (line, program, ended) in [
+            ("sleep 600\r", "sleep", false),
+            (fetch.as_str(), "curl", true),
+            (piped.as_str(), "sleep", true),
+        ] {
+            let seen = t.prompts();
+            t.send(line.as_bytes())?;
+            t.until("the job", |t| {
+                t.io().foreground_process().as_deref() == Some(program)
+            })
+            .await?;
+            // Never answered, so curl waits.
+            let _asked = if ended {
+                Some(tokio::time::timeout(Duration::from_secs(25), listener.accept()).await??)
+            } else {
+                None
+            };
+            let report = policy::stop::stop_sending(Duration::from_secs(10)).await;
+            assert_eq!(
+                report
+                    .stopped
+                    .contains_key(&policy::stop::WorkKind::Terminal),
+                ended,
+                "{shell}: {report:?}"
+            );
+            if !ended {
+                assert_eq!(t.io().foreground_process().as_deref(), Some(program));
+                t.send(b"\x03")?;
+            }
+            t.until("the prompt", |t| t.prompts() > seen).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Each command of the loop is a job of its own. A stop can come between two of them, or while one
 /// is starting, when the shell loses the interrupt that would end the loop.
 #[tokio::test]

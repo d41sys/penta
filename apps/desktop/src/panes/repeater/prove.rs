@@ -318,12 +318,12 @@ fn request_of(draft: Draft, varies: &str) -> Result<PocRequest, String> {
     }
 }
 
-/// The answer `sent` got, when it is held.
+/// The answer `sent` got, when all of it is held.
 fn answer(sent: &Sent) -> Option<Seen> {
     let hop = sent
         .hops
         .first()
-        .filter(|hop| hop.restored == Restored::Live)?;
+        .filter(|hop| hop.restored == Restored::Live && hop.cut.is_none())?;
     Some(Seen {
         status: hop.status,
         headers: hop

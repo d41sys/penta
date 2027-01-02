@@ -31,6 +31,7 @@ mod monitoring;
 mod network;
 mod phone;
 mod prefs;
+mod reach;
 mod rendering;
 mod sessions;
 mod target;
@@ -127,6 +128,7 @@ pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
         "Show or hide files" => "settings.word.show_or_hide_files",
         "Filter files" => "settings.word.filter_files",
         "Quit Penta" => "settings.word.quit_penta",
+        "Stop all" => "shell.footer.stop_all",
         "Close pane" => "settings.word.close_pane",
         "Move pane left" => "settings.word.move_pane_left",
         "Move pane right" => "settings.word.move_pane_right",
@@ -354,7 +356,7 @@ impl Section {
     fn edited(self, file: &UserSettings) -> bool {
         use settings::{keymap, layout, rendering, terminal};
         // The appearance group's rows that General and Terminal show.
-        const START_UP: &[&str] = &["restore_tabs", "language"];
+        const GENERAL: &[&str] = &["restore_tabs", "notify_jobs", "language"];
         const TERMINAL_TEXT: &str = "terminal_text";
         let appearance = |mine: &dyn Fn(&str) -> bool| {
             file.changed(settings::APPEARANCE)
@@ -363,9 +365,9 @@ impl Section {
         };
         let any = |groups: &[&str]| groups.iter().any(|group| file.changed(group).is_some());
         match self {
-            Section::General => appearance(&|key| START_UP.contains(&key)),
+            Section::General => appearance(&|key| GENERAL.contains(&key)),
             Section::Appearance => {
-                appearance(&|key| !START_UP.contains(&key) && key != TERMINAL_TEXT)
+                appearance(&|key| !GENERAL.contains(&key) && key != TERMINAL_TEXT)
                     || any(&[layout::GROUP, layout::PRESETS_GROUP, rendering::GROUP])
             }
             Section::Terminal => {
@@ -453,7 +455,7 @@ fn shown_in(found: &[(Section, Vec<Group<App>>)], chosen: Section) -> Option<Sec
 #[derive(Debug, Default)]
 pub struct State {
     /// Whether the panel is on screen.
-    open: bool,
+    pub(crate) open: bool,
     section: Section,
     /// The nav's search.
     pub(crate) query: String,
@@ -466,6 +468,7 @@ pub struct State {
     /// Why the proxy settings could not be read.
     proxy_error: Option<String>,
     upstream: upstream::UpstreamState,
+    reach: reach::ReachState,
     bind_input: String,
     port_input: String,
     browsers: Option<BrowserView>,
@@ -506,8 +509,9 @@ impl State {
 }
 
 /// Open the Settings panel, on the section it was last on.
-pub fn open(app: &mut App, _act: &mut Act) {
+pub fn open(app: &mut App, act: &mut Act) {
     app.scope.open = true;
+    act.notification_permission();
     load(app);
 }
 
@@ -642,6 +646,7 @@ pub fn settings_changed(app: &mut App, drop_edits: bool) {
     }
 }
 
+pub(crate) use self::network::network_changed;
 pub use self::network::on_file_choice;
 
 fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
@@ -1160,6 +1165,190 @@ mod tests {
             store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap(),
             saved
         );
+    }
+
+    /// `penta-cli trust` and `--reset-settings` beside the app reach its running proxy and the
+    /// page that lists the overrides.
+    #[test]
+    fn network_settings_allowed_or_reset_in_another_process_are_taken() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        let host = rt.state().host.clone().unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = origin.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in origin.incoming().flatten() {
+                let _ = stream.read(&mut [0; 2048]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin",
+                );
+            }
+        });
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        // Written as another person's Penta left it.
+        let db = host.workspace_dir.join("workspace.sqlite");
+        let json = serde_json::json!({"port": port, "host_overrides": [{
+            "id": "host-1", "enabled": true, "host": "app.penta.test", "address": "127.0.0.1",
+        }]});
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO workspace_kv (key, value, updated_at_ms)
+                 VALUES ('proxy_listener_json', ?1, 1)",
+                [json.to_string()],
+            )
+            .unwrap();
+        let addr = host.runtime().block_on(async {
+            let hosts = ["app.penta.test", "127.0.0.1"].map(str::to_string);
+            *host.scope.lock().await = policy::ScopePolicy::new(hosts.to_vec(), vec![], true);
+            host.start_proxy().await.unwrap()
+        });
+        let arrives = || {
+            let mut stream = TcpStream::connect(&addr).unwrap();
+            write!(
+                stream,
+                "GET http://app.penta.test:{to}/ HTTP/1.1\r\nHost: app.penta.test:{to}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer.ends_with("origin")
+        };
+        let until = |rt: &mut Runtime<App>, what: &str, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(rt.state()) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                rt.run_proxied();
+                rt.advance(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let listed = |app: &App| {
+            let page = app.scope.proxy.as_ref();
+            page.map(|page| page.saved.host_overrides.len())
+        };
+
+        open_on(&mut rt, Section::Proxy);
+        until(&mut rt, "the page", &|app| listed(app) == Some(0));
+        assert!(!arrives());
+        let ui = rt.proxy();
+        crate::shell::elsewhere::watch(&host, &ui, rt.state().workspace_epoch);
+
+        let there = domain::WorkspaceStore::open(&db).unwrap();
+        for grant in there.inactive_grants().unwrap() {
+            assert!(there.accept_grant(&grant.digest).unwrap());
+        }
+        until(&mut rt, "the allowed override", &|app| {
+            listed(app) == Some(1)
+        });
+        until(&mut rt, "the proxy to follow it", &|_| arrives());
+
+        proxy::ListenerSettings::reset(&there).unwrap();
+        until(&mut rt, "the reset", &|app| listed(app) == Some(0));
+        until(&mut rt, "the proxy to forget it", &|_| !arrives());
+
+        // Also back to what they were before the app itself changed them.
+        let idle = |app: &App| {
+            let page = app.scope.proxy.as_ref();
+            page.and_then(|page| page.saved.timeouts.idle)
+        };
+        let mut own = proxy::ListenerSettings::load(&host.store).unwrap();
+        own.timeouts.idle = Some(91);
+        own.save(&host.store, proxy::SecretChanges::default())
+            .unwrap();
+        rt.update(|app, _| super::network_changed(app));
+        until(&mut rt, "the limit", &|app| idle(app) == Some(91));
+        std::thread::sleep(Duration::from_millis(2500));
+        proxy::ListenerSettings::reset(&there).unwrap();
+        until(&mut rt, "the limit to go", &|app| idle(app).is_none());
+    }
+
+    #[test]
+    fn a_host_override_and_the_limits_are_saved_or_say_what_is_wrong_beside_the_field() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Proxy);
+        let settle = |rt: &mut Runtime<App>| {
+            rt.run_proxied();
+            for _ in 0..10 {
+                rt.advance(0.1);
+            }
+        };
+        let enter = |rt: &mut Runtime<App>, field: &str, words: &str| {
+            assert!(rt.focus(&format!("{field}:input")), "{field}");
+            assert!(rt.type_text(words), "{field}");
+            settle(rt);
+        };
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        let saved = || proxy::ListenerSettings::load(&store).unwrap();
+
+        enter(&mut rt, "settings-reach-host", "*.shop.example");
+        enter(&mut rt, "settings-reach-address", "shop");
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-error").is_some());
+        assert!(saved().host_overrides.is_empty());
+
+        // Typing again takes the error away; the field keeps what was typed.
+        rt.update(|app, _| app.scope.reach.address.clear());
+        enter(&mut rt, "settings-reach-address", "10.20.0.5");
+        assert!(rt.rect_of("settings-reach-error").is_none());
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        let host = saved().host_overrides.remove(0);
+        assert_eq!(
+            (host.enabled, host.host.as_str(), host.address.as_str()),
+            (true, "*.shop.example", "10.20.0.5")
+        );
+        assert!(rt.press_key("settings-reach-host-0-on"));
+        settle(&mut rt);
+        assert!(!saved().host_overrides[0].enabled);
+
+        // One name, one address: a second is added only while the first is off, and then the
+        // first is not switched on beside it.
+        enter(&mut rt, "settings-reach-host", "*.Shop.example");
+        enter(&mut rt, "settings-reach-address", "10.20.0.6");
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        assert_eq!(saved().host_overrides.len(), 2);
+        assert!(rt.press_key("settings-reach-host-0-on"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-host-0-error").is_some());
+        assert!(!saved().host_overrides[0].enabled);
+        enter(&mut rt, "settings-reach-host", "*.shop.example");
+        enter(&mut rt, "settings-reach-address", "10.20.0.7");
+        assert!(rt.press_key("settings-reach-add"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-reach-error").is_some());
+        assert_eq!(saved().host_overrides.len(), 2);
+        rt.update(|app, _| {
+            app.scope.reach.host.clear();
+            app.scope.reach.address.clear();
+        });
+
+        for left in [1, 0] {
+            assert!(rt.press_key("settings-reach-host-0-remove"));
+            settle(&mut rt);
+            assert_eq!(saved().host_overrides.len(), left);
+        }
+        assert!(rt.rect_of("settings-reach-host-0-error").is_none());
+
+        enter(&mut rt, "settings-reach-connect", "999");
+        assert!(rt.rect_of("settings-reach-connect-error").is_some());
+        assert!(rt.press_key("settings-proxy-save"));
+        settle(&mut rt);
+        assert_eq!(saved().timeouts, proxy::TargetTimeouts::default());
+        rt.update(|app, _| app.scope.reach.limits = Default::default());
+        enter(&mut rt, "settings-reach-idle", "90");
+        assert!(rt.press_key("settings-proxy-save"));
+        settle(&mut rt);
+        assert_eq!(saved().timeouts.idle, Some(90));
+        assert_eq!(saved().timeouts.connect, None);
     }
 
     // ---- The pane ---------------------------------------------------------------------------

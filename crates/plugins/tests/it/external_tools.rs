@@ -227,6 +227,24 @@ fn values(pairs: &[(&str, ParamValue)]) -> BTreeMap<String, ParamValue> {
         .collect()
 }
 
+/// Blackbird names no target the scope could judge, and asks hundreds of sites.
+#[test]
+fn a_plugin_with_a_network_does_not_start_while_the_signed_scope_lets_nothing_be_sent() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let held = policy().with_signed_scope(dir.path(), Err::<Option<String>, _>("unreadable"));
+    let ran = render_action_argv(
+        &example("blackbird")?,
+        "search",
+        &values(&[("username", ParamValue::List(vec!["alice".into()]))]),
+        &BTreeMap::new(),
+        &held,
+        true,
+    );
+    assert!(matches!(ran, Err(RunnerError::PolicyDenied(_))), "{ran:?}");
+    Ok(())
+}
+
 #[test]
 fn typed_params_render_flags_lists_and_drop_empty_optionals() -> TestResult {
     let m = example("blackbird")?;
@@ -832,5 +850,35 @@ fn only_a_proxied_tier_one_plugin_may_name_the_proxy() -> TestResult {
         "host:\n    command: [\"fake\"]",
     );
     assert!(parse(&tier3(&host)).is_err());
+    Ok(())
+}
+
+/// The parser httpx ships with, over lines as its `-json` prints them.
+#[test]
+fn httpx_lines_become_a_table_of_what_answered() -> TestResult {
+    let parser = std::fs::read_to_string(repo_root().join("examples/plugins/httpx/parser.luau"))?;
+    let printed = concat!(
+        r#"{"timestamp":"2027-01-01T00:00:00Z","url":"https://shop.example","title":"Shop","webserver":"nginx","tech":["Nginx","React"],"status_code":200,"failed":false}"#,
+        "\n[WRN] a line that is no JSON\n",
+        r#"{"url":"http://api.shop.example:8080","status_code":404}"#,
+    );
+    let Some(plugins::ParsedOutput::View(view)) = plugins::run_output_parser(&parser, printed)?
+    else {
+        return Err("httpx's parser returns a view".into());
+    };
+    assert_eq!(
+        view.props["rows"],
+        serde_json::json!([
+            [
+                "https://shop.example",
+                "200",
+                "Shop",
+                "nginx",
+                "Nginx, React"
+            ],
+            ["http://api.shop.example:8080", "404", "", "", ""]
+        ])
+    );
+    assert_eq!(plugins::run_output_parser(&parser, "\n")?, None);
     Ok(())
 }

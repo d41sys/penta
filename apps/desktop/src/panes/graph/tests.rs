@@ -752,6 +752,7 @@ mod window {
 
     #[test]
     fn a_new_host_is_enriched_only_while_the_switch_is_on_and_stop_all_turns_it_off() {
+        let (last, stop_last) = serve_page();
         let (earlier, stop_earlier) = serve_page();
         let (later, stop_later) = serve_page();
         let mut w = window("lines", 3);
@@ -782,13 +783,28 @@ mod window {
         w.until("the new host enriched", |_| enriched(later));
         assert!(!enriched(earlier), "added while off: nothing was sent");
 
+        // What a signed scope that ends or is replaced stops: the switches stay on, and work.
+        host.authz.set(true);
+        host.runtime()
+            .block_on(policy::stop::stop_sending(std::time::Duration::from_secs(
+                3,
+            )));
+        assert!(host.authz.is_on());
+        add(last);
+        w.until("a host after the stop enriched", |_| enriched(last));
+        host.authz.set(false);
+
         let report = host
             .runtime()
             .block_on(policy::stop::stop_all(std::time::Duration::from_secs(3)));
         assert_eq!(report.notes, [policy::stop::NOTE_ENRICH_OFF]);
         assert!(!host.auto_enriching());
 
-        for (port, stop) in [(earlier, stop_earlier), (later, stop_later)] {
+        for (port, stop) in [
+            (earlier, stop_earlier),
+            (later, stop_later),
+            (last, stop_last),
+        ] {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         }

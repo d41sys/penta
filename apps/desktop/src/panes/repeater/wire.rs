@@ -6,7 +6,7 @@ use domain::HeaderList;
 use proxy::ReplayRequest;
 use proxy::tags::{self, Piece, Place, TagError};
 
-use crate::http_text::{RawRequest, head_and_body, parse_request, request_text};
+use crate::http_text::{RawRequest, crlf_body, head_and_body, parse_request, request_text};
 
 /// Exact body bytes of a request loaded from another tool, sent while the editor's body still
 /// reads `text` (a compressed or binary body shows as decoded text or a note).
@@ -384,10 +384,6 @@ fn verbatim_bytes(text: &str, host: Option<&str>, parsed: &RawRequest, body: &[u
         out.extend_from_slice(body);
     }
     out
-}
-
-fn crlf_body(body: &str) -> String {
-    body.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 /// The head and body of a message: split at the first blank line (`\r?\n\r?\n`), with the

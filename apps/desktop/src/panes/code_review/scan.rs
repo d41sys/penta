@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use domain::review::{
     self as engine, DismissReason, MAX_SARIF_BYTES, ReviewFinding, Triage, TriageState,
 };
-use domain::{FileChangeKind, FindingRecord, VerdictSource};
+use domain::{FindingRecord, VerdictSource};
 use policy::WorkspaceRoot;
 
 use super::state::{Item, Job, Load, Modal, Source, Summary};
@@ -36,8 +36,11 @@ pub(super) fn root_of(st: &State) -> Option<PathBuf> {
     })
 }
 
+/// A base and, unless the files are taken as they are now, a head.
+type Range = (String, Option<String>);
+
 /// The range being reviewed, when the source is one.
-fn range_of(st: &State) -> Result<Option<(String, String)>, String> {
+fn range_of(st: &State) -> Result<Option<Range>, String> {
     if st.review.source == Source::Folder {
         return Ok(None);
     }
@@ -45,10 +48,10 @@ fn range_of(st: &State) -> Result<Option<(String, String)>, String> {
         st.diff_base_ref.trim().to_string(),
         st.diff_head_ref.trim().to_string(),
     );
-    if b.is_empty() || h.is_empty() {
-        return Err(crate::i18n::text("code.scan.both_ends"));
+    if b.is_empty() {
+        return Err(crate::i18n::text("code.scan.no_base"));
     }
-    Ok(Some((b, h)))
+    Ok(Some((b, (!h.is_empty()).then_some(h))))
 }
 
 /// Everything a read or a scan brings back.
@@ -63,15 +66,15 @@ pub(super) struct Loaded {
 
 /// The key the findings of a folder (or of a range in it) are stored under. Every save and
 /// every load of the current source takes it from here.
-fn scope_key(root_key: &str, range: Option<&(String, String)>) -> String {
+fn scope_key(root_key: &str, range: Option<&Range>) -> String {
     match range {
         None => root_key.to_string(),
-        Some((b, h)) => format!("{root_key}#{b}..{h}"),
+        Some((b, h)) => format!("{root_key}#{b}..{}", h.as_deref().unwrap_or_default()),
     }
 }
 
 /// [`scope_key`] for `root` as the confined repository reports it, the way a load names it.
-fn scope_of(root: &Path, range: Option<&(String, String)>) -> Result<String, String> {
+fn scope_of(root: &Path, range: Option<&Range>) -> Result<String, String> {
     let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
     Ok(scope_key(&repo.root_path().display().to_string(), range))
 }
@@ -80,7 +83,7 @@ fn scope_of(root: &Path, range: Option<&(String, String)>) -> Result<String, Str
 /// `scan`. Run off the UI thread.
 pub(super) fn load_blocking(
     root: &Path,
-    range: Option<(String, String)>,
+    range: Option<Range>,
     store: Option<&domain::WorkspaceStore>,
     scan: bool,
     cancel: &AtomicBool,
@@ -89,46 +92,35 @@ pub(super) fn load_blocking(
     let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
     let root = repo.root_path().to_path_buf();
     let root_key = root.display().to_string();
-    let (files, diff) = match &range {
-        None => (
-            repo.list_files(MAX_LIST_FILES).map_err(|e| e.to_string())?,
-            None,
+    let changes = match &range {
+        None => None,
+        Some((base, head)) => Some(
+            engine::Changes::read(&repo, base, head.as_deref(), &[]).map_err(|e| e.to_string())?,
         ),
-        Some((base, head)) => {
-            let diff = repo.git_diff(base, head).map_err(|e| e.to_string())?;
-            let files = diff
-                .files
-                .iter()
-                .filter(|f| !f.is_binary && f.change_kind != FileChangeKind::Deleted)
-                .map(|f| f.path.clone())
-                .collect();
-            (files, Some(diff))
-        }
+    };
+    let files = match &changes {
+        Some(changes) => changes.files.clone(),
+        None => repo.list_files(MAX_LIST_FILES).map_err(|e| e.to_string())?,
     };
     let scope = scope_key(&root_key, range.as_ref());
     let mut summary = None;
     if scan {
-        let report = engine::scan_files(&repo, &files, cancel);
-        let mut found = report.findings;
-        if let Some(d) = &diff {
-            engine::mark_in_diff(&mut found, &engine::changed_lines(d));
-            found.extend(engine::removed_guard_findings(d));
-        }
+        let screen = |text: &str| plugins::blocked_text(text);
+        let report = match &changes {
+            Some(changes) => changes.scan(&repo, &screen, cancel),
+            None => engine::scan_folder(&repo, &[], &screen, cancel).map_err(|e| e.to_string())?,
+        };
         if report.cancelled {
             return Err("The scan was cancelled.".to_string());
         }
         let fixed = match store {
             Some(s) => s
-                .save_review_scan(&scope, "builtin", &found, now_ms, &|file| {
+                .save_review_scan(&scope, "builtin", &report.findings, now_ms, &|file| {
                     // In a range only its files are asked for; in a folder, every file that
                     // is there.
                     !report.read.contains(file)
-                        && match &diff {
-                            // Also a file git calls binary, which is not among those scanned.
-                            Some(diff) => diff.files.iter().any(|changed| {
-                                changed.change_kind != FileChangeKind::Deleted
-                                    && changed.path == file
-                            }),
+                        && match &changes {
+                            Some(changes) => changes.holds(file),
                             None => repo.holds(file),
                         }
                 })
@@ -139,9 +131,10 @@ pub(super) fn load_blocking(
             scanned: report.scanned,
             skipped_total: report.skipped_total,
             skipped: report.skipped,
-            truncated: report.truncated,
+            incomplete: report.incomplete,
             fixed,
-            changed_files: diff.as_ref().map(|d| d.files.len()),
+            changed_files: changes.as_ref().map(|c| c.files.len()),
+            names_head: range.as_ref().is_some_and(|(_, head)| head.is_some()),
             left_out: None,
         });
     }
@@ -236,15 +229,18 @@ fn start(app: &mut App, scan: bool) {
             app.code_review.review.job = None;
             match res {
                 Ok(loaded) => {
-                    let (n, fixed) = (
-                        loaded.items.iter().filter(|i| !i.fixed).count(),
-                        loaded.summary.as_ref().map_or(0, |s| s.fixed),
-                    );
+                    let n = loaded.items.iter().filter(|i| !i.fixed).count();
+                    let (fixed, incomplete) = loaded
+                        .summary
+                        .as_ref()
+                        .map_or((0, false), |s| (s.fixed, s.incomplete));
                     apply(app, loaded);
                     if scan {
                         let findings =
                             app.plural("code.count.findings", n as f64, &[("count", &n)]);
-                        let done = if fixed > 0 {
+                        let done = if incomplete {
+                            app.format("code.scan.done_part", &[("findings", &findings)])
+                        } else if fixed > 0 {
                             app.format(
                                 "code.scan.done_fixed",
                                 &[("findings", &findings), ("fixed", &fixed)],
@@ -252,7 +248,12 @@ fn start(app: &mut App, scan: bool) {
                         } else {
                             app.format("code.scan.done", &[("findings", &findings)])
                         };
-                        app.toast(Tone::Success, done);
+                        let tone = if incomplete {
+                            Tone::Warning
+                        } else {
+                            Tone::Success
+                        };
+                        app.toast(tone, done);
                     }
                     if let Some((file, line)) = app.code_review.review.pending_file.take() {
                         open_file(app, act, file, line);
@@ -825,7 +826,7 @@ fn sarif_source(tool: &str, rel: &str) -> String {
 /// never applied as a decision.
 fn persist_import(
     root: &Path,
-    range: Option<(String, String)>,
+    range: Option<Range>,
     store: Option<&domain::WorkspaceStore>,
     source_key: &str,
     import: &engine::SarifImport,
@@ -854,21 +855,6 @@ fn persist_import(
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
 }
 
-/// The SARIF report as it is written. A finding's words can quote a request, so they are
-/// masked before the report escapes them; findings that cannot be masked are not written.
-fn sarif_report(findings: &[ReviewFinding], triage: &HashMap<String, Triage>) -> String {
-    let scanner = protect::SecretScanner::new();
-    let findings = scanner
-        .redact_safe_strings(&findings.to_vec())
-        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
-    let triage = scanner
-        .redact_safe_strings(triage)
-        .map_or_else(|_| HashMap::new(), |(safe, _)| safe);
-    scanner
-        .redact_safe(&engine::export_sarif(&findings, &triage))
-        .0
-}
-
 /// Writes the report of the findings that are still reported to the path in the dialog.
 pub(super) fn export_action(app: &mut App) {
     let Some(root) = root_of(&app.code_review) else {
@@ -895,7 +881,7 @@ pub(super) fn export_action(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let text = sarif_report(&findings, &triage);
+                let text = protect::safe_review_sarif(&findings, &triage, None);
                 let jail = WorkspaceRoot::open(&root).map_err(|e| e.to_string())?;
                 jail.write_bytes_atomic(&rel, text.as_bytes())
                     .map_err(|e| format!("{rel}: {e}"))?;
@@ -1052,33 +1038,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    #[test]
-    fn the_sarif_report_masks_a_credential_header_quoted_by_a_finding() {
-        let text = sarif("t", "a.js", "r").replace(
-            r#""text":"m""#,
-            r#""text":"sent Authorization: Bearer opaquecredentialvalue""#,
-        );
-        let findings = engine::parse_sarif(&text, None).unwrap().findings;
-        let report = sarif_report(&findings, &HashMap::new());
-        assert!(
-            report.contains("sent Authorization: Bearer [REDACTED]"),
-            "{report}"
-        );
-        assert!(!report.contains("opaquecredential"), "{report}");
-    }
-
-    #[test]
-    fn the_sarif_report_masks_a_quoted_member_the_file_would_escape() {
-        let text = sarif("t", "a.js", "r").replace(
-            r#""text":"m""#,
-            r#""text":"body {\"password\": \"Zq7Lm2Xa4Kp9\"} returned""#,
-        );
-        let findings = engine::parse_sarif(&text, None).unwrap().findings;
-        let report = sarif_report(&findings, &HashMap::new());
-        serde_json::from_str::<serde_json::Value>(&report).unwrap();
-        assert!(!report.contains("Zq7Lm2Xa4Kp9"), "{report}");
-    }
-
     fn sarif(tool: &str, file: &str, rule: &str) -> String {
         format!(
             r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"{tool}","rules":[]}}}},"results":[{{"ruleId":"{rule}","level":"warning","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"{file}"}},"region":{{"startLine":1}}}}}}]}}]}}]}}"#
@@ -1087,7 +1046,7 @@ mod tests {
 
     fn import(
         root: &Path,
-        range: Option<(String, String)>,
+        range: Option<Range>,
         store: &domain::WorkspaceStore,
         rel: &str,
         text: &str,
@@ -1143,7 +1102,7 @@ mod tests {
         let dir = repo("range");
         let db = tempfile::tempdir().unwrap();
         let store = domain::WorkspaceStore::open(db.path().join("w.db")).unwrap();
-        let range = Some(("HEAD~1".to_string(), "HEAD".to_string()));
+        let range = Some(("HEAD~1".to_string(), Some("HEAD".to_string())));
         let loaded = import(
             &dir,
             range.clone(),
@@ -1229,7 +1188,7 @@ mod tests {
         let scan = |at| {
             load_blocking(
                 dir.path(),
-                Some(("start".into(), "HEAD".into())),
+                Some(("start".into(), Some("HEAD".into()))),
                 Some(&store),
                 true,
                 &AtomicBool::new(false),
