@@ -15,6 +15,7 @@ use agent::{
     ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
     tool_reaches_target,
 };
+use policy::stop::Reach;
 use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
 use weft::Proxy;
@@ -307,11 +308,20 @@ const fn turn_notice(reason: FinishReason) -> Option<(&'static str, &'static str
         FinishReason::Answered | FinishReason::GoalAchieved => {
             Some(("agent.notify.done", "agent.notify.done_body"))
         }
-        FinishReason::GoalImpossible | FinishReason::TurnLimit | FinishReason::CutOff => {
-            Some(("agent.notify.early", "agent.notify.why"))
-        }
+        FinishReason::GoalImpossible
+        | FinishReason::TurnLimit
+        | FinishReason::CutOff
+        | FinishReason::ScopeEnded => Some(("agent.notify.early", "agent.notify.why")),
         FinishReason::Error => Some(("agent.notify.failed", "agent.notify.why")),
         FinishReason::Cancelled => None,
+    }
+}
+
+/// How a run that ended for `reason` ended, when `stop` was made since it began.
+fn finish_reason(reason: StopReason, stop: Option<Reach>) -> FinishReason {
+    match (reason, stop) {
+        (StopReason::Cancelled, Some(Reach::Sending)) => FinishReason::ScopeEnded,
+        (reason, _) => reason.into(),
     }
 }
 
@@ -879,6 +889,7 @@ async fn run_autonomous_task(req: RunRequest) {
         plan,
         cancel,
     } = req;
+    let began = policy::stop::Ticket::now();
     let policy = host.scope.lock().await.for_operator();
     let pacer = Arc::new(host.pacer.lock().await.clone());
     let listener = host.proxy.lock().await.as_ref().map(|p| {
@@ -1046,7 +1057,7 @@ async fn run_autonomous_task(req: RunRequest) {
             }
             AgentEntry::Finished {
                 at_ms: now_ms(),
-                reason: summary.stop_reason.into(),
+                reason: finish_reason(summary.stop_reason, began.stopped_by()),
                 detail,
             }
         }
@@ -1152,6 +1163,14 @@ mod tests {
             Some("/goal check IDOR")
         );
         assert_eq!(last_user_text(&entries[2..]), None);
+    }
+
+    #[test]
+    fn a_turn_its_signed_scope_stopped_is_told_and_one_the_person_stopped_is_not() {
+        let told = |stop| turn_notice(finish_reason(StopReason::Cancelled, stop)).is_some();
+        assert!(told(Some(Reach::Sending)));
+        assert!(!told(Some(Reach::Everything)));
+        assert!(!told(None), "its own Stop button");
     }
 
     #[test]

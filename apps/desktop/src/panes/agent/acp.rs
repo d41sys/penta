@@ -1620,10 +1620,15 @@ pub fn always_allow_permission(app: &mut App, key: String) {
     respond_permission(app, key, Some(option));
 }
 
-/// Answers the permission `key` the agent asked the operator with `option_id` (`None` denies).
+/// Answers the permission `key` the agent asked the operator with `option_id` (`None` denies). A
+/// yes is held to the scope as it is now: it may have ended or been replaced while the card
+/// waited, and the agent is then told no.
 pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>) {
     app.agent.acp.permissions.retain(|p| p.key != key);
     sync(app);
+    let Some(host) = app.host.clone() else {
+        return;
+    };
     let runtime = Arc::clone(&app.agent.acp.runtime);
     app.spawn(
         async move {
@@ -1640,10 +1645,27 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
                     .remove(&key)
                     .ok_or_else(|| NOT_WAITING.to_string())?
             };
+            let allows = request
+                .options
+                .iter()
+                .any(|o| Some(&o.option_id) == option_id.as_ref() && o.kind.starts_with("allow"));
+            let scope = host.scope.lock().await.clone();
+            let refused = match evaluate_acp_tool_call(&scope, &request.tool_call) {
+                PolicyDecision::Deny { reason } if allows => Some(reason),
+                _ => None,
+            };
+            let option = if refused.is_some() {
+                request
+                    .option_of_kind("reject_once")
+                    .or_else(|| request.option_of_kind("reject_always"))
+            } else {
+                option_id.as_deref()
+            };
             client
-                .respond_permission(&request.request_id, option_id.as_deref())
+                .respond_permission(&request.request_id, option)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            refused.map_or(Ok(()), |reason| Err(format!("{NOW_REFUSED}{reason}")))
         },
         |app, _, result| {
             if let Err(err) = result {
@@ -1656,6 +1678,7 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
 
 const NOT_WAITING: &str = "That tool call is no longer waiting.";
 const NOT_OFFERED: &str = "The agent did not offer option ";
+const NOW_REFUSED: &str = "Not allowed: ";
 const NOT_STARTED: &str = "No ACP agent is running. Start a session first.";
 const NOT_RUNNING: &str = "No ACP agent is running.";
 
@@ -1668,6 +1691,9 @@ fn say(app: &App, err: &str) -> String {
         _ => {
             if let Some(id) = err.strip_prefix(NOT_OFFERED) {
                 return app.format("agent.gate.not_offered", &[("id", &id)]);
+            }
+            if let Some(reason) = err.strip_prefix(NOW_REFUSED) {
+                return app.format("agent.gate.now_refused", &[("reason", &reason)]);
             }
             err.strip_prefix("No ACP agent '")
                 .and_then(|w| w.strip_suffix("' is linked."))

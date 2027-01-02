@@ -1744,6 +1744,14 @@ fn a_retest_asks_to_notify_and_ends_as_its_verdict_says() {
         (RetestVerdict::AuthFailed, End::Failed),
         (RetestVerdict::ExecutionFailed, End::Failed),
     ] {
-        assert_eq!(retest_end(verdict.as_str()), end, "{verdict:?}");
+        assert_eq!(
+            retest_end(None, Some(verdict.as_str())),
+            Some(end),
+            "{verdict:?}"
+        );
     }
+    use policy::stop::Reach;
+    assert_eq!(retest_end(None, None), Some(End::Failed));
+    assert_eq!(retest_end(Some(Reach::Sending), None), Some(End::Stopped));
+    assert_eq!(retest_end(Some(Reach::Everything), None), None);
 }

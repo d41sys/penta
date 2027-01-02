@@ -711,6 +711,50 @@ fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
 }
 
 #[test]
+fn a_yes_on_an_acp_card_after_the_signed_scope_stopped_holding_tells_the_agent_no() {
+    let (mut rt, shots, log) = acp_asking(
+        "acp-scope-ended",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "curl", "kind": "execute",
+            "rawInput": { "command": "curl http://127.0.0.1:9/" },
+        }),
+    );
+    let host = rt.state().host.clone().unwrap();
+    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], Vec::new(), true);
+    host.runtime()
+        .block_on(async { *host.scope.lock().await = scope.clone() });
+    send(&mut rt, &shots, "fetch it");
+    until(&mut rt, "the approval card", |a| {
+        !a.agent.acp.permissions.is_empty()
+    });
+    let ended = scope.with_signed_scope(
+        &host.workspace_dir,
+        Err::<Option<String>, _>("its data is gone"),
+    );
+    host.runtime()
+        .block_on(async { *host.scope.lock().await = ended });
+    let yes = rt.state().agent.acp.permissions[0]
+        .options
+        .iter()
+        .position(|o| o.kind == "allow_once")
+        .unwrap();
+    step(
+        &mut rt,
+        &shots,
+        &format!("tick 100\nsettle\npress agent-acp-perm-opt-{yes}\ntick 100"),
+    );
+    let told = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|l| l["id"] == 901 && l.get("result").is_some())
+    };
+    until(&mut rt, "the answer", |_| told().is_some());
+    assert_eq!(told().unwrap()["result"]["outcome"]["optionId"], "no");
+}
+
+#[test]
 fn always_allow_on_an_acp_card_is_saved_with_the_chat() {
     let (mut rt, shots, _log) = acp_asking(
         "acp-saved",
