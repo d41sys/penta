@@ -179,8 +179,21 @@ impl Default for AuthzSettings {
     }
 }
 
+/// A recorded request chosen in another tool, with what the options may leave it out by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub id: i64,
+    pub method: String,
+    /// `host:port` as recorded.
+    pub host: String,
+}
+
+/// The methods a run sends when those that change things are not allowed.
+const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+
 #[derive(Debug, Clone, Default)]
 pub struct AuthzRunSpec {
+    /// Only these, when any: the hosts, the methods and the limit hold for them too.
     pub traffic_ids: Vec<i64>,
     pub hosts: Vec<String>,
     pub limit: usize,
@@ -1070,30 +1083,30 @@ fn run_records(
     spec: &AuthzRunSpec,
     config: &AuthzConfig,
 ) -> Result<Vec<TrafficRecord>, String> {
+    let methods = if config.include_unsafe_methods {
+        Vec::new()
+    } else {
+        SAFE_METHODS.map(String::from).to_vec()
+    };
+    let hosts = (!spec.hosts.is_empty()).then(|| spec.hosts.clone());
     let filter = if spec.traffic_ids.is_empty() {
         TrafficQueryFilter {
-            hosts: (!spec.hosts.is_empty()).then(|| spec.hosts.clone()),
+            hosts,
             tools: vec![TrafficTool::Proxy],
             status_classes: vec![2],
             hide_extensions: STATIC_EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
-            methods: if config.include_unsafe_methods {
-                Vec::new()
-            } else {
-                vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]
-            },
+            methods,
             ..TrafficQueryFilter::default()
         }
     } else {
         TrafficQueryFilter {
             ids: Some(spec.traffic_ids.clone()),
+            hosts,
+            methods,
             ..TrafficQueryFilter::default()
         }
     };
-    let limit = if spec.traffic_ids.is_empty() {
-        spec.limit.clamp(1, MAX_RUN_EXCHANGES)
-    } else {
-        spec.traffic_ids.len().min(MAX_RUN_EXCHANGES)
-    };
+    let limit = spec.limit.clamp(1, MAX_RUN_EXCHANGES);
     let mut out = Vec::new();
     while out.len() < limit {
         let page = store
@@ -1488,6 +1501,8 @@ pub struct State {
     vault_busy: bool,
     // Batch run state
     limit_text: String,
+    /// The recorded requests a run is limited to, chosen in another tool. None: History's.
+    only: Vec<Picked>,
     active_control: Option<Arc<AttackControl>>,
     latest_run: Option<AuthzRunSummary>,
     // Results matrix & filters
@@ -1523,6 +1538,33 @@ impl State {
     pub(crate) fn running(&self) -> bool {
         self.active_control.is_some()
     }
+
+    pub(crate) fn only_ids(&self) -> Vec<i64> {
+        self.only.iter().map(|picked| picked.id).collect()
+    }
+}
+
+impl State {
+    /// The most requests a run checks, as the options say.
+    fn run_limit(&self) -> usize {
+        self.limit_text
+            .trim()
+            .parse::<usize>()
+            .map_or(50, |n| n.clamp(1, MAX_RUN_EXCHANGES))
+    }
+
+    /// How many of the requests chosen in another tool a run checks: [`run_records`] leaves out
+    /// the rest.
+    fn only_checked(&self) -> usize {
+        let hosts = parse_hosts(&self.saved.host_filter);
+        let any_method = self.saved.config.include_unsafe_methods;
+        self.only
+            .iter()
+            .filter(|picked| hosts.is_empty() || hosts.contains(&picked.host))
+            .filter(|picked| any_method || SAFE_METHODS.contains(&picked.method.as_str()))
+            .count()
+            .min(self.run_limit())
+    }
 }
 
 impl Default for State {
@@ -1544,6 +1586,7 @@ impl Default for State {
             vault_secret_value: String::new(),
             vault_busy: false,
             limit_text: "50".to_string(),
+            only: Vec::new(),
             active_control: None,
             latest_run: None,
             results: Vec::new(),
@@ -1825,21 +1868,24 @@ fn store_vault_secret(app: &mut App) {
     );
 }
 
+/// Show this tool with its next run limited to the recorded requests `picked`. Nothing is sent
+/// until the person starts the run.
+pub fn take_requests(app: &mut App, act: &mut Act, picked: Vec<Picked>) {
+    app.authz.only = picked;
+    app.authz.tab = SubTab::Matrix;
+    app.open_pane(act, Pane::Authz);
+}
+
 fn start_batch_check(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     if app.authz.active_control.is_some() {
         return;
     }
-    let limit = app
-        .authz
-        .limit_text
-        .trim()
-        .parse::<usize>()
-        .map_or(50, |n| n.clamp(1, MAX_RUN_EXCHANGES));
+    let limit = app.authz.run_limit();
     app.authz.limit_text = limit.to_string();
     let hosts = parse_hosts(&app.authz.saved.host_filter);
     let spec = AuthzRunSpec {
-        traffic_ids: Vec::new(),
+        traffic_ids: app.authz.only.iter().map(|picked| picked.id).collect(),
         hosts,
         limit,
     };
@@ -2070,7 +2116,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         SubTab::Identities => identities::tab(app, cx, size, width),
         SubTab::Options => options::tab(app, cx, size),
     };
-    col().key("authz-pane").w_full().h_full().child(body)
+    // On every tab: requests are taken before an identity is added, too.
+    col()
+        .key("authz-pane")
+        .w_full()
+        .h_full()
+        .children(matrix::only_bar(app, cx))
+        .child(body)
 }
 
 /// `el` opens the message menu for `msg` on a right press.
@@ -3072,6 +3124,43 @@ mod tests {
         let picked = run_records(&host.store, &spec, &AuthzConfig::default()).unwrap();
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].path, "/api/orders/1");
+
+        // Chosen requests are checked whatever tool sent them; the options hold for them too,
+        // and the tool says beforehand how many are left.
+        let chosen: Vec<Picked> = host
+            .store
+            .list_site_exchanges()
+            .unwrap()
+            .into_iter()
+            .map(|row| Picked {
+                id: row.id,
+                method: row.method,
+                host: row.host,
+            })
+            .collect();
+        for (hosts, limit, left) in [
+            ("", "50", 4),
+            ("", "3", 3),
+            ("other.test:443", "50", 0),
+            ("shop.test:443", "50", 4),
+        ] {
+            let state = State {
+                only: chosen.clone(),
+                limit_text: limit.into(),
+                saved: AuthzSettings {
+                    host_filter: hosts.into(),
+                    ..AuthzSettings::default()
+                },
+                ..State::default()
+            };
+            let spec = AuthzRunSpec {
+                traffic_ids: state.only_ids(),
+                hosts: parse_hosts(hosts),
+                limit: state.run_limit(),
+            };
+            let run = run_records(&host.store, &spec, &state.saved.config).unwrap();
+            assert_eq!((run.len(), state.only_checked()), (left, left), "{hosts}");
+        }
 
         host.set_authz_live(false).await.unwrap();
         assert!(!host.authz.is_on());
