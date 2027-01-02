@@ -657,7 +657,8 @@ pub fn composer(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
     let foot = row()
         .w_full()
         .gap(tk.gap)
-        .align(Align::Center)
+        // Beside the last row of a toolbar that wraps, so it stays in the field's corner.
+        .align(Align::End)
         .pad_xy(space::SM, space::SM)
         .child(toolbar(app, cx, column).w(0.0).grow(1.0).min_w(0.0))
         .child(action.shrink(0.0));

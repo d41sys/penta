@@ -1290,7 +1290,7 @@ fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
         .roles
         .set(agent::ModelRole::Small, Some("p-b".to_string()));
     let folder = workspace("explain-small", settings);
-    let (mut rt, _shots) = open(&folder);
+    let (mut rt, shots) = open(&folder);
     let id = recorded(&rt);
     rt.update(|app, _| ask_agent(app, id, Agent::Explain));
     until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
@@ -1298,7 +1298,7 @@ fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
     assert!(seen.lock().unwrap().is_empty(), "it was sent unasked");
     let named = super::side::outside_model(rt.state());
     assert_eq!(named.as_deref(), Some("model-b (Fake p-b)"));
-    step(&mut rt, "size 480 820\ntick 100\nsettle");
+    step(&mut rt, &shots, "size 480 820\ntick 100\nsettle");
     let empty = rt.rect_of("agent-side-empty").unwrap();
     let chip = rt.rect_of("agent-side-attached").unwrap();
     assert!(empty.y + empty.h <= chip.y, "{empty:?} {chip:?}");
