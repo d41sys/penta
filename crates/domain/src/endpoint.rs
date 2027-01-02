@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::path_fold::{Segment, render_path};
@@ -20,7 +21,7 @@ use crate::text_enum::text_enum;
 /// module's note on what re-keying can do.
 pub const KEY_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scheme {
     Http,
     Https,
@@ -56,7 +57,7 @@ impl Scheme {
 }
 
 /// The server an endpoint is on, the host in lower case and without a last dot.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Server {
     pub scheme: Scheme,
     pub host: String,
@@ -101,7 +102,7 @@ impl std::fmt::Display for Server {
 }
 
 /// Which operation of a GraphQL or JSON-RPC endpoint. A client's own name for it is no part.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Operation(String);
 
 /// Longest operation key kept as it is; a longer one is kept as its hash.
@@ -222,7 +223,7 @@ impl serde::Serialize for SubjectId {
 }
 
 /// One operation on a server. Two are equal when their canonical keys are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointKey {
     pub(crate) server: Option<Server>,
     pub(crate) method: String,
@@ -231,6 +232,8 @@ pub struct EndpointKey {
     /// As compared: `/users/{}`.
     pub(crate) shape: String,
     pub(crate) operation: Option<Operation>,
+    /// Not written out: the endpoint of a request has none.
+    #[serde(skip)]
     pub(crate) source: Option<RouteSource>,
     /// The path as it was first sent, kept to work keys out again, and only when nothing of it
     /// was folded or cut. Never compared.

@@ -49,7 +49,10 @@ mod mcp_servers;
 pub mod model_view;
 mod next_data;
 pub mod oast;
+mod oast_answer;
 pub mod oast_dns;
+mod oast_hit;
+pub mod oast_server;
 pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
@@ -227,9 +230,14 @@ pub use login::{
     strip_all_sessions, test_login, two_rules_named, unsafe_to_follow,
 };
 pub use oast::{
-    OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
-    reachable_callback_addr, start_loopback_oast_catcher, start_oast_catcher,
+    OAST_IDENTIFIER_LEN, RunningOastCatcher, generate_oast_identifier, reachable_callback_addr,
+    start_loopback_oast_catcher, start_oast_catcher,
 };
+pub use oast_answer::{
+    Answer, AnswerError, MAX_ANSWER_BODY_BYTES, MAX_ANSWER_HEADERS, MAX_REDIRECT_STEPS, Redirect,
+    answers, set_answer,
+};
+pub use oast_hit::shown_received;
 pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
     extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts_with_context,

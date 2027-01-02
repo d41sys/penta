@@ -1,0 +1,21 @@
+== called
+tick 200
+settle
+== many-facts
+press collaborator-hit-row-1
+tick 200
+settle
+== dns-facts
+press collaborator-detail-hide
+tick 100
+settle
+press collaborator-hit-row-2
+tick 200
+settle
+== mail-facts
+press collaborator-detail-hide
+tick 100
+settle
+press collaborator-hit-row-3
+tick 200
+settle

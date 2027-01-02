@@ -82,6 +82,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/callbacks.rs"]
+mod callbacks;
 mod common;
 #[path = "common/fill.rs"]
 mod fill;
@@ -292,6 +294,17 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     pane_seed::seed_panes(&folder);
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    // The payload of a scan that is over: what the Collaborator page's request carries.
+    store
+        .add_oast_payloads(&[domain::OastPayload {
+            id: "lintpayload000000001".to_string(),
+            created_at_ms: 1,
+            server: String::new(),
+            run: "earlier scan".to_string(),
+            probe_json: String::new(),
+            settled: false,
+        }])
+        .unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
     // Its upstream rules, certificate and passthrough host name no host another case sends to.
     let listener = serde_json::json!({
@@ -545,6 +558,7 @@ fn run(
     match case {
         "scope.seeded" => seed_signed_scope(&folder),
         "extensions.seeded" => seed_parsed_plugin(&folder),
+        "collaborator.called" => callbacks::seed_callbacks(&folder),
         _ => {}
     }
     let dir = folder.parent().unwrap().join("trees");
@@ -746,7 +760,7 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
 /// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
 /// not parse, for the notices only that state shows; one with a `<id>.judged.pages` file over
 /// findings a person judged and a newer result disagrees on; one with a `<id>.seeded.pages` file
-/// over what [`run`] seeds for that case alone.
+/// over what [`run`] seeds for that case alone, `<id>.called.pages` over callbacks of every kind.
 fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
     // Settings opens from its shortcut; a pane from the command palette.
     let setup = if id == "settings" {
@@ -768,6 +782,7 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
             (id.to_string(), false),
             (format!("{id}.unreadable"), true),
             (format!("{id}.judged"), false),
+            (format!("{id}.called"), false),
             (format!("{id}.seeded"), false),
         ] {
             let pages = pane_pages(&name);

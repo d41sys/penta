@@ -87,6 +87,8 @@ pub struct Message {
     pub record: Option<i64>,
     /// How an unread message's request is had when its record is gone, if it can be.
     pub again: Option<Again>,
+    /// It was made again, by tags that make another value each time: nobody sent it as it is.
+    pub remade: bool,
     /// The tool the message comes from, as Organizer names it ("Proxy", "Repeater").
     pub source: String,
 }
@@ -103,6 +105,7 @@ impl Message {
             response: (!d.response_text.is_empty()).then(|| d.response_text.clone()),
             record: Some(d.record.id),
             again: None,
+            remade: false,
             source: source.to_string(),
         }
     }
@@ -136,6 +139,7 @@ impl Message {
             response,
             record: None,
             again: None,
+            remade: false,
             source: source.to_string(),
         }
     }
@@ -151,6 +155,7 @@ impl Message {
             response: d.response_raw.clone(),
             record: d.item.source_traffic_id,
             again: None,
+            remade: false,
             source: "Organizer".to_string(),
         }
     }
@@ -507,6 +512,11 @@ pub fn send_read(app: &mut App, act: &mut Act, to: Pane, msg: &Message, part: Pa
     });
 }
 
+/// Read `msg` if it needs it, then open a new finding on it.
+pub fn record_issue(app: &mut App, act: &mut Act, msg: &Message) {
+    with_read(app, act, msg, Part::Request, findings::record_issue);
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", shell_escape(value))
 }
@@ -691,11 +701,10 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
         notes.push(MenuOption::separator());
     }
     let for_issue = Rc::clone(&msg);
-    notes.push(MenuOption::new(app.text("message.record_issue")).on_press(
-        move |s: &mut App, act| {
-            with_read(s, act, &for_issue, Part::Request, findings::record_issue);
-        },
-    ));
+    notes.push(
+        MenuOption::new(app.text("message.record_issue"))
+            .on_press(move |s: &mut App, act| record_issue(s, act, &for_issue)),
+    );
     items.push(MenuOption::separator());
     items.push(MenuOption::new(app.text("message.annotate")).submenu(notes));
     if let Some((paint, current)) = highlight {

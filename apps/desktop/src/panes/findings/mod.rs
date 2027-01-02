@@ -677,6 +677,15 @@ pub fn record_issue(app: &mut App, act: &mut Act, msg: &Message) {
     app.open_pane(act, Pane::Findings);
 }
 
+/// The description in the form that is open.
+#[cfg(test)]
+pub fn drafted(app: &App) -> Option<&str> {
+    app.findings
+        .draft
+        .as_ref()
+        .map(|draft| draft.summary.as_str())
+}
+
 /// Open Findings on the issue `id` and select it.
 pub fn show_finding(app: &mut App, act: &mut Act, id: &str) {
     reveal(app, act, Reveal::Finding(id.to_string()));

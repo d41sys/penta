@@ -6,7 +6,8 @@ mod ai_app;
 mod detail;
 mod host;
 pub(crate) use ai_app::open_for as test_as_ai_app;
-pub(crate) use host::ScanRegistry;
+pub(crate) use host::{ScanRegistry, request_from_traffic};
+pub(crate) use model::check_key;
 #[cfg(test)]
 mod account_tests;
 mod model;
@@ -605,6 +606,7 @@ mod tests {
             vault: protect::AgentVaultBroker::ephemeral(),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
+            callback_server: None,
         };
         (deps, dir)
     }
