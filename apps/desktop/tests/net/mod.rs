@@ -73,6 +73,12 @@ pub fn echo_server() -> u16 {
                         said.len()
                     )
                 };
+                // An answer that breaks off: the connection closes before all of it came.
+                let reply = if target.starts_with("/cut") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 900\r\nConnection: close\r\n\r\ndata: {\"order\": 41}\n\ndata: {\"ord".to_string()
+                } else {
+                    reply
+                };
                 let _ = reader.get_mut().write_all(reply.as_bytes());
             });
         }

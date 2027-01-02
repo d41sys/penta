@@ -4,7 +4,7 @@
 use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 
-use super::{upstream, workspace_page};
+use super::{reach, upstream, workspace_page};
 use crate::App;
 use crate::shell::host::ProxyPage;
 use crate::shell::{icons, system_proxy};
@@ -33,17 +33,47 @@ pub(super) fn load_proxy(app: &mut App) {
     app.scope.proxy_error = None;
     app.spawn(host.proxy_page(), |app, _, result| match result {
         Ok(page) => {
-            // The listener takes loopback only: a saved address that is not is replaced on Save.
-            let saved = &page.settings.bind_address;
-            app.scope.bind_input = match saved.parse::<std::net::IpAddr>() {
-                Ok(ip) if ip.is_loopback() => saved.clone(),
-                _ => LOOPBACK.to_string(),
-            };
-            app.scope.port_input = page.settings.port.to_string();
+            // Read again under a person who is typing, it leaves what they typed.
+            let typing = app.scope.proxy.as_ref().is_some_and(|was| {
+                app.scope.port_input != was.settings.port.to_string()
+                    || app.scope.bind_input != shown_address(&was.settings.bind_address)
+            });
+            if !typing {
+                app.scope.bind_input = shown_address(&page.settings.bind_address);
+                app.scope.port_input = page.settings.port.to_string();
+            }
             app.scope.proxy = Some(page);
         }
-        Err(e) => app.scope.proxy_error = Some(e.to_string()),
+        Err(e) => {
+            app.scope.proxy = None;
+            app.scope.proxy_error = Some(e.to_string());
+        }
     });
+}
+
+/// The listener takes loopback only: a saved address that is not is replaced on Save.
+fn shown_address(saved: &str) -> String {
+    match saved.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => saved.to_string(),
+        _ => LOOPBACK.to_string(),
+    }
+}
+
+/// The saved network settings, or what is allowed of them, changed other than through this
+/// page: the running proxy takes them, and the page shows them if it was read.
+pub(crate) fn network_changed(app: &mut App) {
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    let traffic = host.traffic();
+    app.spawn(async move { traffic.reapply().await }, |app, _, res| {
+        if let Err(e) = res {
+            app.toast(Tone::Danger, e);
+        }
+    });
+    if app.scope.proxy.is_some() || app.scope.proxy_error.is_some() {
+        load_proxy(app);
+    }
 }
 
 /// Put proxy settings that cannot be read back to the defaults.
@@ -55,7 +85,7 @@ fn reset_proxy(app: &mut App) {
                 Tone::Success,
                 app.text("settings.network.proxy_settings_were_reset"),
             );
-            load_proxy(app);
+            network_changed(app);
         }
         Err(e) => app.toast(Tone::Danger, e),
     });
@@ -513,7 +543,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     )
                     .key("settings-proxy-error")
                     .color(t.colors.danger)
-                    .max_lines(3)
+                    .max_lines(6)
                     .grow(1.0)
                     .min_w(0.0),
                 )
@@ -586,7 +616,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let s = &app.scope;
     let listener = s.listener_dirty();
     let identity = s.workspace_page.identity_dirty();
-    let dirty = listener || identity || upstream::port_dirty(app);
+    let dirty = listener || identity || upstream::port_dirty(app) || reach::limits_dirty(app);
     Some(page::footer(
         cx,
         page::status_text(
@@ -613,6 +643,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                     save_listener(s);
                 }
                 upstream::save_port(s);
+                reach::save_limits(s);
                 workspace_page::save_identity(s);
             })
             .build(cx),

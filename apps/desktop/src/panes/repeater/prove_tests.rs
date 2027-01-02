@@ -396,6 +396,7 @@ fn answered(rt: &mut Runtime<App>, body: &str) {
             duration_ms: 1,
             version: Some(HttpVersion::Http11),
             reused: Some(false),
+            cut: None,
             restored: Restored::Live,
         };
         tab.sends.push(Sent {

@@ -208,6 +208,37 @@ async fn in_scope_request_is_sent_and_recorded_out_of_scope_is_refused() -> Test
 }
 
 #[tokio::test]
+async fn an_answer_that_broke_off_is_called_cut() -> TestResult {
+    let h = Harness::new("cut")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 90\r\nconnection: close\r\n\r\ndata: start",
+                )
+                .await;
+        }
+    });
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/") }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["status_code"], 200);
+    assert_eq!(out["body_truncated"], true);
+    let why = out["body_cut"].as_str().ok_or("body_cut")?;
+    assert!(why.contains("only the start of the body came"), "{why}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn non_get_needs_an_approval_rule_and_the_passive_lock_wins() -> TestResult {
     let h = Harness::new("approval")?;
     let (port, seen) = target().await?;

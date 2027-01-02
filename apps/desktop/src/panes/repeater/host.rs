@@ -33,6 +33,8 @@ pub struct StoredResponse {
     pub body: Vec<u8>,
     /// The body decoded to text; empty when it is binary.
     pub body_text: String,
+    /// Why the body is only the start of the answer.
+    pub cut: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -208,6 +210,9 @@ impl Host {
                 let body_text =
                     decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &body);
                 Ok(Some(StoredResponse {
+                    cut: record
+                        .response_body_cut()
+                        .then(|| record.state_reason.clone()),
                     status: record.status_code,
                     headers,
                     body,

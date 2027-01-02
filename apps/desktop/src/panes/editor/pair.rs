@@ -338,6 +338,7 @@ pub struct Half<'a> {
     overlays: Vec<El<App>>,
     render: Option<El<App>>,
     held: Option<(&'a str, &'a [u8])>,
+    foot: Option<El<App>>,
 }
 
 /// A half's message menu: its model (the caller's) and the items, built only while it is open.
@@ -363,6 +364,7 @@ impl<'a> Half<'a> {
             overlays: Vec::new(),
             render: None,
             held: None,
+            foot: None,
         }
     }
 
@@ -486,6 +488,12 @@ impl<'a> Half<'a> {
     /// Something that floats over the half (a popover its actions open).
     pub fn overlay(mut self, overlay: Option<El<App>>) -> Self {
         self.overlays.extend(overlay);
+        self
+    }
+
+    /// What stays under the half's text while that scrolls: a note on the whole message.
+    pub fn foot(mut self, foot: Option<El<App>>) -> Self {
+        self.foot = foot;
         self
     }
 
@@ -916,6 +924,7 @@ fn side(
         overlays,
         render,
         held,
+        foot,
     } = half;
     let title = title.unwrap_or_else(|| which.title().to_string());
     let mode = state.mode(which);
@@ -1042,7 +1051,8 @@ fn side(
             lines
                 .then(|| ui::divider(cx.theme()).shrink(0.0))
                 .into_iter()
-                .chain([body.w_full().grow(1.0).min_h(0.0)]),
+                .chain([body.w_full().grow(1.0).min_h(0.0)])
+                .chain(foot),
         )
         .build(cx.theme())
         .children(overlays)

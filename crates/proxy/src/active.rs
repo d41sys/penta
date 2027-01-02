@@ -1013,7 +1013,12 @@ impl<'a> Scan<'a, '_> {
             Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
                 return Err(UntestedReason::NotSent);
             }
-            Err(ReplayError::Dns(_) | ReplayError::Transport(_) | ReplayError::Http2(_)) => {
+            Err(
+                ReplayError::Dns(_)
+                | ReplayError::Transport(_)
+                | ReplayError::TimedOut(_)
+                | ReplayError::Http2(_),
+            ) => {
                 return Err(UntestedReason::NoAnswer);
             }
         };
@@ -1024,6 +1029,12 @@ impl<'a> Scan<'a, '_> {
             self.ctx
                 .pacer
                 .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
+        }
+        // What a check looks for may be in the part that never came. A longer answer than is
+        // read is judged on its start, as any body over the limit below.
+        if resp.broke_off() {
+            self.unanswered = Some(resp.traffic_id);
+            return Err(UntestedReason::NoAnswer);
         }
         let mut body = resp.body_utf8;
         if body.len() > MAX_BODY_FOR_ANALYSIS {

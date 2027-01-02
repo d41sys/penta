@@ -58,6 +58,10 @@ pub struct RaceAttemptOutcome {
     pub error: Option<String>,
     #[serde(default)]
     pub timed_out: bool,
+    /// `error` is why the body is only the start of the answer: the status came, and what came
+    /// is in History.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,7 +232,8 @@ async fn run_race_burst_with_config_now(
                     body_len: resp.body.len(),
                     duration_ms: resp.duration_ms,
                     traffic_id: resp.traffic_id,
-                    error: None,
+                    cut: resp.cut.is_some(),
+                    error: resp.cut.map(|cut| cut.to_string()),
                     timed_out: false,
                 },
                 Ok(Err(err)) => RaceAttemptOutcome {
@@ -243,6 +248,7 @@ async fn run_race_burst_with_config_now(
                     traffic_id: err.traffic_id().unwrap_or(0),
                     error: Some(err.to_string()),
                     timed_out: false,
+                    cut: false,
                 },
                 Err(_) => RaceAttemptOutcome {
                     index: idx,
@@ -253,6 +259,7 @@ async fn run_race_burst_with_config_now(
                     traffic_id: 0,
                     error: Some(format!("request timed out after {timeout_ms}ms")),
                     timed_out: true,
+                    cut: false,
                 },
             }
         }));
@@ -276,6 +283,7 @@ async fn run_race_burst_with_config_now(
                 traffic_id: 0,
                 error: Some(format!("race worker panicked: {join_err}")),
                 timed_out: false,
+                cut: false,
             },
         };
         if outcome.error.is_some() {
@@ -403,6 +411,9 @@ pub struct LastByteOutcome {
     /// Time from releasing this request's last byte to the end of its response.
     pub response_ms: u64,
     pub error: Option<String>,
+    /// `error` is why the body broke off: the status came, and what came is in History.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 /// How a race's requests were released.
@@ -544,9 +555,9 @@ async fn run_last_byte_race_now(
     let targets: Vec<&RawTarget> = prepared.iter().map(|(t, _)| t).collect();
     if !options.race_over_http1
         && let Some((planned, dropped)) = race_h2::plan(requests, &targets)
-        && let Some((io, cert_error)) = targets[0].connect_h2().await?
+        && let Some(link) = targets[0].connect_h2().await?
     {
-        let released = race_h2::run(io, cert_error, planned, timeout).await?;
+        let released = race_h2::run(link, planned, timeout).await?;
         over_h2 = Some((
             released.answers,
             RaceRelease::Http2 {
@@ -595,6 +606,7 @@ async fn run_last_byte_race_now(
                         traffic_id: None,
                         response_ms,
                         error: Some(why),
+                        cut: false,
                     });
                     continue;
                 }
@@ -610,9 +622,9 @@ async fn run_last_byte_race_now(
                     response_ms,
                     String::new(),
                 );
-                let (traffic_id, error) = match recorded {
-                    Ok(id) => (Some(id), None),
-                    Err(err) => (err.traffic_id(), Some(err.to_string())),
+                let (traffic_id, error, cut) = match recorded {
+                    Ok(id) => (Some(id), resp.cut.clone(), resp.cut.is_some()),
+                    Err(err) => (err.traffic_id(), Some(err.to_string()), false),
                 };
                 LastByteOutcome {
                     index,
@@ -621,6 +633,7 @@ async fn run_last_byte_race_now(
                     traffic_id,
                     response_ms,
                     error,
+                    cut,
                 }
             }
             Err(err) => LastByteOutcome {
@@ -630,6 +643,7 @@ async fn run_last_byte_race_now(
                 traffic_id: None,
                 response_ms,
                 error: Some(err),
+                cut: false,
             },
         };
         outcomes.push(outcome);
@@ -677,7 +691,7 @@ async fn release_last_bytes(
             |((conn, at), req)| async move {
                 let head_only = req.method.eq_ignore_ascii_case("HEAD");
                 let resp = conn
-                    .read_response(timeout, head_only)
+                    .read_answer(timeout, head_only)
                     .await
                     .map_err(|err| match err {
                         RawReadError::Timeout => "no response before the timeout".into(),
