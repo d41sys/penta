@@ -19,10 +19,10 @@ use tokio::net::{TcpListener, UdpSocket};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const ZONE: &str = "oast.test";
+pub(crate) const ZONE: &str = "oast.test";
 
 /// Send one A query for `name` to the catcher, as a resolver would.
-async fn lookup(dns: SocketAddr, name: &str) {
+pub(crate) async fn lookup(dns: SocketAddr, name: &str) {
     let mut msg = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         msg.push(u8::try_from(label.len()).unwrap_or(0));

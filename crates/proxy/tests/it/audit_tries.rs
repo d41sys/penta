@@ -391,7 +391,7 @@ async fn callbacks_that_cannot_be_read_leave_nothing_clean() -> TestResult {
     rusqlite::Connection::open(&db)?.execute_batch("DROP TABLE oast_callbacks;")?;
     assert_eq!(
         out_of_band(&store, format!("http://{app}/safe?q=1")).await?,
-        ["out_of_band_interaction unclear no_answer true"]
+        ["out_of_band_interaction unclear callbacks_unknown true"]
     );
     Ok(())
 }

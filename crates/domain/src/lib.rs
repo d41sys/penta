@@ -254,6 +254,10 @@ pub use store::{
     restore_backup, salvage_workspace, workspace_database,
 };
 pub use store::{
+    COLLABORATOR_SETTINGS_KEY, MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt,
+    OastCount, OastHit, OastPayload, OastRun, OastWritten,
+};
+pub use store::{
     Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
     ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
 };
@@ -365,6 +369,7 @@ mod tests {
                 "0042_traffic_device",
                 "0044_finding_evidence_index",
                 "0045_compressed_blobs",
+                "0046_oast_payloads",
             ]
         );
 
