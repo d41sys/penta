@@ -361,7 +361,7 @@ mod tests {
             (NotificationPermission::Granted, false),
         ] {
             rt.set_notification_permission(answer);
-            rt.update(|app, act| crate::panes::settings::open(app, act));
+            rt.update(crate::panes::settings::open);
             rt.frame();
             assert_eq!(rt.state().shell.job_ended.refused, said, "{answer:?}");
         }
