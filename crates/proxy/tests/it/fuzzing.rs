@@ -11,13 +11,14 @@ use domain::{HeaderList, WorkspaceStore};
 use policy::{
     EgressPacer, NoiseProfile, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec,
 };
-use proxy::active::AuditRequest;
+use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
 use proxy::calibrate::{AnswerFilter, Conditions};
 use proxy::discovery::{
     DiscoveryConfig, DiscoveryEvent, DiscoveryReport, Hidden, resume_content_discovery,
     run_content_discovery,
 };
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::jwt_attack::{JwtVariant, run_jwt_attack};
 use proxy::param_miner::{
     ParamLocation, ParamMinerConfig, ParamMinerReport, resume_param_miner, run_param_miner,
 };
@@ -1961,6 +1962,97 @@ async fn a_signed_scope_that_ends_stops_the_run_at_its_place() -> TestResult {
     let rest = resume_param_miner(&requests, &params, Some(*from), lab.ctx(), &two, |_| {}).await;
     assert_eq!(rest.ending, ScanEnding::Completed);
     assert_eq!(named(&rest), [("role", "status")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_audit_and_a_token_attack_say_that_their_signed_scope_ended() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let says = |words: Option<String>| words.is_some_and(|w| w.contains("ENG-3"));
+
+    let end = clock_ms()? + 1_500;
+    let mut lab = Lab::start(move |asked| {
+        // Two answers stand for the request as it is; the scope ends at the first probe.
+        if asked.before == 2 {
+            outlast(end);
+        }
+        page(200, "results")
+    })
+    .await?;
+    lab.policy = signed_until(&lab, dir.path(), end)?;
+    let report = run_active_audit(
+        &[get(lab.url("/search?q=1")), get(lab.url("/other?q=1"))],
+        &ActiveAuditConfig::default(),
+        lab.ctx(),
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(report.ending, ScanEnding::Stopped);
+    assert_eq!(lab.arrived(), 3);
+    assert!(report.untested.count(UntestedReason::Stopped) > 0);
+    assert_eq!(report.untested.count(UntestedReason::NotSent), 0);
+    assert!(says(report.warning));
+
+    let end = clock_ms()? + 1_500;
+    let mut lab = Lab::start(move |asked| {
+        if asked.target.contains("e30.e30.one") {
+            outlast(end);
+        }
+        page(200, "hello")
+    })
+    .await?;
+    lab.policy = signed_until(&lab, dir.path(), end)?;
+    let variants = ["one", "two", "three"].map(|id| JwtVariant {
+        id: id.into(),
+        description: String::new(),
+        token: format!("e30.e30.{id}"),
+    });
+    let token = "e30.e30.c2lnbmF0dXJl";
+    let report = run_jwt_attack(
+        &get(lab.url(&format!("/me?token={token}"))),
+        token,
+        &variants,
+        lab.ctx(),
+        &AttackControl::default(),
+    )
+    .await;
+    assert_eq!(report.results.len(), 1);
+    assert!(says(report.error));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_that_works_only_once_does_not_block_those_behind_it() -> TestResult {
+    let lab = Lab::start(|asked| {
+        if asked.target.starts_with("/item/5") {
+            return if asked.before == 0 {
+                page(200, "deleted")
+            } else {
+                page(404, "no such item")
+            };
+        }
+        if query(asked).contains_key("role") {
+            page(500, "broken")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let delete = AuditRequest {
+        method: "DELETE".into(),
+        ..get(lab.url("/item/5?a=1"))
+    };
+    let cfg = ParamMinerConfig {
+        confirmed: true,
+        ..query_of(&["one", "role"])
+    };
+    let report = lab.mine(&[delete, get(lab.url("/items?a=1"))], &cfg).await;
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(report.untested.count(UntestedReason::Unstable), 1);
+    assert_eq!(report.items_done, 1);
+    assert_eq!(named(&report), [("role", "status")]);
+    assert_eq!(report.warning, None);
     Ok(())
 }
 

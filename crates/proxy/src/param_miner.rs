@@ -854,6 +854,7 @@ pub async fn resume_param_miner(
                 plain: &mut left.plain,
                 barred: false,
                 changed: false,
+                used_up: false,
                 nothing: Vec::new(),
                 learned_at: 0,
                 repeats: false,
@@ -890,6 +891,10 @@ pub async fn resume_param_miner(
             named |= mined.named;
             if mined.changed {
                 changed.insert(left.request);
+            }
+            if mined.used_up {
+                left.missed = left.missed.or(Some(UntestedReason::Unstable));
+                break;
             }
             witness(&mut state.witnesses, &left, mined.unchecked);
             let missed = scan.missed.take();
@@ -1153,6 +1158,8 @@ struct Mining<'m, 'a, 'c> {
     barred: bool,
     /// As it is, the request is answered otherwise than `plain` was.
     changed: bool,
+    /// As [`Mined::used_up`].
+    used_up: bool,
     /// What the response is with names that cannot exist.
     nothing: Vec<Nothing>,
     /// Where `nothing` stands in `learned`.
@@ -1171,6 +1178,9 @@ struct Mined {
     dead: bool,
     /// The answers follow no pattern, so the names after the last found were not told apart.
     unstable: bool,
+    /// The request, which does more than read, was answered otherwise once it was sent: it may
+    /// work only once, as deleting something does. It is not sent again.
+    used_up: bool,
     /// There was a name to try.
     named: bool,
     /// The server turns the request away, so that its names say nothing.
@@ -1344,7 +1354,11 @@ impl Mining<'_, '_, '_> {
             && as_is.is_another_page(&half)
             && self.turned_away(|look| !half.is_another_page(look)).await?
         {
-            self.blocked(Nothing::of(std::slice::from_ref(&half)));
+            if needs_confirming(self.req) {
+                self.used_up = true;
+            } else {
+                self.blocked(Nothing::of(std::slice::from_ref(&half)));
+            }
             return None;
         }
         let mut nothing = Nothing::of(&[one, half, whole]);
@@ -1454,6 +1468,7 @@ impl Mining<'_, '_, '_> {
         mined.named = true;
         let batch = self.calibrate(group.len()).await;
         mined.changed = self.changed;
+        mined.used_up = self.used_up;
         let Some(batch) = batch else {
             mined.dead = self.is_dead();
             return mined;

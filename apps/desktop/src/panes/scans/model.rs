@@ -381,7 +381,13 @@ pub struct ScanTaskSummary {
     pub kind: ScanKind,
     pub state: ScanState,
     pub created_at_ms: i64,
+    /// When it began or last went on.
+    #[serde(default)]
+    pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+    /// It was stopped because the signed scope it ran under no longer holds.
+    #[serde(default)]
+    pub scope_ended: bool,
     pub pages_crawled: usize,
     pub paths_found: usize,
     /// Guessed names whose answers look like nothing is there.
@@ -741,13 +747,14 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
     Some((tone, crate::i18n::plural(key, n as f64, &[("count", &n)])))
 }
 
-/// What a scan that just ended is told as by the system, and how long it took; `None` while it
-/// runs, and when the person stopped it.
+/// What a scan that just ended is told as by the system, and how long it took since it began or
+/// went on; `None` while it runs, and when the person stopped it.
 pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
     let end = match task.state {
         ScanState::Finished => End::Finished,
         ScanState::Incomplete => End::Incomplete,
         ScanState::Failed => End::Failed,
+        ScanState::Stopped if task.scope_ended => End::Stopped,
         ScanState::Stopped
         | ScanState::Crawling
         | ScanState::Discovering
@@ -765,7 +772,7 @@ pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
         ScanKind::VirtualHosts => (Job::Scan, Count::Hosts(task.paths_found)),
         _ => (Job::Scan, Count::Issues(issue_total(task))),
     };
-    let took = task.finished_at_ms? - task.created_at_ms;
+    let took = task.finished_at_ms? - task.started_at_ms;
     let ended = Ended {
         job,
         end,

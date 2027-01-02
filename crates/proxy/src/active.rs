@@ -768,7 +768,7 @@ impl<'a> Scan<'a, '_> {
     }
 
     /// [`Self::failure`] for a test whose report has no place to list a request as untested:
-    /// a dead session is said, not read as "nothing accepted".
+    /// a dead session and a stop that cut it short are said, not read as "nothing accepted".
     pub(crate) fn dead_failure(&self) -> Option<String> {
         if self.dead {
             return Some(
@@ -777,7 +777,14 @@ impl<'a> Scan<'a, '_> {
                     .into(),
             );
         }
-        self.failure()
+        self.failure().or_else(|| self.stopped_because())
+    }
+
+    /// Why the scan was stopped, unless the person stopped it alone.
+    fn stopped_because(&self) -> Option<String> {
+        (self.ending() == ScanEnding::Stopped)
+            .then(|| self.control.stopped_because(self.ctx.policy))
+            .flatten()
     }
 
     /// What went wrong, when History failed or the run was refused.
@@ -3011,6 +3018,12 @@ where
             Some(warning.map_or_else(|| lost.clone(), |w| format!("{w} {lost}")))
         }
     };
+    if let Some(because) = scan.stopped_because() {
+        report.warning = Some(match report.warning.take() {
+            Some(warning) => format!("{because}. {warning}"),
+            None => because,
+        });
+    }
     if !refused_places.is_empty() {
         let refused = refused_places.join(" ");
         report.warning = Some(match report.warning.take() {

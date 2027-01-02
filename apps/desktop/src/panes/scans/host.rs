@@ -217,6 +217,7 @@ impl ScanRegistry {
     ) -> Result<(u64, ScanTaskSummary, Arc<AttackControl>), String> {
         let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         let control = Arc::new(AttackControl::default());
+        let now = now_ms();
         let summary = ScanTaskSummary {
             id,
             name: if spec.name.trim().is_empty() {
@@ -227,8 +228,10 @@ impl ScanRegistry {
             target: super::model::target_label(&spec),
             kind: spec.kind,
             state: spec.kind.first_state(),
-            created_at_ms: now_ms(),
+            created_at_ms: now,
+            started_at_ms: now,
             finished_at_ms: None,
+            scope_ended: false,
             pages_crawled: 0,
             paths_found: 0,
             hidden: 0,
@@ -304,7 +307,9 @@ impl ScanRegistry {
         entry.ending = None;
         entry.untested = Untested::default();
         entry.summary.state = entry.spec.kind.first_state();
+        entry.summary.started_at_ms = now_ms();
         entry.summary.finished_at_ms = None;
+        entry.summary.scope_ended = false;
         entry.summary.untested = 0;
         entry.summary.halt = None;
         entry.summary.error = None;
@@ -1513,6 +1518,8 @@ pub(crate) async fn run_task_in_registry(
         e.summary.finished_at_ms = Some(now_ms());
         e.summary.state = e.final_state();
         let final_state = e.summary.state;
+        e.summary.scope_ended =
+            final_state == ScanState::Stopped && policy.signed_refusal().is_some();
         e.log(
             "info",
             format!("Task {}", final_state.label().to_ascii_lowercase()),

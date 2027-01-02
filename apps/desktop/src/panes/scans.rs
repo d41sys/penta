@@ -811,7 +811,9 @@ mod tests {
         let (_, mut task, _) = ScanRegistry::new().insert_task(spec).unwrap();
         assert_eq!(super::model::ended(&task), None);
         task.state = ScanState::Failed;
-        task.finished_at_ms = Some(task.created_at_ms + 31_000);
+        // It was made long ago and went on just now.
+        task.created_at_ms -= 3_600_000;
+        task.finished_at_ms = Some(task.started_at_ms + 31_000);
         task.requests_sent = 7;
         task.issue_counts = [("High".to_string(), 2), ("Low".to_string(), 1)].into();
         let crawl = Ended {
@@ -841,9 +843,12 @@ mod tests {
         task.kind = ScanKind::VirtualHosts;
         assert_eq!(count(&task), Some(Count::Hosts(120)));
 
-        // The person stopped it, so they know.
+        // The person stopped it, so they know; not so when its signed scope ended.
         task.state = ScanState::Stopped;
         assert_eq!(super::model::ended(&task), None);
+        task.scope_ended = true;
+        let end = super::model::ended(&task).map(|(ended, _)| ended.end);
+        assert_eq!(end, Some(End::Stopped));
     }
 
     #[cfg(unix)]
