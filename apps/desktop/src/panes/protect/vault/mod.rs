@@ -600,6 +600,13 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
                     Some(app.format("protect.vault.upgrade_failed", &[("error", why)]))
                 }
             };
+            // The secrets open all the same when a list beside them does not; that list says why
+            // itself when it is the one shown.
+            let error = opened
+                .books
+                .unread()
+                .filter(|_| app.protect.vault.section == lists::Section::Secrets)
+                .map(|e| ui::text::sanitize_display(e.say(app)));
             let v = &mut app.protect.vault;
             let action = match mode {
                 Mode::Create => "vault_create",
@@ -612,12 +619,7 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
                 key: opened.key,
             });
             v.phase = Phase::Unlocked;
-            // The secrets open all the same when the lists beside them do not.
-            let (books, error) = match opened.books {
-                Ok(books) => (books, None),
-                Err(why) => (lists::Books::default(), Some(why)),
-            };
-            v.books = books;
+            v.books = opened.books;
             v.error = error;
             v.notice = notice;
             v.selected = v.secrets.first().map(|r| r.key.clone());
@@ -760,7 +762,7 @@ fn adopt(
     v.open = Some(Open { vault, key });
     let ended = books.is_some_and(|books| {
         let before = std::mem::replace(&mut v.books, books);
-        v.books.changed_secrets() > before.changed_secrets()
+        before.leases_unread.is_none() && v.books.changed_secrets() > before.changed_secrets()
     });
     if let Some(key) = select {
         v.selected = Some(key);
@@ -837,7 +839,7 @@ pub(super) fn add_secret(app: &mut App) {
                 Some((ACTOR, &audit)),
             )?;
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            let books = io::books(&target, &vault, &audit).ok();
+            let books = Some(io::books(&target, &vault, &audit));
             Ok(Ok((vault, bad, books, summary.canonical_key)))
         },
         |app, stored| match stored {
@@ -994,7 +996,7 @@ pub(super) fn delete_secret(app: &mut App, key: &str) {
             let (mut vault, mut bad) = io::fresh(&target, &master, &audit)?;
             io::remove(&target, &mut vault, &key, &audit)?;
             bad.retain(|k| *k != key);
-            let books = io::books(&target, &vault, &audit).ok();
+            let books = Some(io::books(&target, &vault, &audit));
             Ok((vault, bad, books))
         },
         |app, (vault, bad, books)| {
@@ -1046,7 +1048,7 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
             )?;
             // The key the vault holds it under, not the one the dialog was given.
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            let books = io::books(&target, &vault, &audit).ok();
+            let books = Some(io::books(&target, &vault, &audit));
             Ok((vault, bad, books, summary.canonical_key))
         },
         |app, (vault, bad, books, key)| {

@@ -9,7 +9,7 @@ use protect::keychain::EncryptedFileKeySealer;
 use protect::keychain::{KdfCost, KdfUpgrade, KeyFileState};
 use protect::{
     InfisicalSyncError, LeaseBroker, LeaseError, PkiError, PrivatePkiCa, ProtectVaultError,
-    ProtectionAuditLog, SealedState, SecretVault,
+    ProtectionAuditLog, SealedError, SealedState, SecretVault,
 };
 use zeroize::Zeroizing;
 
@@ -67,7 +67,7 @@ pub(super) struct Opened {
     /// Whether the key file was upgraded to the current format, or could not be: said once.
     pub upgrade: KdfUpgrade,
     /// The programs, leases and certificates, or why they cannot be read.
-    pub books: Result<Books, String>,
+    pub books: Books,
 }
 
 /// Why a step did not work. The step runs off the UI thread; [`Failure::say`] puts it in words
@@ -87,13 +87,23 @@ impl From<ProtectVaultError> for Failure {
 
 impl From<LeaseError> for Failure {
     fn from(e: LeaseError) -> Self {
-        Self::Other(e.to_string())
+        match e {
+            LeaseError::Sealed(SealedError::Unknown(_)) => {
+                Self::Said("protect.vault.err.newer_leases")
+            }
+            e => Self::Other(e.to_string()),
+        }
     }
 }
 
 impl From<PkiError> for Failure {
     fn from(e: PkiError) -> Self {
-        Self::Other(e.to_string())
+        match e {
+            PkiError::Sealed(SealedError::Unknown(_)) => {
+                Self::Said("protect.vault.err.newer_certs")
+            }
+            e => Self::Other(e.to_string()),
+        }
     }
 }
 
@@ -203,11 +213,7 @@ pub(super) fn open(
             (vault, bad, key, unlocked.upgrade.clone())
         }
     };
-    let books = books(t, &vault, &audit).map_err(|e| match e {
-        Failure::Other(why) => why,
-        Failure::Vault(e) => e.to_string(),
-        Failure::Said(key) => key.to_string(),
-    });
+    let books = books(t, &vault, &audit);
     Ok(Opened {
         vault: vault.with_audit_log(audit),
         key,
@@ -218,21 +224,23 @@ pub(super) fn open(
 }
 
 /// The programs, leases and certificates as they are stored now; leases that ran out end here.
-pub(super) fn books(
-    t: &Target,
-    vault: &SecretVault,
-    audit: &ProtectionAuditLog,
-) -> Result<Books, Failure> {
+/// A record that cannot be read does not keep the other one from being shown.
+pub(super) fn books(t: &Target, vault: &SecretVault, audit: &ProtectionAuditLog) -> Books {
     let sealed = SealedState::open(vault, &t.store, audit.clone());
-    let (programs, leases) = LeaseBroker::open(sealed.clone())?.list()?;
-    let ca = PrivatePkiCa::new(sealed);
-    Ok(Books {
-        programs,
-        leases,
-        certs: ca.list()?,
-        cas: ca.authorities()?,
+    let mut books = Books {
         now_ms: u64::try_from(crate::host::now_ms()).unwrap_or(0),
-    })
+        ..Books::default()
+    };
+    match LeaseBroker::open(sealed.clone()).and_then(|broker| broker.list()) {
+        Ok((programs, leases)) => (books.programs, books.leases) = (programs, leases),
+        Err(e) => books.leases_unread = Some(e.into()),
+    }
+    let ca = PrivatePkiCa::new(sealed);
+    match ca.list().and_then(|certs| Ok((certs, ca.authorities()?))) {
+        Ok((certs, cas)) => (books.certs, books.cas) = (certs, cas),
+        Err(e) => books.certs_unread = Some(e.into()),
+    }
+    books
 }
 
 /// Reads the store again with the master key: the vault as it is stored now, with the audit

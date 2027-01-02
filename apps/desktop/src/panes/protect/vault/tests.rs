@@ -1090,3 +1090,63 @@ fn a_secret_is_lent_and_a_certificate_issued_and_both_are_taken_back() {
     assert_eq!(saved_of(&mut rt, 1), old);
     assert_ne!(saved_of(&mut rt, 0), old);
 }
+
+#[test]
+fn a_record_that_cannot_be_read_leaves_the_other_list_in_use() {
+    const LEASES: &str = "machine identities and leases";
+    const CA: &str = "private certificate authority";
+    let (temp, mut rt) = window();
+    create_vault(&mut rt);
+    let store = rt.state().host.as_ref().unwrap().store.clone();
+    // As a newer Penta may write it; what was stored is given back.
+    let swap = |name: &str, with: &str| {
+        let old = store.sealed_document(name).unwrap().unwrap();
+        assert!(
+            store
+                .swap_sealed_document(name, Some(&old), with, 1)
+                .unwrap()
+        );
+        old
+    };
+    let issue = |rt: &mut Runtime<App>| {
+        rt.update(|app, _| {
+            app.protect.vault.dialog = Some(Dialog::Certificate);
+            app.protect.vault.draft.name = "api.test".into();
+        });
+        pick(rt, lists::CERT_FOLDER, temp.path());
+        assert!(rt.state().protect.vault.dialog.is_none());
+    };
+    let show = |rt: &mut Runtime<App>, section: usize| {
+        scene(rt);
+        assert!(rt.press_key(&format!("protect-vault-section:{section}")));
+        settle(rt);
+        scene(rt).contains("protect-vault-unread")
+    };
+    rt.update(|app, _| app.protect.vault.draft.name = "runner".into());
+    pick(
+        &mut rt,
+        lists::PROGRAM_FILE,
+        &temp.path().join("runner.txt"),
+    );
+
+    let leases = swap(LEASES, r#"{"later":1}"#);
+    assert!(show(&mut rt, 2));
+    assert!(!show(&mut rt, 3));
+    // A certificate that was issued does not look as if it was not.
+    issue(&mut rt);
+    let serial = rt.state().protect.vault.books.certs[0].serial.clone();
+    end_row(&mut rt, &serial);
+    assert_eq!(
+        rt.state().protect.vault.books.certs[0].state(0),
+        protect::CertState::Revoked
+    );
+
+    swap(LEASES, &leases);
+    swap(CA, r#"{"later":1}"#);
+    assert!(show(&mut rt, 3));
+    assert!(!show(&mut rt, 1));
+    let id = rt.state().protect.vault.books.programs[0].client_id.clone();
+    end_row(&mut rt, &id);
+    let program = &rt.state().protect.vault.books.programs[0];
+    assert!(program.revoked_at_ms.is_some());
+}

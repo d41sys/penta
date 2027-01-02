@@ -123,7 +123,7 @@ fn store(app: &mut App) {
             let (mut vault, bad) = io::fresh(&target, &master, &audit)?;
             let stored = secrets.store(&mut vault, &AccessBundle::deny_all())?;
             io::save_all(&target, &vault, &audit)?;
-            let books = io::books(&target, &vault, &audit).ok();
+            let books = Some(io::books(&target, &vault, &audit));
             Ok((vault, bad, books, stored))
         },
         |app, (vault, bad, books, stored)| {

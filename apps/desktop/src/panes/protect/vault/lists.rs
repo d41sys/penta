@@ -54,11 +54,20 @@ pub(super) struct Books {
     pub certs: Vec<IssuedCertRecord>,
     /// The private CAs, the one that issues first.
     pub cas: Vec<CaInfo>,
+    /// Why the programs and leases, one record, are not here.
+    pub leases_unread: Option<Failure>,
+    /// Why the certificates and CAs, another one, are not here.
+    pub certs_unread: Option<Failure>,
     /// The time their states are shown for.
     pub now_ms: u64,
 }
 
 impl Books {
+    /// Why a list is not here, if one is not.
+    pub(super) fn unread(&self) -> Option<&Failure> {
+        self.leases_unread.as_ref().or(self.certs_unread.as_ref())
+    }
+
     /// How many leases ended because their secret changed.
     pub(super) fn changed_secrets(&self) -> usize {
         self.leases
@@ -190,7 +199,8 @@ fn change<T: Send + 'static>(
         move || {
             let state = SealedState::open(&vault, &target.store, audit.clone());
             let out = step(state, &vault)?;
-            Ok((out, io::books(&target, &vault, &audit)?))
+            // What was done stays done, also when a list cannot be read after it: that list says so.
+            Ok((out, io::books(&target, &vault, &audit)))
         },
         |app, (out, books)| {
             if app.protect.vault.phase == Phase::Unlocked {
@@ -494,10 +504,23 @@ pub(in crate::panes::protect) fn header_tools(
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let st = &app.protect.vault;
-    let list = match st.section {
-        Section::Secrets | Section::Programs => programs(app, cx),
-        Section::Leases => leases(app, cx),
-        Section::Certificates => certificates(app, cx),
+    let unread = match st.section {
+        Section::Secrets | Section::Programs | Section::Leases => &st.books.leases_unread,
+        Section::Certificates => &st.books.certs_unread,
+    };
+    let list = match (unread, st.section) {
+        (Some(why), _) => ui::empty_state(
+            cx,
+            "protect-vault-unread",
+            cx.text("protect.vault.unread"),
+            Some(&ui::text::sanitize_display(why.say(app))),
+            None,
+        )
+        .grow(1.0)
+        .h(0.0),
+        (None, Section::Secrets | Section::Programs) => programs(app, cx),
+        (None, Section::Leases) => leases(app, cx),
+        (None, Section::Certificates) => certificates(app, cx),
     };
     col()
         .key("protect-vault-list")
