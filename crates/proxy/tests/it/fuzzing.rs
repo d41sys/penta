@@ -979,7 +979,7 @@ async fn a_block_that_starts_while_a_folder_is_learned_ends_the_run() -> TestRes
     })
     .await?;
     let report = lab.discover(&lab.paths(&["one", "two"])).await;
-    assert_eq!((report.halt, report.tally.nothing), (None, 2));
+    assert_eq!((report.halt, report.tally.missing), (None, 2));
     Ok(())
 }
 

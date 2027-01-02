@@ -21,6 +21,7 @@ use weft::kit::{ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, FileChoice, col};
 
 use crate::App;
+use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
@@ -337,8 +338,12 @@ fn start(app: &mut App, spec: ScanTaskSpec) {
         return;
     };
     let ui = app.ui.clone();
+    let guesses = guess_results::shows(spec.kind);
     match host.start_scan_task(spec, ui) {
         Ok(id) => {
+            if guesses && app.headless() {
+                wait_for_end(&host, id);
+            }
             app.scans.wizard_open = false;
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
@@ -346,6 +351,24 @@ fn start(app: &mut App, spec: ScanTaskSpec) {
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
+}
+
+/// Holds a headless run until the guesses are in, as [`App::spawn`] does for other work: a
+/// script's clock is simulated, and the pace of the requests is not.
+fn wait_for_end(host: &Host, id: u64) {
+    let runs = || {
+        let tasks = host.list_scan_tasks();
+        tasks.iter().any(|t| t.id == id && t.state.is_running())
+    };
+    host.runtime().block_on(async {
+        let ended = async {
+            while runs() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // One that does not end is shown as it is then.
+        let _ = tokio::time::timeout(Duration::from_secs(30), ended).await;
+    });
 }
 
 /// The task that scans one message (the message menu's Scan ›): an active audit of its request
