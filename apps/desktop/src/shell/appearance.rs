@@ -256,6 +256,8 @@ pub struct Appearance {
     pub motion: MotionPref,
     /// Start-up: reopen the tabs the workspace had, rather than one HTTP History tab.
     pub restore_tabs: bool,
+    /// The system tells when a long job ends while the person is in another app.
+    pub notify_jobs: bool,
     /// The language of the words.
     pub language: Language,
     /// The Agent pane's message column.
@@ -278,6 +280,7 @@ impl Default for Appearance {
             dim_unfocused: false,
             motion: MotionPref::System,
             restore_tabs: true,
+            notify_jobs: true,
             language: Language::System,
             chat_width: ChatWidth::Default,
             terminal_text: 0,
@@ -322,6 +325,8 @@ struct Saved {
     motion: MotionPref,
     #[serde(deserialize_with = "or_default")]
     restore_tabs: Option<bool>,
+    #[serde(deserialize_with = "or_default")]
+    notify_jobs: Option<bool>,
     #[serde(
         deserialize_with = "or_default",
         skip_serializing_if = "Language::is_system"
@@ -396,6 +401,7 @@ impl From<Saved> for Appearance {
             dim_unfocused: saved.dim_unfocused,
             motion: saved.motion,
             restore_tabs: saved.restore_tabs.unwrap_or(true),
+            notify_jobs: saved.notify_jobs.unwrap_or(true),
             language: saved.language,
             chat_width: saved.chat_width,
             terminal_text: saved
@@ -423,6 +429,7 @@ impl From<Appearance> for Saved {
             dim_unfocused: a.dim_unfocused,
             motion: a.motion,
             restore_tabs: Some(a.restore_tabs),
+            notify_jobs: Some(a.notify_jobs),
             language: a.language,
             chat_width: a.chat_width,
             terminal_text: a.terminal_text,
@@ -489,6 +496,7 @@ mod tests {
             dim_unfocused: true,
             motion: MotionPref::Reduced,
             restore_tabs: false,
+            notify_jobs: false,
             chat_width: ChatWidth::Wide,
             terminal_text: -2,
             ..Appearance::default()

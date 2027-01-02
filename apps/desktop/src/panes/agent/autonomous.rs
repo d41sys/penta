@@ -588,6 +588,7 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return false;
     };
+    app.may_notify();
     let chat_id = match app.agent.autonomous.selected_id {
         Some(id) => id,
         None => {

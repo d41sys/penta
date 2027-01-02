@@ -384,7 +384,8 @@ impl App {
         } else {
             prefs.notify_turn_finished
         };
-        if !allowed || self.inline {
+        let seen = prefs.notify_in_background_only && self.shell.job_ended.in_front();
+        if !allowed || seen || self.inline {
             return;
         }
         act.notify("penta-agent", title, body);
@@ -906,6 +907,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 
 fn view(app: &App, cx: &Cx) -> El<App> {
     i18n::sync(cx);
+    app.shell.job_ended.look(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -1242,6 +1244,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
         app.shutdown_for_exit();
         true
     });
+    rt.on_focus_lost(|app: &mut App, _| app.shell.job_ended.left());
     rt.on_quit(|app: &mut App, act, reason| {
         if matches!(reason, weft::QuitReason::User)
             && (!panes::extensions::confirm_exit(app, act, true) || !app.mac_proxy_lets_go())

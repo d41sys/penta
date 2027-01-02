@@ -34,6 +34,7 @@ pub mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use domain::{
     CoverageEntryRecord, EventKind, FindingLane, FindingRetestRecord, MachineEffect,
@@ -49,6 +50,7 @@ use crate::panes::editor;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
 use crate::panes::refresh::{Due, Refresh};
+use crate::shell::job_ended::{End, Ended, Job};
 use edit::Draft;
 use issues::{DEFAULT_COLS, NCOLS};
 use ui::{self, Size};
@@ -958,8 +960,19 @@ fn retest(app: &mut App, finding_id: String) {
         return;
     }
     app.findings.retest_busy = true;
-    app.spawn(host.findings_retest(finding_id), |app, _, result| {
+    let began = Instant::now();
+    app.spawn(host.findings_retest(finding_id), move |app, _, result| {
         app.findings.retest_busy = false;
+        let ended = Ended {
+            job: Job::Retest,
+            end: if result.is_ok() {
+                End::Finished
+            } else {
+                End::Failed
+            },
+            count: None,
+        };
+        app.job_ended(ended, began.elapsed());
         match result {
             Ok((rt, effect)) => {
                 let (tone, words) = retest_toast(app, &rt, effect);

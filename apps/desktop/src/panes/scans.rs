@@ -104,7 +104,11 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
                     .iter()
                     .any(|t| t.id == task_id && t.state.is_running());
             let toast = ended.then(|| ending_toast(&task)).flatten();
+            let told = ended.then(|| model::ended(&task)).flatten();
             upsert_task(&mut app.scans.tasks, task);
+            if let Some((ended, took)) = told {
+                app.job_ended(ended, took);
+            }
             if let Some((tone, words)) = toast {
                 app.toast(tone, words);
             }
@@ -164,6 +168,7 @@ pub fn start_from_wizard(app: &mut App) {
         }
     };
     let ui = app.ui.clone();
+    app.may_notify();
     match host.start_scan_task(spec, ui) {
         Ok(id) => {
             app.scans.wizard_open = false;
@@ -586,6 +591,35 @@ mod tests {
             active_oast_dns: Arc::new(Mutex::new(None)),
         };
         (deps, dir)
+    }
+
+    #[test]
+    fn a_scan_that_ended_is_told_by_its_kind_end_count_and_time() {
+        use crate::shell::job_ended::{Count, End, Ended, Job};
+
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Crawl);
+        spec.seeds = vec!["https://shop.test/".into()];
+        let (_, mut task, _) = ScanRegistry::new().insert_task(spec).unwrap();
+        assert_eq!(super::model::ended(&task), None);
+        task.state = ScanState::Stopped;
+        task.finished_at_ms = Some(task.created_at_ms + 31_000);
+        task.requests_sent = 7;
+        task.issue_counts = [("High".to_string(), 2), ("Low".to_string(), 1)].into();
+        let crawl = Ended {
+            job: Job::Crawl,
+            end: End::Stopped,
+            count: Some(Count::Requests(7)),
+        };
+        let took = std::time::Duration::from_secs(31);
+        assert_eq!(super::model::ended(&task), Some((crawl, took)));
+        task.kind = ScanKind::CrawlAndAudit;
+        task.state = ScanState::Incomplete;
+        let scan = Ended {
+            job: Job::Scan,
+            end: End::Incomplete,
+            count: Some(Count::Issues(3)),
+        };
+        assert_eq!(super::model::ended(&task), Some((scan, took)));
     }
 
     #[cfg(unix)]
