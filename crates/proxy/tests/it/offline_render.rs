@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxy::browser::{OfflineRenderer, RecordedPage, RecordedScript, ScriptSource, find_chromium};
+use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
+use proxy::recorded::RecordedPart;
 use proxy::websocket::{WsFrameDecoder, encode_ws_frame};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -809,7 +810,7 @@ impl Scripts {
 }
 
 impl ScriptSource for Scripts {
-    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String> {
+    fn script(&self, url: &str) -> Result<Option<RecordedPart>, String> {
         self.asked
             .lock()
             .map_err(|e| e.to_string())?
@@ -818,7 +819,7 @@ impl ScriptSource for Scripts {
             .held
             .iter()
             .find(|(held, _)| held == url)
-            .map(|(_, body)| RecordedScript {
+            .map(|(_, body)| RecordedPart {
                 headers: vec![
                     header("content-type", "text/javascript"),
                     header("cache-control", "max-age=3600"),

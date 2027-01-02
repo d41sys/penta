@@ -63,6 +63,7 @@ mod mtls_and_wordlists;
 mod oast_dns_audit;
 mod offline_render;
 mod own_listener;
+mod page_picture;
 mod param_miner;
 mod passthrough_scope;
 mod phone;

@@ -257,7 +257,7 @@ enum Refresh {
 
 fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
     if let Some(proxy) = ui {
-        proxy.send(move |app: &mut App, act| match what {
+        proxy.send(move |app: &mut App, _| match what {
             Refresh::Stream => sync_stream(app, id),
             Refresh::Chat => {
                 sync(app);
@@ -268,19 +268,14 @@ fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
                     .as_ref()
                     .is_some_and(|o| o.state == super::model::AgentTaskState::WaitingApproval)
                 {
-                    app.notify_agent(
-                        act,
-                        &app.text("agent.notify.approval"),
-                        &app.text("agent.notify.approval_body"),
-                        true,
-                    );
+                    tell_it_waits(app);
                 }
             }
             Refresh::Done => {
                 sync(app);
                 meter::refresh(app);
-                if let Some((title, body)) = turn_end(app, id).and_then(turn_notice) {
-                    app.notify_agent(act, &app.text(title), &app.text(body), false);
+                if let Some(reason) = turn_end(app, id) {
+                    tell_turn_ended(app, reason);
                 }
             }
         });
@@ -301,18 +296,24 @@ fn turn_end(app: &App, id: ChatId) -> Option<FinishReason> {
         })
 }
 
-/// The title and the words a turn's ending is told with; `None` when the person ended it.
-const fn turn_notice(reason: FinishReason) -> Option<(&'static str, &'static str)> {
-    match reason {
+/// Tells by the system that an agent waits for the person to allow something.
+pub(super) fn tell_it_waits(app: &App) {
+    app.notify_agent("agent.notify.approval", "agent.notify.approval_body", true);
+}
+
+/// Tells by the system how a turn ended, unless the person ended it.
+pub(super) fn tell_turn_ended(app: &App, reason: FinishReason) {
+    let (title, body) = match reason {
         FinishReason::Answered | FinishReason::GoalAchieved => {
-            Some(("agent.notify.done", "agent.notify.done_body"))
+            ("agent.notify.done", "agent.notify.done_body")
         }
         FinishReason::GoalImpossible | FinishReason::TurnLimit | FinishReason::CutOff => {
-            Some(("agent.notify.early", "agent.notify.why"))
+            ("agent.notify.early", "agent.notify.why")
         }
-        FinishReason::Error => Some(("agent.notify.failed", "agent.notify.why")),
-        FinishReason::Cancelled => None,
-    }
+        FinishReason::Error => ("agent.notify.failed", "agent.notify.why"),
+        FinishReason::Cancelled => return,
+    };
+    app.notify_agent(title, body, false);
 }
 
 fn clip(text: &str, max: usize) -> String {
