@@ -283,10 +283,15 @@ async fn load(
             }
             continue;
         };
+        let of_page = event.session_id.as_deref() == Some(session);
+        if of_page && event.method == "Page.javascriptDialogOpening" {
+            // Before the wait may end: what comes after it needs a page that no dialog holds.
+            close_dialog(cdp, session)?;
+        }
         if loaded_at.is_some_and(|t| event.at > t + settle) {
             break;
         }
-        if event.session_id.as_deref() != Some(session) {
+        if !of_page {
             continue;
         }
         let p = &event.params;
@@ -336,9 +341,6 @@ async fn load(
                     }
                     unless_cancelled(cdp.refuse(session, id, "BlockedByClient").await)?;
                 }
-            }
-            "Page.javascriptDialogOpening" => {
-                close_dialog(cdp, session)?;
             }
             "Page.loadEventFired" => {
                 loaded_at.get_or_insert_with(Instant::now);

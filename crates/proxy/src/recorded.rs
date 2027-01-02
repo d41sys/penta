@@ -64,7 +64,16 @@ impl PageSession {
             .held
             .iter()
             .all(|(name, _)| sent.iter().any(|(sent, _)| sent == name));
+        // Nothing it says goes against the session: what is not the same is not known.
+        let agrees = !named
+            && sent.iter().all(|held| {
+                self.held.contains(held) || !self.held.iter().any(|(name, _)| *name == held.0)
+            })
+            && !sent
+                .iter()
+                .any(|held| held.1.contains(protect::REDACTED_MARKER));
         match (ours, whole) {
+            (false, true) if agrees && !self.held.is_empty() => SessionFit::More,
             (false, _) => SessionFit::Other,
             (true, false) => SessionFit::Less,
             (true, true) => SessionFit::Same,
@@ -144,7 +153,7 @@ pub fn newest_part(
     Ok(Some(FoundPart {
         traffic_id: row.id,
         part: RecordedPart { headers, body },
-        same_session: fit != SessionFit::Other,
+        same_session: matches!(fit, SessionFit::Less | SessionFit::Same),
     }))
 }
 
@@ -234,6 +243,9 @@ mod tests {
         record("", "/only-bob", "sid=bob")?;
         record("", "/style.css", "")?;
         record("", "/hidden", &format!("sid={}", protect::REDACTED_MARKER))?;
+        let counted = record("", "/counted", "sid=alice; theme=dark; _ga=1")?;
+        record("", "/counted", "")?;
+        record("", "/counted", "sid=bob; theme=dark; _ga=2")?;
         let named = record("Alice", "/named", "theme=dark; lang=en; sid=renewed")?;
         record("Alice", "/named", "theme=dark")?;
         record("Bob", "/named", "sid=bob")?;
@@ -257,6 +269,8 @@ mod tests {
         };
         assert_eq!(find("/me.png", Some(&by_cookie))?, Some((alice, true)));
         assert_eq!(find("/me.png", Some(&first_visit))?, Some((alice, true)));
+        // All of the page's cookies and one it does not know: hers before the others, but noted.
+        assert_eq!(find("/counted", Some(&by_cookie))?, Some((counted, false)));
         assert_eq!(find("/me.png", None)?, Some((bob, true)));
         assert_eq!(find("/named", Some(&by_name))?, Some((named, true)));
         let same = |path: &str, session| Ok::<_, String>(find(path, Some(session))?.map(|f| f.1));

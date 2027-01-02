@@ -1319,6 +1319,9 @@ pub enum SessionFit {
     Other,
     /// It says nothing the session would not, but less: it may have been sent signed out.
     Less,
+    /// It says all the session would and something the session does not know, such as a cookie a
+    /// script set later.
+    More,
     Same,
 }
 

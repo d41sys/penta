@@ -1013,7 +1013,7 @@ pub struct Results {
 #[derive(Debug, Default)]
 pub struct State {
     pub(crate) results: Option<Results>,
-    page: Option<page::PageView>,
+    pub(crate) page: Option<page::PageView>,
     /// The last find or drawing started; each new one takes the next number.
     requests: u64,
 }
