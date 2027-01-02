@@ -17,6 +17,15 @@ const RBAC_GROUP: &str = "rbac.authorization.k8s.io";
 const WHOLE_CLUSTER: &str = "*";
 /// What a role must be able to do with a role or binding to change it.
 const WRITE: &[&str] = &["create", "update", "patch"];
+/// What makes pods, by API group.
+const WORKLOADS: &[(&str, &[&str])] = &[
+    ("", &["replicationcontrollers"]),
+    (
+        "apps",
+        &["deployments", "daemonsets", "statefulsets", "replicasets"],
+    ),
+    ("batch", &["jobs", "cronjobs"]),
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Facts {
@@ -87,8 +96,14 @@ impl Rule {
     }
 
     fn on(&self, group: &str, resources: &[&str], verbs: &[&str]) -> bool {
+        // `*/token` is the token of any kind.
+        let of_any = self.resources.iter().any(|v| {
+            v.strip_prefix('*').is_some_and(|sub| {
+                sub.starts_with('/') && resources.iter().any(|r| r.ends_with(sub))
+            })
+        });
         Self::any(&self.groups, &[group])
-            && Self::any(&self.resources, resources)
+            && (of_any || Self::any(&self.resources, resources))
             && Self::any(&self.verbs, verbs)
     }
 
@@ -529,7 +544,9 @@ fn allow(
                 links.add(role, &cluster.secrets(&place), "k8s_rbac_read_secrets", &[]);
             }
         }
-        if rule.on("", &["pods/exec", "pods/attach"], &["create", "get"]) {
+        if rule.on("", &["pods/exec", "pods/attach"], &["create", "get"])
+            || rule.on("", &["pods/ephemeralcontainers"], WRITE)
+        {
             for place in places(rule) {
                 let pods = cluster.end(
                     "pods-exec",
@@ -540,8 +557,40 @@ fn allow(
                 links.add(role, &pods, "k8s_rbac_pods_exec", &[]);
             }
         }
+        // Who makes a pod, or what makes pods, chooses the account it runs as. A name cannot
+        // hold back what is not there yet.
+        if rule.on_all("", &["pods"], &["create"]) {
+            links.add(
+                role,
+                &cluster.any_account(scope),
+                "k8s_rbac_create_pod",
+                &[],
+            );
+        }
+        let verbs: &[&str] = if rule.names.is_empty() {
+            WRITE
+        } else {
+            &["update", "patch"]
+        };
+        if WORKLOADS
+            .iter()
+            .any(|(group, kinds)| rule.on(group, kinds, verbs))
+        {
+            links.add(
+                role,
+                &cluster.any_account(scope),
+                "k8s_rbac_run_workload",
+                &[],
+            );
+        }
         let relation = "k8s_rbac_impersonate";
-        if rule.on("", &["serviceaccounts"], &["impersonate"]) {
+        for (resource, verb, relation) in [
+            ("serviceaccounts", "impersonate", relation),
+            ("serviceaccounts/token", "create", "k8s_rbac_create_token"),
+        ] {
+            if !rule.on("", &[resource], &[verb]) {
+                continue;
+            }
             if rule.names.is_empty() {
                 links.add(role, &cluster.any_account(scope), relation, &[]);
             }

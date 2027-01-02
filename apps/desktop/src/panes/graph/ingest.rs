@@ -11,7 +11,7 @@ use super::model::{IngestKind, SAMPLE_CLUSTER, SAMPLE_PRINCIPAL};
 use crate::App;
 use crate::panes::api_file;
 use ui::{self, FadeScroll, Kind, Surface, Tokens, form, space, text as role};
-use workflow::KeptFile;
+use workflow::{FileSource, KeptFile};
 
 /// The format of a report in the words the Format choice uses.
 fn format_words(format: &str) -> String {
@@ -56,10 +56,9 @@ fn identity_file(app: &App, cx: &Cx, at: usize, file: &KeptFile) -> El<App> {
     } else {
         format!("{}, {}", file.id.scope, ui::utc_stamp(file.read_ms))
     };
-    let full = if file.id.path.is_empty() {
-        name.clone()
-    } else {
-        file.id.path.clone()
+    let full = match &file.id.source {
+        FileSource::Pasted(_) => name.clone(),
+        FileSource::Path(path) => path.clone(),
     };
     let id = file.id.clone();
     row()

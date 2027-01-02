@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use domain::AssetKind;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Doubt, End, IdentityFileError, Links, MAX_POLICY_BYTES, broken, strings, text_at};
 
@@ -35,6 +35,8 @@ const WEB_IDENTITY: &str = "sts:assumerolewithwebidentity";
 const NEW_VERSION: &str = "iam:createpolicyversion";
 const READ_SECRET: &str = "secretsmanager:getsecretvalue";
 const DECRYPT: &str = "kms:decrypt";
+/// Where a user or role names its permissions boundary.
+const BOUNDARY: &str = "/PermissionsBoundary/PermissionsBoundaryArn";
 /// The most statements are held against identities before the files are called too many.
 const MAX_WORK: usize = 20_000_000;
 
@@ -46,6 +48,12 @@ pub(super) struct Facts {
     trusts: Vec<Trust>,
     /// A user and a group it is in.
     members: Vec<(String, String)>,
+    /// A user or role, and what its permissions boundary says: nothing is allowed that the
+    /// boundary does not allow too.
+    boundaries: Vec<(String, Vec<Statement>)>,
+    /// The managed policies and boundaries the file holds, and those it only names.
+    policies: BTreeSet<String>,
+    named_policies: BTreeSet<String>,
 }
 
 /// One statement of a policy `who` has, cut down to [`ACTIONS`].
@@ -198,7 +206,7 @@ pub(super) fn read(principal: &str, text: &str) -> Result<Facts, IdentityFileErr
             return Err(IdentityFileError::NoPrincipal);
         }
         facts.identities.push(principal.to_string());
-        add_policy(principal, &statements, &mut facts);
+        facts.statements = policy_of(principal, &statements);
     }
     if facts == Facts::default() {
         return Err(IdentityFileError::NoIdentities);
@@ -247,7 +255,9 @@ fn names_action(statement: &Value, action: &str) -> bool {
     }
 }
 
-fn add_policy(who: &str, statements: &[Value], facts: &mut Facts) {
+/// The statements of a policy that are about [`ACTIONS`].
+fn policy_of(who: &str, statements: &[Value]) -> Vec<Statement> {
+    let mut found = Vec::new();
     for statement in statements {
         let Some(allow) = effect(statement) else {
             continue;
@@ -260,7 +270,7 @@ fn add_policy(who: &str, statements: &[Value], facts: &mut Facts) {
         if actions.is_empty() {
             continue;
         }
-        facts.statements.push(Statement {
+        found.push(Statement {
             who: who.to_string(),
             allow,
             conditional: statement.get("Condition").is_some(),
@@ -269,6 +279,7 @@ fn add_policy(who: &str, statements: &[Value], facts: &mut Facts) {
             not_resources: strings(statement.get("NotResource")),
         });
     }
+    found
 }
 
 fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
@@ -291,6 +302,21 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             policies.insert(arn, statements_of(document)?);
         }
     }
+    facts.policies = policies.keys().map(ToString::to_string).collect();
+    // AWS never changes this one, and an export of an account's own policies leaves it out.
+    let administrator = [json!({ "Effect": "Allow", "Action": "*", "Resource": "*" })];
+    let mut policy = |arn: &str| -> Option<&[Value]> {
+        if let Some(statements) = policies.get(arn) {
+            return Some(statements);
+        }
+        if arn.ends_with(":iam::aws:policy/AdministratorAccess") {
+            return Some(&administrator);
+        }
+        facts.named_policies.insert(arn.to_string());
+        None
+    };
+    let (mut identities, mut statements, mut boundaries) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut members, mut trusts) = (Vec::new(), Vec::new());
     let groups: BTreeMap<&str, &str> = list(value, "GroupDetailList")
         .filter_map(|g| Some((text_at(g, "/GroupName")?, text_at(g, "/Arn")?)))
         .collect();
@@ -303,29 +329,35 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             let Some(who) = text_at(item, "/Arn").filter(|arn| identity(arn).is_some()) else {
                 continue;
             };
-            facts.identities.push(who.to_string());
-            for policy in list(item, inline) {
-                if let Some(document) = policy.get("PolicyDocument") {
-                    add_policy(who, &statements_of(document)?, facts);
+            identities.push(who.to_string());
+            for inline in list(item, inline) {
+                if let Some(document) = inline.get("PolicyDocument") {
+                    statements.extend(policy_of(who, &statements_of(document)?));
                 }
             }
             for attached in list(item, "AttachedManagedPolicies") {
-                if let Some(statements) =
-                    text_at(attached, "/PolicyArn").and_then(|arn| policies.get(arn))
-                {
-                    add_policy(who, statements, facts);
+                if let Some(held) = text_at(attached, "/PolicyArn").and_then(&mut policy) {
+                    statements.extend(policy_of(who, held));
                 }
+            }
+            if let Some(held) = text_at(item, BOUNDARY).and_then(&mut policy) {
+                boundaries.push((who.to_string(), policy_of(who, held)));
             }
             for group in strings(item.get("GroupList")) {
                 if let Some(arn) = groups.get(group.as_str()) {
-                    facts.members.push((who.to_string(), (*arn).to_string()));
+                    members.push((who.to_string(), (*arn).to_string()));
                 }
             }
             if details == "RoleDetailList" {
-                add_trust(who, item, facts)?;
+                trusts.extend(trust_of(who, item)?);
             }
         }
     }
+    facts.identities = identities;
+    facts.statements = statements;
+    facts.boundaries = boundaries;
+    facts.members = members;
+    facts.trusts = trusts;
     Ok(())
 }
 
@@ -334,12 +366,16 @@ fn read_role(role: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
         .filter(|arn| identity(arn).is_some())
         .ok_or_else(|| broken("its role has no ARN"))?;
     facts.identities.push(arn.to_string());
-    add_trust(arn, role, facts)
+    facts.trusts.extend(trust_of(arn, role)?);
+    facts
+        .named_policies
+        .extend(text_at(role, BOUNDARY).map(ToString::to_string));
+    Ok(())
 }
 
-fn add_trust(arn: &str, role: &Value, facts: &mut Facts) -> Result<(), IdentityFileError> {
+fn trust_of(arn: &str, role: &Value) -> Result<Option<Trust>, IdentityFileError> {
     let Some(document) = role.get("AssumeRolePolicyDocument") else {
-        return Ok(());
+        return Ok(None);
     };
     let statements = statements_of(document)?
         .iter()
@@ -361,11 +397,10 @@ fn add_trust(arn: &str, role: &Value, facts: &mut Facts) -> Result<(), IdentityF
             })
         })
         .collect();
-    facts.trusts.push(Trust {
+    Ok(Some(Trust {
         role: arn.to_string(),
         statements,
-    });
-    Ok(())
+    }))
 }
 
 /// The subjects a trust statement's condition asks for (`<provider>:sub`).
@@ -400,6 +435,59 @@ pub(super) struct World<'a> {
     statements: BTreeMap<&'a str, Vec<&'a Statement>>,
     trusts: BTreeMap<&'a str, &'a Trust>,
     groups: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    boundaries: BTreeMap<&'a str, &'a [Statement]>,
+    /// The policies a file names and none holds.
+    missing: BTreeSet<&'a str>,
+}
+
+/// What holds for one identity.
+struct Held<'a> {
+    /// Its own statements and its groups'.
+    statements: Vec<&'a Statement>,
+    boundary: Option<Vec<&'a Statement>>,
+    user: bool,
+}
+
+impl Held<'_> {
+    fn says(&self, action: &str, resource: &str) -> Verdict {
+        let own = verdict(&self.statements, action, resource);
+        let Some(boundary) = &self.boundary else {
+            return own;
+        };
+        match (own, verdict(boundary, action, resource)) {
+            (Verdict::Denied, _) | (_, Verdict::Denied) => Verdict::Denied,
+            (Verdict::Allowed { conditional }, Verdict::Allowed { conditional: more }) => {
+                Verdict::Allowed {
+                    conditional: conditional || more,
+                }
+            }
+            (Verdict::Silent, Verdict::Allowed { .. }) => Verdict::Silent,
+            // What a role itself names a user for, the user's boundary does not stop.
+            (Verdict::Silent, Verdict::Silent) if self.user => Verdict::Silent,
+            (_, Verdict::Silent) => Verdict::Denied,
+        }
+    }
+
+    /// The resources its statements or its boundary name for `action`.
+    fn targets(&self, action: &str) -> BTreeSet<&str> {
+        self.statements
+            .iter()
+            .chain(self.boundary.iter().flatten())
+            .filter(|s| s.allow && s.actions.iter().any(|a| a == action))
+            .flat_map(|s| s.targets())
+            .collect()
+    }
+
+    /// What stands between it and every right in its account once it may do `action`, which
+    /// gives it any policy. A boundary holds whatever policy it has: it gets past that only
+    /// through another identity, which the boundary has to let it change.
+    fn admin_by(&self, action: &str, doubts: &[Doubt], conditional: bool) -> Option<Vec<Doubt>> {
+        let Some(boundary) = &self.boundary else {
+            return Some(with(doubts, conditional));
+        };
+        let changes_others = matches!(verdict(boundary, action, "*"), Verdict::Allowed { .. });
+        changes_others.then(|| with(&[doubts, &[Doubt::Boundary]].concat(), conditional))
+    }
 }
 
 impl<'a> World<'a> {
@@ -410,6 +498,13 @@ impl<'a> World<'a> {
             statements: BTreeMap::new(),
             trusts: BTreeMap::new(),
             groups: BTreeMap::new(),
+            boundaries: BTreeMap::new(),
+            missing: files
+                .iter()
+                .flat_map(|f| &f.named_policies)
+                .filter(|arn| !files.iter().any(|f| f.policies.contains(*arn)))
+                .map(String::as_str)
+                .collect(),
         };
         for facts in files {
             world
@@ -436,6 +531,9 @@ impl<'a> World<'a> {
                         .map(String::as_str)
                         .filter(|p| identity(p).is_some()),
                 );
+            }
+            for (who, boundary) in &facts.boundaries {
+                world.boundaries.insert(who, boundary);
             }
             for (user, group) in &facts.members {
                 world.groups.entry(user).or_default().insert(group);
@@ -467,14 +565,22 @@ impl<'a> World<'a> {
     }
 
     /// The statements that hold for `who`: its own and its groups'.
-    fn held_by(&self, who: &str) -> Vec<&'a Statement> {
+    fn held_by(&self, who: &str) -> Held<'a> {
         let groups = self.groups.get(who).into_iter().flatten().copied();
-        std::iter::once(who)
-            .chain(groups)
-            .filter_map(|of| self.statements.get(of))
-            .flatten()
-            .copied()
-            .collect()
+        Held {
+            statements: std::iter::once(who)
+                .chain(groups)
+                .filter_map(|of| self.statements.get(of))
+                .flatten()
+                .copied()
+                .collect(),
+            boundary: self.boundaries.get(who).map(|all| all.iter().collect()),
+            user: identity(who).is_some_and(|(_, kind)| kind == Kind::User),
+        }
+    }
+
+    pub(super) fn missing_policies(&self) -> usize {
+        self.missing.len()
     }
 
     pub(super) fn join(&self, links: &mut Links) -> Result<(), IdentityFileError> {
@@ -484,7 +590,8 @@ impl<'a> World<'a> {
         for &who in &self.known {
             links.node(&Self::end(who));
             let held = self.held_by(who);
-            work = work.saturating_add(held.len().saturating_mul(self.known.len()));
+            let all = held.statements.len() + held.boundary.as_ref().map_or(0, Vec::len);
+            work = work.saturating_add(all.saturating_mul(self.known.len()));
             if work > MAX_WORK {
                 return Err(IdentityFileError::TooMany);
             }
@@ -494,7 +601,7 @@ impl<'a> World<'a> {
             for &target in self.known.iter().filter(|t| **t != who) {
                 self.reach(who, account, kind, &held, target, links);
             }
-            if held.is_empty() {
+            if held.statements.is_empty() {
                 continue;
             }
             if let Some(doubts) = self.becomes_admin(who, kind, &held) {
@@ -533,7 +640,7 @@ impl<'a> World<'a> {
         who: &str,
         account: &str,
         kind: Kind,
-        held: &[&Statement],
+        held: &Held<'_>,
         target: &str,
         links: &mut Links,
     ) {
@@ -546,7 +653,7 @@ impl<'a> World<'a> {
         {
             links.add(&from, &to, "aws_sts_assumerole", &doubts);
         }
-        if account != home || held.is_empty() {
+        if account != home || held.statements.is_empty() {
             return;
         }
         let rights: &[(&str, &[Doubt])] = match what {
@@ -563,7 +670,7 @@ impl<'a> World<'a> {
             Kind::Group => &[],
         };
         for (action, doubts) in rights {
-            if let Verdict::Allowed { conditional } = verdict(held, action, target) {
+            if let Verdict::Allowed { conditional } = held.says(action, target) {
                 let relation = format!("aws_{}", action.replace(':', "_"));
                 links.add(&from, &to, &relation, &with(doubts, conditional));
             }
@@ -574,10 +681,10 @@ impl<'a> World<'a> {
         &self,
         who: &str,
         same_account: bool,
-        held: &[&Statement],
+        held: &Held<'_>,
         role: &str,
     ) -> Option<Vec<Doubt>> {
-        let own = verdict(held, ASSUME, role);
+        let own = held.says(ASSUME, role);
         let Some(trust) = self.trusts.get(role) else {
             return match own {
                 Verdict::Allowed { conditional } => Some(with(&[Doubt::Trust], conditional)),
@@ -597,7 +704,7 @@ impl<'a> World<'a> {
     }
 
     /// What stands between `who` and every right in its account; none when it cannot get there.
-    fn becomes_admin(&self, who: &str, kind: Kind, held: &[&Statement]) -> Option<Vec<Doubt>> {
+    fn becomes_admin(&self, who: &str, kind: Kind, held: &Held<'_>) -> Option<Vec<Doubt>> {
         let own: &[&str] = match kind {
             Kind::User => &["iam:attachuserpolicy", "iam:putuserpolicy"],
             Kind::Role => &["iam:attachrolepolicy", "iam:putrolepolicy"],
@@ -619,27 +726,30 @@ impl<'a> World<'a> {
             .chain(groups.iter().flat_map(|group| {
                 ["iam:attachgrouppolicy", "iam:putgrouppolicy"].map(|action| (action, *group))
             }))
-            .filter_map(|(action, target)| match verdict(held, action, target) {
-                Verdict::Allowed { conditional } => Some(with(&[], conditional)),
+            .filter_map(|(action, target)| match held.says(action, target) {
+                Verdict::Allowed { conditional } => held.admin_by(action, &[], conditional),
                 Verdict::Denied | Verdict::Silent => None,
             });
         // A new version of a policy it has itself; which ones those are, not every file says.
-        let rewrites = held
-            .iter()
-            .filter(|s| s.allow && s.actions.iter().any(|a| a == NEW_VERSION))
-            .flat_map(|s| s.targets())
-            .filter_map(|policy| match verdict(held, NEW_VERSION, policy) {
-                Verdict::Allowed { conditional } => Some(with(&[Doubt::Setup], conditional)),
+        let rewrites = held.targets(NEW_VERSION).into_iter().filter_map(|policy| {
+            match held.says(NEW_VERSION, policy) {
+                Verdict::Allowed { conditional } => {
+                    held.admin_by(NEW_VERSION, &[Doubt::Setup], conditional)
+                }
                 Verdict::Denied | Verdict::Silent => None,
-            });
+            }
+        });
         grants.chain(rewrites).min_by_key(Vec::len)
     }
 
-    /// The secrets policies name one by one.
+    /// The secrets policies and boundaries name one by one.
     fn exact_secrets(&self) -> BTreeSet<&'a str> {
+        let boundaries = self.boundaries.values().copied().flatten();
         self.statements
             .values()
             .flatten()
+            .copied()
+            .chain(boundaries)
             .filter(|s| s.allow)
             .flat_map(|s| &s.resources)
             .map(String::as_str)
@@ -694,18 +804,15 @@ fn all_guarded(account: &str, pattern: &str, action: &str) -> End {
 fn read_guarded(
     who: &str,
     account: &str,
-    held: &[&Statement],
+    held: &Held<'_>,
     secrets: &BTreeSet<&str>,
     links: &mut Links,
 ) {
     let from = World::end(who);
     for action in [READ_SECRET, DECRYPT] {
         let relation = format!("aws_{}", action.replace(':', "_"));
-        let allowed = held
-            .iter()
-            .filter(|s| s.allow && s.actions.iter().any(|a| a == action));
-        for pattern in allowed.flat_map(|s| s.targets()) {
-            let Verdict::Allowed { conditional } = verdict(held, action, pattern) else {
+        for pattern in held.targets(action) {
+            let Verdict::Allowed { conditional } = held.says(action, pattern) else {
                 continue;
             };
             let to = if pattern.contains(['*', '?', '$']) {
@@ -717,7 +824,7 @@ fn read_guarded(
         }
         if action == READ_SECRET {
             for secret in secrets {
-                if let Verdict::Allowed { conditional } = verdict(held, action, secret) {
+                if let Verdict::Allowed { conditional } = held.says(action, secret) {
                     let to = guarded(secret, action);
                     links.add(&from, &to, &relation, &with(&[], conditional));
                 }

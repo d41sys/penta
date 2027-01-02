@@ -14,6 +14,8 @@ pub(super) struct Facts {
     /// The objects the file tells of.
     objects: Vec<Object>,
     steps: Vec<Step>,
+    /// The SID of a domain, and its name in capitals.
+    domains: BTreeSet<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +31,26 @@ struct Step {
     to: String,
     relation: String,
     doubts: Vec<Doubt>,
+}
+
+/// The groups every account of a domain is in from the moment it signs in. SharpHound writes
+/// them without members, and with the domain's name before the SID.
+const SIGNED_IN: &str = "S-1-5-11";
+const EVERYONE: &str = "S-1-1-0";
+/// Everyone, over the network, and of this organization.
+const WIDER: [&str; 3] = [EVERYONE, "S-1-5-2", "S-1-5-15"];
+/// The guest account and the guests' group, which are not signed-in users.
+const GUESTS: [&str; 2] = ["501", "514"];
+
+/// The SID of the domain `id` is, or of the one it is an account or group of; and whether it
+/// is the domain itself.
+fn domain_sid(id: &str) -> Option<(&str, bool)> {
+    let numbers = id.strip_prefix("S-1-5-21-")?;
+    match numbers.split('-').count() {
+        3 => Some((id, true)),
+        4 => id.rsplit_once('-').map(|(domain, _)| (domain, false)),
+        _ => None,
+    }
 }
 
 /// The rights and relations, in small letters, that let their holder act as the target or take
@@ -187,6 +209,16 @@ fn read_object(meta: &str, item: &Value, facts: &mut Facts) {
         .filter_map(|a| Some((text_at(a, "/PrincipalSID")?, text_at(a, "/RightName")?)))
         .collect();
     let held = by_holder(&rights);
+    let own_sid = domain_sid(id);
+    let domain = text_at(item, "/Properties/domain")
+        .or_else(|| name.split_once('@').map(|(_, domain)| domain))
+        .or_else(|| own_sid.filter(|(_, itself)| *itself).map(|_| name))
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let sid = text_at(item, "/Properties/domainsid").or(own_sid.map(|(sid, _)| sid));
+    if let Some(sid) = sid.filter(|_| !domain.is_empty()) {
+        facts.domains.insert((sid.to_string(), domain.clone()));
+    }
     let template = meta == "certtemplates"
         || prop(
             props,
@@ -240,10 +272,6 @@ fn read_object(meta: &str, item: &Value, facts: &mut Facts) {
     if found.is_empty() {
         return;
     }
-    let domain = text_at(item, "/Properties/domain")
-        .or_else(|| name.split_once('@').map(|(_, domain)| domain))
-        .unwrap_or("")
-        .to_ascii_uppercase();
     let goal = format!("adcs:{domain}");
     facts.objects.push(Object {
         id: goal.clone(),
@@ -389,5 +417,84 @@ pub(super) fn join(files: &[&Facts], links: &mut Links) {
             &step.relation,
             &step.doubts,
         );
+    }
+
+    let mut domains: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for (sid, name) in files.iter().flat_map(|f| &f.domains) {
+        domains.entry(sid.clone()).or_default().insert(name);
+    }
+    for node in links.of_prefix("ad:S-1-5-21-") {
+        if let Some((sid, _)) = domain_sid(&node.id["ad:".len()..]) {
+            domains.entry(sid.to_string()).or_default();
+        }
+    }
+    for (sid, names) in &domains {
+        for name in names {
+            if let Some(by_certificate) = links.of_id(&format!("ad:adcs:{name}")) {
+                links.add(&by_certificate, &end(sid), "adcs_sign_in_as_anyone", &[]);
+            }
+        }
+        // Who holds a domain holds all that is in it.
+        let Some(domain) = links.of_id(&format!("ad:{sid}")) else {
+            continue;
+        };
+        let mut inside: Vec<End> = links.of_prefix(&format!("ad:{sid}-")).collect();
+        for name in names {
+            inside.extend(links.of_prefix(&format!("ad:{name}-S-1-5-32-")));
+        }
+        for one in &inside {
+            links.add(&domain, one, "domain_includes", &[]);
+        }
+    }
+    join_signed_in(&domains, &end, links);
+}
+
+/// Puts every account of a domain in the groups that hold all of them, where a file gives
+/// those groups a right.
+fn join_signed_in(
+    domains: &BTreeMap<String, BTreeSet<&str>>,
+    end: &impl Fn(&str) -> End,
+    links: &mut Links,
+) {
+    // The domain's name and a dash, or nothing where a file leaves it out.
+    let places: BTreeSet<String> = links
+        .of_prefix("ad:")
+        .filter_map(|node| {
+            let id = &node.id["ad:".len()..];
+            std::iter::once(SIGNED_IN)
+                .chain(WIDER)
+                .find_map(|group| id.strip_suffix(group))
+                .filter(|place| place.is_empty() || place.ends_with('-'))
+                .map(ToString::to_string)
+        })
+        .collect();
+    for place in &places {
+        let signed_in = end(&format!("{place}{SIGNED_IN}"));
+        let everyone = end(&format!("{place}{EVERYONE}"));
+        for wider in WIDER {
+            let wider = end(&format!("{place}{wider}"));
+            if links.has(&wider) {
+                links.add(&signed_in, &wider, "MemberOf", &[]);
+            }
+        }
+        for (sid, names) in domains {
+            let here =
+                place.is_empty() || names.is_empty() || names.contains(place.trim_end_matches('-'));
+            if !here {
+                continue;
+            }
+            let accounts: Vec<End> = links.of_prefix(&format!("ad:{sid}-")).collect();
+            for account in &accounts {
+                let guest = account
+                    .id
+                    .rsplit_once('-')
+                    .is_some_and(|(_, rid)| GUESTS.contains(&rid));
+                if !guest {
+                    links.add(account, &signed_in, "MemberOf", &[]);
+                } else if links.has(&everyone) {
+                    links.add(account, &everyone, "MemberOf", &[]);
+                }
+            }
+        }
     }
 }

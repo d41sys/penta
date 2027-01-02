@@ -88,6 +88,8 @@ pub enum Doubt {
     Certificates,
     /// The password must be guessed from its hash.
     Crack,
+    /// The identity's permissions boundary holds whatever policy it gets.
+    Boundary,
     /// A policy in no file may deny it.
     OtherPolicies,
 }
@@ -106,6 +108,9 @@ impl fmt::Display for Doubt {
                 "only if an authority offers the template and nothing else blocks the request"
             }
             Self::Crack => "only if the password can be guessed from its hash",
+            Self::Boundary => {
+                "only by changing another identity, as its permissions boundary stays"
+            }
             Self::OtherPolicies => "only if no policy outside these files denies it",
         })
     }
@@ -136,8 +141,16 @@ pub struct FileId {
     /// The cluster a Kubernetes file is from, or who an IAM policy is attached to; empty for a
     /// file that says it itself.
     pub scope: String,
-    /// Its path, or nothing for pasted text.
-    pub path: String,
+    pub source: FileSource,
+}
+
+/// Where an identity file came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileSource {
+    /// The path it was read from.
+    Path(String),
+    /// Pasted text, by its hash: another text is another file.
+    Pasted(String),
 }
 
 /// What one identity file said.
@@ -163,8 +176,8 @@ enum Facts {
 }
 
 impl IdentityFile {
-    /// Reads an identity file. `scope` is the cluster a Kubernetes file is from, or the ARN an
-    /// IAM policy is attached to.
+    /// Reads an identity file, or pasted text when it has no `path`. `scope` is the cluster a
+    /// Kubernetes file is from, or the ARN an IAM policy is attached to.
     ///
     /// # Errors
     /// When the file is too large, is not the format, holds nothing that leads anywhere, or
@@ -172,7 +185,7 @@ impl IdentityFile {
     pub fn read(
         format: IdentityFormat,
         scope: &str,
-        path: &str,
+        path: Option<&str>,
         bytes: &[u8],
         read_ms: i64,
     ) -> Result<Self, IdentityFileError> {
@@ -207,7 +220,10 @@ impl IdentityFile {
             id: FileId {
                 format,
                 scope,
-                path: clean(path),
+                source: match path {
+                    Some(path) => FileSource::Path(clean(path)),
+                    None => FileSource::Pasted(blake3::hash(bytes).to_hex().to_string()),
+                },
             },
             read_ms,
             facts,
@@ -231,6 +247,8 @@ pub struct IdentityChange {
     /// Kubernetes roles that bindings name and no file holds: what they allow is not known, so
     /// a path through them cannot be seen.
     pub missing_roles: usize,
+    /// AWS policies that files name and none holds, which is as much unknown.
+    pub missing_policies: usize,
 }
 
 impl IdentityFiles {
@@ -272,7 +290,7 @@ impl IdentityFiles {
                 "the identity files together are over {MAX_SAVED_BYTES} bytes"
             ));
         }
-        let missing_roles = graph.missing_roles;
+        let (missing_roles, missing_policies) = (graph.missing_roles, graph.missing_policies);
         let (nodes, edges, edges_gone) = store
             .replace_asset_plane(PLANE, &graph.into_snapshot(), (FILES_KV, &raw), now_ms)
             .map_err(|e| e.to_string())?;
@@ -281,6 +299,7 @@ impl IdentityFiles {
             edges,
             edges_gone,
             missing_roles,
+            missing_policies,
         })
     }
 
@@ -327,6 +346,7 @@ impl IdentityFiles {
             nodes: links.nodes,
             links: links.edges,
             missing_roles,
+            missing_policies: aws.missing_policies(),
         })
     }
 }
@@ -359,7 +379,12 @@ pub struct IdentityGraph {
     links: Edges,
     /// Kubernetes roles that bindings name and no file holds.
     pub missing_roles: usize,
+    /// AWS policies that files name and none holds.
+    pub missing_policies: usize,
 }
+
+/// A right: the identity at its other end, its name, and what it depends on.
+type Way<'a> = (&'a str, &'a str, &'a [Doubt]);
 
 /// From, to and relation, with what the right depends on.
 type Edges = BTreeMap<(String, String, String), Vec<Doubt>>;
@@ -389,7 +414,7 @@ impl IdentityGraph {
     }
 
     fn shortest(&self, from: &str, to: &str, doubtful: bool) -> Option<Vec<PathHop>> {
-        let mut next: BTreeMap<&str, Vec<(&str, &str, &[Doubt])>> = BTreeMap::new();
+        let mut next: BTreeMap<&str, Vec<Way<'_>>> = BTreeMap::new();
         for ((source, target, relation), doubts) in &self.links {
             if doubtful || doubts.is_empty() {
                 next.entry(source)
@@ -399,7 +424,7 @@ impl IdentityGraph {
         }
         // Each node met, with where it was met from and by which right.
         let (start, _) = self.nodes.get_key_value(from)?;
-        let mut met: BTreeMap<&str, Option<(&str, &str, &[Doubt])>> = BTreeMap::new();
+        let mut met: BTreeMap<&str, Option<Way<'_>>> = BTreeMap::new();
         met.insert(start, None);
         let mut queue = VecDeque::from([start.as_str()]);
         while let Some(at) = queue.pop_front() {
@@ -586,7 +611,7 @@ mod tests {
             IdentityFormat::Kubernetes => "prod",
             IdentityFormat::AwsIam | IdentityFormat::BloodHound => ROLE,
         };
-        IdentityFile::read(format, scope, "/a", text.as_bytes(), 1)
+        IdentityFile::read(format, scope, None, text.as_bytes(), 1)
             .unwrap_or_else(|e| panic!("{e}: {text}"))
     }
 
@@ -681,8 +706,14 @@ items:
                        subjects: [{kind: User, name: alice}]\n\
                        roleRef: {kind: ClusterRole, name: reader}";
         let file = |scope: &str, path: &str, text: &str| {
-            IdentityFile::read(IdentityFormat::Kubernetes, scope, path, text.as_bytes(), 1)
-                .unwrap_or_else(|e| panic!("{e}"))
+            IdentityFile::read(
+                IdentityFormat::Kubernetes,
+                scope,
+                Some(path),
+                text.as_bytes(),
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
         };
         let found = |files| {
             graph(files)
@@ -821,8 +852,8 @@ items:
     fn a_sharphound_file_leads_through_groups_and_certificates_only_for_who_holds_the_right() {
         let groups = "\u{feff}".to_string()
             + r#"{"meta": {"type": "groups", "version": 5}, "data": [
-                {"ObjectIdentifier": "S-1-5-21-100-513", "Properties": {"name": "STAFF@CORP.LOCAL"},
-                 "Members": [{"ObjectIdentifier": "S-1-5-21-100-1105", "ObjectType": "User"}]}
+                {"ObjectIdentifier": "S-1-5-21-1-2-3-513", "Properties": {"name": "STAFF@CORP.LOCAL"},
+                 "Members": [{"ObjectIdentifier": "S-1-5-21-1-2-3-1105", "ObjectType": "User"}]}
             ]}"#;
         let templates = r#"{"meta": {"type": "certtemplates", "version": 5}, "data": [
             {"ObjectIdentifier": "TPL-1",
@@ -831,43 +862,45 @@ items:
                             "authenticationenabled": true, "requiresmanagerapproval": false,
                             "authorizedsignatures": 0,
                             "ekus": ["2.5.29.37.0", "1.3.6.1.4.1.311.20.2.1"]},
-             "Aces": [{"PrincipalSID": "S-1-5-21-100-513", "RightName": "Enroll"},
-                      {"PrincipalSID": "S-1-5-21-100-1106", "RightName": "WriteDacl"},
-                      {"PrincipalSID": "S-1-5-21-100-1107", "RightName": "ReadProperty"}]},
+             "Aces": [{"PrincipalSID": "S-1-5-21-1-2-3-513", "RightName": "Enroll"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1106", "RightName": "WriteDacl"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1107", "RightName": "ReadProperty"}]},
             {"ObjectIdentifier": "TPL-2",
              "Properties": {"name": "SAFE@CORP.LOCAL", "enrolleesuppliessubject": true,
                             "authenticationenabled": true, "requiresmanagerapproval": true},
-             "Aces": [{"PrincipalSID": "S-1-5-21-100-1108", "RightName": "Enroll"}]},
+             "Aces": [{"PrincipalSID": "S-1-5-21-1-2-3-1108", "RightName": "Enroll"}]},
             {"ObjectIdentifier": "CA-1",
              "Properties": {"name": "CORP-CA", "domain": "CORP.LOCAL",
                             "editf_attributesubjectaltname2": true,
                             "iswebenrollmentenabled": true},
-             "Aces": [{"PrincipalSID": "S-1-5-21-100-1109", "RightName": "ManageCa"},
-                      {"PrincipalSID": "S-1-5-21-100-1109", "RightName": "WriteOwner"}]},
-            {"ObjectIdentifier": "S-1-5-21-100", "Properties": {"name": "CORP.LOCAL"},
-             "Aces": [{"PrincipalSID": "S-1-5-21-100-1110", "RightName": "GetChanges"},
-                      {"PrincipalSID": "S-1-5-21-100-1111", "RightName": "GetChanges"},
-                      {"PrincipalSID": "S-1-5-21-100-1111", "RightName": "GetChangesAll"}]}
+             "Aces": [{"PrincipalSID": "S-1-5-21-1-2-3-1109", "RightName": "ManageCa"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1109", "RightName": "WriteOwner"}]},
+            {"ObjectIdentifier": "S-1-5-21-1-2-3", "Properties": {"name": "CORP.LOCAL"},
+             "Aces": [{"PrincipalSID": "S-1-5-21-1-2-3-1110", "RightName": "GetChanges"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1111", "RightName": "GetChanges"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1111", "RightName": "GetChangesAll"}]}
         ]}"#;
         let all = graph(vec![
             read(IdentityFormat::BloodHound, &groups),
             read(IdentityFormat::BloodHound, templates),
         ]);
         let goal = "ad:adcs:CORP.LOCAL";
-        let found = labels(&all, "ad:S-1-5-21-100-1105", goal).unwrap_or_default();
+        let found = labels(&all, "ad:S-1-5-21-1-2-3-1105", goal).unwrap_or_default();
         // The template file knows the group only by its id: the name the group file gave stays.
         assert_eq!(found.get(1).map(String::as_str), Some("STAFF@CORP.LOCAL"));
         assert_eq!(found.len(), 4);
-        assert_eq!(all.path("ad:S-1-5-21-100-1108", goal), None);
-        // Who may only enroll cannot write the template.
-        let written = "ad:adcs:esc4:TPL-1";
-        assert_eq!(all.path("ad:S-1-5-21-100-513", written), None);
-        assert!(all.path("ad:S-1-5-21-100-1106", written).is_some());
+        assert_eq!(all.path("ad:S-1-5-21-1-2-3-1108", goal), None);
         // One of the two rights that copying a domain's passwords takes is none.
-        let domain = "ad:S-1-5-21-100";
-        assert_eq!(all.path("ad:S-1-5-21-100-1110", domain), None);
-        assert!(all.path("ad:S-1-5-21-100-1111", domain).is_some());
+        let domain = "ad:S-1-5-21-1-2-3";
+        assert_eq!(all.path("ad:S-1-5-21-1-2-3-1110", domain), None);
+        assert!(all.path("ad:S-1-5-21-1-2-3-1111", domain).is_some());
         let all = links(&all);
+        // Who may only enroll cannot write the template.
+        let writes = |who: &str| {
+            all.lines()
+                .any(|l| l.starts_with(&format!("ad:S-1-5-21-1-2-3-{who} ")) && l.contains("esc4"))
+        };
+        assert!(!writes("513") && writes("1106"), "{all}");
         for esc in 1..=8 {
             assert!(
                 all.contains(&format!("adcs_esc{esc}")),
@@ -881,9 +914,119 @@ items:
     }
 
     #[test]
+    fn a_domain_taken_over_leads_to_its_admins_and_every_account_is_an_authenticated_user() {
+        let users = r#"{"meta": {"type": "users", "version": 6}, "data": [
+            {"ObjectIdentifier": "S-1-5-21-1-2-3-1200", "PrimaryGroupSID": "S-1-5-21-1-2-3-513",
+             "Properties": {"name": "ANN@CORP.LOCAL", "domain": "CORP.LOCAL"}}
+        ]}"#;
+        let domain = r#"{"meta": {"type": "domains", "version": 6}, "data": [
+            {"ObjectIdentifier": "S-1-5-21-1-2-3", "Properties": {"name": "CORP.LOCAL"},
+             "Aces": [{"PrincipalSID": "S-1-5-21-1-2-3-1300", "RightName": "GetChanges"},
+                      {"PrincipalSID": "S-1-5-21-1-2-3-1300", "RightName": "GetChangesAll"}]}
+        ]}"#;
+        let admins = r#"{"meta": {"type": "groups", "version": 6}, "data": [
+            {"ObjectIdentifier": "S-1-5-21-1-2-3-512", "Properties": {"name": "DOMAIN ADMINS@CORP.LOCAL"},
+             "Members": [{"ObjectIdentifier": "S-1-5-21-1-2-3-500", "ObjectType": "User"}]}
+        ]}"#;
+        let template = r#"{"meta": {"type": "certtemplates", "version": 6}, "data": [
+            {"ObjectIdentifier": "TPL-1",
+             "Properties": {"name": "WEB@CORP.LOCAL", "domain": "CORP.LOCAL",
+                            "enrolleesuppliessubject": true, "authenticationenabled": true,
+                            "requiresmanagerapproval": false, "authorizedsignatures": 0},
+             "Aces": [{"PrincipalSID": "CORP.LOCAL-S-1-5-11", "RightName": "Enroll"}]}
+        ]}"#;
+        // Each pasted text is a file of its own.
+        let mut files = IdentityFiles::default();
+        for text in [users, domain, admins] {
+            files.put(read(IdentityFormat::BloodHound, text));
+        }
+        let goal = "ad:S-1-5-21-1-2-3-512";
+        let found = |files: &IdentityFiles, from: &str| {
+            let graph = files.graph().unwrap_or_else(|e| panic!("{e}"));
+            graph.path(from, goal)
+        };
+        assert!(found(&files, "ad:S-1-5-21-1-2-3-1300").is_some());
+        assert_eq!(found(&files, "ad:S-1-5-21-1-2-3-1200"), None);
+        files.put(read(IdentityFormat::BloodHound, template));
+        let way = found(&files, "ad:S-1-5-21-1-2-3-1200").unwrap_or_default();
+        assert!(
+            way.iter().any(|h| h.id == "ad:CORP.LOCAL-S-1-5-11"),
+            "{way:?}"
+        );
+    }
+
+    #[test]
+    fn who_makes_pods_or_tokens_acts_as_the_accounts_of_that_namespace() {
+        let reached = |rule: &str| {
+            let all = graph(vec![read(
+                IdentityFormat::Kubernetes,
+                &format!(
+                    "kind: Role\nmetadata: {{name: r, namespace: shop}}\nrules:\n- {{{rule}}}\n---\n\
+                     kind: RoleBinding\nmetadata: {{name: b, namespace: shop}}\n\
+                     subjects: [{{kind: User, name: alice}}]\nroleRef: {{kind: Role, name: r}}\n---\n\
+                     kind: ServiceAccount\nmetadata: {{name: a, namespace: shop}}\n---\n\
+                     kind: ServiceAccount\nmetadata: {{name: b, namespace: shop}}\n---\n\
+                     kind: ServiceAccount\nmetadata: {{name: c, namespace: other}}"
+                ),
+            )]);
+            ["shop/a", "shop/b", "other/c"].map(|to| {
+                all.path(
+                    "k8s:prod:user:alice",
+                    &format!("k8s:prod:serviceaccount:{to}"),
+                )
+                .is_some()
+            })
+        };
+        let token = r#"apiGroups: [""], resources: [serviceaccounts/token], verbs: [create]"#;
+        for rule in [
+            r#"apiGroups: [""], resources: [pods], verbs: [create]"#,
+            r#"apiGroups: [apps], resources: [deployments], verbs: [patch], resourceNames: [web]"#,
+            token,
+        ] {
+            assert_eq!(reached(rule), [true, true, false], "{rule}");
+        }
+        assert_eq!(
+            reached(&format!("{token}, resourceNames: [b]")),
+            [false, true, false]
+        );
+        let reads = r#"apiGroups: [""], resources: [pods], verbs: [get, list]"#;
+        assert_eq!(reached(reads), [false; 3]);
+    }
+
+    #[test]
+    fn a_boundary_limits_what_policies_allow_and_a_policy_not_in_the_file_is_counted() {
+        let account = |boundary: &str| {
+            let text = format!(
+                r#"{{"UserDetailList": [], "GroupDetailList": [],
+                "RoleDetailList": [{{"Arn": "{ROLE}", {boundary}
+                    "RolePolicyList": [{{"PolicyDocument": {{"Statement": [
+                        {{"Effect": "Allow", "Action": "iam:*", "Resource": "*"}}]}}}}],
+                    "AttachedManagedPolicies": [
+                        {{"PolicyArn": "arn:aws:iam::aws:policy/SecurityAudit"}}]}}],
+                "Policies": [{{"Arn": "arn:aws:iam::123456789012:policy/edge",
+                    "PolicyVersionList": [{{"IsDefaultVersion": true, "Document": {{"Statement": [
+                        {{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}}]}}}}]}}]}}"#
+            );
+            graph(vec![read(IdentityFormat::AwsIam, &text)])
+        };
+        let admin = |graph: &IdentityGraph| {
+            graph
+                .path(&format!("aws:iam:{ROLE}"), "aws:admin:123456789012")
+                .is_some()
+        };
+        let free = account("");
+        assert!(admin(&free));
+        assert_eq!(free.missing_policies, 1);
+        assert!(!admin(&account(
+            r#""PermissionsBoundary": {"PermissionsBoundaryArn":
+                "arn:aws:iam::123456789012:policy/edge"},"#
+        )));
+    }
+
+    #[test]
     fn a_file_that_cannot_be_used_says_why() {
         let fails = |format, scope: &str, bytes: &[u8]| {
-            IdentityFile::read(format, scope, "/a", bytes, 1)
+            IdentityFile::read(format, scope, None, bytes, 1)
                 .err()
                 .unwrap_or_else(|| panic!("{format:?} was read"))
         };

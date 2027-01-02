@@ -14,7 +14,7 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
 use proxy::{ApiImportResult, ImportNote, ImportedApiEndpoint};
-use workflow::{FileId, IdentityChange, IdentityFormat, path_is_certain};
+use workflow::{FileId, FileSource, IdentityChange, IdentityFormat, path_is_certain};
 
 pub fn run_dsl_filter(app: &mut App) {
     let q = app.graph.dsl_query.trim().to_string();
@@ -397,12 +397,18 @@ fn imported_words(app: &App, change: &IdentityChange) -> (Tone, String) {
         words.push(' ');
         words.push_str(&counted("graph.ingest.edges_gone", change.edges_gone));
     }
-    if change.missing_roles == 0 {
-        return (Tone::Success, words);
+    let mut tone = Tone::Success;
+    for (key, count) in [
+        ("graph.ingest.missing_roles", change.missing_roles),
+        ("graph.ingest.missing_policies", change.missing_policies),
+    ] {
+        if count > 0 {
+            tone = Tone::Warning;
+            words.push(' ');
+            words.push_str(&counted(key, count));
+        }
     }
-    words.push(' ');
-    words.push_str(&counted("graph.ingest.missing_roles", change.missing_roles));
-    (Tone::Warning, words)
+    (tone, words)
 }
 
 /// Takes an identity file out of the workspace, with the rights only it gave.
@@ -433,10 +439,12 @@ pub fn remove_identity(app: &mut App, file: FileId) {
 
 /// What a kept identity file is called.
 pub(super) fn file_name(app: &App, file: &FileId) -> String {
-    std::path::Path::new(&file.path).file_name().map_or_else(
-        || app.text("graph.ingest.pasted"),
-        |name| name.to_string_lossy().into_owned(),
-    )
+    match &file.source {
+        FileSource::Pasted(_) => app.text("graph.ingest.pasted"),
+        FileSource::Path(path) => std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+    }
 }
 
 /// Which end of the attack path a node is made.

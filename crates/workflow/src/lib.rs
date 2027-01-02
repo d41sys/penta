@@ -82,8 +82,9 @@ pub use eval_inspect::{
     run_eval_suite_replay, run_eval_suite_with_backend,
 };
 pub use identity_path::{
-    Doubt, FileId, IdentityChange, IdentityFile, IdentityFileError, IdentityFiles, IdentityFormat,
-    IdentityGraph, KeptFile, MAX_IDENTITY_BYTES, PathHop, is_identity, path_is_certain,
+    Doubt, FileId, FileSource, IdentityChange, IdentityFile, IdentityFileError, IdentityFiles,
+    IdentityFormat, IdentityGraph, KeptFile, MAX_IDENTITY_BYTES, PathHop, is_identity,
+    path_is_certain,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,

@@ -151,7 +151,7 @@ impl IngestKind {
                 "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [\n    {\n      \"Effect\": \"Allow\",\n      \"Action\": \"sts:AssumeRole\",\n      \"Resource\": \"arn:aws:iam::123456789012:role/admin\"\n    }\n  ]\n}"
             }
             IngestKind::BloodHound => {
-                "{\n  \"meta\": { \"type\": \"groups\", \"version\": 5 },\n  \"data\": [\n    {\n      \"ObjectIdentifier\": \"S-1-5-21-1-512\",\n      \"Properties\": { \"name\": \"DOMAIN ADMINS@LAB.LOCAL\" },\n      \"Members\": [{ \"ObjectIdentifier\": \"S-1-5-21-1-1105\", \"ObjectType\": \"User\" }]\n    }\n  ]\n}"
+                "{\n  \"meta\": { \"type\": \"groups\", \"version\": 5 },\n  \"data\": [\n    {\n      \"ObjectIdentifier\": \"S-1-5-21-1-2-3-512\",\n      \"Properties\": { \"name\": \"DOMAIN ADMINS@LAB.LOCAL\" },\n      \"Members\": [{ \"ObjectIdentifier\": \"S-1-5-21-1-2-3-1105\", \"ObjectType\": \"User\" }]\n    }\n  ]\n}"
             }
         }
     }

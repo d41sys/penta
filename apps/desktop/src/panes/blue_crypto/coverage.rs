@@ -37,11 +37,13 @@ const OUTCOMES: [DetectionOutcome; 3] = [
     DetectionOutcome::BlindSpot,
 ];
 
+type Change = Box<dyn FnOnce(&mut DetectionCoverage) + Send>;
+
 /// A change to what the workspace keeps, if there is one, after which the rows are made; `said`
 /// is told once it is stored.
 #[derive(Default)]
 struct Job {
-    change: Option<Box<dyn FnOnce(&mut DetectionCoverage) + Send>>,
+    change: Option<Change>,
     said: Option<String>,
 }
 

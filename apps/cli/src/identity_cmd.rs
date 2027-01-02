@@ -37,7 +37,7 @@ pub struct IdentityPathArgs {
 fn read(format: IdentityFormat, scope: &str, path: &Path) -> Result<IdentityFile, String> {
     let full = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = policy::read_picked_file(&full, MAX_IDENTITY_BYTES).map_err(|e| e.to_string())?;
-    IdentityFile::read(format, scope, &full.display().to_string(), &bytes, 0)
+    IdentityFile::read(format, scope, Some(&full.display().to_string()), &bytes, 0)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -88,6 +88,12 @@ pub fn run(args: &IdentityPathArgs) -> Result<(), String> {
             graph.missing_roles
         );
     }
+    if graph.missing_policies > 0 {
+        eprintln!(
+            "warning: {} AWS policies are named but in no file, so what they allow or deny is not seen",
+            graph.missing_policies
+        );
+    }
     let nodes: Vec<&AssetNode> = graph.nodes().collect();
     match (&args.from, &args.to) {
         (Some(from), Some(to)) => path_between(&graph, &nodes, from, to, args.json),
@@ -124,7 +130,7 @@ fn path_between(
     }
     let Some(hops) = found else {
         println!(
-            "No path from {} to {} in what was imported.",
+            "No path from {} to {} by the rights Penta follows; other rights may still lead there.",
             from.label, to.label
         );
         return Ok(());

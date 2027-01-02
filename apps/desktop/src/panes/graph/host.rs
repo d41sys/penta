@@ -156,14 +156,14 @@ impl Host {
         async move {
             tokio::task::spawn_blocking(move || {
                 let (path, bytes) = match source {
-                    IdentitySource::Pasted(text) => (String::new(), text.into_bytes()),
+                    IdentitySource::Pasted(text) => (None, text.into_bytes()),
                     IdentitySource::File(path) => {
                         let bytes = policy::read_picked_file(&path, MAX_IDENTITY_BYTES)
                             .map_err(|e| e.to_string())?;
-                        (path.display().to_string(), bytes)
+                        (Some(path.display().to_string()), bytes)
                     }
                 };
-                let file = IdentityFile::read(format, &scope, &path, &bytes, now_ms())
+                let file = IdentityFile::read(format, &scope, path.as_deref(), &bytes, now_ms())
                     .map_err(|e| e.to_string())?;
                 IdentityFiles::update(&store, now_ms(), |files| files.put(file))
             })
