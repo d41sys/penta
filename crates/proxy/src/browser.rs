@@ -27,7 +27,11 @@ use crate::api_import::shown_url;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::login::{DESTRUCTIVE_WORDS, form_signs_out_or_destroys, unsafe_to_follow};
+use crate::recorded::RecordedPart;
 use crate::websocket::{WsFrameDecoder, encode_ws_frame};
+
+mod picture;
+pub use picture::{PagePicture, PartSource, PictureView, page_picture};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -109,6 +113,8 @@ pub enum BrowserError {
     Launch(String),
     #[error("DevTools protocol error: {0}")]
     Protocol(String),
+    #[error("the page did not finish loading in {0}s")]
+    TooSlow(u64),
 }
 
 /// Chromium-family browsers, most common first; the first one installed.
@@ -335,6 +341,34 @@ impl Cdp {
             .send(frame)
             .map_err(|_| BrowserError::Protocol("browser connection closed".into()))?;
         Ok(rx)
+    }
+
+    /// Answer a request the browser holds (`Fetch.requestPaused`) with a body not compressed.
+    async fn fulfil(
+        &self,
+        session: &str,
+        request: &str,
+        status: u16,
+        headers: &[Value],
+        body: &[u8],
+    ) -> Result<(), BrowserError> {
+        let answer = json!({
+            "requestId": request,
+            "responseCode": status,
+            "responseHeaders": headers,
+            "body": base64::engine::general_purpose::STANDARD.encode(body),
+        });
+        self.call(Some(session), "Fetch.fulfillRequest", answer)
+            .await
+            .map(drop)
+    }
+
+    /// Fail a request the browser holds.
+    async fn refuse(&self, session: &str, request: &str, reason: &str) -> Result<(), BrowserError> {
+        let why = json!({ "requestId": request, "errorReason": reason });
+        self.call(Some(session), "Fetch.failRequest", why)
+            .await
+            .map(drop)
     }
 
     /// Next event, waiting until `deadline` for one; one already queued is returned even after
@@ -628,18 +662,10 @@ pub struct RecordedPage<'a> {
     pub body: &'a [u8],
 }
 
-/// A script the target sent before, to run as part of a [`RecordedPage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedScript {
-    pub headers: Vec<(String, String)>,
-    /// The body, not compressed.
-    pub body: Vec<u8>,
-}
-
 /// Where [`OfflineRenderer`] gets the scripts a page loads. It is asked for the exact address,
 /// for a GET of a script only; `None` refuses the request, and an error ends the load.
 pub trait ScriptSource: Sync {
-    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String>;
+    fn script(&self, url: &str) -> Result<Option<RecordedPart>, String>;
 }
 
 /// How long a loaded page may keep running scripts after its load event.
@@ -728,7 +754,7 @@ fn fulfilled_headers(headers: &[(String, String)]) -> Vec<Value> {
 fn recorded_script(
     paused: &Value,
     scripts: Option<&dyn ScriptSource>,
-) -> Result<Option<RecordedScript>, BrowserError> {
+) -> Result<Option<RecordedPart>, BrowserError> {
     let request = &paused["request"];
     let (Some(scripts), Some(url)) = (scripts, request["url"].as_str()) else {
         return Ok(None);
@@ -742,17 +768,23 @@ fn recorded_script(
 impl OfflineRenderer {
     /// Start `executable` headless with a fresh profile and no network.
     pub async fn launch(executable: &Path) -> Result<Self, BrowserError> {
+        Self::launch_without(executable, "").await
+    }
+
+    /// [`Self::launch`] with more browser features turned off: their names, each after a comma.
+    async fn launch_without(executable: &Path, features: &str) -> Result<Self, BrowserError> {
         let profile = std::env::temp_dir().join(format!("penta-render-{:032x}", nonce()));
         let args = [
-            "--proxy-server=http://127.0.0.1:9",
-            "--proxy-bypass-list=<-loopback>",
-            "--host-resolver-rules=MAP * ~NOTFOUND",
-            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--proxy-server=http://127.0.0.1:9".to_string(),
+            "--proxy-bypass-list=<-loopback>".to_string(),
+            "--host-resolver-rules=MAP * ~NOTFOUND".to_string(),
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
             // No DNS over HTTPS; and no upgrade of an `http` address, which would take the
             // page out of the origin the attack was sent to.
-            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone",
-        ]
-        .map(str::to_string);
+            format!(
+                "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone{features}"
+            ),
+        ];
         Ok(Self {
             browser: Browser::launch(executable, &profile, &args).await?,
             stopped: false,
@@ -891,7 +923,6 @@ impl OfflineRenderer {
             cdp.call(Some(session), method, params).await?;
         }
         let headers = fulfilled_headers(page.headers);
-        let body = base64::engine::general_purpose::STANDARD.encode(page.body);
         // The navigation's answer and the page's events are awaited together: the browser
         // pauses the document request until it is fulfilled below.
         let navigate = cdp.call(Some(session), "Page.navigate", json!({ "url": page.url }));
@@ -936,40 +967,16 @@ impl OfflineRenderer {
                     let id = p["requestId"].as_str().unwrap_or_default();
                     if !served && p["resourceType"] == "Document" {
                         served = true;
-                        cdp.call(
-                            Some(session),
-                            "Fetch.fulfillRequest",
-                            json!({
-                                "requestId": id,
-                                "responseCode": page.status,
-                                "responseHeaders": headers,
-                                "body": body,
-                            }),
-                        )
-                        .await?;
+                        cdp.fulfil(session, id, page.status, &headers, page.body)
+                            .await?;
                     } else if let Some(script) = recorded_script(p, scripts)? {
                         let mut headers = fulfilled_headers(&script.headers);
                         // Kept out of the browser's cache, so that every page asks for it and
                         // every run says what it was given.
                         headers.push(json!({ "name": "cache-control", "value": "no-store" }));
-                        cdp.call(
-                            Some(session),
-                            "Fetch.fulfillRequest",
-                            json!({
-                                "requestId": id,
-                                "responseCode": 200,
-                                "responseHeaders": headers,
-                                "body": base64::engine::general_purpose::STANDARD.encode(script.body),
-                            }),
-                        )
-                        .await?;
+                        cdp.fulfil(session, id, 200, &headers, &script.body).await?;
                     } else {
-                        cdp.call(
-                            Some(session),
-                            "Fetch.failRequest",
-                            json!({ "requestId": id, "errorReason": "BlockedByClient" }),
-                        )
-                        .await?;
+                        cdp.refuse(session, id, "BlockedByClient").await?;
                     }
                 }
                 "Runtime.executionContextCreated" => {

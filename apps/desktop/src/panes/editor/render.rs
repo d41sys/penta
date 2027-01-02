@@ -5,8 +5,8 @@
 //!   fields, pictures by their alt text, and its visible text, with scripts, styles and
 //!   comments left out. Nothing in it is fetched, run or styled;
 //! - anything else has no render (the Raw view shows it). To see a page as a browser draws it,
-//!   use the message menu's Open response in browser, which serves it sandboxed through the
-//!   proxy (`proxy::show`).
+//!   use the message menu's Show as page (a picture, drawn without a network) or Open response
+//!   in browser, which serves it sandboxed through the proxy (`proxy::show`).
 
 use std::sync::LazyLock;
 
@@ -65,7 +65,7 @@ pub fn decide(content_type: &str, body: &[u8]) -> Render {
 }
 
 /// A picture by its type, confirmed by its first bytes (a mislabelled body is not drawn).
-fn picture_type(ct: &str, body: &[u8]) -> bool {
+pub fn picture_type(ct: &str, body: &[u8]) -> bool {
     let magic = body.starts_with(b"\x89PNG\r\n\x1a\n")
         || body.starts_with(b"\xff\xd8\xff")
         || body.starts_with(b"GIF87a")

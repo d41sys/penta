@@ -509,8 +509,9 @@ impl State {
 }
 
 /// Open the Settings panel, on the section it was last on.
-pub fn open(app: &mut App, _act: &mut Act) {
+pub fn open(app: &mut App, act: &mut Act) {
     app.scope.open = true;
+    act.notification_permission();
     load(app);
 }
 
