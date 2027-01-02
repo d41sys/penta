@@ -106,7 +106,7 @@ fn sealed(session: &mut Registered, answers: Answers) -> Option<Value> {
         .drain(..)
         .enumerate()
         .map(|(at, item)| {
-            let iv = [u8::try_from(at).unwrap_or_default() + 1; 16];
+            let iv = [u8::try_from(at % 255).unwrap_or_default() + 1; 16];
             let mut text = item.to_string().into_bytes();
             if answers == Answers::Cfb {
                 let cipher = Aes256::new(&key.into());
