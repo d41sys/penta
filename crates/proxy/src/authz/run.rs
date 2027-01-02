@@ -74,9 +74,10 @@ struct Got {
     status: u16,
     length: usize,
     traffic_id: i64,
-    /// `None` when the body was withheld or cannot be decoded.
+    /// `None` when the body was withheld, broke off or cannot be decoded.
     reading: Option<Reading<'static>>,
     withheld: bool,
+    cut: bool,
     token_invalid: bool,
     /// It was asked to sign in.
     signs_in: bool,
@@ -190,7 +191,8 @@ impl Sender<'_> {
             .filter(|reason| matches!(reason, TryReason::RateLimited | TryReason::GatewayError));
         let length = response.body.len();
         let withheld = is_withheld_body(&response.body);
-        let reading = (!withheld)
+        let cut = response.cut.is_some();
+        let reading = (!withheld && !cut)
             .then(|| {
                 Reading::replayed(
                     response.status_code,
@@ -207,6 +209,7 @@ impl Sender<'_> {
             traffic_id: response.traffic_id,
             reading,
             withheld,
+            cut,
             token_invalid,
             signs_in,
             not_the_server,
@@ -901,15 +904,27 @@ pub async fn check_authorization(
         })
         .unzip();
     let visitor_refused = visitor.is_ok_and(|v| v.refused);
-    let unreadable = |withheld: bool| {
-        Finding::uncertain(
-            TryReason::BodyWithheld,
-            unread.unwrap_or(if withheld {
-                "a response body was withheld, so the two cannot be compared"
-            } else {
-                "a response body cannot be decoded, so the two cannot be compared"
-            }),
-        )
+    let unreadable = |got: &Got| {
+        let (open, why) = if got.withheld {
+            (
+                TryReason::BodyWithheld,
+                "a response body was withheld, so the two cannot be compared",
+            )
+        } else if got.cut {
+            (
+                TryReason::NoAnswer,
+                "the answer broke off before its end, so the two cannot be compared",
+            )
+        } else {
+            (
+                TryReason::BodyWithheld,
+                "a response body cannot be decoded, so the two cannot be compared",
+            )
+        };
+        match unread {
+            Some(why) => Finding::uncertain(TryReason::BodyWithheld, why),
+            None => Finding::uncertain(open, why),
+        }
     };
 
     let outcomes = outcomes.iter().chain([&visitor_outcome]);
@@ -1016,7 +1031,7 @@ pub async fn check_authorization(
                 }
             }
         } else {
-            unreadable(got.withheld)
+            unreadable(got)
         };
         let note = match &removed {
             Some(removed) => format!("{}; {removed}", finding.reason),

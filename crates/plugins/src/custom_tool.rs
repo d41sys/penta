@@ -560,10 +560,14 @@ pub async fn execute_custom_tool(
         ));
     }
 
-    let effective_timeout_ms = if timeout_ms == 0 {
-        DEFAULT_CUSTOM_TOOL_TIMEOUT_MS
-    } else {
-        timeout_ms.min(MAX_CUSTOM_TOOL_TIMEOUT_MS)
+    let effective_timeout_ms = match timeout_ms {
+        0 if tool.kind.eq_ignore_ascii_case("http") => {
+            let built_in = Duration::from_millis(DEFAULT_CUSTOM_TOOL_TIMEOUT_MS);
+            let total = upstream.timeouts().total(built_in);
+            u64::try_from(total.as_millis()).unwrap_or(DEFAULT_CUSTOM_TOOL_TIMEOUT_MS)
+        }
+        0 => DEFAULT_CUSTOM_TOOL_TIMEOUT_MS,
+        _ => timeout_ms.min(MAX_CUSTOM_TOOL_TIMEOUT_MS),
     };
     let timeout = Duration::from_millis(effective_timeout_ms);
 
@@ -641,9 +645,11 @@ async fn execute_http_custom_tool(
 
     let resolver = PinnedResolver::from_system()
         .map_err(|e| format!("DNS resolver initialization failed: {e}"))?;
-    let client = proxy::route(policy, &resolver, None, upstream, host, port, risk)
+    let route = proxy::route(policy, &resolver, None, upstream, host, port, risk)
         .await
-        .map_err(|e| format!("DNS pinning/scope check denied target: {e}"))?
+        .map_err(|e| format!("DNS pinning/scope check denied target: {e}"))?;
+    let limits = route.timeouts();
+    let client = route
         .http_client()?
         .timeout(timeout)
         .user_agent("Penta/0.1 (Authorized Custom Tool)")
@@ -657,9 +663,10 @@ async fn execute_http_custom_tool(
     }
 
     let io_future = async {
-        let mut resp = req_builder
-            .send()
+        let mut resp = limits
+            .answer(req_builder.send())
             .await
+            .map_err(|e| format!("HTTP request failed: {e}"))?
             .map_err(|e| format!("HTTP request failed: {e}"))?;
         let status_code = resp.status().as_u16();
         let mut headers = BTreeMap::new();
@@ -671,9 +678,10 @@ async fn execute_http_custom_tool(
 
         let mut body_bytes = Vec::new();
         let mut truncated = false;
-        while let Some(chunk) = resp
-            .chunk()
+        while let Some(chunk) = limits
+            .more(resp.chunk())
             .await
+            .map_err(|e| format!("HTTP response read failed: {e}"))?
             .map_err(|e| format!("HTTP response read failed: {e}"))?
         {
             let remaining = MAX_CUSTOM_TOOL_OUTPUT_BYTES.saturating_sub(body_bytes.len());

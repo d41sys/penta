@@ -284,7 +284,9 @@ impl Prober<'_, '_> {
         .await
         .map_err(|e| {
             self.missed = Some(match e {
-                ReplayError::Dns(_) | ReplayError::Transport(_) => UntestedReason::NoAnswer,
+                ReplayError::Dns(_) | ReplayError::Transport(_) | ReplayError::TimedOut(_) => {
+                    UntestedReason::NoAnswer
+                }
                 _ => UntestedReason::NotSent,
             });
             e.to_string()

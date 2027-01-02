@@ -25,8 +25,8 @@ use proxy::Upstream;
 use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
-    HookHttpRequest, ProxyPipelineControls, ReplayOptions, ReplayRequest, ReplayResponse,
-    ToolSource, redact_response_with_vault, replay_with_options,
+    HookHttpRequest, ListenerSettings, ProxyPipelineControls, ReplayOptions, ReplayRequest,
+    ReplayResponse, ToolSource, redact_response_with_vault, replay_with_options,
 };
 use regex::{Regex, RegexBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -826,15 +826,22 @@ async fn send_limited_now(
 
     let resolver =
         PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+    // A proxy it is sent through keeps the limits by itself; only the time for all of it grows.
+    let mut limits = proxy::TargetTimeouts::default();
+    let total = match via {
+        SendVia::Direct(saved) | SendVia::Proxy(_, Some(saved)) => saved.timeouts(),
+        SendVia::Proxy(_, None) => limits,
+    }
+    .total(REQUEST_TIMEOUT);
     let builder = match via {
         SendVia::Direct(upstream) => {
-            proxy::route(policy, &resolver, None, upstream, host, port, risk)
+            let route = proxy::route(policy, &resolver, None, upstream, host, port, risk)
                 .await
-                .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?
-                .http_client()
-                .map_err(VerifyError::ProxyInvalid)?
+                .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+            limits = route.timeouts();
+            route.http_client().map_err(VerifyError::ProxyInvalid)?
         }
-        SendVia::Proxy(proxy, saved) => {
+        SendVia::Proxy(through, saved) => {
             let blocked = |name: &str, ip| {
                 saved
                     .map_or(Ok(()), |s| s.check_host(name, ip))
@@ -848,7 +855,14 @@ async fn send_limited_now(
             }
             // The target is resolved and checked here too: a proxy must not be asked to reach
             // what Penta may not.
-            match resolver.resolve_and_pin(policy, host, port, risk).await {
+            let pinned = match saved {
+                Some(saved) => {
+                    proxy::pin_target_behind(policy, &resolver, saved, through, host, port, risk)
+                        .await
+                }
+                None => resolver.resolve_and_pin(policy, host, port, risk).await,
+            };
+            match pinned {
                 Ok(addrs) => {
                     for addr in addrs {
                         blocked(host, Some(addr.ip()))?;
@@ -860,10 +874,10 @@ async fn send_limited_now(
                     if proxy::proxy_may_resolve(host) => {}
                 Err(e) => return Err(VerifyError::PolicyDenied(e.to_string())),
             }
-            validate_upstream_proxy_url(proxy).map_err(VerifyError::ProxyInvalid)?;
-            let proxy = proxy.trim();
+            validate_upstream_proxy_url(through).map_err(VerifyError::ProxyInvalid)?;
+            let through = through.trim();
             let endpoint =
-                Url::parse(proxy).map_err(|e| VerifyError::ProxyInvalid(e.to_string()))?;
+                Url::parse(through).map_err(|e| VerifyError::ProxyInvalid(e.to_string()))?;
             let (Some(proxy_host), Some(proxy_port)) = (endpoint.host_str(), endpoint.port())
             else {
                 return Err(VerifyError::ProxyInvalid(
@@ -878,7 +892,7 @@ async fn send_limited_now(
             #[allow(clippy::disallowed_methods)]
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .proxy(reqwest::Proxy::all(proxy)?);
+                .proxy(reqwest::Proxy::all(through)?);
             if proxy_host
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
@@ -889,7 +903,7 @@ async fn send_limited_now(
             builder
         }
     };
-    let builder = builder.timeout(REQUEST_TIMEOUT);
+    let builder = builder.timeout(total);
 
     let client = builder.build()?;
     let mut request = client.request(method, &req.url);
@@ -910,7 +924,11 @@ async fn send_limited_now(
     };
 
     let started = Instant::now();
-    let mut resp = client.execute(request).await?;
+    let late = |e: proxy::reach::WaitedTooLong| VerifyError::Replay(e.to_string());
+    let mut resp = limits
+        .answer(client.execute(request))
+        .await
+        .map_err(late)??;
     let status = resp.status().as_u16();
     if let Some(controls) = &controls {
         let retry_after = resp.headers().get("retry-after");
@@ -938,7 +956,7 @@ async fn send_limited_now(
         });
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = limits.more(resp.chunk()).await.map_err(late)?? {
         if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(VerifyError::ResponseTooLarge {
                 limit_bytes: max_bytes,
@@ -1546,8 +1564,21 @@ pub(crate) fn holds_handle(req: &PocRequest) -> bool {
         .any(|text| !extract_vault_handles(text).is_empty())
 }
 
+/// The time for all of a recorded send: `built_in`, or longer where the workspace's limits are.
+fn time_for(built_in: Duration, store: &WorkspaceStore, upstream: Option<&Upstream>) -> Duration {
+    match upstream {
+        Some(upstream) => upstream.timeouts(),
+        // Settings that cannot be read stop the send itself.
+        None => ListenerSettings::load(store)
+            .map(|settings| settings.timeouts)
+            .unwrap_or_default(),
+    }
+    .total(built_in)
+}
+
 /// Send `req` straight to its target as Repeater does: the vault fills the handles in, and
-/// History keeps the exchange with the handles.
+/// History keeps the exchange with the handles. It may take `built_in`, or what the limits of
+/// the workspace add up to when that is longer.
 pub(crate) async fn send_recorded(
     policy: &ScopePolicy,
     req: &PocRequest,
@@ -1555,8 +1586,9 @@ pub(crate) async fn send_recorded(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     upstream: Option<&Upstream>,
-    limit: Duration,
+    built_in: Duration,
 ) -> Result<(Observation, i64), VerifyError> {
+    let limit = time_for(built_in, store, upstream);
     let request = wire_request(req);
     let options = ReplayOptions {
         blobs,
@@ -1590,7 +1622,7 @@ fn wire_request(req: &PocRequest) -> ReplayRequest {
 
 /// What an oracle reads of an answer the replay engine got, with its History row.
 fn observed(resp: ReplayResponse) -> Result<(Observation, i64), VerifyError> {
-    if let Some(reason) = resp.withheld {
+    if let Some(reason) = resp.withheld.or(resp.cut.map(|cut| cut.to_string())) {
         return Err(unverifiable(&reason));
     }
     if resp.body.len() > MAX_POC_RESPONSE_BYTES {
@@ -1632,7 +1664,8 @@ fn account_behind_proxy() -> VerifyError {
     )
 }
 
-/// An oracle run on the placeholder would prove or clear a finding on nothing.
+/// An oracle run on a placeholder or on part of an answer would prove or clear a finding on
+/// nothing.
 fn unverifiable(reason: &str) -> VerifyError {
     VerifyError::PolicyDenied(format!("the response cannot be verified: {reason}"))
 }
@@ -3625,6 +3658,26 @@ mod tests {
         )
         .await;
         assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_recorded_proof_waits_as_long_as_the_workspaces_limits_say() -> TestResult {
+        let addr = serve(|_, _| (200, "ok".to_string(), Duration::from_millis(900))).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = local_policy(addr);
+        let request = get(format!("http://{addr}/"));
+        let built_in = Duration::from_millis(300);
+        let send = || send_recorded(&policy, &request, None, &store, None, None, built_in);
+        let Err(VerifyError::Replay(why)) = send().await else {
+            return Err("the built-in limit did not hold".into());
+        };
+        assert!(why.contains("timed out"), "{why}");
+
+        let mut settings = ListenerSettings::default();
+        settings.timeouts.first_byte = Some(5);
+        settings.save(&store, proxy::SecretChanges::default())?;
+        assert_eq!(send().await?.0.status, 200);
         Ok(())
     }
 

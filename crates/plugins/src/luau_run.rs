@@ -444,6 +444,8 @@ impl Run {
             &self.host.store,
             options,
         ))
+        // A script cannot tell the start of an answer from all of it.
+        .map(|sent| sent.and_then(ReplayResponse::whole))
     }
 
     fn count_sent(&self) {
@@ -469,7 +471,9 @@ impl Run {
             Ok(response) => response,
             Err(err) => {
                 match err {
-                    ReplayError::Transport(_) | ReplayError::Unrecorded { .. } => self.count_sent(),
+                    ReplayError::Transport(_)
+                    | ReplayError::TimedOut(_)
+                    | ReplayError::Unrecorded { .. } => self.count_sent(),
                     ReplayError::Dns(_) => self.unresolved.set(self.unresolved.get() + 1),
                     _ => {}
                 }

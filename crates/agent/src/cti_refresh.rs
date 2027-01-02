@@ -65,6 +65,13 @@ async fn fetch(policy: &ScopePolicy, url: &str, via: SendVia<'_>) -> Result<Stri
     String::from_utf8(obs.body).map_err(|e| RefreshError::Parse(e.to_string()))
 }
 
+/// The workspace's way out. A feed is no target, so what the workspace says of those is left.
+fn saved_way_out(store: &WorkspaceStore) -> Result<Upstream, VerifyError> {
+    Upstream::load(store)
+        .map(Upstream::for_own_traffic)
+        .map_err(VerifyError::PolicyDenied)
+}
+
 /// Fetch the KEV catalog from `feed_url` and replace the stored one in a single transaction.
 pub async fn refresh_kev(
     policy: &ScopePolicy,
@@ -73,7 +80,7 @@ pub async fn refresh_kev(
     proxy_url: Option<&str>,
     now_ms: i64,
 ) -> Result<RefreshReport, RefreshError> {
-    let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
+    let upstream = saved_way_out(store)?;
     let via = proxy_url.map_or(SendVia::Direct(&upstream), |url| {
         SendVia::Proxy(url, Some(&upstream))
     });
@@ -101,7 +108,7 @@ pub async fn refresh_epss(
         .iter()
         .map(|id| normalize_cve_id(id).map_err(|_| RefreshError::BadCveId(id.clone())))
         .collect::<Result<Vec<_>, _>>()?;
-    let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
+    let upstream = saved_way_out(store)?;
     let via = proxy_url.map_or(SendVia::Direct(&upstream), |url| {
         SendVia::Proxy(url, Some(&upstream))
     });
