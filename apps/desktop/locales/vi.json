@@ -6235,6 +6235,7 @@
   "tools.run.gate_silent": "Cổng không phản hồi: {error}",
   "tools.no_workspace": "Chưa mở workspace.",
   "tools.lab.started": "Lab thực hành đang chạy tại {url}. Đã cập nhật scope và role trong vault.",
+  "tools.lab.started_kept_roles": "Lab thực hành đang chạy tại {url}. Đã cập nhật scope. Role đã có thông tin đăng nhập trong vault được giữ nguyên.",
   "tools.lab.start_failed": "Không khởi động được lab thực hành: {error}",
   "tools.lab.still_scoped": "{host} vẫn còn trong Scope: {error}",
   "tools.lab.stopped": "Đã dừng lab thực hành.",

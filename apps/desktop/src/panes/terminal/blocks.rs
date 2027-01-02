@@ -282,10 +282,12 @@ impl Blocks {
                 if let Some(b) = self.list.last_mut()
                     && b.command.is_none()
                 {
-                    let line = clip(line.trim().to_string());
-                    b.command = Some(line.clone());
+                    // The whole line the gate allowed: it is what Rerun types and Copy copies.
+                    // Only what is drawn is cut.
+                    let line = line.trim().to_string();
+                    self.shell.last_command = Some(clip(line.clone()));
+                    b.command = Some(line);
                     self.next_id += 1;
-                    self.shell.last_command = Some(line);
                     self.shell.last_status = None;
                 }
             }
@@ -443,6 +445,19 @@ mod tests {
         ));
         b.apply(at(prompt(status, ms), row + 2 + out, 0));
         row + 2 + out
+    }
+
+    #[test]
+    fn a_long_or_two_line_command_is_kept_whole() {
+        for line in [
+            format!("rm -r {}/build-old", "x/".repeat(400)),
+            "echo a\necho b".into(),
+        ] {
+            let mut b = Blocks::default();
+            b.apply(at(Mark::PromptStart, 0, 0));
+            b.apply(at(Mark::CommandStart { line: line.clone() }, 1, 0));
+            assert_eq!(b.list()[0].command.as_deref(), Some(line.as_str()));
+        }
     }
 
     #[test]

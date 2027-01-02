@@ -6132,6 +6132,7 @@
   "tools.run.gate_silent": "The gate did not answer: {error}",
   "tools.no_workspace": "Workspace is not open.",
   "tools.lab.started": "Practice Lab running at {url}. Scope & vault roles updated.",
+  "tools.lab.started_kept_roles": "Practice Lab running at {url}. Scope updated. Vault roles that already had a credential keep it.",
   "tools.lab.start_failed": "Failed to start Practice Lab: {error}",
   "tools.lab.still_scoped": "{host} is still in Scope: {error}",
   "tools.lab.stopped": "Practice Lab stopped.",

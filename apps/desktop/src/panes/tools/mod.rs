@@ -326,7 +326,6 @@ fn refresh_all(app: &mut App) {
                 .await
                 .as_ref()
                 .map(|l| (l.base_url(), l.addr.to_string()));
-            let roles_count = host.vault_roles.lock().await.len();
             let store = host.store.clone();
             tokio::task::spawn_blocking(move || {
                 let registry::Loaded {
@@ -344,22 +343,13 @@ fn refresh_all(app: &mut App) {
                     custom_tools,
                     mcp_servers,
                     lab_info,
-                    roles_count,
                 )
             })
             .await
             .map_err(|e| e.to_string())
         },
         |app, _act, res| match res {
-            Ok((
-                suites,
-                catalog,
-                (notes, signature),
-                custom_tools,
-                mcp_servers,
-                lab_info,
-                roles_count,
-            )) => {
+            Ok((suites, catalog, (notes, signature), custom_tools, mcp_servers, lab_info)) => {
                 app.tools.suites = suites;
                 app.tools.catalog = catalog;
                 app.tools.registry_notes = notes;
@@ -395,7 +385,6 @@ fn refresh_all(app: &mut App) {
                     app.tools.lab_running_url = None;
                     app.tools.lab_scope_host = None;
                 }
-                app.tools.lab_vault_seeded = roles_count > 0;
                 // What was chosen stays chosen; the registry's first tool is the start.
                 let first = app.tools.catalog.first().map(|t| t.plugin.id.clone());
                 let chosen = app
@@ -441,10 +430,9 @@ fn refresh_lab_status(app: &mut App) {
                 .await
                 .as_ref()
                 .map(|l| (l.base_url(), l.addr.to_string()));
-            let roles_count = host.vault_roles.lock().await.len();
-            (lab_info, roles_count)
+            lab_info
         },
-        |app, _, (lab_info, roles_count)| {
+        |app, _, lab_info| {
             if let Some((url, scope_host)) = lab_info {
                 app.tools.lab_running_url = Some(url);
                 app.tools.lab_scope_host = Some(scope_host);
@@ -452,7 +440,6 @@ fn refresh_lab_status(app: &mut App) {
                 app.tools.lab_running_url = None;
                 app.tools.lab_scope_host = None;
             }
-            app.tools.lab_vault_seeded = roles_count > 0;
         },
     );
 }
