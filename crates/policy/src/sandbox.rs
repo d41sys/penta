@@ -140,6 +140,14 @@ pub enum SandboxError {
          (sandbox-exec on macOS, bwrap on Linux); run it in a container instead"
     )]
     ConfinementUnavailable,
+    #[error(
+        "the run was not started: Penta could not prepare its folder {} ({source}). \
+         Check that the folder and the ones above it are yours", .folder.display()
+    )]
+    RunTags {
+        folder: PathBuf,
+        source: std::io::Error,
+    },
     #[error("{0}")]
     Stopped(#[from] crate::stop::Stopped),
 }
@@ -450,20 +458,33 @@ fn credential_deny_rules(home_dir: Option<&Path>) -> String {
     deny_rules
 }
 
+/// As many links as macOS follows in one path.
+const MAX_LINKS: u8 = 32;
+
 /// Each path as given and, where a link leads to it, as the kernel names it: Seatbelt matches
-/// that name alone. A path that does not exist yet is named through the folders above it that
-/// do, or a rule for it would match nothing once it is made.
+/// that name alone. What does not exist yet is named through the links and folders on the way
+/// to it that do, or a rule for it would match nothing once it is made. Not what lies in
+/// `/dev`: a history file is often a link to `/dev/null`, which every run needs.
 fn with_real_names(paths: &[PathBuf]) -> Vec<PathBuf> {
-    fn real(path: &Path) -> Option<PathBuf> {
-        path.ancestors().find_map(|at| {
-            let mut real = std::fs::canonicalize(at).ok()?;
-            real.extend(path.strip_prefix(at).ok()?);
-            Some(real)
-        })
+    fn real(path: &Path, links: u8) -> Option<PathBuf> {
+        if let Ok(real) = std::fs::canonicalize(path) {
+            return Some(real);
+        }
+        let folder = path.parent()?;
+        if links > 0
+            && let Ok(target) = std::fs::read_link(path)
+        {
+            return real(&folder.join(target), links - 1);
+        }
+        Some(real(folder, links)?.join(path.file_name()?))
     }
+    let named = |p: &PathBuf| real(p, MAX_LINKS).filter(|real| real != p);
     paths
         .iter()
-        .flat_map(|p| std::iter::once(p.clone()).chain(real(p).filter(|real| real != p)))
+        .flat_map(|p| {
+            let real = named(p).filter(|real| !real.starts_with("/dev"));
+            std::iter::once(p.clone()).chain(real)
+        })
         .collect()
 }
 
@@ -527,15 +548,18 @@ fn run_tag_dir() -> PathBuf {
 }
 
 /// Create [`run_tag_dir`] owner-only (0700), tightening it if it already exists.
-fn prepare_run_tag_dir() -> std::io::Result<PathBuf> {
-    let dir = run_tag_dir();
-    std::fs::create_dir_all(&dir)?;
+fn prepare_run_tag_dir() -> Result<PathBuf, SandboxError> {
+    let folder = run_tag_dir();
+    let made = std::fs::create_dir_all(&folder);
     #[cfg(unix)]
-    {
+    let made = made.and_then(|()| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+    });
+    match made {
+        Ok(()) => Ok(folder),
+        Err(source) => Err(SandboxError::RunTags { folder, source }),
     }
-    Ok(dir)
 }
 
 /// Build Linux `bwrap` arguments isolating writes to `working_dir` and masking `masked_dirs` via `--tmpfs`.
@@ -1877,21 +1901,57 @@ mod tests {
                 .arg("DARWIN_USER_TEMP_DIR")
                 .output()?;
             for base in ["/tmp", String::from_utf8(own.stdout)?.trim()] {
-                let temp = tempfile::tempdir_in(base)?;
-                let out = std::process::Command::new(std::env::current_exe()?)
-                    .args([
-                        "--exact",
-                        "sandbox::tests::streaming::the_tag_file_is_no_channel_between_runs",
-                    ])
-                    .env("PENTA_HOME", temp.path().join("penta"))
-                    .output()?;
-                let said = String::from_utf8_lossy(&out.stdout);
-                assert!(
-                    out.status.success() && said.contains("1 passed"),
-                    "{base}: {said}{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                on_a_first_run(base.as_ref(), "the_tag_file_is_no_channel_between_runs")?;
             }
+            Ok(())
+        }
+
+        const FIRST_RUN: &str = "PENTA_TEST_FIRST_RUN";
+
+        /// Run one of these tests in a process of its own ([`FIRST_RUN`] is set there), whose
+        /// Penta folder would be made in `base` and is not there yet.
+        fn on_a_first_run(base: &Path, test: &str) -> Result<(), Box<dyn std::error::Error>> {
+            let temp = tempfile::tempdir_in(base)?;
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &format!("sandbox::tests::streaming::{test}")])
+                .env("PENTA_HOME", temp.path().join("penta"))
+                .env(FIRST_RUN, "1")
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{}: {said}{}",
+                base.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_run_whose_tag_folder_cannot_be_made_is_not_started_and_says_so()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "a_run_whose_tag_folder_cannot_be_made_is_not_started_and_says_so";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            let tags = run_tag_dir();
+            std::fs::create_dir_all(tags.parent().ok_or("no parent")?)?;
+            std::fs::write(&tags, "a file in its place")?;
+            let dir = temp_dir("no-tags")?;
+            let mut prof = profile(&dir, 20, 4096);
+            prof.use_os_sandbox = cfg!(target_os = "macos");
+            let (_, cb) = sink();
+            let (_tx, rx) = watch::channel(false);
+            let args = sh("touch started");
+            let refused = run_sandboxed_command_streaming("/bin/sh", &args, &prof, cb, rx)
+                .await
+                .err()
+                .ok_or("it ran")?
+                .to_string();
+            assert!(refused.contains("the run was not started"), "{refused}");
+            assert!(refused.contains(&tags.display().to_string()), "{refused}");
+            assert!(!dir.join("started").exists());
+            let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         }
 
@@ -1936,8 +1996,29 @@ mod tests {
             std::fs::create_dir_all(&keys)?;
             std::fs::write(keys.join("id"), "x")?;
             std::os::unix::fs::symlink(&keys, home.join(".ssh"))?;
+            // One whose target is made later, as on a disk that is not there yet, and a history
+            // file that is switched off.
+            let late = real.join("disk/aws");
+            std::os::unix::fs::symlink("../disk/aws", home.join(".aws"))?;
+            std::os::unix::fs::symlink("/dev/null", home.join(".python_history"))?;
             let rules = render_macos_seatbelt_profile_with_home(&wd, false, Some(&home));
+            std::fs::create_dir_all(&late)?;
+            std::fs::write(late.join("credentials"), "x")?;
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &rules, "/bin/sh", "-c"])
+                .arg("cat </dev/null && git init -q .")
+                .current_dir(&wd)
+                .env("HOME", &wd)
+                .env("TMPDIR", &wd)
+                .output()?;
+            assert!(
+                out.status.success() && wd.join(".git").is_dir(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             for (file, readable) in [
+                (late.join("credentials"), false),
+                (home.join(".aws/credentials"), false),
                 (keys.join("id"), false),
                 (home.join(".ssh/id"), false),
                 (real.join("notes.txt"), true),
@@ -1955,6 +2036,11 @@ mod tests {
         #[test]
         fn bubblewrap_hides_the_tag_folder_on_the_first_run()
         -> Result<(), Box<dyn std::error::Error>> {
+            if std::env::var_os(FIRST_RUN).is_none() {
+                let test = "bubblewrap_hides_the_tag_folder_on_the_first_run";
+                return on_a_first_run(&std::env::temp_dir(), test);
+            }
+            assert!(!run_tag_dir().exists());
             let dir = temp_dir("bwrap-tags")?;
             let prof = profile(&dir, 20, 4096);
             let (cmd, _) =
