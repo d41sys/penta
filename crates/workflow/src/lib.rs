@@ -83,7 +83,7 @@ pub use eval_inspect::{
 };
 pub use identity_path::{
     Doubt, FileId, FileSource, IdentityChange, IdentityFile, IdentityFileError, IdentityFiles,
-    IdentityFormat, IdentityGraph, KeptFile, MAX_IDENTITY_BYTES, PathHop, is_identity,
+    IdentityFormat, IdentityGraph, KeptFile, MAX_IDENTITY_BYTES, Missing, PathHop, is_identity,
     path_is_certain,
 };
 pub use policy_sspm::{

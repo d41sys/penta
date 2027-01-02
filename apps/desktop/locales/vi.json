@@ -7829,7 +7829,7 @@
   "blue_crypto.cov.you": "Bạn",
   "blue_crypto.cov.no_rule": "Không có quy tắc",
   "blue_crypto.cov.why_own": "Bạn tự đặt kết quả này.",
-  "blue_crypto.cov.why_no_rule": "Chưa có quy tắc nào đã chạy trong workspace nêu kỹ thuật này.",
+  "blue_crypto.cov.why_no_rule": "Không có kết quả quy tắc nào được giữ ở đây nêu kỹ thuật này.",
   "blue_crypto.cov.technique": "Kỹ thuật",
   "blue_crypto.cov.techniques": "Kỹ thuật",
   "blue_crypto.cov.name": "Tên",

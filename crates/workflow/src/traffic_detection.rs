@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 
-use domain::{BlobStore, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore};
+use domain::{BlobStore, HeaderList, TrafficRecord, TrafficScheme, TrafficState, WorkspaceStore};
 use proxy::decode_body_for_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -483,6 +483,17 @@ pub fn read_exchange(blobs: &BlobStore, record: TrafficRecord, bodies: bool) -> 
 
 // ---- Running rules over a workspace -------------------------------------------------------
 
+/// Why no server saw the exchange, if none did.
+fn never_sent(record: &TrafficRecord) -> Option<&'static str> {
+    if record.answered_by_penta() {
+        Some("Penta answered it itself")
+    } else if record.state == TrafficState::Dropped && record.status_code == 0 {
+        Some("it was dropped at Intercept")
+    } else {
+        None
+    }
+}
+
 /// A test case: what one rule should or should not match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Case {
@@ -527,9 +538,10 @@ pub struct Run {
 }
 
 /// Parses the rules in `text`, scans the newest `max_exchanges` exchanges of the workspace and
-/// runs `cases`. An exchange Penta answered itself is left out: no server saw it, so it is no
-/// record of anything. Blocking: call it off the UI thread. Bodies are read only when the rule text
-/// names one, since reading them is most of a scan's cost.
+/// runs `cases`. An exchange that no server saw, because Penta answered it itself or it was
+/// dropped at Intercept, is left out: it is no record of anything. Blocking: call it off the UI
+/// thread. Bodies are read only when the rule text names one, since reading them is most of a
+/// scan's cost.
 pub fn run_sigma(
     store: &WorkspaceStore,
     blobs: &BlobStore,
@@ -545,7 +557,7 @@ pub fn run_sigma(
         .list_traffic(max_exchanges)
         .map_err(|e| e.to_string())?;
     let mut meta: HashMap<i64, (String, String, String, u16)> = HashMap::new();
-    let sent = records.into_iter().filter(|r| !r.answered_by_penta());
+    let sent = records.into_iter().filter(|r| never_sent(r).is_none());
     let events = sent.map(|record| {
         let ex = read_exchange(blobs, record, with_bodies);
         meta.insert(
@@ -618,10 +630,8 @@ fn run_case(
                 .get_traffic_by_id(*id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("exchange #{id} is not in the workspace"))?;
-            if record.answered_by_penta() {
-                return Err(format!(
-                    "Penta answered exchange #{id} itself, so no server saw it"
-                ));
+            if let Some(why) = never_sent(&record) {
+                return Err(format!("no server saw exchange #{id}: {why}"));
             }
             let ex = read_exchange(blobs, record, true);
             exchange_event(&ex.record, &ex.request_body, &ex.response_body)
@@ -745,20 +755,22 @@ detection:
     }
 
     #[test]
-    fn an_exchange_penta_answered_is_neither_scanned_nor_a_test_case() {
+    fn an_exchange_no_server_saw_is_neither_scanned_nor_a_test_case() {
         let store = WorkspaceStore::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let blobs = BlobStore::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
-        let record = |reason: &str| {
+        let record = |reason: &str, state, status| {
             store
                 .record_traffic(&TrafficRecord {
                     state_reason: reason.to_string(),
-                    ..exchange(0, "/admin", "sqlmap", 200)
+                    state,
+                    ..exchange(0, "/admin", "sqlmap", status)
                 })
                 .unwrap_or_else(|e| panic!("{e}"))
         };
-        let sent = record("");
-        let answered = record(domain::ANSWERED_REASON);
+        let sent = record("", TrafficState::Complete, 200);
+        let answered = record(domain::ANSWERED_REASON, TrafficState::Complete, 200);
+        let dropped = record("", TrafficState::Dropped, 0);
         let case = |id| Case {
             rule: "Admin path probed with a scanner agent".to_string(),
             label: String::new(),
@@ -767,7 +779,7 @@ detection:
             event: None,
         };
         let run = |text: &str| {
-            let cases = [case(sent), case(answered)];
+            let cases = [case(sent), case(answered), case(dropped)];
             run_sigma(&store, &blobs, text, &cases, 10, Duration::from_secs(30))
                 .unwrap_or_else(|e| panic!("{e}"))
         };
@@ -776,7 +788,7 @@ detection:
         let matched: Vec<i64> = once.matches.iter().map(|m| m.traffic_id).collect();
         assert_eq!(matched, [sent]);
         assert_eq!(once.cases[0].1, Ok(true));
-        assert!(once.cases[1].1.is_err());
+        assert!(once.cases[1].1.is_err() && once.cases[2].1.is_err());
         // Of two rules with the case's title, nobody knows which it is about.
         let twice = run(&format!("{RULE}---{RULE}"));
         assert_eq!(twice.rules.len(), 2);

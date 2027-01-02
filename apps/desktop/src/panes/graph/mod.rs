@@ -30,7 +30,7 @@ use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, Search
 use proxy::ImportedApiEndpoint;
 use weft::kit::{ContextMenu, ContextMenuModel};
 use weft::{Act, Cx, El, KeyEvent, Path, Strings, col, el};
-use workflow::{KeptFile, PathHop};
+use workflow::{KeptFile, Missing, PathHop};
 
 use crate::App;
 use crate::host::now_ms;
@@ -125,20 +125,29 @@ impl Job {
 /// The dots of a canvas, kept with the spacing and the view they were made for.
 type Dots = RefCell<Option<((u32, u32, u32), Arc<Path>, (f32, f32))>>;
 
+/// What looking for a path found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The steps; none when there is no path.
+    hops: Option<Vec<PathHop>>,
+    /// What the files name and do not hold: a path through it is not seen.
+    missing: Missing,
+}
+
 /// The attack path asked for: where it starts, where it should end, and what was found.
 #[derive(Default)]
 struct Route {
     start: Option<String>,
     goal: Option<String>,
-    /// None while it is not known; then the steps, or that there is no path.
-    found: Option<Option<Vec<PathHop>>>,
+    /// None while it is not known.
+    found: Option<Found>,
     /// The canvas draws only the nodes of the path.
     only: bool,
 }
 
 impl Route {
     fn hops(&self) -> Option<&[PathHop]> {
-        self.found.as_ref()?.as_deref()
+        self.found.as_ref()?.hops.as_deref()
     }
 
     /// The ids the canvas is held to, when it draws the path only.

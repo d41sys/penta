@@ -614,6 +614,13 @@ mod window {
 
         let (tone, text) = choose(&mut w, kind.sample_payload().as_bytes());
         assert_eq!(tone, Tone::Success, "{text}");
+        let unknown = format!(
+            "{}\n---\nkind: RoleBinding\nmetadata: {{name: z, namespace: shop}}\n\
+             subjects: [{{kind: User, name: bob}}]\nroleRef: {{kind: Role, name: elsewhere}}\n",
+            kind.sample_payload()
+        );
+        let (tone, text) = choose(&mut w, unknown.as_bytes());
+        assert_eq!(tone, Tone::Warning, "{text}");
         let (start, goal) = (
             "k8s:prod:serviceaccount:shop/payments",
             "k8s:prod:secrets:shop",
@@ -654,8 +661,12 @@ mod window {
         choose_end(&mut w, goal, "graph-path-start");
         choose_end(&mut w, start, "graph-path-goal");
         w.until("the answer that there is none", |app| {
-            app.graph.route.found == Some(None)
+            let found = app.graph.route.found.as_ref();
+            found.is_some_and(|f| f.hops.is_none())
         });
+        // A right the files name and do not hold may still be the way.
+        let toast = w.rt.state().toasts.shown().last().unwrap();
+        assert!(toast.text.contains("in no imported file"), "{}", toast.text);
 
         // The file taken out takes its identities with it, and the path between them.
         w.press("graph-tabs:3");

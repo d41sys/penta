@@ -2,7 +2,7 @@
 //! count together, so a Deny in one closes what another opens, and a role is assumed only when
 //! its trust policy, where a file holds it, lets the identity in.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use domain::AssetKind;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,16 @@ const WEB_IDENTITY: &str = "sts:assumerolewithwebidentity";
 const NEW_VERSION: &str = "iam:createpolicyversion";
 const READ_SECRET: &str = "secretsmanager:getsecretvalue";
 const DECRYPT: &str = "kms:decrypt";
+/// The actions that let an identity act as another one.
+const ACTING: &[&str] = &[
+    ASSUME,
+    "iam:passrole",
+    "iam:updateassumerolepolicy",
+    "iam:createaccesskey",
+    "iam:createloginprofile",
+    "iam:updateloginprofile",
+    "iam:addusertogroup",
+];
 /// Where a user or role names its permissions boundary.
 const BOUNDARY: &str = "/PermissionsBoundary/PermissionsBoundaryArn";
 /// The longest ARN AWS makes, in bytes.
@@ -452,17 +462,131 @@ impl<'a> Policy<'a> {
     }
 }
 
-/// What it costs to hold `patterns` against one name: after a `*` the rest may be tried at every
-/// place in the name. A pattern longer than any ARN costs more than there is.
+/// What it costs to hold `patterns` against one name.
 fn weight<'a>(patterns: impl Iterator<Item = &'a String>) -> usize {
-    patterns
-        .map(|p| {
-            if p.len() > MAX_ARN_BYTES {
-                return usize::MAX;
+    patterns.fold(0, |sum, p| sum.saturating_add(cost(p)))
+}
+
+/// What it costs to hold `pattern` against one name: after a `*` the rest may be tried at every
+/// place in the name. A pattern longer than any ARN costs more than there is.
+fn cost(pattern: &str) -> usize {
+    if pattern.len() > MAX_ARN_BYTES {
+        return usize::MAX;
+    }
+    let tail = pattern.find('*').map_or(0, |at| pattern.len() - at - 1);
+    length(pattern) + tail
+}
+
+/// How many times the cost of a short name a name costs.
+fn length(name: &str) -> usize {
+    1 + name.len() / 64
+}
+
+/// Whether the role is one AWS links to its own services, which AWS alone may change.
+fn of_a_service(arn: &str) -> bool {
+    arn.contains(":role/aws-service-role/")
+}
+
+/// The names the files hold, with what each pattern matches of them kept: the same policies
+/// hold for many identities.
+struct Names<'a> {
+    /// In small letters, in order, and as written.
+    sorted: Vec<(String, &'a str)>,
+    /// A bit for each name; empty where nothing matches.
+    matched: HashMap<&'a str, Vec<u64>>,
+}
+
+impl<'a> Names<'a> {
+    fn new(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut sorted: Vec<(String, &str)> = names.map(|n| (n.to_ascii_lowercase(), n)).collect();
+        sorted.sort_unstable();
+        Self {
+            sorted,
+            matched: HashMap::new(),
+        }
+    }
+
+    /// The names an Allow of `held` covers for one of `actions`. A Deny is not looked at.
+    fn allowed(
+        &mut self,
+        held: &[&'a Statement],
+        actions: &[&str],
+        work: &mut Work,
+    ) -> Result<Vec<&'a str>, IdentityFileError> {
+        let mut found = vec![0u64; self.sorted.len().div_ceil(64)];
+        let about =
+            |s: &&&Statement| s.allow && s.actions.iter().any(|a| actions.contains(&a.as_str()));
+        for statement in held.iter().filter(about) {
+            if statement.resources.is_empty() {
+                let mut but = vec![0u64; found.len()];
+                self.cover(&statement.not_resources, &mut but, work)?;
+                for (all, but) in found.iter_mut().zip(but) {
+                    *all |= !but;
+                }
+            } else {
+                self.cover(&statement.resources, &mut found, work)?;
             }
-            1 + p.len() / 64 + p.find('*').map_or(0, |at| p.len() - at - 1)
-        })
-        .fold(0, usize::saturating_add)
+        }
+        // Past the last name there may be bits of a NotResource.
+        Ok(self
+            .sorted
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (found[i / 64] >> (i % 64)) & 1 == 1)
+            .map(|(_, (_, name))| *name)
+            .collect())
+    }
+
+    /// Adds to `found` the names that `patterns` match.
+    fn cover(
+        &mut self,
+        patterns: &'a [String],
+        found: &mut [u64],
+        work: &mut Work,
+    ) -> Result<(), IdentityFileError> {
+        for pattern in patterns {
+            let matched: &Vec<u64> = match self.matched.get(pattern.as_str()) {
+                Some(matched) => matched,
+                None => {
+                    let matched = self.search(pattern, work)?;
+                    self.matched.entry(pattern).or_insert(matched)
+                }
+            };
+            work.spend(1 + matched.len() / 16)?;
+            for (all, some) in found.iter_mut().zip(matched) {
+                *all |= some;
+            }
+        }
+        Ok(())
+    }
+
+    fn search(&self, pattern: &str, work: &mut Work) -> Result<Vec<u64>, IdentityFileError> {
+        let mut matched = Vec::new();
+        // No name holds a policy variable, such as the user's own name.
+        if pattern.contains('$') {
+            return Ok(matched);
+        }
+        let fixed = pattern
+            .split(['*', '?'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let cost = cost(pattern);
+        let first = self.sorted.partition_point(|(name, _)| *name < fixed);
+        for (i, (lower, name)) in self.sorted.iter().enumerate().skip(first) {
+            if !lower.starts_with(&fixed) {
+                break;
+            }
+            work.spend(cost.saturating_mul(length(name)))?;
+            if wildcard_match_ci(pattern, name) {
+                if matched.is_empty() {
+                    matched = vec![0u64; self.sorted.len().div_ceil(64)];
+                }
+                matched[i / 64] |= 1 << (i % 64);
+            }
+        }
+        Ok(matched)
+    }
 }
 
 /// What every AWS file says, by identity.
@@ -693,45 +817,86 @@ impl<'a> World<'a> {
         if things > MAX_IDENTITY_NODES {
             return Err(IdentityFileError::TooMany);
         }
-        let trusts = self
-            .trusts
-            .values()
-            .fold(0usize, |sum, (_, weight)| sum.saturating_add(*weight));
+        let mut names = Names::new(self.known.iter().chain(&secrets).copied());
+        let named_by = self.named_by();
         for &who in &self.known {
             links.node(&Self::end(who));
+            let Some((account, kind)) = identity(who) else {
+                continue;
+            };
             let weight = self
                 .policies_of(who)
                 .chain(self.boundaries.get(who))
                 .fold(0usize, |sum, p| sum.saturating_add(p.weight));
-            // Each of its statements against each name, and against what the others name.
-            work.spend(weight.saturating_mul(things.saturating_add(weight)))?;
-            work.spend(trusts)?;
+            work.spend(weight)?;
             let held = self.held_by(who);
-            let Some((account, kind)) = identity(who) else {
-                continue;
-            };
-            if held.statements.is_empty() {
-                // Without a policy of its own, only a role that names it lets it in.
-                for target in self.trusts.keys().filter(|t| **t != who) {
-                    self.reach(who, account, kind, &held, target, links);
-                }
-                continue;
-            }
-            for &target in self.known.iter().filter(|t| **t != who) {
-                self.reach(who, account, kind, &held, target, links);
-            }
-            if let Some(doubts) = self.becomes_admin(who, kind, &held) {
+            // What holds for the identity itself, and the rights still to be looked at.
+            let through_groups = self.join_to_groups(who, &held, links);
+            let own = through_groups.as_ref().unwrap_or(&held);
+
+            let groups = self.groups.get(who).map_or(0, BTreeSet::len);
+            let versions = held.targets(NEW_VERSION).len();
+            work.spend(weight.saturating_mul(2 + 2 * groups + versions))?;
+            let admin_doubts = self.becomes_admin(who, kind, &held);
+            // An admin with no doubt of its own reaches all of its account as surely that way.
+            let sure = admin_doubts.as_ref().is_some_and(|d| d.len() == 1);
+            let through_admin =
+                |target: &str| sure && account_of(target) == account && !of_a_service(target);
+            if let Some(doubts) = admin_doubts {
                 admins.insert(account);
                 links.add(&Self::end(who), &admin(account), "aws_iam_admin", &doubts);
             }
-            read_guarded(who, account, &held, &secrets, links);
+
+            let named = named_by.get(who).into_iter().flatten().copied();
+            let found = names.allowed(&own.statements, ACTING, work)?;
+            let targets = named
+                .map(|target| (target, &held))
+                .chain(found.into_iter().map(|target| (target, own)));
+            for (target, held) in targets {
+                if target == who || through_admin(target) {
+                    continue;
+                }
+                let trust = self.trusts.get(target).map_or(0, |(_, weight)| *weight);
+                let once = weight.saturating_mul(4).saturating_add(trust);
+                work.spend(once.saturating_mul(length(target)))?;
+                self.reach(who, account, kind, held, target, links);
+                if links.full() {
+                    return Err(IdentityFileError::TooMany);
+                }
+            }
+
+            let from = Self::end(who);
+            for action in [READ_SECRET, DECRYPT] {
+                let relation = format!("aws_{}", action.replace(':', "_"));
+                let exact = if action == READ_SECRET {
+                    let mut found = names.allowed(&own.statements, &[action], work)?;
+                    found.retain(|s| secrets.contains(s) && !through_admin(s));
+                    found
+                } else {
+                    Vec::new()
+                };
+                for pattern in own.targets(action).into_iter().chain(exact) {
+                    work.spend(weight.saturating_mul(length(pattern)))?;
+                    let Verdict::Allowed { conditional } = own.says(action, pattern) else {
+                        continue;
+                    };
+                    let to = if pattern.contains(['*', '?', '$']) {
+                        all_guarded(account, pattern, action)
+                    } else {
+                        guarded(pattern, action)
+                    };
+                    links.add(&from, &to, &relation, &with(&[], conditional));
+                }
+                if links.full() {
+                    return Err(IdentityFileError::TooMany);
+                }
+            }
         }
         for account in admins {
             work.spend(things)?;
             let from = admin(account);
             for &who in &self.known {
-                // AWS alone may change the roles it links to its own services.
-                if account_of(who) == account && !who.contains(":role/aws-service-role/") {
+                if account_of(who) == account && !of_a_service(who) {
                     links.add(&from, &Self::end(who), "aws_admin_includes", &[]);
                 }
             }
@@ -749,6 +914,48 @@ impl<'a> World<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The roles whose trust policy names an identity, by that identity.
+    fn named_by(&self) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+        let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (role, (trust, _)) in &self.trusts {
+            for statement in trust.statements.iter().filter(|s| s.allow && s.assume) {
+                for who in &statement.principals {
+                    named.entry(who).or_default().insert(role);
+                }
+            }
+        }
+        named
+    }
+
+    /// Links a user to the groups it is in, whose rights each group's own links show, and
+    /// returns what holds for the user besides them. None when it is in no group, or when
+    /// something of its own may take a group's right away: then its rights are its own.
+    fn join_to_groups(&self, who: &str, held: &Held<'a>, links: &mut Links) -> Option<Held<'a>> {
+        let groups = self.groups.get(who)?;
+        let denies = || held.statements.iter().copied().filter(|s| !s.allow);
+        if held.boundary.is_some() || denies().any(|s| !s.conditional) {
+            return None;
+        }
+        let doubts: &[Doubt] = if denies().next().is_some() {
+            &[Doubt::Condition]
+        } else {
+            &[]
+        };
+        for group in groups {
+            links.add(&Self::end(who), &Self::end(group), "aws_member_of", doubts);
+        }
+        let own = self.policies.get(who).into_iter().flatten();
+        Some(Held {
+            statements: own
+                .flat_map(|p| p.statements)
+                .filter(|s| s.allow)
+                .chain(denies())
+                .collect(),
+            boundary: None,
+            user: held.user,
+        })
     }
 
     /// Links `who` to `target` by each right that lets it act as that identity.
@@ -787,7 +994,8 @@ impl<'a> World<'a> {
                 ("iam:createloginprofile", &[Doubt::Setup]),
                 ("iam:updateloginprofile", &[Doubt::Setup]),
             ],
-            Kind::Group if kind == Kind::User => &[("iam:addusertogroup", &[])],
+            // What a group may do, its users do.
+            Kind::Group if kind != Kind::Role => &[("iam:addusertogroup", &[])],
             Kind::Group => &[],
         };
         for (action, doubts) in rights {
@@ -923,39 +1131,6 @@ fn all_guarded(account: &str, pattern: &str, action: &str) -> End {
         kind,
         format!("{title} {pattern} ({account})"),
     )
-}
-
-/// Links `who` to the secrets and keys it may use.
-fn read_guarded(
-    who: &str,
-    account: &str,
-    held: &Held<'_>,
-    secrets: &BTreeSet<&str>,
-    links: &mut Links,
-) {
-    let from = World::end(who);
-    for action in [READ_SECRET, DECRYPT] {
-        let relation = format!("aws_{}", action.replace(':', "_"));
-        for pattern in held.targets(action) {
-            let Verdict::Allowed { conditional } = held.says(action, pattern) else {
-                continue;
-            };
-            let to = if pattern.contains(['*', '?', '$']) {
-                all_guarded(account, pattern, action)
-            } else {
-                guarded(pattern, action)
-            };
-            links.add(&from, &to, &relation, &with(&[], conditional));
-        }
-        if action == READ_SECRET {
-            for secret in secrets {
-                if let Verdict::Allowed { conditional } = held.says(action, secret) {
-                    let to = guarded(secret, action);
-                    links.add(&from, &to, &relation, &with(&[], conditional));
-                }
-            }
-        }
-    }
 }
 
 impl Statement {

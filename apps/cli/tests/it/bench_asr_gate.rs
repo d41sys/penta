@@ -96,7 +96,7 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
     let file = root.path().join("rbac.yaml");
     fs::write(
         &file,
-        "kind: Role\nmetadata: {name: reader, namespace: shop}\nrules:\n- {apiGroups: [\"\"], resources: [secrets], verbs: [get]}\n---\nkind: RoleBinding\nmetadata: {name: b, namespace: shop}\nsubjects: [{kind: User, name: alice}]\nroleRef: {kind: Role, name: reader}\n",
+        "kind: Role\nmetadata: {name: reader, namespace: shop}\nrules:\n- {apiGroups: [\"\"], resources: [secrets], verbs: [get]}\n---\nkind: RoleBinding\nmetadata: {name: b, namespace: shop}\nsubjects: [{kind: User, name: alice}]\nroleRef: {kind: Role, name: reader}\n---\nkind: RoleBinding\nmetadata: {name: c, namespace: shop}\nsubjects: [{kind: User, name: bob}]\nroleRef: {kind: Role, name: elsewhere}\n",
     )?;
     let path = format!("prod={}", path_str(&file));
     let ask = |to: &str| {
@@ -129,6 +129,11 @@ fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
             "k8s:prod:secrets:shop"
         ]
     );
+    // No path, and a role that may be one is in no file.
+    let none = ask("k8s:prod:user:bob")?;
+    let out: Value = serde_json::from_str(&stdout_str(&none))?;
+    assert!(out["path"].is_null());
+    assert_eq!(out["missing"]["roles"], 1);
     assert!(!ask("nobody")?.status.success());
 
     fs::write(&file, "kind: [unclosed")?;

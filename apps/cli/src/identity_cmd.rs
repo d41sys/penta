@@ -82,38 +82,41 @@ pub fn run(args: &IdentityPathArgs) -> Result<(), String> {
         files.put(read(IdentityFormat::BloodHound, "", path)?);
     }
     let graph = files.graph().map_err(|e| e.to_string())?;
-    if graph.missing_roles > 0 {
+    if graph.missing.roles > 0 {
         eprintln!(
             "warning: bindings name {} role(s) no file holds, so paths through them are not seen",
-            graph.missing_roles
+            graph.missing.roles
         );
     }
-    if graph.missing_policies > 0 {
+    if graph.missing.policies > 0 {
         eprintln!(
             "warning: {} AWS policies are named but in no file, so what they allow or deny is not seen",
-            graph.missing_policies
+            graph.missing.policies
         );
     }
-    if graph.missing_groups > 0 {
+    if graph.missing.groups > 0 {
         eprintln!(
             "warning: users are in {} AWS groups no file holds, so what those groups may do is not seen",
-            graph.missing_groups
+            graph.missing.groups
         );
     }
     let nodes: Vec<&AssetNode> = graph.nodes().collect();
     match (&args.from, &args.to) {
         (Some(from), Some(to)) => path_between(&graph, &nodes, from, to, args.json),
-        _ => list(&nodes, args.json),
+        _ => list(&graph, &nodes, args.json),
     }
 }
 
-fn list(nodes: &[&AssetNode], json: bool) -> Result<(), String> {
+fn list(graph: &IdentityGraph, nodes: &[&AssetNode], json: bool) -> Result<(), String> {
     if json {
         let rows: Vec<_> = nodes
             .iter()
             .map(|n| serde_json::json!({ "id": n.id, "label": n.label }))
             .collect();
-        return print_json(&serde_json::json!({ "identities": rows }));
+        return print_json(&serde_json::json!({
+            "identities": rows,
+            "missing": graph.missing
+        }));
     }
     for n in nodes {
         println!("{}  {}", n.id, n.label);
@@ -132,7 +135,11 @@ fn path_between(
     let found = graph.path(&from.id, &to.id);
     if json {
         let certain = found.as_deref().is_some_and(path_is_certain);
-        return print_json(&serde_json::json!({ "path": found, "certain": certain }));
+        return print_json(&serde_json::json!({
+            "path": found,
+            "certain": certain,
+            "missing": graph.missing
+        }));
     }
     let Some(hops) = found else {
         println!(

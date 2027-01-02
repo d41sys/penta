@@ -770,9 +770,7 @@ mod tests {
                 source: source.to_string(),
             };
             let report = run_detection_test_suite(&rule, cases).ok();
-            RuleProof::of_test(&rule, report.as_ref(), 1)
-                .map(|p| (p.techniques, p.result))
-                .unwrap_or_else(|| panic!("not read: {source}"))
+            RuleProof::of_test(&rule, report.as_ref(), 1).map(|p| (p.techniques, p.result))
         };
         let falco = "- rule: shell\n  desc: a shell\n  condition: proc.name = bash\n  \
                      tags: [T1059]\n\
@@ -786,20 +784,41 @@ mod tests {
         let of = |cases: &[DetectionTestCase]| shown(DetectionRuleKind::Falco, falco, cases);
         assert_eq!(
             of(&[attack.clone(), harmless.clone()]),
-            (only.clone(), RuleResult::Caught)
+            Some((only.clone(), RuleResult::Caught))
         );
         assert_eq!(
             of(std::slice::from_ref(&attack)),
-            (only.clone(), RuleResult::NoHarmlessCase)
+            Some((only.clone(), RuleResult::NoHarmlessCase))
         );
         assert_eq!(
-            of(&[attack, harmless, case(false, "not json")]),
-            (only.clone(), RuleResult::CaseNotRun)
+            of(&[attack.clone(), harmless.clone(), case(false, "not json")]),
+            Some((only.clone(), RuleResult::CaseNotRun))
         );
         let yara = "// not T1003\nrule shell : T1059 { strings: $a = \"bash\" condition: $a }";
         assert_eq!(
             shown(DetectionRuleKind::Yara, yara, &[case(true, "bash")]),
-            (only, RuleResult::NoHarmlessCase)
+            Some((only, RuleResult::NoHarmlessCase))
+        );
+        // Falco and YARA would read these as other rules than the test ran.
+        let both = [attack, harmless];
+        for more in [
+            "  exceptions:\n  - {name: known, fields: [proc.name], values: [[bash]]}\n",
+            "  enabled: false\n",
+            "- rule: shell\n  append: true\n  condition: and proc.name != bash\n",
+        ] {
+            let source = falco.replacen("- rule: dump", &format!("{more}- rule: dump"), 1);
+            assert_eq!(
+                shown(DetectionRuleKind::Falco, &source, &both),
+                None,
+                "{more}"
+            );
+        }
+        let empty = falco.replacen("  tags", "  exceptions: []\n  tags", 1);
+        assert!(shown(DetectionRuleKind::Falco, &empty, &both).is_some());
+        let private = yara.replace("rule shell", "private rule shell");
+        assert_eq!(
+            shown(DetectionRuleKind::Yara, &private, &[case(true, "bash")]),
+            None
         );
     }
 

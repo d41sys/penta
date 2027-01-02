@@ -7796,7 +7796,7 @@
   "blue_crypto.cov.you": "You",
   "blue_crypto.cov.no_rule": "No rule",
   "blue_crypto.cov.why_own": "You set this outcome yourself.",
-  "blue_crypto.cov.why_no_rule": "No rule run in this workspace names this technique.",
+  "blue_crypto.cov.why_no_rule": "No rule result kept here names this technique.",
   "blue_crypto.cov.technique": "Technique",
   "blue_crypto.cov.techniques": "Techniques",
   "blue_crypto.cov.name": "Name",

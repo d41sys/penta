@@ -9,12 +9,12 @@ use super::model::{
     HypothesisError, build_http_request_for_endpoint, extract_asset_repeater_seed,
     filter_asset_snapshot_dsl, validate_hypothesis,
 };
-use super::{GraphTab, Panel, rebuild, refresh};
+use super::{Found, GraphTab, Panel, rebuild, refresh};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
 use proxy::{ApiImportResult, ImportNote, ImportedApiEndpoint};
-use workflow::{FileId, FileSource, IdentityChange, IdentityFormat, path_is_certain};
+use workflow::{FileId, FileSource, IdentityChange, IdentityFormat, Missing, path_is_certain};
 
 pub fn run_dsl_filter(app: &mut App) {
     let q = app.graph.dsl_query.trim().to_string();
@@ -398,18 +398,25 @@ fn imported_words(app: &App, change: &IdentityChange) -> (Tone, String) {
         words.push_str(&counted("graph.ingest.edges_gone", change.edges_gone));
     }
     let mut tone = Tone::Success;
-    for (key, count) in [
-        ("graph.ingest.missing_roles", change.missing_roles),
-        ("graph.ingest.missing_policies", change.missing_policies),
-        ("graph.ingest.missing_groups", change.missing_groups),
-    ] {
-        if count > 0 {
-            tone = Tone::Warning;
-            words.push(' ');
-            words.push_str(&counted(key, count));
-        }
+    for missing in missing_words(&change.missing) {
+        tone = Tone::Warning;
+        words.push(' ');
+        words.push_str(&missing);
     }
     (tone, words)
+}
+
+/// What the identity files name and do not hold, a sentence for each kind.
+pub(super) fn missing_words(missing: &Missing) -> Vec<String> {
+    [
+        ("graph.ingest.missing_roles", missing.roles),
+        ("graph.ingest.missing_policies", missing.policies),
+        ("graph.ingest.missing_groups", missing.groups),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(key, count)| crate::i18n::plural(key, count as f64, &[("count", &count)]))
+    .collect()
 }
 
 /// Takes an identity file out of the workspace, with the rights only it gave.
@@ -504,8 +511,12 @@ pub fn find_path(app: &mut App, told: bool) {
         match result {
             Ok(found) => {
                 if told {
-                    let words = found.as_ref().map_or_else(
-                        || app.text("graph.path.none"),
+                    let words = found.hops.as_ref().map_or_else(
+                        || {
+                            let mut words = vec![app.text("graph.path.none")];
+                            words.extend(missing_words(&found.missing));
+                            words.join(" ")
+                        },
                         |hops| {
                             let steps = hops.len().saturating_sub(1);
                             let key = if path_is_certain(hops) {
@@ -529,7 +540,7 @@ pub fn find_path(app: &mut App, told: bool) {
 }
 
 /// Keeps what was found; a canvas that draws the path only is made again when it changed.
-fn path_found(app: &mut App, found: Option<Option<Vec<workflow::PathHop>>>) {
+fn path_found(app: &mut App, found: Option<Found>) {
     let route = &mut app.graph.route;
     if route.found == found {
         return;

@@ -123,7 +123,8 @@ impl Rule {
         1 + self.groups.len()
             + self.resources.len()
             + self.verbs.len()
-            + names.saturating_mul(if of_accounts { accounts } else { 1 })
+            // Each name is written into an id of its own, which costs more than to compare it.
+            + names.saturating_mul(if of_accounts { accounts.max(10) } else { 10 })
     }
 
     fn is_admin(&self) -> bool {
@@ -547,6 +548,9 @@ pub(super) fn join(
         let role = cluster.role(is_cluster, name, scope);
         links.node(&role);
         allow(&cluster, &role, scope, rules, &accounts, links);
+        if links.full() {
+            return Err(IdentityFileError::TooMany);
+        }
         for to in role_escalation(is_cluster, scope, rules, &namespaces) {
             links.add(&role, &cluster.admin(to), "k8s_rbac_escalate", &[]);
         }
@@ -637,6 +641,7 @@ fn allow(
             }
             if rule.names.is_empty() {
                 links.add(role, &cluster.any_account(scope), relation, &[]);
+                continue;
             }
             for (ns, name) in accounts {
                 if rule.names.iter().any(|n| n == name) && (scope == WHOLE_CLUSTER || scope == *ns)

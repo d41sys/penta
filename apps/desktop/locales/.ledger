@@ -907,7 +907,7 @@
   "blue_crypto.cov.why_false_alarm": "2cbc1c4adc75",
   "blue_crypto.cov.why_missed": "362090e53d97",
   "blue_crypto.cov.why_no_harmless_case": "6bb3e27483c8",
-  "blue_crypto.cov.why_no_rule": "1cf4e83f6261",
+  "blue_crypto.cov.why_no_rule": "91f728797a0a",
   "blue_crypto.cov.why_nothing": "389adf5ced60",
   "blue_crypto.cov.why_own": "28eae6d9a6ac",
   "blue_crypto.cov.why_traffic": "e1708eb8eb80",

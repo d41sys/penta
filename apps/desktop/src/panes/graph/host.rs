@@ -12,9 +12,10 @@ use proxy::{ApiImportResult, AssetEnrichmentResult, enrich_asset_target, import_
 
 use workflow::{
     FileId, IdentityChange, IdentityFile, IdentityFiles, IdentityFormat, KeptFile,
-    MAX_IDENTITY_BYTES, PathHop,
+    MAX_IDENTITY_BYTES,
 };
 
+use super::Found;
 use crate::host::{Host, now_ms};
 
 /// Where an identity file's text is.
@@ -192,14 +193,17 @@ impl Host {
         &self,
         start: String,
         goal: String,
-    ) -> impl Future<Output = Result<Option<Vec<PathHop>>, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<Found, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 let graph = IdentityFiles::load(&store)?
                     .graph()
                     .map_err(|e| e.to_string())?;
-                Ok(graph.path(&start, &goal))
+                Ok(Found {
+                    hops: graph.path(&start, &goal),
+                    missing: graph.missing,
+                })
             })
             .await
             .map_err(|e| e.to_string())?

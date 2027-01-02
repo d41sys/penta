@@ -35,7 +35,9 @@ const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IDENTITY_NODES: usize = 20_000;
 const MAX_IDENTITY_EDGES: usize = 60_000;
 /// The most comparing that joining the files may take. It is counted before it is done: a small
-/// file can name many identities and many rights, and each is held against each.
+/// file can name many identities and many rights, and each is held against each. The worst files
+/// found reach it after about ten seconds in a release build; an AWS account of 5,000 users and
+/// 200 policies is far below it.
 const MAX_WORK: usize = 100_000_000;
 /// The most characters of a name that are kept.
 const MAX_NAME_CHARS: usize = 512;
@@ -242,6 +244,17 @@ impl IdentityFile {
 #[serde(transparent)]
 pub struct IdentityFiles(Vec<IdentityFile>);
 
+/// What identity files name and none of them holds, so that a path through it cannot be seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Missing {
+    /// Kubernetes roles that bindings name.
+    pub roles: usize,
+    /// AWS policies, which may allow or deny.
+    pub policies: usize,
+    /// AWS groups that users are in.
+    pub groups: usize,
+}
+
 /// What changing a workspace's identity files did to its asset graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityChange {
@@ -250,13 +263,7 @@ pub struct IdentityChange {
     pub edges: usize,
     /// Edges that were there and are gone.
     pub edges_gone: usize,
-    /// Kubernetes roles that bindings name and no file holds: what they allow is not known, so
-    /// a path through them cannot be seen.
-    pub missing_roles: usize,
-    /// AWS policies that files name and none holds, which is as much unknown.
-    pub missing_policies: usize,
-    /// AWS groups that users are in and no file holds.
-    pub missing_groups: usize,
+    pub missing: Missing,
 }
 
 impl IdentityFiles {
@@ -298,8 +305,7 @@ impl IdentityFiles {
                 "the identity files together are over {MAX_SAVED_BYTES} bytes"
             ));
         }
-        let (missing_roles, missing_policies) = (graph.missing_roles, graph.missing_policies);
-        let missing_groups = graph.missing_groups;
+        let missing = graph.missing;
         let (nodes, edges, edges_gone) = store
             .replace_asset_plane(PLANE, &graph.into_snapshot(), (FILES_KV, &raw), now_ms)
             .map_err(|e| e.to_string())?;
@@ -307,9 +313,7 @@ impl IdentityFiles {
             nodes,
             edges,
             edges_gone,
-            missing_roles,
-            missing_policies,
-            missing_groups,
+            missing,
         })
     }
 
@@ -357,9 +361,11 @@ impl IdentityFiles {
             nodes: links.nodes,
             links: links.edges,
             disabled: links.disabled,
-            missing_roles,
-            missing_policies: aws.missing_policies(),
-            missing_groups: aws.missing_groups(),
+            missing: Missing {
+                roles: missing_roles,
+                policies: aws.missing_policies(),
+                groups: aws.missing_groups(),
+            },
         })
     }
 }
@@ -392,12 +398,7 @@ pub struct IdentityGraph {
     links: Edges,
     /// The accounts that may not sign in.
     disabled: BTreeSet<String>,
-    /// Kubernetes roles that bindings name and no file holds.
-    pub missing_roles: usize,
-    /// AWS policies that files name and none holds.
-    pub missing_policies: usize,
-    /// AWS groups that users are in and no file holds.
-    pub missing_groups: usize,
+    pub missing: Missing,
 }
 
 /// A right: the identity at its other end, its name, and what it depends on.
@@ -734,7 +735,7 @@ items:
         // A service account is in its namespace's group, cluster-admin is known without its
         // rules, and the whole cluster includes each namespace.
         assert!(to("serviceaccount:ops/deployer", "secrets:payments").is_some());
-        assert_eq!(all.missing_roles, 1);
+        assert_eq!(all.missing.roles, 1);
     }
 
     #[test]
@@ -774,7 +775,7 @@ items:
                 .unwrap_or_else(|e| panic!("{e}"))
         };
         add(file("prod", "/b", binding));
-        assert_eq!(add(file("prod", "/r", role)).missing_roles, 0);
+        assert_eq!(add(file("prod", "/r", role)).missing.roles, 0);
         let gone = add(file("prod", "/r", &role.replace("secrets", "pods")));
         assert_eq!((gone.edges, gone.edges_gone), (0, 1));
         let left = store
@@ -1062,7 +1063,7 @@ items:
         };
         let free = account("");
         assert!(admin(&free));
-        assert_eq!(free.missing_policies, 1);
+        assert_eq!(free.missing.policies, 1);
         assert!(!admin(&account(
             r#""PermissionsBoundary": {"PermissionsBoundaryArn":
                 "arn:aws:iam::123456789012:policy/edge"},"#
@@ -1088,7 +1089,7 @@ items:
         let seen = |files: Vec<IdentityFile>| {
             let all = graph(files);
             let way = all.path(&format!("aws:iam:{ROLE}"), "aws:admin:123456789012");
-            (way.is_some(), all.missing_policies)
+            (way.is_some(), all.missing.policies)
         };
         let attached = || {
             role(&format!(
@@ -1128,7 +1129,7 @@ items:
         let seen = |files: Vec<IdentityFile>| {
             let all = graph(files);
             let way = all.path(&format!("aws:iam:{user}"), "aws:admin:123456789012");
-            (way.is_some(), all.missing_groups)
+            (way.is_some(), all.missing.groups)
         };
         assert_eq!(seen(vec![users()]), (false, 1));
         assert_eq!(seen(vec![users(), groups("123456789012")]), (true, 0));
@@ -1218,6 +1219,115 @@ items:
     }
 
     #[test]
+    fn an_account_of_five_thousand_users_and_two_hundred_policies_is_joined() {
+        let many = |n: usize, one: &dyn Fn(usize) -> Value| (0..n).map(one).collect::<Vec<_>>();
+        let arn = |what: &str, i: usize| format!("arn:aws:iam::123456789012:{what}{i}");
+        let all = "arn:aws:iam::aws:policy/AdministratorAccess";
+        // Everyone manages their own keys, as AWS's own example has it, and is in one of 40
+        // groups with five policies each; some are admins.
+        let own_keys = json!({ "Statement": [{
+            "Effect": "Allow", "Action": ["iam:*AccessKey*", "iam:*LoginProfile"],
+            "Resource": "arn:aws:iam::*:user/${aws:username}"
+        }] });
+        let users = many(5_000, &|i| {
+            let admin = if i < 50 {
+                json!([{ "PolicyArn": all }])
+            } else {
+                json!([])
+            };
+            json!({
+                "Arn": arn("user/u", i), "GroupList": [format!("g{}", i % 40)],
+                "UserPolicyList": [{ "PolicyDocument": own_keys }],
+                "AttachedManagedPolicies": admin
+            })
+        });
+        let groups = many(40, &|g| {
+            let attached = many(5, &|p| json!({ "PolicyArn": arn("policy/p", g * 5 + p) }));
+            json!({ "Arn": arn("group/g", g), "AttachedManagedPolicies": attached })
+        });
+        let policies = many(200, &|i| {
+            let document = json!({ "Statement": [
+                { "Effect": "Allow", "Action": "iam:PassRole", "Resource": arn("role/app-", i) },
+                { "Effect": "Allow", "Action": "iam:CreateAccessKey",
+                  "Resource": format!("arn:aws:iam::*:user/u{i}?") },
+                { "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+                  "Resource": format!("arn:aws:secretsmanager:*:*:secret:app-{i}/*") }
+            ] });
+            json!({
+                "Arn": arn("policy/p", i),
+                "PolicyVersionList": [{ "IsDefaultVersion": true, "Document": document }]
+            })
+        });
+        let roles = many(200, &|i| json!({ "Arn": arn("role/app-", i) }));
+        let account = json!({
+            "UserDetailList": users, "GroupDetailList": groups,
+            "RoleDetailList": roles, "Policies": policies
+        });
+        let all = graph(vec![read(IdentityFormat::AwsIam, &account.to_string())]);
+        let way = |from: usize, to: &str| {
+            all.path(&format!("aws:iam:{}", arn("user/u", from)), to)
+                .map(|hops| hops.len())
+        };
+        let role = |i: usize| format!("aws:iam:{}", arn("role/app-", i));
+        // By its group; what another group may do only by taking over one of its users.
+        assert_eq!(way(101, &role(105)), Some(3));
+        assert_eq!(way(101, &role(150)), Some(5));
+        // An admin gets to all of it.
+        assert_eq!(way(7, &role(150)), Some(3));
+    }
+
+    #[test]
+    fn a_denied_user_does_not_have_the_right_of_its_group() {
+        let user = "arn:aws:iam::123456789012:user/ann";
+        let way = |own: &str| {
+            let text = format!(
+                r#"{{"UserDetailList": [{{"Arn": "{user}", "GroupList": ["ops"],
+                    "UserPolicyList": [{{"PolicyDocument": {{"Statement": [{own}]}}}}]}}],
+                "GroupDetailList": [{{"Arn": "arn:aws:iam::123456789012:group/ops",
+                    "GroupPolicyList": [{{"PolicyDocument": {{"Statement": [
+                        {{"Effect": "Allow", "Action": "iam:PassRole", "Resource": "{ROLE}"}}]}}}}]}}]}}"#
+            );
+            graph(vec![read(IdentityFormat::AwsIam, &text)])
+                .path(&format!("aws:iam:{user}"), &format!("aws:iam:{ROLE}"))
+        };
+        let deny = r#""Effect": "Deny", "Action": "iam:PassRole", "Resource": "*""#;
+        assert!(way("").is_some());
+        assert_eq!(way(&format!("{{{deny}}}")), None);
+        let maybe = way(&format!(
+            r#"{{{deny}, "Condition": {{"Bool": {{"x": "y"}}}}}}"#
+        ));
+        let maybe = maybe.unwrap_or_default();
+        assert!(
+            maybe.iter().any(|h| h.doubts.contains(&Doubt::Condition)),
+            "{maybe:?}"
+        );
+    }
+
+    #[test]
+    fn a_right_that_needs_more_than_the_file_tells_makes_no_certain_path() {
+        let certain = |meta: &str, right: &str| {
+            let text = format!(
+                r#"{{"meta": {{"type": "{meta}", "version": 6}}, "data": [
+                {{"ObjectIdentifier": "S-1-5-21-1-2-3-1201", "Properties": {{"name": "X@CORP.LOCAL"}},
+                 "Aces": [{{"PrincipalSID": "S-1-5-21-1-2-3-1200", "RightName": "{right}"}}]}}]}}"#
+            );
+            graph(vec![read(IdentityFormat::BloodHound, &text)])
+                .path("ad:S-1-5-21-1-2-3-1200", "ad:S-1-5-21-1-2-3-1201")
+                .map(|hops| path_is_certain(&hops))
+        };
+        for right in [
+            "GenericWrite",
+            "AddKeyCredentialLink",
+            "WriteAccountRestrictions",
+            "WriteSPN",
+        ] {
+            assert_eq!(certain("users", right), Some(false), "{right}");
+        }
+        assert_eq!(certain("users", "GenericAll"), Some(true));
+        assert_eq!(certain("groups", "GenericWrite"), Some(true));
+    }
+
+    #[test]
     fn files_that_would_take_too_long_to_join_are_refused_though_they_give_few_links() {
         let many = |n: usize, one: &dyn Fn(usize) -> Value| (0..n).map(one).collect::<Vec<_>>();
         let accounts = many(
@@ -1239,13 +1349,13 @@ items:
             10_000,
             &|i| json!({ "Arn": format!("arn:aws:iam::123456789012:user/u{i}") }),
         );
-        let roots = many(20_000, &|i| json!(format!("arn:aws:iam::{i:012}:root")));
-        let trust = json!({ "Statement": {
-            "Effect": "Allow", "Action": "sts:AssumeRole", "Principal": { "AWS": roots }
+        let patterns = many(3_000, &|i| json!(format!("*zq{i}")));
+        let policy = json!({ "Statement": {
+            "Effect": "Allow", "Action": "iam:CreateAccessKey", "Resource": patterns
         } });
         let account = json!({
             "UserDetailList": users,
-            "RoleDetailList": [{ "Arn": ROLE, "AssumeRolePolicyDocument": trust }]
+            "RoleDetailList": [{ "Arn": ROLE, "RolePolicyList": [{ "PolicyDocument": policy }] }]
         });
 
         let domains = many(40_000, &|i| {

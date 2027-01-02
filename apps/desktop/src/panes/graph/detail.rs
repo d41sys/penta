@@ -285,8 +285,11 @@ fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
             }
         }
     }
-    if matches!(route.found, Some(None)) {
+    if let Some(found) = route.found.as_ref().filter(|f| f.hops.is_none()) {
         lines.push(role::body(t, cx.text("graph.path.none")).w_full());
+        for missing in actions::missing_words(&found.missing) {
+            lines.push(role::body(t, missing).w_full());
+        }
     }
     let mut choices = vec![choices];
     if !lines.is_empty() {

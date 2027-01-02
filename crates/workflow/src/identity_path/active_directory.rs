@@ -92,6 +92,20 @@ fn is_step(relation: &str) -> bool {
     ) || relation.starts_with("adcsesc")
 }
 
+/// What the right `relation`, in small letters, on an object of the kind `meta` needs that no
+/// file tells: a password that can be guessed, or for the others sign-in by certificate or a
+/// second account.
+fn depends_on(meta: &str, relation: &str) -> Vec<Doubt> {
+    // To write to one of these is to hold it: its members, its policy or its settings.
+    let writable = matches!(meta, "groups" | "gpos" | "certtemplates");
+    match relation {
+        "writespn" => vec![Doubt::Crack],
+        "addkeycredentiallink" | "writeaccountrestrictions" => vec![Doubt::Setup],
+        "genericwrite" if !writable => vec![Doubt::Setup],
+        _ => Vec::new(),
+    }
+}
+
 /// The value of the first property whose name is one of `names`, whatever its capitals and
 /// underscores.
 fn prop<'a>(props: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
@@ -114,11 +128,10 @@ type Rights<'a> = BTreeMap<&'a str, BTreeSet<String>>;
 
 impl Facts {
     fn step(&mut self, from: &str, to: &str, relation: &str) {
-        let doubts = if relation.eq_ignore_ascii_case("WriteSPN") {
-            vec![Doubt::Crack]
-        } else {
-            Vec::new()
-        };
+        self.doubtful_step(from, to, relation, Vec::new());
+    }
+
+    fn doubtful_step(&mut self, from: &str, to: &str, relation: &str, doubts: Vec<Doubt>) {
         self.steps.push(Step {
             from: from.to_string(),
             to: to.to_string(),
@@ -127,13 +140,14 @@ impl Facts {
         });
     }
 
-    /// Keeps the rights on `to` that are steps. To copy every password of a domain takes two
-    /// rights, and neither alone is one.
-    fn rights(&mut self, to: &str, rights: &[(&str, &str)]) {
+    /// Keeps the rights on `to` that are steps; `meta` is the kind of object it is, if known. To
+    /// copy every password of a domain takes two rights, and neither alone is one.
+    fn rights(&mut self, meta: &str, to: &str, rights: &[(&str, &str)]) {
         let held = by_holder(rights);
         for (from, right) in rights {
-            if is_step(&right.to_ascii_lowercase()) {
-                self.step(from, to, right);
+            let relation = right.to_ascii_lowercase();
+            if is_step(&relation) {
+                self.doubtful_step(from, to, right, depends_on(meta, &relation));
             }
         }
         for (from, of) in held {
@@ -176,7 +190,7 @@ pub(super) fn read(text: &str) -> Result<Facts, IdentityFileError> {
         }
     }
     for (to, rights) in edges {
-        facts.rights(to, &rights);
+        facts.rights("", to, &rights);
     }
 
     let meta = text_at(&value, "/meta/type")
@@ -261,7 +275,7 @@ fn read_object(meta: &str, item: &Value, facts: &mut Facts) {
         name: name.to_string(),
         certificate: template || authority,
     });
-    facts.rights(id, &rights);
+    facts.rights(meta, id, &rights);
     for member in item
         .get("Members")
         .and_then(Value::as_array)
@@ -500,6 +514,9 @@ fn join_signed_in(
         })
         .collect();
     for place in &places {
+        if links.full() {
+            return Err(IdentityFileError::TooMany);
+        }
         work.spend(domains.len())?;
         let signed_in = end(&format!("{place}{SIGNED_IN}"));
         let everyone = end(&format!("{place}{EVERYONE}"));

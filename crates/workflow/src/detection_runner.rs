@@ -589,6 +589,14 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
     let rule_idx = trimmed
         .find("rule")
         .ok_or_else(|| DetectionError::InvalidYara("missing `rule <name>` header".to_string()))?;
+    if let Some(kind) = trimmed[..rule_idx]
+        .split_whitespace()
+        .find(|word| matches!(*word, "private" | "global"))
+    {
+        return Err(DetectionError::InvalidYara(format!(
+            "a {kind} rule reports no match of its own, so a test of it shows nothing"
+        )));
+    }
     let after_rule = trimmed[rule_idx + 4..].trim_start();
     let brace_open = after_rule
         .find('{')
@@ -1949,6 +1957,49 @@ impl FalcoRule {
     }
 }
 
+/// Whether `map` has something under `key`: not nothing, `false` or an empty list.
+fn is_set(map: &serde_yaml_ng::Mapping, key: &str) -> bool {
+    match map.get(key) {
+        None | Some(YamlValue::Null | YamlValue::Bool(false)) => false,
+        Some(YamlValue::Sequence(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn not_read(what: &str) -> DetectionError {
+    DetectionError::InvalidFalco(format!(
+        "Penta does not read `{what}`, and it changes what Falco matches"
+    ))
+}
+
+/// Refuses a rule that Falco would read as another one: by a part of it that is not read here,
+/// or by a later entry for the same rule.
+fn unchanged_elsewhere(
+    doc: &YamlValue,
+    rule: &serde_yaml_ng::Mapping,
+) -> Result<(), DetectionError> {
+    if let Some(key) = ["exceptions", "append", "override"]
+        .into_iter()
+        .find(|key| is_set(rule, key))
+    {
+        return Err(not_read(key));
+    }
+    let entries = || doc.as_sequence().into_iter().flatten();
+    let name = rule.get("rule");
+    let entries_of_it = entries().filter(|item| item.get("rule") == name).count();
+    if entries_of_it > 1 {
+        return Err(DetectionError::InvalidFalco(
+            "the file has more than one entry for this rule, and Falco joins them".to_string(),
+        ));
+    }
+    if rule.get("enabled").and_then(YamlValue::as_bool) == Some(false) {
+        return Err(DetectionError::InvalidFalco(
+            "the rule is turned off (`enabled: false`), so Falco never fires it".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
     let doc: YamlValue =
         serde_yaml_ng::from_str(source).map_err(|e| DetectionError::InvalidFalco(e.to_string()))?;
@@ -1960,6 +2011,11 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
         let mut found = None;
         for item in seq {
             if let Some(m) = item.as_mapping() {
+                if m.contains_key("list")
+                    && let Some(key) = ["append", "override"].into_iter().find(|k| is_set(m, k))
+                {
+                    return Err(not_read(key));
+                }
                 if let Some(list_name) = yaml_map_str(m, "list")
                     && let Some(items) = m
                         .get(YamlValue::String("items".to_string()))
@@ -1985,6 +2041,8 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
             "Falco rule must be a YAML mapping or sequence of mappings".to_string(),
         ));
     };
+
+    unchanged_elsewhere(&doc, rule_map)?;
 
     let name = yaml_map_str(rule_map, "rule")
         .filter(|s| !s.trim().is_empty())
