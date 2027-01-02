@@ -384,7 +384,7 @@ pub(crate) fn validate_header_list(headers: &HeaderList) -> Result<(), String> {
         if value
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == 0x7f)
-            || HeaderValue::from_str(value).is_err()
+            || HeaderValue::from_bytes(value.as_bytes()).is_err()
         {
             return Err(format!(
                 "invalid HTTP header value for '{name}' (control/CRLF rejected)"

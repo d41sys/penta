@@ -2213,7 +2213,8 @@ async fn forward_http_exchange(
                     };
                     let mut failed = error_response(StatusCode::BAD_GATEWAY, &reason);
                     for value in shown.get_all("set-cookie") {
-                        if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                        if let Ok(value) = hyper::header::HeaderValue::from_bytes(value.as_bytes())
+                        {
                             failed
                                 .headers_mut()
                                 .append(hyper::header::SET_COOKIE, value);
@@ -2525,7 +2526,7 @@ async fn forward_http_exchange(
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut client_resp = Response::builder().status(status);
     for (name, value) in resp_headers.iter() {
-        client_resp = client_resp.header(name, value);
+        client_resp = client_resp.header(name, value.as_bytes());
     }
     client_resp.body(full(resp_bytes_obj)).unwrap_or_else(|_| {
         error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
@@ -2760,7 +2761,7 @@ where
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let (key, val) = (k.trim(), v.trim());
-            resp_builder = resp_builder.header(key, val);
+            resp_builder = resp_builder.header(key, val.as_bytes());
             resp_headers.push(key, val);
         }
     }
@@ -3471,7 +3472,8 @@ fn build_upstream_request(
         {
             continue;
         }
-        builder = builder.header(name, value);
+        // As bytes: of text, `http` takes ASCII only.
+        builder = builder.header(name, value.as_bytes());
     }
     if !h2 && host_line.is_none() {
         builder = builder.header(hyper::header::HOST, authority);
