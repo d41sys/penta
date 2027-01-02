@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::re::BinaryPlace;
+
 mod attestation;
 mod linked;
 pub(crate) mod markdown;
@@ -841,7 +843,21 @@ pub fn export_findings_sarif_value_with_staleness(
             .triage
             .as_ref()
             .map_or("pending", |t| t.triage_status.as_str());
-        let artifact_uri = normalize_sarif_artifact_uri(f.asset_id.as_deref());
+        let in_binary = f.asset_id.as_deref().and_then(BinaryPlace::parse);
+        let artifact_uri = normalize_sarif_artifact_uri(
+            in_binary
+                .as_ref()
+                .map(|place| place.file.as_str())
+                .or(f.asset_id.as_deref()),
+        );
+        let mut physical_location = json!({ "artifactLocation": { "uri": artifact_uri } });
+        match &in_binary {
+            // A binary has addresses, not lines.
+            Some(place) => {
+                physical_location["address"] = json!({ "absoluteAddress": place.address });
+            }
+            None => physical_location["region"] = json!({ "startLine": 1 }),
+        }
         let primary_hash = compute_primary_location_line_hash(item, &rule_id, &artifact_uri);
         let rank = cvss.map(|c| ((c.score * 100.0).round() / 10.0).clamp(0.0, 100.0));
 
@@ -866,16 +882,7 @@ pub fn export_findings_sarif_value_with_staleness(
             "ruleIndex": rule_index,
             "level": level,
             "message": { "text": format!("{}: {}", f.title, f.summary) },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": artifact_uri
-                    },
-                    "region": {
-                        "startLine": 1
-                    }
-                }
-            }],
+            "locations": [{ "physicalLocation": physical_location }],
             "partialFingerprints": partial_fingerprints,
             "properties": {
                 "finding_id": f.id,
@@ -935,7 +942,7 @@ pub fn export_findings_sarif_value_with_staleness(
             if let Some(suppressions) = sarif_suppression_for_triage(item.triage.as_ref()) {
                 obj.insert("suppressions".to_string(), suppressions);
             }
-            if let Some(code_flows) = build_sarif_code_flows(item, &artifact_uri) {
+            if let Some(code_flows) = build_sarif_code_flows(item, &physical_location) {
                 obj.insert("codeFlows".to_string(), code_flows);
             }
         }
@@ -1132,7 +1139,7 @@ fn sarif_suppression_for_triage(triage: Option<&FindingTriageRecord>) -> Option<
     }]))
 }
 
-fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<Value> {
+fn build_sarif_code_flows(item: &EnrichedFinding, physical_location: &Value) -> Option<Value> {
     if item.evidence.is_empty() && item.retests.is_empty() {
         return None;
     }
@@ -1211,14 +1218,7 @@ fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<
             json!({
                 "executionOrder": idx + 1,
                 "location": {
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": artifact_uri
-                        },
-                        "region": {
-                            "startLine": 1
-                        }
-                    },
+                    "physicalLocation": physical_location,
                     "message": {
                         "text": step.message
                     }
@@ -4272,6 +4272,51 @@ mod tests {
         };
         let deduped = deduplicate_enriched_findings(&[finding_emdash.clone(), finding_emdash]);
         assert_eq!(deduped.len(), 1);
+    }
+
+    #[test]
+    fn sarif_gives_a_binary_finding_its_address_and_no_line() {
+        let place = BinaryPlace {
+            file: "lib/app".to_string(),
+            blake3: "a".repeat(64),
+            address: 0x40_1000,
+        };
+        let item = EnrichedFinding {
+            verdict: Default::default(),
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: "f-bin".to_string(),
+                title: "Unchecked call".to_string(),
+                severity: "low".to_string(),
+                vuln_class: "CWE-252".to_string(),
+                status: "candidate".to_string(),
+                asset_id: Some(place.to_string()),
+                traffic_id: None,
+                summary: "s".to_string(),
+                poc_script: None,
+                created_at_ms: 1000,
+            },
+            triage: None,
+            evidence: vec![FindingEvidenceRecord {
+                id: 1,
+                finding_id: "f-bin".to_string(),
+                traffic_id: 7,
+                poe_level: "L1".to_string(),
+                note: String::new(),
+                created_at_ms: 1001,
+            }],
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        let sarif = export_findings_sarif_value(&[item]);
+        let result = &sarif["runs"][0]["results"][0];
+        let flow = &result["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"];
+        for location in [&result["locations"][0], flow] {
+            let at = &location["physicalLocation"];
+            assert_eq!(at["address"]["absoluteAddress"], place.address, "{at}");
+            assert_eq!(at["artifactLocation"]["uri"], "lib/app");
+            assert!(at.get("region").is_none(), "{at}");
+        }
     }
 
     #[test]

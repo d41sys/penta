@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mcp_http;
 pub mod mobile_wizard;
 pub mod provenance;
+pub mod re_files;
 mod record;
 pub mod registry;
 pub mod runner;
@@ -69,9 +70,11 @@ pub use manifest::{
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpPinStore, McpServerIdentity, McpStdioClient,
     McpToolDescriptor, McpTraffic, McpWriteContext, PocFuture, PocSubmission, PocVerifier, ReEdit,
-    ReProjectError, ReSession, ServerApproval, handle_mcp_server_request,
-    handle_mcp_server_request_with_ctx, handle_mcp_server_request_with_re, is_read_tool,
-    is_write_tool, load_approval_rules, load_re_project, mask_key, save_re_edit, workspace_view,
+    ReGuard, ReProjectError, ReSession, ReToolKind, ServerApproval, binary_finding_schema,
+    call_re_tool, handle_mcp_server_request, handle_mcp_server_request_with_ctx,
+    handle_mcp_server_request_with_re, is_read_tool, is_write_tool, load_approval_rules,
+    load_re_project, mask_key, re_tool_descriptors, re_tool_kind, record_binary_finding,
+    save_re_edit, workspace_view,
 };
 pub use mcp_http::{
     McpHttpError, RemoteMcpCall, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
