@@ -36,6 +36,7 @@ use crate::App;
 use crate::host::{Detail, record_url};
 use crate::panes::agent::model::DocKind;
 use crate::panes::agent::{attach, composer, side};
+use crate::panes::match_replace::answer;
 use crate::panes::organizer::OrganizerItemDetail;
 use crate::panes::poc::PocTab;
 use crate::panes::{
@@ -791,6 +792,7 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     };
     let for_show = Rc::clone(msg);
     let for_page = Rc::clone(msg);
+    let for_answer = Rc::clone(msg);
     let url = msg.url.clone();
     let method = msg.method.clone();
     vec![
@@ -809,6 +811,9 @@ fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
             .on_press(move |s: &mut App, act| {
                 with_read(s, act, &for_page, |s, _, m| page::open(s, m));
             }),
+        MenuOption::new(app.text("message.answer_with"))
+            .disabled(!has_response)
+            .on_press(move |s: &mut App, _| answer::from_message(s, &for_answer)),
         MenuOption::new(app.text("message.open_response"))
             .disabled(!has_response)
             .on_press(move |s: &mut App, act| {
@@ -1164,7 +1169,7 @@ fn show_response(app: &mut App, msg: &Message) {
 
 /// Why a response was not staged for the browser.
 #[derive(Debug)]
-enum NotStaged {
+pub(crate) enum NotStaged {
     TextOnly,
     Gone(i64),
     NoBody,
@@ -1189,7 +1194,7 @@ fn open_staged(app: &mut App, staged: Result<String, NotStaged>) {
     app.toast(Tone::Danger, said);
 }
 
-fn not_staged_words(error: &NotStaged) -> String {
+pub(crate) fn not_staged_words(error: &NotStaged) -> String {
     match error {
         NotStaged::TextOnly => crate::i18n::text("message.text_only"),
         NotStaged::Gone(id) => crate::i18n::format("message.exchange_gone", &[("id", id)]),
@@ -1233,6 +1238,56 @@ fn stored_response(
         None => raw,
     };
     Ok((record, body))
+}
+
+/// A response as it was received, its body not compressed.
+pub(crate) struct RecordedAnswer {
+    pub code: u16,
+    pub headers: HeaderList,
+    pub body: Vec<u8>,
+    /// The body is not all of what the server sent.
+    pub cut: bool,
+}
+
+/// The response of `msg`, from its stored bytes when it is a recorded exchange. One without a
+/// body has an empty one.
+pub(crate) fn recorded_answer(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    msg: &Message,
+) -> Result<RecordedAnswer, NotStaged> {
+    let Some(id) = msg.record else {
+        let (head, body) = proxy::show::split(msg.response.as_deref().unwrap_or_default());
+        let kind = header_value(head, "content-type").unwrap_or_default();
+        if !body.is_empty() && !is_text_type(&kind) {
+            return Err(NotStaged::TextOnly);
+        }
+        let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok());
+        return Ok(RecordedAnswer {
+            code: code.ok_or(NotStaged::NoBody)?,
+            headers: page::headers_of(head),
+            body: body.to_vec(),
+            cut: false,
+        });
+    };
+    let (record, body) = match stored_response(store, blobs, id) {
+        Err(NotStaged::NoBody) => {
+            let record = store
+                .get_traffic_by_id(id)
+                .map_err(|e| NotStaged::Other(e.to_string()))?
+                .filter(|record| record.status_code != 0)
+                .ok_or(NotStaged::NoBody)?;
+            (record, Vec::new())
+        }
+        read => read?,
+    };
+    Ok(RecordedAnswer {
+        code: record.status_code,
+        headers: HeaderList::from_json(&record.response_headers_json).unwrap_or_default(),
+        // A row without its body says why.
+        cut: record.response_body_cut() || (body.is_empty() && !record.state_reason.is_empty()),
+        body,
+    })
 }
 
 /// Stage exchange `id`'s response from its stored bytes.

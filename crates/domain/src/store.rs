@@ -43,9 +43,9 @@ mod traffic_values;
 mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass, ScopeCheck, SiteExchange,
-    TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    ANSWERED_REASON, CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass,
+    ScopeCheck, SiteExchange, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow,
+    TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 pub use traffic_values::{
     CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, MAX_RULE_BYTES, Message,
