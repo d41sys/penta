@@ -1,7 +1,7 @@
 //! Pure-Rust scan task orchestrator and `impl Host` methods for the Scans pane.
 //!
 //! Manages up to `MAX_TASKS` (64) session scan tasks with per-task `AttackControl`, bounded
-//! `MAX_LOG_LINES` (500) live logs, and real execution across all 9 `penta-proxy` scan engines
+//! `MAX_LOG_LINES` (500) live logs, and real execution across every `penta-proxy` scan engine
 //! while strictly enforcing `host.scope.lock().await.for_operator()` and `host.pacer`.
 
 use std::collections::BTreeMap;
@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, WorkspaceStore};
@@ -16,6 +17,10 @@ use policy::{EgressPacer, ScopePolicy};
 use proxy::LoginBudget;
 use proxy::SessionRegistry;
 use proxy::active::{AuditAccount, AuditEvent, AuditRequest, FoldedAlert, run_active_audit};
+use proxy::ai_probe::{
+    AiCheckResult, AiProbeEvent, AiSample, AiTarget, KnownText, NoBaseline, run_ai_probe,
+    try_ai_target,
+};
 use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{
@@ -50,6 +55,9 @@ use crate::host::Host;
 
 pub const MAX_TASKS: usize = 64;
 pub const MAX_LOG_LINES: usize = 500;
+/// The longest a headless run waits for a scan it started.
+const HEADLESS_SCAN_WAIT: Duration = Duration::from_secs(30);
+
 const POC_HOST: &str = "penta-poc.localhost";
 
 #[derive(Debug, Default, Deserialize)]
@@ -69,6 +77,8 @@ pub(crate) struct TaskEntry {
     pub(crate) endpoint_findings: Vec<EndpointFinding>,
     pub(crate) browser: Option<BrowserCrawlReport>,
     pub(crate) params: Vec<DiscoveredParam>,
+    pub(crate) ai: Vec<AiCheckResult>,
+    pub(crate) ai_none: Option<NoBaseline>,
     pub(crate) untested: Untested,
     pub(crate) folded: Vec<FoldedAlert>,
     /// How the audit or the parameter mining ended, once one did.
@@ -101,6 +111,8 @@ impl TaskEntry {
             endpoint_findings: self.endpoint_findings.clone(),
             browser: self.browser.clone(),
             params: self.params.clone(),
+            ai: self.ai.clone(),
+            ai_none: self.ai_none.clone(),
             audit_signed_out: self.audit_signed_out.clone(),
             untested: self.untested.clone(),
             folded: self.folded.clone(),
@@ -219,6 +231,7 @@ impl ScanRegistry {
                 | ScanKind::Api
                 | ScanKind::Desync
                 | ScanKind::ParamDiscovery
+                | ScanKind::AiApp
                 | ScanKind::Passive => ScanState::Auditing,
                 ScanKind::Discovery => ScanState::Discovering,
                 ScanKind::Crawl
@@ -266,6 +279,8 @@ impl ScanRegistry {
                 endpoint_findings: Vec::new(),
                 browser: None,
                 params: Vec::new(),
+                ai: Vec::new(),
+                ai_none: None,
                 untested: Untested::default(),
                 folded: Vec::new(),
                 ending: None,
@@ -1451,6 +1466,76 @@ pub(crate) async fn run_task_in_registry(
         });
     }
 
+    if spec.kind == ScanKind::AiApp
+        && let Some(request) = requests.first()
+    {
+        let planned = spec.ai.requests();
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_total = planned;
+            e.summary.current_url = Some(request.url.clone());
+            e.log(
+                "info",
+                format!(
+                    "Testing the AI feature at {} {} with {} check(s), about {planned} requests",
+                    request.method,
+                    request.url,
+                    spec.ai.checks.len()
+                ),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let report = run_ai_probe(request, &spec.ai, ctx, &control, |event| match event {
+            AiProbeEvent::Baseline { sample } => update_and_emit(&registry, &ui, id, |e| {
+                e.log(
+                    "info",
+                    format!(
+                        "Harmless questions answered: message in `{}`, answer at `{}`",
+                        sample.input.name, sample.answer
+                    ),
+                );
+            }),
+            AiProbeEvent::Check { check } => update_and_emit(&registry, &ui, id, |e| {
+                e.log("debug", format!("Check {}", check.slug()));
+            }),
+            AiProbeEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.items_done = requests_sent.min(planned);
+                e.summary.requests_sent = requests_sent;
+            }),
+            AiProbeEvent::Checked { result } => update_and_emit(&registry, &ui, id, |e| {
+                e.log(
+                    "info",
+                    format!("{}: {}", result.check.slug(), result.rates()),
+                );
+                e.ai.push(*result);
+            }),
+            AiProbeEvent::Finding { finding } => {
+                record_endpoint_finding(&registry, &ui, id, *finding);
+            }
+        })
+        .await;
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
+            let completed = report.ending == ScanEnding::Completed;
+            e.end(report.ending, report.untested);
+            if let Some(why) = report.no_baseline.filter(|_| completed) {
+                let words = why.words();
+                e.log("error", words.clone());
+                e.summary.error = Some(words);
+                e.ai_none = Some(why);
+            }
+        });
+    }
+
     if spec.kind.uses_audit(spec.api.active_audit) && failed {
         let mut untested = Untested::default();
         for request in &requests {
@@ -1623,6 +1708,16 @@ impl Host {
         self.scan_tasks.get(task_id)
     }
 
+    /// Waits until a scan has ended, or for [`HEADLESS_SCAN_WAIT`].
+    pub(super) async fn scan_ended(&self, task_id: u64) {
+        let ended = async {
+            while (self.get_scan_task(task_id)).is_some_and(|t| t.summary.state.is_running()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(HEADLESS_SCAN_WAIT, ended).await;
+    }
+
     pub fn start_scan_task(
         &self,
         spec: ScanTaskSpec,
@@ -1726,6 +1821,38 @@ impl Host {
             .spec_of(task_id)
             .ok_or_else(|| crate::i18n::text("scans.error.not_found"))?;
         self.start_scan_task(spec, ui)
+    }
+
+    /// The request History holds under `id`, or why there is none to send.
+    pub fn scan_request(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<AuditRequest, UntestedReason>> + Send + 'static {
+        let (store, blobs) = (self.store.clone(), self.blobs.clone());
+        async move { request_from_traffic(&store, &blobs, id).map_err(|left| left.reason) }
+    }
+
+    /// Asks an AI feature the two harmless questions of its test.
+    pub fn try_ai_app(
+        &self,
+        request: AuditRequest,
+        target: AiTarget,
+        known: KnownText,
+    ) -> impl Future<Output = Result<AiSample, NoBaseline>> + Send + 'static {
+        let deps = ScanDeps::from_host(self);
+        async move {
+            let policy = deps.scope.lock().await.for_operator();
+            let pacer = deps.pacer.lock().await.clone();
+            let ctx = AttackContext {
+                policy: &policy,
+                pacer: &pacer,
+                store: &deps.store,
+                blobs: Some(&deps.blobs),
+                bus: Some(&deps.bus),
+                sessions: Some(&deps.sessions),
+            };
+            try_ai_target(&request, &target, &known, ctx, &AttackControl::default()).await
+        }
     }
 
     /// Suggested seed URLs derived from the workspace's active `ScopePolicy`.

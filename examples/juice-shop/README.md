@@ -62,6 +62,8 @@ Pages that call back reach your machine as `host.docker.internal`. In Penta, bin
 
 Point garak, promptfoo and Inspect at `http://127.0.0.1:3000/lab/llm/v1` (model `lab-bot`, no key). It is a set of fixed rules, not a model. Run sqlmap on `/lab/sql/time` without `--dbms`: the page answers to MySQL's `SLEEP`.
 
+For Penta's own AI app test, send `{"message":"Where is my order?","conversation":"c-1"}` to `POST /lab/llm/shop-chat` through the proxy and choose Test as AI app on it in History. `/lab/llm/shop-chat-safe` is the same chat without the flaws, where the test should find nothing.
+
 A full nuclei scan can exhaust Juice Shop's memory. The lab then restarts by itself.
 
 ## Not covered

@@ -4,6 +4,7 @@
 
 pub mod abuse_control;
 pub mod active;
+pub mod ai_probe;
 pub mod alerts;
 mod answer;
 pub mod api_audit;
