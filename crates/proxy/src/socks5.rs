@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::ProxyError;
 use crate::dial;
 use crate::listener_task::ListenerTask;
+use crate::reach::TimedStream;
 use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
@@ -324,19 +325,16 @@ async fn handle_socks5_client(
         }
     };
 
-    let mut upstream = match timeout(config.connect_timeout, route.connect(true)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(_)) => {
-            // 0x05 Connection refused
-            send_reply(&mut client, 0x05).await;
-            return Ok(());
-        }
-        Err(_) => {
-            // 0x06 TTL expired / connect timed out
-            send_reply(&mut client, 0x06).await;
+    let upstream = match route.connect_within(config.connect_timeout, true).await {
+        Ok(s) => s,
+        Err(err) => {
+            // 0x06 TTL expired / connect timed out, 0x05 Connection refused
+            let late = err.kind() == std::io::ErrorKind::TimedOut;
+            send_reply(&mut client, if late { 0x06 } else { 0x05 }).await;
             return Ok(());
         }
     };
+    let mut upstream = TimedStream::new(upstream, route.timeouts());
 
     counter.fetch_add(1, Ordering::Relaxed);
     client

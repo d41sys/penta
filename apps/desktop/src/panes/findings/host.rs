@@ -98,6 +98,21 @@ impl RetestRun {
     }
 
     fn unchecked(resp: &ReplayResponse) -> Self {
+        if let Some(why) = &resp.cut {
+            return Self {
+                verdict: RetestVerdict::ExecutionFailed,
+                status_code: Some(resp.status_code),
+                summary: format!(
+                    "{}, so nothing was tested: {why}",
+                    if resp.broke_off() {
+                        "The answer broke off"
+                    } else {
+                        "The answer is too long to read whole"
+                    }
+                ),
+                evidence: None,
+            };
+        }
         let (verdict, summary) =
             judge_unchecked(resp.status_code, resp.body_utf8.len(), resp.duration_ms);
         Self {

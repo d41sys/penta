@@ -1036,6 +1036,22 @@ pub(crate) async fn run_task_in_registry(
                         e.summary.error = Some(error.clone());
                         e.log("error", error);
                     }
+                    if report.signed_out.is_none()
+                        && report.history_failed.is_none()
+                        && let Some(first) = report.not_visited.first()
+                    {
+                        let level = match report.pages_crawled {
+                            0 => "error",
+                            _ => "info",
+                        };
+                        e.log(
+                            level,
+                            format!(
+                                "{} address(es) not read. {}: {}",
+                                report.not_visited_count, first.url, first.why
+                            ),
+                        );
+                    }
                     let forms = held_back.count(UntestedReason::FormAsAccount);
                     if forms > 0 {
                         e.log(

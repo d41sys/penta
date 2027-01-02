@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::replay::{ForeignHost, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{
+    ForeignHost, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
+};
 use crate::session_rules::SessionRuleTool;
 use crate::tls_profile::{BrowserTlsProfile, PinnedTlsConnector, TlsProfileError, TlsProfileSpec};
 
@@ -466,6 +468,7 @@ pub async fn execute_auth_macro_with_headers(
     };
     let resp = replay_with_options(&req, policy, store, options)
         .await
+        .and_then(ReplayResponse::whole)
         .map_err(|e| e.to_string())?;
     let token = extract_macro_token(
         &m.extract_kind,
