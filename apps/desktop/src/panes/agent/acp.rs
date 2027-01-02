@@ -1597,8 +1597,8 @@ pub fn set_model(app: &mut App, model: String) {
     );
 }
 
-/// "Always allow" on a permission card: the chat keeps the scope the card showed, and the agent
-/// gets its one-time allow.
+/// "Always allow" on a permission card: the agent gets its one-time allow and, if that yes
+/// holds, the chat keeps the scope the card showed.
 pub fn always_allow_permission(app: &mut App, key: String) {
     let Some(perm) = app.agent.acp.permissions.iter().find(|p| p.key == key) else {
         return;
@@ -1614,22 +1614,31 @@ pub fn always_allow_permission(app: &mut App, key: String) {
     else {
         return;
     };
-    if with_chat(app, chat_id, |t| t.grant(offer)).is_some() {
-        persist(app, chat_id);
-    }
-    respond_permission(app, key, Some(option));
+    answer_permission(app, key, Some(option), Some((chat_id, offer)));
 }
 
-/// Answers the permission `key` the agent asked the operator with `option_id` (`None` denies). A
-/// yes is held to the scope as it is now: it may have ended or been replaced while the card
-/// waited, and the agent is then told no.
+/// Answers the permission `key` the agent asked the operator with `option_id` (`None` denies).
 pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>) {
+    answer_permission(app, key, option_id, None);
+}
+
+/// As [`respond_permission`]; `always` is what the chat keeps with a yes. A yes is held to the
+/// scope as it is now: it may have ended or been replaced while the card waited, and the agent
+/// is then told no and nothing is kept.
+fn answer_permission(
+    app: &mut App,
+    key: String,
+    option_id: Option<String>,
+    always: Option<(ChatId, ApprovalScope)>,
+) {
     app.agent.acp.permissions.retain(|p| p.key != key);
     sync(app);
     let Some(host) = app.host.clone() else {
         return;
     };
     let runtime = Arc::clone(&app.agent.acp.runtime);
+    let registry = Arc::clone(&app.agent.autonomous.registry);
+    let chat_id = always.as_ref().map(|(id, _)| *id);
     app.spawn(
         async move {
             let (client, _, permissions, _) = runtime.active_client().await?;
@@ -1659,6 +1668,12 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
                     .option_of_kind("reject_once")
                     .or_else(|| request.option_of_kind("reject_always"))
             } else {
+                // Before the answer: the agent may ask for the same again at once.
+                if let Some((id, scope)) = always
+                    && let Some(chat) = registry.lock().get_mut(&id)
+                {
+                    chat.grant(scope);
+                }
                 option_id.as_deref()
             };
             client
@@ -1667,8 +1682,14 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
                 .map_err(|e| e.to_string())?;
             refused.map_or(Ok(()), |reason| Err(format!("{NOW_REFUSED}{reason}")))
         },
-        |app, _, result| {
-            if let Err(err) = result {
+        move |app, _, result| match result {
+            Ok(()) => {
+                if let Some(id) = chat_id {
+                    persist(app, id);
+                    sync(app);
+                }
+            }
+            Err(err) => {
                 let words = say(app, &err);
                 app.toast(Tone::Danger, words);
             }

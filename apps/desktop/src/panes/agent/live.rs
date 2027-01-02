@@ -711,12 +711,12 @@ fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
 }
 
 #[test]
-fn a_yes_on_an_acp_card_after_the_signed_scope_stopped_holding_tells_the_agent_no() {
+fn always_allow_on_an_acp_card_after_the_signed_scope_stopped_holding_is_a_no_and_is_not_kept() {
     let (mut rt, shots, log) = acp_asking(
         "acp-scope-ended",
         &serde_json::json!({
-            "toolCallId": "c1", "title": "curl", "kind": "execute",
-            "rawInput": { "command": "curl http://127.0.0.1:9/" },
+            "toolCallId": "c1", "title": "fetch", "kind": "fetch",
+            "rawInput": { "url": "http://127.0.0.1:9/" },
         }),
     );
     let host = rt.state().host.clone().unwrap();
@@ -733,15 +733,10 @@ fn a_yes_on_an_acp_card_after_the_signed_scope_stopped_holding_tells_the_agent_n
     );
     host.runtime()
         .block_on(async { *host.scope.lock().await = ended });
-    let yes = rt.state().agent.acp.permissions[0]
-        .options
-        .iter()
-        .position(|o| o.kind == "allow_once")
-        .unwrap();
     step(
         &mut rt,
         &shots,
-        &format!("tick 100\nsettle\npress agent-acp-perm-opt-{yes}\ntick 100"),
+        "tick 100\nsettle\npress agent-acp-perm-always\ntick 100",
     );
     let told = || {
         std::fs::read_to_string(&log)
@@ -752,6 +747,9 @@ fn a_yes_on_an_acp_card_after_the_signed_scope_stopped_holding_tells_the_agent_n
     };
     until(&mut rt, "the answer", |_| told().is_some());
     assert_eq!(told().unwrap()["result"]["outcome"]["optionId"], "no");
+    let chats = &rt.state().agent.autonomous;
+    let id = chats.selected_id.unwrap();
+    assert!(chats.registry.lock()[&id].grants.is_empty());
 }
 
 #[test]

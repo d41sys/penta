@@ -822,13 +822,13 @@ fn build_approver(
                 }
             };
             notify_ui(&ui, chat_id, Refresh::Chat);
-            let decision = rx.await.unwrap_or(ToolDecision::Reject { message: None });
+            let (decision, always) = rx
+                .await
+                .unwrap_or((ToolDecision::Reject { message: None }, None));
             if decision == ToolDecision::Allow {
                 let now = host.scope.lock().await.for_operator();
                 if let Some(reason) = refused_since(&began, &now, &call) {
-                    let message = Some(format!(
-                        "Not allowed, because the scope changed while this waited: {reason}"
-                    ));
+                    let told = format!("The scope changed while it waited for a yes: {reason}");
                     if let Some(proxy) = &ui {
                         proxy.send(move |app: &mut App, _| {
                             let words =
@@ -836,9 +836,12 @@ fn build_approver(
                             app.toast(Tone::Danger, words);
                         });
                     }
-                    return ToolDecision::Reject { message };
+                    return ToolDecision::Refuse { reason: told };
                 }
                 if let Some(task) = registry.lock().get_mut(&chat_id) {
+                    if let Some(scope) = always {
+                        task.grant(scope);
+                    }
                     task.set_tool(&call.id, ToolStatus::Running, None);
                 }
                 notify_ui(&ui, chat_id, Refresh::Chat);
@@ -1381,7 +1384,8 @@ mod tests {
             ScopePolicy::new(vec![allow.into()], Vec::new(), false)
                 .with_signed_scope(dir.path(), Ok::<_, String>(Some(raw.to_json().unwrap())))
         };
-        // The answer to `tool` when the scope goes from `began` to `now` while it is asked about.
+        // What "Always allow" gives `tool` when the scope goes from `began` to `now` while it is
+        // asked about.
         let answer = async |began: &ScopePolicy, now: &ScopePolicy, tool: &str, args: Value| {
             let approver = build_approver(
                 Arc::clone(&host),
@@ -1401,30 +1405,34 @@ mod tests {
             }
             *host.scope.lock().await = now.clone();
             registry
-                .resolve_tool(chat, "call", ToolCallDecision::Approve, None)
+                .resolve_tool(chat, "call", ToolCallDecision::ApproveAlways, None)
                 .unwrap();
             decision.await.unwrap()
         };
         let plain = |host: &str| ScopePolicy::new(vec![host.into()], Vec::new(), false);
         let (old, new) = (plain("old.example"), plain("new.example"));
         let (first, second) = (signed("old.example"), signed("new.example"));
-        let refused =
-            |decision: ToolDecision| matches!(decision, ToolDecision::Reject { message: Some(_) });
+        let refused = |decision: ToolDecision| matches!(decision, ToolDecision::Refuse { .. });
+        let grants = || registry.lock()[&chat].grants.len();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let get = || json!({ "method": "GET", "url": "http://old.example/" });
-            assert_eq!(
-                answer(&old, &old, "http_request", get()).await,
-                ToolDecision::Allow
-            );
-            assert!(refused(answer(&old, &new, "http_request", get()).await));
             // A plugin action does not say where it sends.
             let plugin = || json!({ "plugin_id": "p", "action_id": "a" });
             let tool = "run_plugin_action";
+            assert!(refused(answer(&first, &second, tool, plugin()).await));
             assert_eq!(
                 answer(&first, &first, tool, plugin()).await,
                 ToolDecision::Allow
             );
-            assert!(refused(answer(&first, &second, tool, plugin()).await));
+            // "Always allow" is kept only with a yes that held.
+            let before = grants();
+            assert!(refused(answer(&old, &new, "http_request", get()).await));
+            assert_eq!(grants(), before);
+            assert_eq!(
+                answer(&old, &old, "http_request", get()).await,
+                ToolDecision::Allow
+            );
+            assert_eq!(grants(), before + 1);
         });
     }
 
