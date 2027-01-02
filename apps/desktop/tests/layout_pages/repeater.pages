@@ -476,6 +476,22 @@ tick 100
 press repeater-req-tags:menu:6
 tick 100
 settle
+== cut-answer
+press repeater-new
+tick 100
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+focus repeater-request-edit:area
+key a cmd
+type GET /cut HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+settle
 == many-tabs
 press repeater-new
 press repeater-new

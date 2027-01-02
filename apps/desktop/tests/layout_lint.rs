@@ -306,6 +306,12 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         "client_certs": [{"id": "cert-1", "enabled": false, "destination": "api.corp.example",
                           "subject": "CN=analyst, O=Corp"}],
         "tls_passthrough": ["pinned.bank.example"],
+        "host_overrides": [
+            {"id": "host-1", "enabled": true, "host": "*.shop.corp.example", "address": "10.20.0.5"},
+            {"id": "host-2", "enabled": false, "host": "old.corp.example:8443", "address": "2001:db8::5"},
+            {"id": "host-3", "enabled": false, "host": "*.shop.corp.example", "address": "10.20.0.6"},
+        ],
+        "timeouts": {"connect": 20, "idle": 120},
     })
     .to_string();
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();

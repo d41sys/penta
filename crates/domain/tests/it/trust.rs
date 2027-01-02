@@ -242,6 +242,30 @@ fn saving_records_what_the_person_changed_and_nothing_that_came_with_the_workspa
 }
 
 #[test]
+fn a_host_override_that_came_with_the_workspace_waits_for_the_person() -> Result<(), Box<dyn Error>>
+{
+    let foreign = r#"{"timeouts":{"idle":9},"tls_versions":"tls12","host_overrides":[
+        {"id":"theirs","enabled":true,"host":"bank.example","address":"203.0.114.9"}]}"#;
+    let (root, store) = written("overrides", &[&kv("proxy_listener_json", foreign)])?;
+    let shown = store.get_kv("proxy_listener_json")?.ok_or("listener")?;
+    assert!(!shown.contains("bank.example"), "{shown}");
+    let waiting = || store.inactive_kv_field("proxy_listener_json", "/host_overrides");
+    assert!(waiting()?.is_some_and(|w| w.to_string().contains("bank.example")));
+    // These send nothing anywhere else, so they hold.
+    assert!(
+        shown.contains("\"idle\":9") && shown.contains("tls12"),
+        "{shown}"
+    );
+    assert_eq!(ids(&store)?, ["kv:proxy_listener_json#/host_overrides"]);
+    assert!(accept(&store, "kv:proxy_listener_json#/host_overrides")?);
+    let allowed = store.get_kv("proxy_listener_json")?.ok_or("listener")?;
+    assert!(allowed.contains("bank.example"), "{allowed}");
+    assert_eq!(waiting()?, None);
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[test]
 fn rows_that_are_not_one_object_are_dropped_without_a_panic() -> Result<(), Box<dyn Error>> {
     let rows = "INSERT INTO session_rules (position, rule_json) VALUES \
                 (0, '5'), (1, '[1]'), (2, 'x'), (3, '{\"id\":\"a\",\"name\":\"a\"}')";

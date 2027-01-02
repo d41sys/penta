@@ -2627,6 +2627,7 @@ mod tests {
             request_body: None,
             response: Some("HTTP/1.1 200 OK\nX-Frame-Options: DENY\n\nok".into()),
             record: None,
+            again: None,
             source: "Repeater".into(),
         };
         s.take_message(&msg);

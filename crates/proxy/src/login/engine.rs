@@ -20,6 +20,7 @@ use crate::group_send::holds_handle;
 use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, Wire, replay_once};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::ToolSource;
+use crate::upstream::ListenerSettings;
 
 /// How often a login waiting on another process looks again.
 const BUSY_POLL: Duration = Duration::from_millis(100);
@@ -305,6 +306,15 @@ fn step_options<'a>(ctx: &LoginContext<'a>) -> ReplayOptions<'a> {
     }
 }
 
+/// How long one step may take: what is built in, or longer where the workspace's limits are.
+fn step_timeout(registry: &SessionRegistry, store: &WorkspaceStore) -> Duration {
+    // Settings that cannot be read stop the step itself.
+    ListenerSettings::load(store)
+        .map(|settings| settings.timeouts)
+        .unwrap_or_default()
+        .total(registry.step_timeout)
+}
+
 /// Sign in: write the attempt down, run the steps, ask the check page. `trigger` is the origin
 /// whose request caused it; `test` is a person's Test login, which a stop does not refuse.
 pub(crate) async fn run(
@@ -326,7 +336,7 @@ pub(crate) async fn run(
     if !in_scope(login, &policy) {
         return Run::refused(SignInWhy::Policy);
     }
-    let step_timeout = registry.step_timeout;
+    let step_timeout = step_timeout(registry, ctx.store);
     let requests = u32::try_from(login.steps.len() + 1).unwrap_or(u32::MAX);
     // A step's time starts when the pacer lets it go, so one back-off can lie on top.
     let open = step_timeout * requests + Duration::from_millis(policy::MAX_BACKOFF_MS);
@@ -454,7 +464,7 @@ async fn run_steps(
                 && (!secrets.is_empty() || overlay.sends()),
         };
         let sent = crate::egress::timeout_paced(
-            registry.step_timeout,
+            step_timeout(registry, ctx.store),
             replay_once(
                 &request,
                 policy,
@@ -466,6 +476,10 @@ async fn run_steps(
         )
         .await;
         let (response, received) = match sent {
+            // A token may be in the part that never came.
+            Ok(Ok((response, _))) if response.cut.is_some() => {
+                return Err(SignInWhy::NoAnswer { step: number });
+            }
             Ok(Ok(answer)) => answer,
             Ok(Err(
                 ReplayError::PolicyDenied(_) | ReplayError::Vault(_) | ReplayError::InvalidUrl(..),
@@ -551,7 +565,7 @@ pub(crate) async fn ask(
         ..Wire::default()
     };
     let sent = crate::egress::timeout_paced(
-        registry.step_timeout,
+        step_timeout(registry, ctx.store),
         replay_once(
             &request,
             policy,
@@ -565,6 +579,9 @@ pub(crate) async fn ask(
     let Ok(Ok((response, received))) = sent else {
         return CheckResult::Unknown;
     };
+    if response.cut.is_some() {
+        return CheckResult::Unknown;
+    }
     // Judged as it came: the text the page holds may be a value the record masks.
     let received = received.unwrap_or_default();
     let body = String::from_utf8_lossy(&received.body);

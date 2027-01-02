@@ -119,6 +119,9 @@ fn validate_proxy_url(proxy: &str) -> Result<&str, RunnerError> {
     Ok(proxy)
 }
 
+/// How long a probe may take, unless the workspace's limits add up to more.
+const TIER0_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Lightweight Tier-0 HTTP probe result (0 MB external tools required).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier0ProbeResult {
@@ -175,6 +178,8 @@ async fn run_tier0_http_probe_now(
 
     let resolver =
         PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+    // A proxy it is sent through keeps the limits by itself; only the time for all of it grows.
+    let mut limits = proxy::TargetTimeouts::default();
     let builder = if let Some(proxy) = proxy_url {
         // The target is resolved and checked even though the proxy carries the request.
         let allowed = |ip| {
@@ -183,10 +188,17 @@ async fn run_tier0_http_probe_now(
                 .map_err(RunnerError::PolicyDenied)
         };
         allowed(None)?;
-        match resolver
-            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
-            .await
-        {
+        let pinned = proxy::pin_target_behind(
+            policy,
+            &resolver,
+            upstream,
+            proxy,
+            host,
+            port,
+            ActionRisk::Passive,
+        )
+        .await;
+        match pinned {
             Ok(addrs) => {
                 for addr in addrs {
                     allowed(Some(addr.ip()))?;
@@ -214,7 +226,7 @@ async fn run_tier0_http_probe_now(
             .proxy(reqwest::Proxy::all(validated_proxy)?)
             .resolve_to_addrs(proxy_host, &addrs)
     } else {
-        proxy::route(
+        let route = proxy::route(
             policy,
             &resolver,
             None,
@@ -224,15 +236,19 @@ async fn run_tier0_http_probe_now(
             ActionRisk::Passive,
         )
         .await
-        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?
-        .http_client()
-        .map_err(RunnerError::Invalid)?
+        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+        limits = route.timeouts();
+        route.http_client().map_err(RunnerError::Invalid)?
     };
     let builder = builder
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(upstream.timeouts().total(TIER0_TIMEOUT))
         .user_agent("Penta/0.1 (Authorized Security Testing)");
     let client = builder.build()?;
-    let mut resp = client.get(url).send().await?;
+    let late = |e: proxy::reach::WaitedTooLong| RunnerError::Invalid(e.to_string());
+    let mut resp = limits
+        .answer(client.get(url).send())
+        .await
+        .map_err(late)??;
     let status_code = resp.status().as_u16();
     let server_header = resp
         .headers()
@@ -246,7 +262,7 @@ async fn run_tier0_http_probe_now(
         .map(ToOwned::to_owned);
 
     let mut body_bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = limits.more(resp.chunk()).await.map_err(late)?? {
         let remaining = MAX_TIER0_BODY_BYTES.saturating_sub(body_bytes.len());
         if remaining == 0 {
             break;

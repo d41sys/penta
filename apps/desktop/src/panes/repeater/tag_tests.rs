@@ -445,6 +445,95 @@ fn copied_code_and_other_tools_get_what_is_sent() {
 }
 
 #[test]
+fn a_request_gone_from_history_is_made_again_and_its_response_said_to_be_gone() {
+    let (port, wire) = target();
+    let text = "POST /<@hex_encode>a</@hex_encode> HTTP/1.1\nHost: a\n\nx=<@base64_encode>bob</@base64_encode>";
+    let (_temp, mut rt) = window(port, text, true);
+    send_it(&mut rt);
+    let (request, response) = {
+        let tab = tab(&rt);
+        let sent = tab.shown().unwrap();
+        let response = view::response_message(tab, sent, &sent.hops[0]);
+        (view::request_message(tab).unwrap(), response)
+    };
+    let host = rt.state().host.clone().unwrap();
+    let id = request.record.unwrap();
+    let gone = host.store.delete_traffic(&[id], &host.blobs).unwrap();
+    assert!(gone.kept.is_empty());
+    assert!(
+        host.runtime()
+            .block_on(host.find_traffic_detail(id))
+            .unwrap()
+            .is_none()
+    );
+
+    // Nothing makes a response again, whichever half's menu asks for it.
+    for msg in [&request, &response] {
+        rt.update(|app, act| {
+            app.toasts = crate::ToastQueue::default();
+            crate::panes::message::send_read(app, act, Pane::Comparer, msg, Part::Response);
+        });
+        until(&mut rt, "the toast", |app| !app.toasts.shown().is_empty());
+        let said = &rt.state().toasts.shown()[0].text;
+        assert_eq!(*said, format!("#{id} is no longer in History."));
+    }
+
+    rt.update(|app, act| {
+        crate::panes::message::send_read(app, act, Pane::Repeater, &request, Part::Request);
+    });
+    until(&mut rt, "the tab", |app| {
+        app.repeater
+            .tab()
+            .is_some_and(|t| t.text.contains("POST /61") && t.text.ends_with("x=Ym9i"))
+    });
+    send_it(&mut rt);
+    let wire = wire.lock().unwrap();
+    assert_eq!(wire.len(), 2);
+    assert_eq!(split(&wire[0]).1, split(&wire[1]).1);
+}
+
+#[test]
+fn a_row_of_the_headers_view_is_parted_outside_the_tags_while_they_run() {
+    let text = "GET /?v=<@hmac_sha1('a&b')>x</@hmac_sha1>&k=1 HTTP/1.1\nHost: a\n\n";
+    for (tags, left) in [
+        (
+            true,
+            "GET /?v=<@hmac_sha1('a&b')>x</@hmac_sha1> HTTP/1.1\nHost: a\n\n",
+        ),
+        (false, "GET /?v=<@hmac_sha1('a&k=1 HTTP/1.1\nHost: a\n\n"),
+    ] {
+        let (_temp, mut rt) = window(1, text, tags);
+        rt.update(|app, _| {
+            app.repeater.pair.request = crate::panes::editor::view::Mode::Headers;
+        });
+        rt.run_proxied();
+        press(&mut rt, "repeater-request-inspector-query-1-remove");
+        assert_eq!(tab(&rt).text, left);
+    }
+}
+
+#[test]
+fn a_body_row_edit_of_a_request_sent_as_typed_keeps_its_length_right() {
+    let (port, wire) = target();
+    let (_temp, mut rt) = window(port, "GET / HTTP/1.1\n\n", true);
+    rt.update(|app, _| {
+        toggle_auto_length(app);
+        set_text(
+            app,
+            "POST / HTTP/1.1\nHost: a\nContent-Type: application/x-www-form-urlencoded\nContent-Length: 10\n\na=<@base64_encode>bob</@base64_encode>&n=1",
+        );
+        app.repeater.pair.request = crate::panes::editor::view::Mode::Headers;
+    });
+    rt.run_proxied();
+    press(&mut rt, "repeater-request-inspector-body-1-remove");
+    send_it(&mut rt);
+    let wire = wire.lock().unwrap();
+    let (head, body) = split(&wire[0]);
+    assert!(head.contains("Content-Length: 6"), "{head}");
+    assert_eq!(body, b"a=Ym9i");
+}
+
+#[test]
 fn a_body_held_as_bytes_goes_out_as_it_is_with_tags_on() {
     let (port, wire) = target();
     let bytes = vec![0x1f, 0x8b, 0x00, 0xff];

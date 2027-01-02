@@ -2,7 +2,8 @@
 //!
 //! Only the socket is reused: every request has been judged, routed, paced and rewritten before
 //! it asks for a connection. A kept one carries it only to the same scheme, host, port, pinned
-//! address, upstream proxy, client certificate and certificate checking, and only while the scope
+//! address, upstream proxy, client certificate, certificate checking, TLS versions and time
+//! limits, and only while the scope
 //! and upstream settings it was opened under are still the current ones. A pool belongs to one
 //! client connection and no other ever sees it, because servers tie a sign-in (NTLM, Negotiate)
 //! to the connection that made it.
@@ -28,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
 use crate::dial::{ReuseKey, Route};
+use crate::reach::TargetTimeouts;
 use crate::replay::{KEPT_CONNECTION_IDLE_LIMIT, asks_to_close};
 use crate::upstream::Upstream;
 
@@ -106,6 +108,7 @@ pub(crate) struct Conn {
     upstream: Arc<Upstream>,
     /// The proxy's sign-in and address are part of the settings; this is the pinned destination.
     addr: Option<SocketAddr>,
+    timeouts: TargetTimeouts,
 }
 
 /// Why a request got no response.
@@ -233,12 +236,20 @@ impl Conn {
                         "request failed: connection in use".into(),
                     ));
                 };
-                let sent = sender.try_send_request(req).await;
-                *lock(slot) = Some(sender);
+                // Not put back when it is late: the answer may still come, and would be taken
+                // for the next request's.
+                let sent = self.timeouts.answer(sender.try_send_request(req)).await;
+                if sent.is_ok() {
+                    *lock(slot) = Some(sender);
+                }
                 (sent, "request failed")
             }
-            Sender::H2(sender) => (sender.try_send_request(req).await, "HTTP/2 request failed"),
+            Sender::H2(sender) => (
+                self.timeouts.answer(sender.try_send_request(req)).await,
+                "HTTP/2 request failed",
+            ),
         };
+        let sent = sent.map_err(|late| SendError::Failed(format!("{label}: {late}")))?;
         if sent.is_ok() {
             self.answered.store(true, Ordering::Release);
         }
@@ -283,6 +294,7 @@ impl Conn {
             policy: Arc::clone(&self.policy),
             upstream: Arc::clone(&self.upstream),
             addr: self.addr,
+            timeouts: self.timeouts,
         }
     }
 
@@ -431,7 +443,7 @@ impl Pool {
         let received = Arc::new(AtomicU64::new(0));
         let (sender, cert_error) = if target.https {
             let tls = route
-                .tls(tcp, &[b"h2", b"http/1.1"])
+                .tls(tcp, &[b"h2", b"http/1.1"], None)
                 .await
                 .map_err(|err| format!("upstream TLS handshake failed: {err}"))?;
             let h2 = tls.stream.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -459,10 +471,11 @@ impl Pool {
             policy: Arc::clone(target.policy),
             upstream: Arc::clone(target.upstream),
             addr,
+            timeouts: route.timeouts(),
         };
         let mut conn = conn;
         if conn.version() == Version::HTTP_2 {
-            self.insert(conn.share(), KEPT_CONNECTION_IDLE_LIMIT);
+            self.insert(conn.share(), kept_limit(conn.timeouts));
             conn.lease = Some(Lease::take(&conn.streams));
         }
         Ok(conn)
@@ -483,7 +496,7 @@ impl Pool {
                 _lease: lease,
             };
         }
-        let idle_limit = idle_limit(response);
+        let idle_limit = idle_limit(response).min(kept_limit(conn.timeouts));
         if idle_limit.is_zero() {
             return Checkin {
                 back: None,
@@ -535,6 +548,14 @@ async fn expire(inner: Weak<Mutex<Inner>>, id: u64, mut wait: Duration) {
             return;
         }
     }
+}
+
+/// How long a connection of a workspace with these limits is kept without a request.
+pub(crate) fn kept_limit(timeouts: TargetTimeouts) -> Duration {
+    timeouts
+        .idle()
+        .unwrap_or(KEPT_CONNECTION_IDLE_LIMIT)
+        .min(KEPT_CONNECTION_IDLE_LIMIT)
 }
 
 /// The listener's limit, or a second less than the server says it will wait.

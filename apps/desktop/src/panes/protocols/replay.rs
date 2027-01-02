@@ -16,7 +16,7 @@ use proxy::Upstream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weft::Cx;
 
-/// How long a connect may take.
+/// How long a connect may take, unless the workspace says otherwise.
 const CONNECT_WAIT: Duration = Duration::from_secs(3);
 /// After the first reply bytes, how long to wait for more.
 const QUIET: Duration = Duration::from_millis(60);
@@ -136,24 +136,16 @@ async fn connect(
         .acquire_checked(&target.host_port())
         .await
         .map_err(|e| e.to_string())?;
-    match tokio::time::timeout(CONNECT_WAIT, route.connect(true)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(e)) => {
-            egress.pacer.record_outcome(&target.host_port(), 503, 0);
-            Err(egress
-                .words
-                .connect
-                .replace("{target}", &target.host_port())
-                .replace("{error}", &e.to_string()))
-        }
-        Err(_) => {
-            egress.pacer.record_outcome(&target.host_port(), 503, 0);
-            Err(egress
-                .words
-                .connect_timeout
-                .replace("{target}", &target.host_port()))
-        }
-    }
+    route.connect_within(CONNECT_WAIT, true).await.map_err(|e| {
+        egress.pacer.record_outcome(&target.host_port(), 503, 0);
+        let words = match e.kind() {
+            std::io::ErrorKind::TimedOut => &egress.words.connect_timeout,
+            _ => &egress.words.connect,
+        };
+        words
+            .replace("{target}", &target.host_port())
+            .replace("{error}", &e.to_string())
+    })
 }
 
 /// A write may take this long.

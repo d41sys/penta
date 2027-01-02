@@ -48,6 +48,12 @@ pub(super) struct UpstreamState {
     saving: bool,
 }
 
+impl UpstreamState {
+    pub(super) const fn saving(&self) -> bool {
+        self.saving
+    }
+}
+
 /// The dialog that adds or edits one upstream rule.
 #[derive(Debug, Default)]
 struct RuleForm {
@@ -83,7 +89,7 @@ struct CertForm {
 }
 
 /// Save what `edit` makes of the settings, show it and then run `done`.
-fn save(
+pub(super) fn save(
     app: &mut App,
     edit: impl FnOnce(&mut ListenerSettings) -> Result<SecretChanges, String> + Send + 'static,
     done: impl FnOnce(&mut App) + Send + 'static,
@@ -129,12 +135,12 @@ pub(crate) fn keep_encrypted(
     );
 }
 
-fn saved_toast(app: &mut App) {
+pub(super) fn saved_toast(app: &mut App) {
     app.toast(Tone::Success, app.text("settings.upstream.saved"));
 }
 
 /// [`save`] for a change that needs no secret and says nothing when it works.
-fn change(app: &mut App, edit: impl FnOnce(&mut ListenerSettings) + Send + 'static) {
+pub(super) fn change(app: &mut App, edit: impl FnOnce(&mut ListenerSettings) + Send + 'static) {
     save(
         app,
         |settings| {
@@ -145,7 +151,7 @@ fn change(app: &mut App, edit: impl FnOnce(&mut ListenerSettings) + Send + 'stat
     );
 }
 
-fn free_id<'a>(prefix: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+pub(super) fn free_id<'a>(prefix: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
     (1..)
         .map(|n| format!("{prefix}{n}"))
         .find(|id| taken.clone().all(|t| t != id))
@@ -1118,11 +1124,14 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let saved = &page.saved;
     let mut hosts = host_rows(app, cx, size, saved);
     hosts.push(port_row(app, cx, size, saved));
+    let [overrides, connections] = super::reach::groups(app, cx, size, saved);
     vec![
         Group::new(
             cx.text("settings.upstream.upstream_proxies"),
             rule_rows(cx, size, saved),
         ),
+        overrides,
+        connections,
         Group::new(
             cx.text("settings.upstream.client_certificates"),
             cert_rows(cx, size, saved),

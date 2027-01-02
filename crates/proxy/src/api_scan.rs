@@ -333,7 +333,9 @@ impl Sender<'_, '_> {
             Err(err) => {
                 let reason = match &err {
                     _ if self.control.is_stopped() => UntestedReason::Stopped,
-                    ReplayError::Dns(_) | ReplayError::Transport(_) => UntestedReason::NoAnswer,
+                    ReplayError::Dns(_) | ReplayError::Transport(_) | ReplayError::TimedOut(_) => {
+                        UntestedReason::NoAnswer
+                    }
                     _ => UntestedReason::NotSent,
                 };
                 if let ReplayError::PolicyDenied(why) = err {
@@ -348,6 +350,11 @@ impl Sender<'_, '_> {
             self.ctx
                 .pacer
                 .record_status(host, resp.status_code, resp.headers.get("retry-after"));
+        }
+        if resp.broke_off() {
+            self.not_sent += 1;
+            self.miss(req, UntestedReason::NoAnswer);
+            return None;
         }
         if dead.into_inner() {
             self.miss(req, UntestedReason::SignInFailed);
