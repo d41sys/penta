@@ -7,10 +7,10 @@ use domain::js_deobf::{JsAnalysisReport, deobfuscate_js_masked};
 use domain::re::{Binary, Control, Summary};
 use domain::static_re::{
     BinaryFormat, MAX_IMPORTS, MAX_SECTIONS, MAX_STRINGS, StaticTriageReport, detect_format,
-    triage_binary,
+    triage_binary_masked,
 };
-use domain::wasm_re::{WasmSecurityReport, analyze_wasm_binary};
-use domain::{ApkManifestReport, MAX_AXML_BYTES, parse_apk_manifest_axml};
+use domain::wasm_re::{WasmSecurityReport, analyze_wasm_masked};
+use domain::{ApkManifestReport, MAX_AXML_BYTES, Mask, parse_apk_manifest_masked};
 use serde::Serialize;
 
 use crate::installer::read_zip_member;
@@ -36,7 +36,9 @@ pub enum Inspection {
 /// The content is none of these, or is malformed or too large.
 pub fn inspect(bytes: Vec<u8>) -> Result<Inspection, String> {
     match detect_format(&bytes) {
-        BinaryFormat::Wasm => return wasm(&bytes).map(|report| Inspection::Wasm(Box::new(report))),
+        BinaryFormat::Wasm => {
+            return wasm(&bytes, &str::to_string).map(|report| Inspection::Wasm(Box::new(report)));
+        }
         BinaryFormat::Elf | BinaryFormat::Pe | BinaryFormat::MachO | BinaryFormat::MachOFat => {
             return Binary::analyze(bytes, &Control::with_budget(MAX_INSPECT_BYTES))
                 .map(|bin| Inspection::Executable(Box::new(bin.summary())))
@@ -45,7 +47,8 @@ pub fn inspect(bytes: Vec<u8>) -> Result<Inspection, String> {
         BinaryFormat::Dex | BinaryFormat::Unknown => {}
     }
     if is_zip(&bytes) || is_axml(&bytes) {
-        return android_manifest(&bytes).map(Inspection::Android);
+        return android_manifest(&bytes, &Control::default(), &str::to_string)
+            .map(Inspection::Android);
     }
     if text(&bytes).is_none() {
         return Err(
@@ -62,10 +65,13 @@ fn text(bytes: &[u8]) -> Option<&str> {
     (!text.is_empty() && !text.contains('\0')).then_some(text)
 }
 
+/// A WebAssembly module. `mask` hides the secrets of each text before it is split or cut, and
+/// the report is to be masked as a whole as well.
+///
 /// # Errors
 /// The bytes are not a WebAssembly module, or are malformed or too large.
-pub fn wasm(bytes: &[u8]) -> Result<WasmSecurityReport, String> {
-    analyze_wasm_binary(bytes).map_err(|e| e.to_string())
+pub fn wasm(bytes: &[u8], mask: Mask<'_>) -> Result<WasmSecurityReport, String> {
+    analyze_wasm_masked(bytes, mask).map_err(|e| e.to_string())
 }
 
 /// JavaScript, or the inline scripts of an HTML page, with its obfuscation undone. Everything in
@@ -76,23 +82,29 @@ pub fn wasm(bytes: &[u8]) -> Result<WasmSecurityReport, String> {
 pub fn javascript(
     bytes: &[u8],
     control: &Control,
-    mask: &dyn Fn(&str) -> String,
+    mask: Mask<'_>,
 ) -> Result<JsAnalysisReport, String> {
     let source = text(bytes).ok_or("the content is not UTF-8 text")?;
     deobfuscate_js_masked(source, control, mask).map_err(|e| e.to_string())
 }
 
-/// The manifest of an `.apk`, or a binary `AndroidManifest.xml` taken out of one.
+/// The manifest of an `.apk`, or a binary `AndroidManifest.xml` taken out of one. `mask` works as
+/// in [`wasm`].
 ///
 /// # Errors
-/// The archive is unsafe or holds no manifest, or the manifest is malformed.
-pub fn android_manifest(bytes: &[u8]) -> Result<ApkManifestReport, String> {
+/// The archive is unsafe or holds no manifest, the manifest is malformed, or the reading was
+/// stopped through `control`.
+pub fn android_manifest(
+    bytes: &[u8],
+    control: &Control,
+    mask: Mask<'_>,
+) -> Result<ApkManifestReport, String> {
     let parsed = if is_zip(bytes) {
         let axml =
             read_zip_member(bytes, MANIFEST, MAX_AXML_BYTES as u64).map_err(|e| e.to_string())?;
-        parse_apk_manifest_axml(&axml)
+        parse_apk_manifest_masked(&axml, control, mask)
     } else {
-        parse_apk_manifest_axml(bytes)
+        parse_apk_manifest_masked(bytes, control, mask)
     };
     parsed.map_err(|e| e.to_string())
 }
@@ -149,11 +161,14 @@ pub struct Comparison {
     pub incomplete: Vec<String>,
 }
 
+/// Two versions of an executable. `mask` works as in [`wasm`].
+///
 /// # Errors
 /// A file is not an executable this reads, or is too large.
-pub fn compare(old: &[u8], new: &[u8]) -> Result<Comparison, String> {
+pub fn compare(old: &[u8], new: &[u8], mask: Mask<'_>) -> Result<Comparison, String> {
     let read = |which: &str, bytes: &[u8]| {
-        let report = triage_binary(bytes).map_err(|e| format!("the {which} file: {e}"))?;
+        let report =
+            triage_binary_masked(bytes, mask).map_err(|e| format!("the {which} file: {e}"))?;
         if report.format == BinaryFormat::Unknown {
             return Err(format!(
                 "the {which} file is not ELF, PE, Mach-O, WebAssembly or DEX"
@@ -229,6 +244,10 @@ mod tests {
         writer.start_file(MANIFEST, stored)?;
         writer.write_all(manifest)?;
         Ok(writer.finish()?.into_inner())
+    }
+
+    fn android_manifest(bytes: &[u8]) -> Result<ApkManifestReport, String> {
+        super::android_manifest(bytes, &Control::default(), &str::to_string)
     }
 
     fn zip(name: &str, content: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

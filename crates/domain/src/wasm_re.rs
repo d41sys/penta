@@ -17,6 +17,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::masked::{Mask, Masked, lines, text_runs};
 use crate::static_re::{sha256_hex, shannon_entropy};
 
 /// Maximum accepted WebAssembly binary size (16 MiB).
@@ -64,6 +65,9 @@ const MAX_CREDENTIAL_INDICATORS: usize = 128;
 const MAX_LLM_INJECTIONS: usize = 64;
 const MIN_DATA_STRING_LEN: usize = 4;
 const MAX_DATA_STRING_LEN: usize = 256;
+/// Most characters of the text around a prompt-injection phrase that are kept: the shortest cut
+/// made in a text of a data segment.
+const MAX_INJECTION_PREVIEW_CHARS: usize = 160;
 const DATA_SCAN_WINDOW_LEN: usize = 512;
 const DATA_SCAN_WINDOW_STRIDE: usize = 256;
 const DATA_CRED_CONTEXT_PAD: usize = 64;
@@ -589,6 +593,16 @@ fn read_wasm_name(data: &[u8], offset: &mut usize) -> Result<String, WasmReError
 /// exposure, high-entropy data blobs, embedded endpoints/credentials (redacted), and
 /// `LlmInjectionText` prompt-injection strings.
 pub fn analyze_wasm_binary(bytes: &[u8]) -> Result<WasmSecurityReport, WasmReError> {
+    analyze_wasm_masked(bytes, &str::to_string)
+}
+
+/// [`analyze_wasm_binary`] for a reader that may not see every secret: `mask` is given each text
+/// of the module whole, before it is split into lines or cut. What it is not given is short and
+/// uncut, and is to be masked with the rest of what is shown.
+pub fn analyze_wasm_masked(
+    bytes: &[u8],
+    mask: Mask<'_>,
+) -> Result<WasmSecurityReport, WasmReError> {
     if bytes.len() > MAX_WASM_BYTES {
         return Err(WasmReError::TooLarge {
             actual: bytes.len(),
@@ -646,7 +660,7 @@ pub fn analyze_wasm_binary(bytes: &[u8]) -> Result<WasmSecurityReport, WasmReErr
         });
 
         match sec_id {
-            0 => parse_custom_section(payload, &mut state)?,
+            0 => parse_custom_section(payload, &mut state, mask)?,
             1 => parse_type_section(payload, &mut state)?,
             2 => parse_import_section(payload, &mut state)?,
             3 => parse_function_section(payload, &mut state)?,
@@ -657,7 +671,7 @@ pub fn analyze_wasm_binary(bytes: &[u8]) -> Result<WasmSecurityReport, WasmReErr
             8 => parse_start_section(payload, &mut state)?,
             9 => parse_element_section(payload, &mut state)?,
             10 => parse_code_section(payload, &mut state)?,
-            11 => parse_data_section(payload, &mut state)?,
+            11 => parse_data_section(payload, &mut state, mask)?,
             12 => parse_data_count_section(payload, &mut state)?,
             other => return Err(WasmReError::InvalidSectionId(other)),
         }
@@ -882,7 +896,11 @@ const fn wasm_section_name(id: u8) -> &'static str {
     }
 }
 
-fn parse_custom_section(payload: &[u8], state: &mut ParseState) -> Result<(), WasmReError> {
+fn parse_custom_section(
+    payload: &[u8],
+    state: &mut ParseState,
+    mask: Mask<'_>,
+) -> Result<(), WasmReError> {
     let mut pos = 0usize;
     let name = read_wasm_name(payload, &mut pos)?;
     let custom_body = payload.get(pos..).unwrap_or(&[]);
@@ -902,7 +920,7 @@ fn parse_custom_section(payload: &[u8], state: &mut ParseState) -> Result<(), Wa
     }
 
     let source_mapping_url = if name == "sourceMappingURL" {
-        let extracted = extract_custom_url(custom_body)?;
+        let extracted = extract_custom_url(custom_body, mask)?;
         if !extracted.is_empty() {
             if state.source_mapping_url.is_none() {
                 state.source_mapping_url = Some(extracted.clone());
@@ -926,7 +944,7 @@ fn parse_custom_section(payload: &[u8], state: &mut ParseState) -> Result<(), Wa
     Ok(())
 }
 
-fn extract_custom_url(body: &[u8]) -> Result<String, WasmReError> {
+fn extract_custom_url(body: &[u8], mask: Mask<'_>) -> Result<String, WasmReError> {
     if body.is_empty() {
         return Ok(String::new());
     }
@@ -938,26 +956,18 @@ fn extract_custom_url(body: &[u8]) -> Result<String, WasmReError> {
         && let Some(raw) = body.get(pos..body.len())
     {
         let text = std::str::from_utf8(raw).map_err(|_| WasmReError::InvalidUtf8)?;
-        return Ok(sanitize_bounded_url(text));
+        return Ok(sanitize_bounded_url(text, mask));
     }
 
     // Fallback: some toolchains write raw UTF-8 directly after the custom section name.
     let text = std::str::from_utf8(body).map_err(|_| WasmReError::InvalidUtf8)?;
-    Ok(sanitize_bounded_url(text))
+    Ok(sanitize_bounded_url(text, mask))
 }
 
-fn sanitize_bounded_url(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        if out.chars().count() >= MAX_SOURCE_MAP_URL_CHARS {
-            break;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+fn sanitize_bounded_url(raw: &str, mask: Mask<'_>) -> String {
+    let text: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let text = Masked::before_cut(MAX_SOURCE_MAP_URL_CHARS, &text, mask);
+    truncate_chars(&text, MAX_SOURCE_MAP_URL_CHARS)
 }
 
 fn parse_type_section(payload: &[u8], state: &mut ParseState) -> Result<(), WasmReError> {
@@ -1443,7 +1453,11 @@ fn parse_data_count_section(payload: &[u8], state: &mut ParseState) -> Result<()
     Ok(())
 }
 
-fn parse_data_section(payload: &[u8], state: &mut ParseState) -> Result<(), WasmReError> {
+fn parse_data_section(
+    payload: &[u8],
+    state: &mut ParseState,
+    mask: Mask<'_>,
+) -> Result<(), WasmReError> {
     let mut pos = 0usize;
     let count_u32 = read_uleb128_u32(payload, &mut pos)?;
     let count =
@@ -1496,7 +1510,7 @@ fn parse_data_section(payload: &[u8], state: &mut ParseState) -> Result<(), Wasm
         let entropy = shannon_entropy(scan_slice);
         let is_high_entropy = entropy >= WASM_HIGH_ENTROPY_THRESHOLD;
 
-        scan_data_segment_bytes(seg_index, scan_slice, state);
+        scan_data_segment_bytes(seg_index, data, scan_len, state, mask);
 
         state.data_segments.push(WasmDataSegmentSummary {
             index: seg_index,
@@ -1520,49 +1534,64 @@ fn parse_data_section(payload: &[u8], state: &mut ParseState) -> Result<(), Wasm
 // Data-Segment String, Endpoint, Credential, and Prompt-Injection Scanners
 // ---------------------------------------------------------------------------
 
-fn scan_data_segment_bytes(seg_index: u32, bytes: &[u8], state: &mut ParseState) {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if is_printable_ascii(bytes[i]) {
-            let run_start = i;
-            while i < bytes.len() && is_printable_ascii(bytes[i]) {
-                i += 1;
-            }
-            let run_end = i;
-            if run_end - run_start >= MIN_DATA_STRING_LEN
-                && let Ok(run_text) = std::str::from_utf8(&bytes[run_start..run_end])
-            {
-                scan_printable_ascii_run(seg_index, run_text, state);
-            }
-        } else {
-            i += 1;
+/// Scans the texts in the first `limit` bytes of `data`. Credentials are looked for in the file's
+/// own bytes, and only their redacted previews are kept; all else is taken from what `mask`
+/// leaves of each text.
+fn scan_data_segment_bytes(
+    seg_index: u32,
+    data: &[u8],
+    limit: usize,
+    state: &mut ParseState,
+    mask: Mask<'_>,
+) {
+    for run in text_runs(data) {
+        if run.start >= limit {
+            break;
+        }
+        if run.len() < MIN_DATA_STRING_LEN {
+            continue;
+        }
+        let kept = run.end.min(limit) - run.start;
+        // All of the text, though the scan ends inside it: a secret there is masked whole.
+        let Ok(text) = std::str::from_utf8(&data[run]) else {
+            continue;
+        };
+        for line in strings_in(&text[..kept]) {
+            scan_credentials(seg_index, line, state);
+        }
+        let shown = Masked::before_cut(MAX_INJECTION_PREVIEW_CHARS, text, mask);
+        for line in strings_in(shown.cut(kept)) {
+            scan_text(seg_index, line, state);
         }
     }
 }
 
-/// Scan a contiguous printable ASCII run using bounded overlapping windows (`512` bytes,
-/// stride `256` bytes) so long `.rodata` blobs without NUL terminators are fully inspected in
-/// linear O(N) time and O(1) scratch space without missing indicators across chunk boundaries.
-fn scan_printable_ascii_run(seg_index: u32, run_text: &str, state: &mut ParseState) {
-    let total_len = run_text.len();
-    let mut win_start = 0usize;
+/// The lines of `text` that are long enough to be a string.
+fn strings_in(text: &str) -> impl Iterator<Item = &str> {
+    lines(text)
+        .map(|(_, line)| line)
+        .filter(|line| line.len() >= MIN_DATA_STRING_LEN)
+}
 
-    loop {
-        let win_end = win_start
-            .saturating_add(DATA_SCAN_WINDOW_LEN)
-            .min(total_len);
-        let is_final_window = win_end == total_len;
-        let window = &run_text[win_start..win_end];
+/// The part of `text` between two offsets, each moved back to the start of a character.
+fn part(text: &str, start: usize, end: usize) -> &str {
+    &text[text.floor_char_boundary(start)..text.floor_char_boundary(end)]
+}
 
-        // Inspect credentials first across this window and its padded boundary context.
-        let pad_start = win_start.saturating_sub(DATA_CRED_CONTEXT_PAD);
-        let pad_end = win_end.saturating_add(DATA_CRED_CONTEXT_PAD).min(total_len);
-        let padded = &run_text[pad_start..pad_end];
+/// The starts of the overlapping windows (`512` bytes, stride `256` bytes) a line of `len` bytes
+/// is scanned in, so that long `.rodata` texts without an end are fully inspected in linear time
+/// without missing indicators across chunk boundaries.
+fn window_starts(len: usize) -> impl Iterator<Item = usize> {
+    (0..=len
+        .saturating_sub(DATA_SCAN_WINDOW_LEN)
+        .div_ceil(DATA_SCAN_WINDOW_STRIDE))
+        .map(|i| i * DATA_SCAN_WINDOW_STRIDE)
+}
 
-        let window_creds = detect_credential_indicators(window);
-        let padded_has_cred = !window_creds.is_empty() || has_credential_indicator(padded);
-
-        for (indicator_type, redacted_preview) in &window_creds {
+fn scan_credentials(seg_index: u32, line: &str, state: &mut ParseState) {
+    for start in window_starts(line.len()) {
+        let window = part(line, start, start + DATA_SCAN_WINDOW_LEN);
+        for (indicator_type, redacted_preview) in &detect_credential_indicators(window) {
             if state.credential_indicators.len() < MAX_CREDENTIAL_INDICATORS {
                 let dup = state.credential_indicators.iter().any(|c| {
                     c.segment_index == seg_index
@@ -1583,15 +1612,32 @@ fn scan_printable_ascii_run(seg_index: u32, run_text: &str, state: &mut ParseSta
                 state.extracted_strings.push(redacted_preview.clone());
             }
         }
+    }
+}
+
+fn scan_text(seg_index: u32, run_text: &str, state: &mut ParseState) {
+    let total_len = run_text.len();
+
+    for win_start in window_starts(total_len) {
+        let win_end = win_start + DATA_SCAN_WINDOW_LEN;
+        let is_final_window = win_end >= total_len;
+        let window = part(run_text, win_start, win_end);
+        let near = |end: usize| {
+            part(
+                run_text,
+                win_start.saturating_sub(DATA_CRED_CONTEXT_PAD),
+                end + DATA_CRED_CONTEXT_PAD,
+            )
+        };
 
         // Prompt-injection phrases (LlmInjectionText), redacting preview if any credential is near.
         if state.llm_injection_hits.len() < MAX_LLM_INJECTIONS
             && let Some(pattern) = match_llm_injection_phrase(window)
         {
-            let preview = if padded_has_cred {
+            let preview = if has_credential_indicator(near(win_end)) {
                 "[redacted: contains credential indicator]".to_string()
             } else {
-                truncate_chars(window.trim(), 160)
+                truncate_chars(window.trim(), MAX_INJECTION_PREVIEW_CHARS)
             };
             let dup = state
                 .llm_injection_hits
@@ -1614,15 +1660,9 @@ fn scan_printable_ascii_run(seg_index: u32, run_text: &str, state: &mut ParseSta
 
         // Retain non-overlapping bounded printable string chunks when free of credentials.
         if state.extracted_strings.len() < MAX_WASM_EXTRACTED_STRINGS {
-            let chunk_end = win_start.saturating_add(MAX_DATA_STRING_LEN).min(total_len);
-            let chunk_pad_start = win_start.saturating_sub(DATA_CRED_CONTEXT_PAD);
-            let chunk_pad_end = chunk_end
-                .saturating_add(DATA_CRED_CONTEXT_PAD)
-                .min(total_len);
-            let chunk_has_cred =
-                has_credential_indicator(&run_text[chunk_pad_start..chunk_pad_end]);
-            if !chunk_has_cred {
-                let trimmed = run_text[win_start..chunk_end].trim();
+            let chunk_end = win_start + MAX_DATA_STRING_LEN;
+            if !has_credential_indicator(near(chunk_end)) {
+                let trimmed = part(run_text, win_start, chunk_end).trim();
                 if trimmed.len() >= MIN_DATA_STRING_LEN
                     && state.seen_strings.insert(trimmed.to_string())
                 {
@@ -1630,11 +1670,6 @@ fn scan_printable_ascii_run(seg_index: u32, run_text: &str, state: &mut ParseSta
                 }
             }
         }
-
-        if is_final_window {
-            break;
-        }
-        win_start = win_start.saturating_add(DATA_SCAN_WINDOW_STRIDE);
     }
 }
 
@@ -1661,8 +1696,7 @@ fn extract_urls_from_text(text: &str, is_final_window: bool, state: &mut ParseSt
             {
                 continue;
             }
-            let capped_end = end_rel.min(MAX_DATA_STRING_LEN);
-            let candidate = tail[..capped_end].trim_end_matches('.');
+            let candidate = part(tail, 0, end_rel.min(MAX_DATA_STRING_LEN)).trim_end_matches('.');
             if let Some(sanitized) = sanitize_url(candidate)
                 && sanitized.len() > scheme.len() + 2
                 && state.seen_urls.insert(sanitized.clone())
@@ -1789,8 +1823,7 @@ fn extract_api_paths_from_text(text: &str, is_final_window: bool, state: &mut Pa
             {
                 continue;
             }
-            let capped_end = end_rel.min(MAX_DATA_STRING_LEN);
-            let candidate = &tail[..capped_end];
+            let candidate = part(tail, 0, end_rel.min(MAX_DATA_STRING_LEN));
             if candidate.len() < prefix.len() {
                 continue;
             }
@@ -2419,10 +2452,6 @@ fn build_risk_findings(state: &ParseState) -> Vec<WasmRiskFinding> {
 // ---------------------------------------------------------------------------
 // Small Pure Helpers
 // ---------------------------------------------------------------------------
-
-const fn is_printable_ascii(b: u8) -> bool {
-    b >= 0x20 && b <= 0x7e
-}
 
 fn has_identifier_token(haystack_lower: &str, token: &str) -> bool {
     haystack_lower

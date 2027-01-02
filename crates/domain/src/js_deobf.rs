@@ -17,6 +17,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::masked::{Mask, Masked};
 use crate::re::Control;
 
 /// Maximum input payload size accepted by [`deobfuscate_and_analyze_js`] (4 MiB).
@@ -155,7 +156,7 @@ pub fn deobfuscate_and_analyze_js(input: &str) -> Result<JsAnalysisReport, JsDeo
 pub fn deobfuscate_js_masked(
     input: &str,
     control: &Control,
-    mask: &dyn Fn(&str) -> String,
+    mask: Mask<'_>,
 ) -> Result<JsAnalysisReport, JsDeobfError> {
     if input.len() > MAX_JS_INPUT_BYTES {
         return Err(JsDeobfError::InputTooLarge {
@@ -168,12 +169,12 @@ pub fn deobfuscate_js_masked(
     let mut current = if looks_like_html_with_script(input) {
         let blocks = extract_inline_html_scripts(input);
         stats.script_blocks_extracted = blocks.len();
-        join_bounded(&blocks, "\n", MAX_OUTPUT_BYTES, &mut stats.truncated)
+        join_bounded(&blocks, MAX_OUTPUT_BYTES, &mut stats.truncated, mask)
     } else {
         input.to_string()
     };
 
-    let mut budget = Budget::new(MAX_DEOBF_STEPS, MAX_OUTPUT_BYTES, control);
+    let mut budget = Budget::new(MAX_DEOBF_STEPS, MAX_OUTPUT_BYTES, control, mask);
     budget.truncated = stats.truncated;
 
     let mut wasm_seen = BTreeSet::new();
@@ -183,7 +184,12 @@ pub fn deobfuscate_js_masked(
     // hostile string is inside a string table entry that is never referenced).
     let mut llm_seen = BTreeSet::new();
     let mut llm_injection_strings = Vec::new();
-    collect_llm_injections_from_source(&mask(&current), &mut llm_seen, &mut llm_injection_strings);
+    collect_llm_injections_from_source(
+        &mask(&current),
+        &mut llm_seen,
+        &mut llm_injection_strings,
+        mask,
+    );
 
     for _round in 0..MAX_PASS_ITERATIONS {
         if control.is_cancelled() {
@@ -263,7 +269,7 @@ pub fn deobfuscate_js_masked(
         &mut wasm_seen,
         &mut embedded_wasm_blobs,
     );
-    collect_llm_injections_from_source(&current, &mut llm_seen, &mut llm_injection_strings);
+    collect_llm_injections_from_source(&current, &mut llm_seen, &mut llm_injection_strings, mask);
     stats.steps_executed = budget.steps;
     stats.truncated = budget.truncated;
 
@@ -298,17 +304,24 @@ struct Budget<'a> {
     max_output_bytes: usize,
     look_ahead: usize,
     control: &'a Control,
+    mask: Mask<'a>,
     truncated: bool,
 }
 
 impl<'a> Budget<'a> {
-    const fn new(max_steps: usize, max_output_bytes: usize, control: &'a Control) -> Self {
+    const fn new(
+        max_steps: usize,
+        max_output_bytes: usize,
+        control: &'a Control,
+        mask: Mask<'a>,
+    ) -> Self {
         Self {
             steps: 0,
             max_steps,
             max_output_bytes,
             look_ahead: MAX_LOOK_AHEAD_BYTES,
             control,
+            mask,
             truncated: false,
         }
     }
@@ -354,7 +367,7 @@ impl<'a> Budget<'a> {
             out.push_str(tail);
         } else {
             self.truncated = true;
-            out.push_str(truncate_utf8(tail, remaining));
+            out.push_str(Masked::new(tail, self.mask).cut(remaining));
         }
     }
 }
@@ -387,21 +400,26 @@ fn safe_slice(s: &str, start: usize, end: usize) -> &str {
     s.get(start..end).unwrap_or("")
 }
 
-fn join_bounded(parts: &[String], sep: &str, max_bytes: usize, truncated: &mut bool) -> String {
+fn join_bounded(
+    parts: &[String],
+    max_bytes: usize,
+    truncated: &mut bool,
+    mask: Mask<'_>,
+) -> String {
     let mut out = String::new();
     for (idx, part) in parts.iter().enumerate() {
         if idx > 0 {
-            if out.len().saturating_add(sep.len()) > max_bytes {
+            if out.len() >= max_bytes {
                 *truncated = true;
                 break;
             }
-            out.push_str(sep);
+            out.push('\n');
         }
         let rem = max_bytes.saturating_sub(out.len());
         if part.len() <= rem {
             out.push_str(part);
         } else {
-            out.push_str(truncate_utf8(part, rem));
+            out.push_str(Masked::new(part, mask).cut(rem));
             *truncated = true;
             break;
         }
@@ -3200,6 +3218,7 @@ fn collect_llm_injections_from_source(
     src: &str,
     seen: &mut BTreeSet<String>,
     out: &mut Vec<String>,
+    mask: Mask<'_>,
 ) {
     let bytes = src.as_bytes();
     let mut quotes = Quotes::default();
@@ -3208,7 +3227,7 @@ fn collect_llm_injections_from_source(
     while i < bytes.len() && out.len() < MAX_EXTRACTED_ITEMS {
         if let Some(comment_end) = scan_js_comment(bytes, i) {
             let comment = safe_slice(src, i, comment_end).trim();
-            maybe_record_llm_injection(comment, seen, out);
+            maybe_record_llm_injection(comment, seen, out, mask);
             i = comment_end;
             continue;
         }
@@ -3217,7 +3236,7 @@ fn collect_llm_injections_from_source(
             && let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i)
         {
             let (decoded, _) = unescape_js_string_inner(safe_slice(src, in_s, in_e));
-            maybe_record_llm_injection(&decoded, seen, out);
+            maybe_record_llm_injection(&decoded, seen, out, mask);
             i = after_q;
             continue;
         }
@@ -3232,8 +3251,8 @@ fn collect_llm_injections_from_source(
                     continue;
                 }
                 if bytes[j] == b'`' {
-                    let body = safe_slice(src, i + 1, j);
-                    maybe_record_llm_injection(body, seen, out);
+                    let (decoded, _) = unescape_js_string_inner(safe_slice(src, i + 1, j));
+                    maybe_record_llm_injection(&decoded, seen, out, mask);
                     j += 1;
                     break;
                 }
@@ -3247,12 +3266,21 @@ fn collect_llm_injections_from_source(
     }
 }
 
-fn maybe_record_llm_injection(text: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
+/// Keeps the start of `text`, decoded already, when it speaks to a model. `mask` is given it again
+/// here: it does not know a secret that the source writes in escapes.
+fn maybe_record_llm_injection(
+    text: &str,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+    mask: Mask<'_>,
+) {
     if out.len() >= MAX_EXTRACTED_ITEMS || text.len() < 10 {
         return;
     }
     if match_llm_injection_phrase(text).is_some() {
-        let preview = truncate_utf8(text.trim(), MAX_INJECTION_PREVIEW_BYTES).to_string();
+        let preview = Masked::new(text.trim(), mask)
+            .cut(MAX_INJECTION_PREVIEW_BYTES)
+            .to_string();
         if !preview.is_empty() && seen.insert(preview.clone()) {
             out.push(preview);
         }

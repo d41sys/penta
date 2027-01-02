@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use super::disasm::MAX_INSN_BYTES;
 use super::{Binary, Project, c_literal};
+use crate::masked::{Mask, Masked};
 use crate::static_re::{PagedReQuery, sanitize_re_text};
 
 /// Fewest characters a quote has, white space aside: less is found almost anywhere.
@@ -20,8 +21,8 @@ pub const MAX_QUOTE_CHARS: usize = 500;
 pub const MIN_QUOTE_BYTES: usize = 4;
 /// Most instructions one quote runs over.
 const QUOTE_INSTRUCTIONS: usize = 32;
-/// Most characters of what really stands at an address a refusal shows.
-const SHOWN_CHARS: usize = 160;
+/// Most bytes of what really stands at an address a refusal shows.
+const SHOWN_BYTES: usize = 160;
 
 const PREFIX: &str = "binary:";
 const HASH_MARK: &str = "#blake3=";
@@ -103,12 +104,11 @@ fn folded(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn shown(text: &str) -> String {
-    let mut out: String = text.chars().take(SHOWN_CHARS).collect();
-    if out.len() < text.len() {
-        out.push('…');
-    }
-    out
+fn shown(text: &str, mask: Mask<'_>) -> String {
+    let text = Masked::new(text, mask);
+    let head = text.cut(SHOWN_BYTES);
+    let more = if head.len() < text.len() { "…" } else { "" };
+    format!("{head}{more}")
 }
 
 /// The bytes `quote` writes as hex pairs; `None` when it is anything else, or too short.
@@ -139,7 +139,7 @@ impl Binary {
         &self,
         address: u64,
         quote: &str,
-        mask: &dyn Fn(&str) -> String,
+        mask: Mask<'_>,
     ) -> Result<String, QuoteError> {
         let quote = folded(&sanitize_re_text(&quote.replace(['\n', '\r', '\t'], " ")));
         let chars = quote.chars().filter(|c| *c != ' ').count();
@@ -171,7 +171,20 @@ impl Binary {
             {
                 return Ok(quote);
             }
-            found = Some(format!("the string there is \"{}\"", shown(&mask(&value))));
+            found = Some(format!("the string there is \"{}\"", shown(&value, mask)));
+        }
+
+        // An address inside an instruction reads as code that never runs.
+        let inside = self
+            .function_containing(address)
+            .is_some_and(|f| f.start != address && f.insns.iter().all(|d| d.addr != address));
+        if inside {
+            return Err(QuoteError::NotThere {
+                address,
+                found: found.unwrap_or_else(|| {
+                    "it is inside an instruction, not at the start of one".to_string()
+                }),
+            });
         }
 
         if let Some(bytes) = hex_quote(&quote)
@@ -195,7 +208,11 @@ impl Binary {
                 return Ok(quote);
             }
             found.get_or_insert_with(|| {
-                format!("the instruction there is `{}`", shown(&mask(first)))
+                if self.hold_secrets(&[(address, MAX_INSN_BYTES)], mask) == [true] {
+                    "the bytes there are a secret, which is not shown".to_string()
+                } else {
+                    format!("the instruction there is `{}`", shown(first, mask))
+                }
             });
         }
 
@@ -217,8 +234,9 @@ impl Binary {
     }
 
     /// The instructions from `address` on, as text: without and with what the address each
-    /// refers to holds. They are those of the function there, or else what the bytes read as,
-    /// as `disassemble_range` lists them. Empty when nothing there can be disassembled.
+    /// refers to holds. They are those of the function there, or, where no function is, what the
+    /// bytes read as, as `disassemble_range` lists them. Empty when nothing there can be
+    /// disassembled.
     fn instructions_from(&self, project: &Project, address: u64) -> (Vec<String>, Vec<String>) {
         let in_function = self.function_containing(address).and_then(|f| {
             let at = f.insns.iter().position(|d| d.addr == address)?;

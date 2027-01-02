@@ -45,8 +45,11 @@ fn a_quote_counts_only_where_the_file_itself_holds_it() -> TestResult {
     );
     assert!(stands(fx.lea_site, &load));
     assert!(!stands(fx.call_site, &load));
-    // No instruction of a function starts there, as in code only a jump table leads to.
-    assert!(stands(fx.main + 2, "mov ebp, esp"));
+    // The bytes of `mov rbp, rsp` without the first read as an instruction that never runs.
+    assert!(!stands(fx.main + 2, "mov ebp, esp"));
+    assert!(!stands(fx.lea_site + 1, &load[3..]));
+    // No function holds the padding between two, as it may not hold code a jump table leads to.
+    assert!(stands(fx.helper - 4, "int3 int3"));
 
     let masked = |text: &str| text.replace(&string.value, "[REDACTED]");
     bin.check_quote(string.addr, "[REDACTED]", &masked)?;
@@ -538,10 +541,11 @@ fn re_an_unterminated_utf16_run_is_scanned_in_linear_time() -> TestResult {
     let bytes: Vec<u8> = [0x41u8, 0].repeat(4 * 1024 * 1024);
     let found = within(BUDGET, move || {
         let mut out = Vec::new();
-        let full = analysis::scan_utf16(&bytes, 0x1000, &mut out, &Control::default())
+        let ctl = Control::default();
+        let full = analysis::scan_utf16(&bytes, 0x1000, &mut out, &ctl, &str::to_string)
             .map(|full| (full, out.len()));
         let mut out = Vec::new();
-        let ascii = analysis::scan_ascii(&bytes, 0x1000, &mut out, &Control::default())
+        let ascii = analysis::scan_ascii(&bytes, 0x1000, &mut out, &ctl, &str::to_string)
             .map(|full| (full, out.len()));
         (full, ascii)
     });
@@ -558,8 +562,9 @@ fn re_a_string_at_the_top_of_the_address_space_does_not_overflow() -> TestResult
     let mut out = Vec::new();
     // `base + offset` would wrap: the scans stop instead.
     let base = u64::MAX - 4;
-    analysis::scan_ascii(&bytes, base, &mut out, &Control::default())?;
-    analysis::scan_utf16(&bytes, base, &mut out, &Control::default())?;
+    let ctl = Control::default();
+    analysis::scan_ascii(&bytes, base, &mut out, &ctl, &str::to_string)?;
+    analysis::scan_utf16(&bytes, base, &mut out, &ctl, &str::to_string)?;
     assert!(out.iter().all(|s| s.addr >= base), "{out:?}");
     Ok(())
 }
@@ -604,7 +609,7 @@ fn re_unterminated_symbol_names_are_read_in_bounded_time_and_memory() -> TestRes
     // the counts below would take longer than the test runner allows.
     let elf = elf_with_unterminated_names(64);
     let before = scanned();
-    loader::load(&elf, &Control::default())?;
+    loader::load(&elf, &Control::default(), &str::to_string)?;
     assert!(
         scanned() - before <= bound(64),
         "{} bytes searched for 64 names",
@@ -612,7 +617,7 @@ fn re_unterminated_symbol_names_are_read_in_bounded_time_and_memory() -> TestRes
     );
     let elf = elf_with_unterminated_names(150_000);
     let before = scanned();
-    let res = loader::load(&elf, &Control::default()).map(|i| i.symbols.len());
+    let res = loader::load(&elf, &Control::default(), &str::to_string).map(|i| i.symbols.len());
     assert!(
         matches!(&res, Err(ReError::Limit(m)) if m.contains("names")),
         "{res:?}"
@@ -625,7 +630,7 @@ fn re_unterminated_symbol_names_are_read_in_bounded_time_and_memory() -> TestRes
     // Fewer of them fit the budget and load, each name cut at the cap.
     let elf = elf_with_unterminated_names(20_000);
     let before = scanned();
-    let image = loader::load(&elf, &Control::default())?;
+    let image = loader::load(&elf, &Control::default(), &str::to_string)?;
     let read = scanned() - before;
     assert!(read > 0 && read <= bound(20_000), "{read}");
     assert_eq!(image.symbols.len(), 20_000);
@@ -684,8 +689,10 @@ fn re_many_mach_o_stubs_bind_to_their_imports_in_linear_time() -> TestResult {
     let dysymtab = symtab + 24;
     put(&mut f, dysymtab + 56, &(indoff as u32).to_le_bytes());
     put(&mut f, dysymtab + 60, &(COUNT as u32).to_le_bytes());
-    let image = within(BUDGET, move || loader::load(&f, &Control::default()))
-        .ok_or("loading should finish within the budget")??;
+    let image = within(BUDGET, move || {
+        loader::load(&f, &Control::default(), &str::to_string)
+    })
+    .ok_or("loading should finish within the budget")??;
     assert_eq!(image.imports.len(), COUNT);
     let base = MACHO_TEXT_BASE + stubs_off as u64;
     for i in [0, 1, COUNT / 2, COUNT - 1] {
@@ -702,7 +709,7 @@ fn re_a_section_that_wraps_the_address_space_is_malformed() {
     let shoff = u64::from_le_bytes(f[40..48].try_into().unwrap_or_default()) as usize;
     // .rodata at the very top of the address space, running past it.
     put(&mut f, shoff + 2 * 64 + 16, &(u64::MAX - 4).to_le_bytes());
-    let res = loader::load(&f, &Control::default());
+    let res = loader::load(&f, &Control::default(), &str::to_string);
     assert!(
         matches!(&res, Err(ReError::Malformed(m)) if m.contains(".rodata")),
         "{:?}",
@@ -743,8 +750,10 @@ fn elf_with_extra_sections(data: &[u8], extra: &[ExtraSection]) -> Vec<u8> {
 }
 
 fn load_within(bytes: Vec<u8>) -> Result<Result<loader::Image, ReError>, &'static str> {
-    within(BUDGET, move || loader::load(&bytes, &Control::default()))
-        .ok_or("loading should finish within the budget")
+    within(BUDGET, move || {
+        loader::load(&bytes, &Control::default(), &str::to_string)
+    })
+    .ok_or("loading should finish within the budget")
 }
 
 #[test]
@@ -1297,7 +1306,7 @@ fn signature_blob(flags: u32, ident: &str, team: &str, ents: &str, cms: bool) ->
 fn re_a_code_signature_is_read_for_kind_flags_team_and_entitlements() -> TestResult {
     use security::{SignatureKind, parse_signature};
     let ents = "<plist><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>";
-    let mut names = loader::Names::default();
+    let mut names = loader::Names::new(&str::to_string);
     let adhoc = parse_signature(
         &signature_blob(0x2 | 0x1_0000, "demo", "", ents, false),
         &mut names,

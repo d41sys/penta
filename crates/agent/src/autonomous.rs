@@ -23,7 +23,7 @@ use crate::egress::ModelGate;
 use domain::re::Control;
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
-    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, SentRefs,
+    HiddenTurns, HypothesisRecord, LlmTurnRecord, Masked, RunHistoryHit, RunHistoryKind, SentRefs,
     WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
@@ -2297,8 +2297,8 @@ async fn run_re_tool(
         return ToolOutput::plain(format!("error: {why}; nothing is shown"));
     }
     run.view.refresh(scrubber);
-    let text = scrubber.scrub(&text);
-    let shown = clip_bytes(&text, MAX_RE_RESULT_BYTES);
+    let text = Masked::new(&text, &|text| scrubber.scrub(text));
+    let shown = text.cut(MAX_RE_RESULT_BYTES);
     let mut output = ToolOutput::framed("binary", shown.to_string());
     if shown.len() < text.len() {
         let (fewer, next) = if call.name == "re_deobfuscate_js" {

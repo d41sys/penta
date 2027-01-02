@@ -15,7 +15,9 @@ use domain::re::{
     MIN_PSEUDO_C_QUOTE_CHARS, MIN_QUOTE_BYTES, Project, ReError, SearchKind, content_hash,
     is_blake3, project_path,
 };
-use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, sanitize_re_text};
+use domain::static_re::{
+    BinaryFormat, MAX_RE_PAGE_LIMIT, PagedReQuery, detect_format, sanitize_re_text,
+};
 use domain::{BlobStore, WorkspaceStore};
 use policy::{FsConfinementError, WorkspaceRoot};
 use proxy::model_view::ModelView;
@@ -25,19 +27,25 @@ use serde_json::{Map, Value, json};
 use super::{JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR};
 use crate::re_files;
 
-/// Most binaries one session keeps loaded.
+/// Most binaries one session keeps loaded. The one unused for longest makes room for another.
 pub const MAX_RE_LOADED: usize = 8;
 /// Most memory the analyses one session keeps loaded may hold together
 /// ([`Binary::footprint`]).
 pub const MAX_RE_SESSION_BYTES: usize = 512 * 1024 * 1024;
 /// Largest response text one `re_*` call returns.
 pub const MAX_RE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Memory an analysis is given room for, per byte of its file, where dropping other binaries can
+/// make that room.
+const ROOM_PER_FILE_BYTE: usize = 8;
 const MAX_RE_PATH_BYTES: usize = 1024;
 const DEFAULT_LIMIT: usize = 50;
 /// Bytes of a script's source one `re_deobfuscate_js` call returns, unless it asks for more.
 const DEFAULT_SOURCE_BYTES: usize = 8 * 1024;
 /// Less than the agent loop keeps of one answer, which holds the report's lists too.
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
+
+/// Said of a file with no addresses a finding could cite.
+const NOT_RECORDED: &str = "Penta cannot record a finding in this kind of file yet: `record_finding` refuses it. State the problem in your answer instead.";
 
 type ToolResult = Result<Value, (i64, String)>;
 
@@ -48,6 +56,8 @@ pub struct ReSession {
     loaded: BTreeMap<String, Loaded>,
     /// The memory the loaded analyses may hold together.
     budget: usize,
+    /// Counts the uses of the loaded binaries.
+    uses: u64,
 }
 
 #[derive(Debug)]
@@ -56,6 +66,8 @@ struct Loaded {
     bin: Binary,
     project: Project,
     footprint: usize,
+    /// [`ReSession::uses`] when it was last used.
+    last_use: u64,
 }
 
 /// One change to a binary's names and comments.
@@ -187,6 +199,27 @@ impl ReSession {
             root: root.into(),
             loaded: BTreeMap::new(),
             budget: MAX_RE_SESSION_BYTES,
+            uses: 0,
+        }
+    }
+
+    fn mark_used(&mut self, handle: &str) {
+        self.uses += 1;
+        if let Some(l) = self.loaded.get_mut(handle) {
+            l.last_use = self.uses;
+        }
+    }
+
+    /// Drops the binaries unused for longest until one more may be loaded and `bytes` more of
+    /// memory are free, or none is left.
+    fn make_room(&mut self, bytes: usize) {
+        while self.loaded.len() >= MAX_RE_LOADED || self.used().saturating_add(bytes) > self.budget
+        {
+            let oldest = self.loaded.iter().min_by_key(|(_, l)| l.last_use);
+            let Some(handle) = oldest.map(|(handle, _)| handle.clone()) else {
+                break;
+            };
+            self.loaded.remove(&handle);
         }
     }
 
@@ -213,7 +246,7 @@ impl ReSession {
 fn unknown_handle(handle: &str) -> (i64, String) {
     (
         JSONRPC_INVALID_PARAMS,
-        format!("no binary is loaded with handle '{handle}'; call re_load first"),
+        format!("no binary is loaded with handle '{handle}'; call re_load (again) first"),
     )
 }
 
@@ -446,7 +479,7 @@ pub fn re_tool_descriptors() -> Vec<Value> {
         json!({
             "name": "re_load",
             "description": format!(
-                "Load an ELF, Mach-O (thin or fat) or PE file from the workspace and analyse it: sections, symbols, imports, exports, strings, functions, basic blocks and cross-references. The path is relative to the workspace root; paths outside it, including symlinks that lead out, are refused. Files over {MAX_RE_BINARY_BYTES} bytes are refused. Disassembly covers x86, x86-64 and AArch64 only; jump tables are not followed. At most {MAX_RE_LOADED} binaries stay loaded. Returns a handle for the other re_ tools and a summary. User names and comments are kept in re/<blake3>.json in the workspace."
+                "Load an ELF, Mach-O (thin or fat) or PE file from the workspace and analyse it: sections, symbols, imports, exports, strings, functions, basic blocks and cross-references. The path is relative to the workspace root; paths outside it, including symlinks that lead out, are refused. Files over {MAX_RE_BINARY_BYTES} bytes are refused. Disassembly covers x86, x86-64 and AArch64 only; jump tables are not followed. At most {MAX_RE_LOADED} binaries stay loaded, fewer when they are large: loading another drops the one unused for longest, and its handle then needs re_load again. Returns a handle for the other re_ tools and a summary. User names and comments are kept in re/<blake3>.json in the workspace."
             ),
             "inputSchema": schema(&["path"], props(vec![(
                 "path",
@@ -463,7 +496,7 @@ pub fn re_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "re_disassemble",
-            "description": format!("Disassemble the function holding an address, or a raw range of up to {MAX_RE_RANGE_BYTES} bytes when length is given. Each line has the address, bytes, mnemonic, operands with names resolved, the label, the user's comment and what a referenced address holds. With include_blocks the function's basic blocks and control-flow edges are added. {paged_note}"),
+            "description": format!("Disassemble the function holding an address, or a raw range of up to {MAX_RE_RANGE_BYTES} bytes when length is given. Each line has the address, bytes, mnemonic, operands with names resolved, the label, the user's comment and what a referenced address holds. A line whose bytes hold a secret is hidden whole. With include_blocks the function's basic blocks and control-flow edges are added. {paged_note}"),
             "inputSchema": schema(&["handle", "address"], props(vec![
                 ("handle", handle_prop()),
                 ("address", address_prop("Function start, an address inside a function, or the start of the range.")),
@@ -535,7 +568,7 @@ pub fn re_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "re_deobfuscate_js",
-            "description": format!("Undo the obfuscation of a JavaScript file, or of an HTML page's inline scripts, without running it: escapes, string tables, joined strings and base64. Returns the addresses and API routes it names, DOM sinks, anti-debugging, embedded WebAssembly and the source from source_offset on. {paged_note} The page applies to each list."),
+            "description": format!("Undo the obfuscation of a JavaScript file, or of an HTML page's inline scripts, without running it: escapes, string tables, joined strings and base64. Returns the addresses and API routes it names, DOM sinks, anti-debugging, embedded WebAssembly and the source from source_offset on. {NOT_RECORDED} {paged_note} The page applies to each list."),
             "inputSchema": schema(&["path"], props(vec![
                 ("path", path_prop("Workspace-relative path of the .js or .html file.")),
                 ("source_offset", json!({ "type": "integer", "minimum": 0, "default": 0, "description": "Byte of the deobfuscated source to start at." })),
@@ -544,14 +577,14 @@ pub fn re_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "re_wasm",
-            "description": format!("Read a WebAssembly module without running it: imports, exports, memories, tables, data segments, source maps and debug data left in, and what in them is risky. {paged_note} The page applies to each list."),
+            "description": format!("Read a WebAssembly module without running it: imports, exports, memories, tables, data segments, source maps and debug data left in, and what in them is risky. {NOT_RECORDED} {paged_note} The page applies to each list."),
             "inputSchema": schema(&["path"], props(vec![
                 ("path", path_prop("Workspace-relative path of the .wasm file.")),
             ]), true)
         }),
         json!({
             "name": "re_android_manifest",
-            "description": format!("Read the manifest of an Android app: package, SDK levels, permissions, exported components, and settings that weaken it (debuggable, backup, cleartext traffic). {paged_note} The page applies to each list."),
+            "description": format!("Read the manifest of an Android app: package, SDK levels, permissions, exported components, and settings that weaken it (debuggable, backup, cleartext traffic). {NOT_RECORDED} {paged_note} The page applies to each list."),
             "inputSchema": schema(&["path"], props(vec![
                 ("path", path_prop("Workspace-relative path of an .apk, or of a binary AndroidManifest.xml.")),
             ]), true)
@@ -695,25 +728,24 @@ pub(super) fn call(
             "the call was stopped".to_string(),
         )));
     }
-    let loaded = args
-        .and_then(|a| a.get("handle"))
-        .and_then(Value::as_str)
-        .and_then(|handle| s.loaded.get(handle));
-    if let Some(l) = loaded
-        && let Err(refused) = guard.allows(l.bin.blake3(), l.bin.content())
-    {
-        return Some(Err(refused));
+    if let Some(handle) = args.and_then(|a| a.get("handle")).and_then(Value::as_str) {
+        s.mark_used(handle);
+        if let Some(l) = s.loaded.get(handle)
+            && let Err(refused) = guard.allows(l.bin.blake3(), l.bin.content())
+        {
+            return Some(Err(refused));
+        }
     }
     Some(match name {
         "re_load" => re_load(guard, s, args),
         "re_functions" => re_functions(s, args),
-        "re_disassemble" => re_disassemble(s, args),
+        "re_disassemble" => re_disassemble(guard, s, args),
         "re_decompile" => re_decompile(s, args),
         "re_xrefs" => re_xrefs(s, args),
         "re_strings" => re_strings(s, args),
         "re_imports" => re_imports(s, args),
         "re_exports" => re_exports(s, args),
-        "re_search" => re_search(s, args),
+        "re_search" => re_search(guard, s, args),
         "re_rename" => re_edit(s, args, true),
         "re_comment" => re_edit(s, args, false),
         "re_deobfuscate_js" => re_deobfuscate_js(guard, s, args),
@@ -764,17 +796,28 @@ impl ReSession {
         };
         match read.get(file) {
             Some(actual) if actual != blake3 => return Err(other(actual)),
-            Some(_) => {}
-            None => {
+            // Another item's file may have taken its room since.
+            Some(_) if self.loaded.contains_key(&blake3[..16]) => {}
+            _ => {
                 let (bytes, actual) = self.read(guard, file).map_err(text)?;
                 if actual != blake3 {
                     return Err(other(&actual));
+                }
+                if !matches!(
+                    detect_format(&bytes),
+                    BinaryFormat::Elf
+                        | BinaryFormat::Pe
+                        | BinaryFormat::MachO
+                        | BinaryFormat::MachOFat
+                ) {
+                    return Err(format!("evidence {file}: {NOT_RECORDED}"));
                 }
                 self.load(guard, file, bytes, actual.clone())
                     .map_err(text)?;
                 read.insert(file.to_string(), actual);
             }
         }
+        self.mark_used(&blake3[..16]);
         let mask = guard.masker().map_err(text)?;
         let quote = self
             .get(&blake3[..16])
@@ -836,33 +879,29 @@ impl ReSession {
     ) -> Result<String, (i64, String)> {
         let root = self.workspace()?;
         let handle = blake3[..16].to_string();
-        // The caps are checked before the analysis, which is the costly part.
         if let Some(l) = self.loaded.get_mut(&handle) {
             l.project = load_re_project(&root, &blake3).map_err(map_project)?;
             l.path = path.to_string();
+            self.mark_used(&handle);
             return Ok(handle);
         }
-        if self.loaded.len() >= MAX_RE_LOADED {
+        let project = load_re_project(&root, &blake3).map_err(map_project)?;
+        // The cap is checked before the analysis, which is the costly part.
+        if bytes.len() > self.budget {
             return Err(invalid(format!(
-                "{MAX_RE_LOADED} binaries are already loaded in this session"
-            )));
-        }
-        let used = self.used();
-        let over_budget = |more: usize| used.saturating_add(more) > self.budget;
-        if over_budget(bytes.len()) {
-            return Err(invalid(format!(
-                "the binaries loaded in this session already hold {} MiB of the {} MiB allowed",
-                used >> 20,
+                "'{path}' does not fit in the {} MiB a session has for binaries",
                 self.budget >> 20
             )));
         }
-        let project = load_re_project(&root, &blake3).map_err(map_project)?;
+        self.make_room(bytes.len().saturating_mul(ROOM_PER_FILE_BYTE));
+        let used = self.used();
         // The analysis charges what it collects to what is left, and stops before passing it.
         let left = self.budget.saturating_sub(used) as u64;
         guard.control.restart_with_budget(left);
-        let bin = Binary::analyze(bytes, &guard.control).map_err(map_re)?;
+        let mask = guard.masker()?;
+        let bin = Binary::analyze_masked(bytes, None, &guard.control, &mask).map_err(map_re)?;
         let footprint = bin.footprint();
-        if over_budget(footprint) {
+        if used.saturating_add(footprint) > self.budget {
             return Err(invalid(format!(
                 "analysing '{path}' takes {} MiB, more than the {} MiB left in this session",
                 footprint >> 20,
@@ -876,8 +915,10 @@ impl ReSession {
                 bin,
                 project,
                 footprint,
+                last_use: 0,
             },
         );
+        self.mark_used(&handle);
         Ok(handle)
     }
 }
@@ -899,6 +940,16 @@ fn clean(value: &mut Value) {
         Value::Object(map) => map.values_mut().for_each(clean),
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// [`paged_lists`] of a file that no finding can cite, which the agent is told.
+fn unrecorded(
+    report: &impl Serialize,
+    page: PagedReQuery,
+) -> Result<Map<String, Value>, (i64, String)> {
+    let mut fields = paged_lists(report, page)?;
+    fields.insert("note".to_string(), json!(NOT_RECORDED));
+    Ok(fields)
 }
 
 /// `report` as JSON with each of its lists cut to `page` and given with its full length.
@@ -950,7 +1001,7 @@ fn re_deobfuscate_js(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -
     // Masked whole, before the page is cut from it.
     let mut report = re_files::javascript(&bytes, &guard.control, &mask).map_err(invalid)?;
     let source = std::mem::take(&mut report.deobfuscated_source);
-    let mut out = paged_lists(&report, page)?;
+    let mut out = unrecorded(&report, page)?;
     let start = source.floor_char_boundary(from);
     let mut end = source.floor_char_boundary(start.saturating_add(length));
     if end == start {
@@ -976,20 +1027,17 @@ fn re_wasm(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResu
     let a = Args::new("re_wasm", args, &["path", "offset", "limit"])?;
     let page = a.page()?;
     let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
-    respond(&paged_lists(
-        &re_files::wasm(&bytes).map_err(invalid)?,
-        page,
-    )?)
+    let report = re_files::wasm(&bytes, &guard.masker()?).map_err(invalid)?;
+    respond(&unrecorded(&report, page)?)
 }
 
 fn re_android_manifest(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_android_manifest", args, &["path", "offset", "limit"])?;
     let page = a.page()?;
     let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
-    respond(&paged_lists(
-        &re_files::android_manifest(&bytes).map_err(invalid)?,
-        page,
-    )?)
+    let report =
+        re_files::android_manifest(&bytes, &guard.control, &guard.masker()?).map_err(invalid)?;
+    respond(&unrecorded(&report, page)?)
 }
 
 fn re_compare(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
@@ -997,10 +1045,8 @@ fn re_compare(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolR
     let page = a.page()?;
     let (old, _) = s.read(guard, a.str_req("old", MAX_RE_PATH_BYTES)?)?;
     let (new, _) = s.read(guard, a.str_req("new", MAX_RE_PATH_BYTES)?)?;
-    respond(&paged_lists(
-        &re_files::compare(&old, &new).map_err(invalid)?,
-        page,
-    )?)
+    let report = re_files::compare(&old, &new, &guard.masker()?).map_err(invalid)?;
+    respond(&paged_lists(&report, page)?)
 }
 
 fn re_functions(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -1018,7 +1064,7 @@ fn re_functions(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     )
 }
 
-fn re_disassemble(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
+fn re_disassemble(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new(
         "re_disassemble",
         args,
@@ -1052,16 +1098,18 @@ fn re_disassemble(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
         if blocks {
             return Err(invalid("'include_blocks' needs a function, not a range"));
         }
-        let lines = l
+        let mut lines = l
             .bin
             .disassemble_range(&l.project, addr, len as u64, page)
             .map_err(map_re)?;
+        l.bin.hide_lines(&mut lines.items, &guard.masker()?);
         return respond(&lines);
     }
-    let lines = l
+    let mut lines = l
         .bin
         .disassemble_function(&l.project, addr, page)
         .map_err(map_re)?;
+    l.bin.hide_lines(&mut lines.items, &guard.masker()?);
     if blocks {
         let graph = l.bin.graph(&l.project, addr).map_err(map_re)?;
         return respond(&json!({ "listing": lines, "graph": graph }));
@@ -1126,7 +1174,7 @@ fn re_exports(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     respond(&l.bin.exports(a.page()?).map_err(map_re)?)
 }
 
-fn re_search(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
+fn re_search(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new(
         "re_search",
         args,
@@ -1144,11 +1192,12 @@ fn re_search(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
         }
     };
     let pattern = a.str_req("pattern", MAX_RE_SEARCH_TEXT)?;
-    respond(
-        &l.bin
-            .search(&l.project, kind, pattern, a.page()?)
-            .map_err(map_re)?,
-    )
+    let mut hits = l
+        .bin
+        .search(&l.project, kind, pattern, a.page()?)
+        .map_err(map_re)?;
+    l.bin.hide_hits(&mut hits.items, kind, &guard.masker()?);
+    respond(&hits)
 }
 
 fn re_edit(s: &mut ReSession, args: Option<&Value>, rename: bool) -> ToolResult {
@@ -1602,6 +1651,188 @@ mod tests {
         Ok(())
     }
 
+    /// The lines of a private key made up here, and the key in its armour.
+    fn private_key() -> (Vec<String>, String) {
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let lines: Vec<String> = (0..12usize)
+            .map(|line| {
+                (0..64usize)
+                    .map(|i| char::from(DIGITS[(line * 7 + i * i * 5 + i * 11) % 64]))
+                    .collect()
+            })
+            .collect();
+        let kind = ["RSA", "PRIVATE", "KEY"].join(" ");
+        let pem = format!(
+            "-----BEGIN {kind}-----\n{}\n-----END {kind}-----\n",
+            lines.join("\n")
+        );
+        (lines, pem)
+    }
+
+    /// A WebAssembly module with one data segment.
+    fn wasm_with(data: &[u8]) -> Result<Vec<u8>, std::num::TryFromIntError> {
+        // Always two bytes, which is allowed.
+        fn leb(n: usize) -> Result<[u8; 2], std::num::TryFromIntError> {
+            Ok([u8::try_from(n & 0x7f)? | 0x80, u8::try_from(n >> 7)?])
+        }
+        let body = [&[1, 1][..], &leb(data.len())?, data].concat();
+        Ok([&b"\0asm\x01\0\0\0\x0b"[..], &leb(body.len())?, &body].concat())
+    }
+
+    #[test]
+    fn no_line_of_a_private_key_leaves_in_a_list_of_strings() -> TestResult {
+        let mut h = Harness::new("key")?;
+        let (lines, pem) = private_key();
+        std::fs::write(h.dir.join("app.wasm"), wasm_with(pem.as_bytes())?)?;
+        std::fs::write(
+            h.dir.join("bin/new"),
+            [&tiny_elf()[..], b"\0", pem.as_bytes()].concat(),
+        )?;
+        let wide: Vec<u8> = pem.bytes().flat_map(|b| [b, 0]).collect();
+        std::fs::write(h.dir.join("bin/wide"), [tiny_elf(), wide].concat())?;
+        for (tool, args) in [
+            ("re_wasm", json!({ "path": "app.wasm" })),
+            ("re_compare", json!({ "old": "bin/tiny", "new": "bin/new" })),
+            (
+                "re_compare",
+                json!({ "old": "bin/tiny", "new": "bin/wide" }),
+            ),
+        ] {
+            let answer = h.call(tool, args)?.to_string();
+            assert!(answer.contains("REDACTED"), "{tool}: {answer}");
+            for line in &lines {
+                assert!(!answer.contains(&line[..16]), "{tool}: {answer}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_longer_than_what_is_shown_is_hidden_as_text_and_as_bytes() -> TestResult {
+        use domain::re::samples::{ELF_RODATA, ELF_TEXT, elf64, x86_code};
+
+        let mut h = Harness::new("token")?;
+        let part = |n: usize| "kZ3xQ9vB7mW1".repeat(n);
+        let head = ["eyJhbGciOiJI", "UzI1NiJ9"].concat();
+        let token = format!("{head}.{}{}.{}", "eyJzdWIi", part(20), part(4));
+        // The list of strings cuts this one in the middle of the password.
+        let long = format!("{} DB_PASSWORD=hunter2hunter2", "x".repeat(1_003));
+        let fx = x86_code(ELF_TEXT, ELF_RODATA);
+        let rodata = format!("{token}\0{long}\0");
+        let file = elf64(
+            0x3e,
+            fx.main,
+            &fx.code,
+            rodata.as_bytes(),
+            &[("main", fx.main, 2)],
+        );
+        std::fs::write(h.dir.join("bin/token"), file)?;
+        let loaded = h.call("re_load", json!({ "path": "bin/token" }))?;
+        let handle = &loaded["handle"];
+
+        for (tool, args) in [
+            ("re_strings", json!({ "handle": handle })),
+            (
+                "re_decompile",
+                json!({ "handle": handle, "address": fx.main }),
+            ),
+            (
+                "re_disassemble",
+                json!({ "handle": handle, "address": fx.main }),
+            ),
+        ] {
+            let answer = h.call(tool, args)?.to_string();
+            assert!(answer.contains("REDACTED"), "{tool}: {answer}");
+            for secret in [head.as_str(), &part(1), "hunter2"] {
+                assert!(!answer.contains(secret), "{tool}: {answer}");
+            }
+        }
+
+        // A page that starts in the middle of the token is a part of it all the same.
+        let inside = ELF_RODATA + 100;
+        let listed = h.call(
+            "re_disassemble",
+            json!({ "handle": handle, "address": inside, "length": 64 }),
+        )?;
+        let lines = listed["items"].as_array().ok_or("no lines")?;
+        assert!(!lines.is_empty());
+        for line in lines {
+            assert_eq!(
+                (&line["bytes"], &line["mnemonic"], &line["operands"]),
+                (&json!("[REDACTED]"), &json!("[REDACTED]"), &json!("")),
+                "{line}"
+            );
+        }
+        let hits = h.call(
+            "re_search",
+            json!({ "handle": handle, "kind": "bytes", "pattern": "65 79 4a ?? ?? ?? ?? ??" }),
+        )?;
+        assert_eq!(hits["items"][0]["addr"], ELF_RODATA);
+        assert_eq!(hits["items"][0]["text"], "[REDACTED]");
+        // Code is shown as it is.
+        let code = h.call(
+            "re_search",
+            json!({ "handle": handle, "kind": "bytes", "pattern": "55 48 89 e5" }),
+        )?;
+        assert_eq!(code["items"][0]["text"], "55 48 89 e5");
+        Ok(())
+    }
+
+    #[test]
+    fn an_agent_is_told_that_a_module_cannot_hold_a_finding_yet() -> TestResult {
+        let mut h = Harness::new("unrecorded")?;
+        let module = wasm_with(b"hello")?;
+        std::fs::write(h.dir.join("app.wasm"), &module)?;
+        let answer = h.call("re_wasm", json!({ "path": "app.wasm" }))?;
+        assert_eq!(answer["note"], NOT_RECORDED);
+        let refused = h
+            .call(
+                "record_finding",
+                json!({
+                    "title": "Debug data",
+                    "cwe": "CWE-489",
+                    "severity": "low",
+                    "summary": "The module has debug data.",
+                    "counterevidence": "none found",
+                    "evidence": [{
+                        "file": "app.wasm",
+                        "blake3": content_hash(&module),
+                        "address": 0,
+                        "quote": "hello there",
+                    }]
+                }),
+            )
+            .err()
+            .ok_or("a finding in a module was recorded")?;
+        assert!(refused.contains(NOT_RECORDED), "{refused}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_ninth_binary_takes_the_place_of_the_one_unused_for_longest() -> TestResult {
+        let mut h = Harness::new("ninth")?;
+        let mut handles = Vec::new();
+        for n in 0..=MAX_RE_LOADED {
+            if n == MAX_RE_LOADED {
+                // The first is used again, so the second is the one to go.
+                h.call("re_functions", json!({ "handle": handles[0] }))?;
+            }
+            let path = format!("bin/{n}");
+            let file = [tiny_elf(), vec![1; n + 1]].concat();
+            std::fs::write(h.dir.join(&path), file)?;
+            handles.push(h.call("re_load", json!({ "path": path }))?["handle"].clone());
+        }
+        assert_eq!(h.session.loaded.len(), MAX_RE_LOADED);
+        for (n, handle) in handles.iter().enumerate() {
+            let listed = h.call("re_functions", json!({ "handle": handle }));
+            match listed {
+                Err(why) if n == 1 => assert!(why.contains("re_load"), "{why}"),
+                listed => assert!(n != 1 && listed.is_ok(), "{n}: {listed:?}"),
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn mcp_re_load_refuses_paths_outside_the_workspace() -> TestResult {
         let mut h = Harness::new("escape")?;
@@ -1734,16 +1965,18 @@ mod tests {
         h.load()?;
         let used = h.session.used();
         assert!(used >= tiny_elf().len(), "{used}");
-        // Room for the first analysis and less than a second.
+        // Room for one analysis and less than a second, which takes the place of the first.
         h.session.budget = used + tiny_elf().len() / 2;
-        let err = h
-            .call("re_load", json!({ "path": "bin/other" }))
-            .err()
-            .ok_or("the second binary should not fit")?;
-        assert!(err.contains("MiB"), "{err}");
-        assert_eq!(h.session.loaded.len(), 1);
-        h.session.budget = used * 3;
         h.call("re_load", json!({ "path": "bin/other" }))?;
+        assert_eq!(h.session.loaded.len(), 1);
+        assert!(h.session.used() <= h.session.budget);
+
+        h.session.budget = tiny_elf().len() / 2;
+        let err = h
+            .call("re_load", json!({ "path": "bin/tiny" }))
+            .err()
+            .ok_or("a binary larger than the session may hold was loaded")?;
+        assert!(err.contains("MiB"), "{err}");
         Ok(())
     }
 

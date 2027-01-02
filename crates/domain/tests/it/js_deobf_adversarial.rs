@@ -35,6 +35,25 @@ fn a_script_full_of_open_quotes_or_open_arrays_is_read_in_time() -> Result<(), B
     Ok(())
 }
 
+/// The cut at 256 bytes falls into the secret, which the source spells with an escape.
+#[test]
+fn a_secret_written_in_escapes_is_masked_in_a_text_for_a_model() -> Result<(), Box<dyn Error>> {
+    let secret = ["sk_", "live_", "Zq81LmPw"].concat();
+    let escaped = secret.replacen('s', "\\x73", 1);
+    let text = format!("system prompt {}{escaped}", ". ".repeat(118));
+    let mask = |text: &str| text.replace(&secret, "[REDACTED]");
+    for quote in ['"', '\'', '`'] {
+        let script = format!("var a = {quote}{text}{quote};");
+        let report = deobfuscate_js_masked(&script, &Control::default(), &mask)?;
+        assert!(!report.llm_injection_strings.is_empty(), "{script}");
+        for shown in &report.llm_injection_strings {
+            assert!(shown.contains("[RED"), "{shown}");
+            assert!(!shown.contains("k_l"), "{shown}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn multi_layer_obfuscated_js_recovers_urls_routes_and_sinks() -> Result<(), Box<dyn Error>> {
     // Combine all 4 obfuscation layers:

@@ -11,6 +11,28 @@ use domain::static_re::{
 // Synthetic Binary Builders (minimal spec-accurate ELF, PE, Mach-O, Wasm, DEX)
 // ---------------------------------------------------------------------------
 
+#[test]
+fn a_line_break_ends_a_string_and_offsets_stay_those_of_the_file() {
+    let text = "first\nab\r\nsecond\tthird";
+    let wide: Vec<u8> = text.bytes().flat_map(|b| [b, 0]).collect();
+    for (bytes, width) in [(text.as_bytes(), 1), (&wide[..], 2)] {
+        let file = [&[0, 0][..], bytes, &[0, 0]].concat();
+        let found: Vec<_> = extract_strings(&file, 10)
+            .into_iter()
+            .map(|s| (s.offset, s.value))
+            .collect();
+        let at = |char: u64| 2 + char * width;
+        assert_eq!(
+            found,
+            [
+                (at(0), "first".to_string()),
+                (at(10), "second".to_string()),
+                (at(17), "third".to_string()),
+            ]
+        );
+    }
+}
+
 fn build_high_entropy_bytes(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut out = Vec::with_capacity(len);

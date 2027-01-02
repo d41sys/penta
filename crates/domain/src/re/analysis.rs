@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::ReError;
 use super::disasm::{Decoded, Decoder, Flow};
 use super::loader::{Arch, Image, SymbolKind};
+use super::{MAX_LITERAL_CHARS, ReError};
+use crate::masked::{Mask, Masked, is_text};
 
 /// Most functions kept from one image.
 pub const MAX_RE_FUNCTIONS: usize = 100_000;
@@ -657,6 +658,7 @@ pub fn strings(
     image: &Image,
     file: &[u8],
     ctl: &Control,
+    mask: Mask<'_>,
 ) -> Result<(Vec<ReString>, bool), ReError> {
     let mut out = Vec::new();
     let data = |s: (u64, u64, bool)| (!s.2 && s.1 > 0).then(|| (s.0, s.0.saturating_add(s.1)));
@@ -679,7 +681,9 @@ pub fn strings(
         ctl.check()?;
         ctl.set(Stage::Strings, n as u64, total);
         for (addr, bytes) in image.file_pieces(file, lo, hi) {
-            if scan_ascii(bytes, addr, &mut out, ctl)? || scan_utf16(bytes, addr, &mut out, ctl)? {
+            if scan_ascii(bytes, addr, &mut out, ctl, mask)?
+                || scan_utf16(bytes, addr, &mut out, ctl, mask)?
+            {
                 return Ok((sorted(out), true));
             }
         }
@@ -693,20 +697,12 @@ fn sorted(mut v: Vec<ReString>) -> Vec<ReString> {
     v
 }
 
-const fn printable(b: u8) -> bool {
-    matches!(b, 0x20..=0x7e | b'\t' | b'\n' | b'\r')
-}
-
-fn cap_value(raw: &str) -> String {
-    let mut s = crate::static_re::sanitize_re_text(raw);
-    if s.len() > MAX_RE_STRING_BYTES {
-        let mut cut = MAX_RE_STRING_BYTES;
-        while cut > 0 && !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-    }
-    s
+/// The string `raw` as the list holds it. The listing and the pseudo-C cut a string shorter than
+/// the list does, so one that they would cut is masked already.
+fn cap_value(raw: &str, mask: Mask<'_>) -> String {
+    let text = Masked::before_cut(MAX_LITERAL_CHARS, raw, mask);
+    let shown = text.cut(MAX_RE_STRING_BYTES);
+    crate::static_re::sanitize_re_text(&shown.replace(['\n', '\r', '\t'], " "))
 }
 
 /// The memory one listed string holds, counting its share of the list's spare room.
@@ -724,6 +720,7 @@ pub(super) fn scan_ascii(
     base: u64,
     out: &mut Vec<ReString>,
     ctl: &Control,
+    mask: Mask<'_>,
 ) -> Result<bool, ReError> {
     let mut i = 0usize;
     let mut next_check = 0usize;
@@ -732,12 +729,12 @@ pub(super) fn scan_ascii(
             ctl.check()?;
             next_check = i.saturating_add(SCAN_CHECK_BYTES);
         }
-        if !printable(bytes[i]) {
+        if !is_text(bytes[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < bytes.len() && printable(bytes[i]) {
+        while i < bytes.len() && is_text(bytes[i]) {
             i += 1;
         }
         let terminated = bytes.get(i) == Some(&0);
@@ -748,9 +745,7 @@ pub(super) fn scan_ascii(
             let Some(addr) = base.checked_add(start as u64) else {
                 return Ok(false);
             };
-            let shown = &bytes[start..i.min(start + MAX_RE_STRING_BYTES)];
-            let raw = String::from_utf8_lossy(shown);
-            let value = cap_value(&raw.replace(['\n', '\r', '\t'], " "));
+            let value = cap_value(&String::from_utf8_lossy(&bytes[start..i]), mask);
             ctl.charge(string_bytes(&value))?;
             out.push(ReString {
                 addr,
@@ -771,6 +766,7 @@ pub(super) fn scan_utf16(
     base: u64,
     out: &mut Vec<ReString>,
     ctl: &Control,
+    mask: Mask<'_>,
 ) -> Result<bool, ReError> {
     let mut i = 0usize;
     let mut next_check = 0usize;
@@ -780,7 +776,7 @@ pub(super) fn scan_utf16(
             next_check = i.saturating_add(SCAN_CHECK_BYTES);
         }
         let mut j = i;
-        while j + 1 < bytes.len() && bytes[j + 1] == 0 && printable(bytes[j]) && bytes[j] != 0 {
+        while j + 1 < bytes.len() && bytes[j + 1] == 0 && is_text(bytes[j]) {
             j += 2;
         }
         let chars = (j - i) / 2;
@@ -795,10 +791,9 @@ pub(super) fn scan_utf16(
             let text: String = bytes[i..j]
                 .iter()
                 .step_by(2)
-                .take(MAX_RE_STRING_BYTES)
                 .map(|&b| char::from(b))
                 .collect();
-            let value = cap_value(&text.replace(['\n', '\r', '\t'], " "));
+            let value = cap_value(&text, mask);
             ctl.charge(string_bytes(&value))?;
             out.push(ReString {
                 addr,

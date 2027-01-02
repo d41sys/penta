@@ -15,6 +15,7 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::masked::{Mask, Masked, is_text, lines, text_runs};
 use crate::re::analysis::Control;
 use crate::re::loader;
 
@@ -57,6 +58,8 @@ pub const BYTE_GROUND_DOMAIN: &str = "penta:re-byte-ground:v1";
 
 const MAX_SECTION_NAME_BYTES: usize = 128;
 const MAX_WASM_NAME_BYTES: usize = 256;
+/// How many times its longest length a name is read on for, to mask it before it is cut.
+const NAME_READ_AHEAD: usize = 16;
 const MAX_YARA_HEX_LEN: usize = 4096;
 
 /// Errors returned by the static triage engine and YARA-X generator.
@@ -397,10 +400,28 @@ pub fn triage_binary(bytes: &[u8]) -> Result<StaticTriageReport, StaticReError> 
     triage_binary_with_corpus(bytes, None)
 }
 
+/// [`triage_binary`] for a reader that may not see every secret: `mask` is given each text of the
+/// file whole, before it is split into lines or cut. What it is not given is short and uncut, and
+/// is to be masked with the rest of what is shown.
+pub fn triage_binary_masked(
+    bytes: &[u8],
+    mask: Mask<'_>,
+) -> Result<StaticTriageReport, StaticReError> {
+    triage(bytes, None, mask)
+}
+
 /// Run the full static binary triage pipeline, optionally scoring strings against `corpus`.
 pub fn triage_binary_with_corpus(
     bytes: &[u8],
     corpus: Option<&ChaffCorpus>,
+) -> Result<StaticTriageReport, StaticReError> {
+    triage(bytes, corpus, &str::to_string)
+}
+
+fn triage(
+    bytes: &[u8],
+    corpus: Option<&ChaffCorpus>,
+    mask: Mask<'_>,
 ) -> Result<StaticTriageReport, StaticReError> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(StaticReError::InputTooLarge {
@@ -416,11 +437,11 @@ pub fn triage_binary_with_corpus(
 
     let mut parsed = ParsedContainer::default();
     match format {
-        BinaryFormat::Elf => parse_elf(bytes, &mut parsed),
+        BinaryFormat::Elf => parse_elf(bytes, &mut parsed, mask),
         BinaryFormat::Pe => parse_pe(bytes, &mut parsed),
         BinaryFormat::MachO => parse_macho(bytes, &mut parsed),
         BinaryFormat::MachOFat => parse_macho_fat(bytes, &mut parsed),
-        BinaryFormat::Wasm => parse_wasm(bytes, &mut parsed),
+        BinaryFormat::Wasm => parse_wasm(bytes, &mut parsed, mask),
         BinaryFormat::Dex => parse_dex(bytes, &mut parsed),
         BinaryFormat::Unknown => {}
     }
@@ -429,10 +450,10 @@ pub fn triage_binary_with_corpus(
         format,
         BinaryFormat::Elf | BinaryFormat::Pe | BinaryFormat::MachO | BinaryFormat::MachOFat
     ) {
-        read_native_symbols(bytes, &mut parsed);
+        read_native_symbols(bytes, &mut parsed, mask);
     }
 
-    let mut strings = extract_strings(bytes, MAX_STRINGS);
+    let mut strings = extract_strings_masked(bytes, MAX_STRINGS, mask);
     if let Some(chaff) = corpus {
         for s in &mut strings {
             s.prevalence = Some(chaff.lookup(&s.value));
@@ -662,6 +683,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// with exact file offsets.
 #[must_use]
 pub fn extract_strings(bytes: &[u8], max_strings: usize) -> Vec<ExtractedString> {
+    extract_strings_masked(bytes, max_strings, &str::to_string)
+}
+
+/// The strings in `run`, a text of the file that may run over several lines, which starts at byte
+/// `start` and has characters of `width` bytes. Where `mask` changes the length of the run, the
+/// offset of a string after the change is off by as much.
+fn push_lines(
+    results: &mut Vec<ExtractedString>,
+    cap: usize,
+    run: &str,
+    (start, width, encoding): (usize, usize, StringEncoding),
+    mask: Mask<'_>,
+) {
+    for (at, line) in lines(&Masked::before_cut(MAX_STRING_LEN, run, mask)) {
+        if results.len() >= cap {
+            break;
+        }
+        if line.len() >= MIN_STRING_LEN {
+            results.push(ExtractedString {
+                offset: (start + at * width) as u64,
+                encoding,
+                // One giant text does not fragment into dozens of artificial strings.
+                value: line[..line.floor_char_boundary(MAX_STRING_LEN)].to_string(),
+                prevalence: None,
+                is_chaff: false,
+            });
+        }
+    }
+}
+
+fn extract_strings_masked(
+    bytes: &[u8],
+    max_strings: usize,
+    mask: Mask<'_>,
+) -> Vec<ExtractedString> {
     let cap = max_strings.min(MAX_STRINGS);
     if cap == 0 || bytes.is_empty() {
         return Vec::new();
@@ -670,31 +726,15 @@ pub fn extract_strings(bytes: &[u8], max_strings: usize) -> Vec<ExtractedString>
     let mut results = Vec::new();
 
     // 1. ASCII pass
-    let mut i = 0usize;
-    while i < bytes.len() && results.len() < cap {
-        if is_printable_ascii(bytes[i]) {
-            let start = i;
-            while i < bytes.len() && is_printable_ascii(bytes[i]) && (i - start) < MAX_STRING_LEN {
-                i += 1;
-            }
-            if i - start >= MIN_STRING_LEN
-                && let Ok(text) = std::str::from_utf8(&bytes[start..i])
-            {
-                results.push(ExtractedString {
-                    offset: start as u64,
-                    encoding: StringEncoding::Ascii,
-                    value: text.to_string(),
-                    prevalence: None,
-                    is_chaff: false,
-                });
-            }
-            // Skip any remaining contiguous printable bytes beyond MAX_STRING_LEN so one giant
-            // ASCII blob does not fragment into dozens of artificial strings.
-            while i < bytes.len() && is_printable_ascii(bytes[i]) {
-                i += 1;
-            }
-        } else {
-            i += 1;
+    for run in text_runs(bytes) {
+        if results.len() >= cap {
+            break;
+        }
+        if run.len() >= MIN_STRING_LEN
+            && let Ok(text) = std::str::from_utf8(&bytes[run.clone()])
+        {
+            let place = (run.start, 1, StringEncoding::Ascii);
+            push_lines(&mut results, cap, text, place, mask);
         }
     }
 
@@ -705,26 +745,14 @@ pub fn extract_strings(bytes: &[u8], max_strings: usize) -> Vec<ExtractedString>
         let preceded_by_ascii = j > 0 && is_printable_ascii(bytes[j - 1]);
         if !preceded_by_ascii && is_printable_ascii(bytes[j]) && bytes[j + 1] == 0x00 {
             let start = j;
-            let mut buf = String::new();
-            while j + 1 < bytes.len()
-                && is_printable_ascii(bytes[j])
-                && bytes[j + 1] == 0x00
-                && buf.len() < MAX_STRING_LEN
-            {
-                buf.push(char::from(bytes[j]));
+            let mut run = String::new();
+            while j + 1 < bytes.len() && is_text(bytes[j]) && bytes[j + 1] == 0x00 {
+                run.push(char::from(bytes[j]));
                 j += 2;
             }
-            if buf.len() >= MIN_STRING_LEN {
-                results.push(ExtractedString {
-                    offset: start as u64,
-                    encoding: StringEncoding::Utf16Le,
-                    value: buf,
-                    prevalence: None,
-                    is_chaff: false,
-                });
-                while j + 1 < bytes.len() && is_printable_ascii(bytes[j]) && bytes[j + 1] == 0x00 {
-                    j += 2;
-                }
+            if run.len() >= MIN_STRING_LEN {
+                let place = (start, 2, StringEncoding::Utf16Le);
+                push_lines(&mut results, cap, &run, place, mask);
             } else {
                 j = start + 1;
             }
@@ -1039,14 +1067,24 @@ fn read_u64(data: &[u8], off: usize, endian: Endianness) -> Option<u64> {
     }
 }
 
-fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<String> {
-    if offset >= table.len() {
-        return None;
-    }
-    let avail = (table.len() - offset).min(max_len);
-    let slice = table.get(offset..offset + avail)?;
-    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
+fn read_cstr_bounded(
+    table: &[u8],
+    offset: usize,
+    max_len: usize,
+    mask: Mask<'_>,
+) -> Option<String> {
+    let rest = table.get(offset..).filter(|rest| !rest.is_empty())?;
+    let rest = &rest[..rest.len().min(max_len * NAME_READ_AHEAD)];
+    let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    Some(cut_name(&rest[..nul], max_len, mask))
+}
+
+/// The name in `raw`, masked before it is cut to `max_len` bytes.
+fn cut_name(raw: &[u8], max_len: usize, mask: Mask<'_>) -> String {
+    let raw = &raw[..raw.len().min(max_len * NAME_READ_AHEAD)];
+    Masked::before_cut(max_len, &String::from_utf8_lossy(raw), mask)
+        .cut(max_len)
+        .to_string()
 }
 
 fn read_fixed_ascii_name(bytes: &[u8]) -> String {
@@ -1075,7 +1113,7 @@ fn read_uleb128_u32(data: &[u8], offset: usize) -> Option<(u32, usize)> {
 // ELF Parser (32/64, LE/BE)
 // ---------------------------------------------------------------------------
 
-fn parse_elf(bytes: &[u8], out: &mut ParsedContainer) {
+fn parse_elf(bytes: &[u8], out: &mut ParsedContainer, mask: Mask<'_>) {
     if bytes.len() < 16 {
         out.push_truncated("ELF e_ident truncated (< 16 bytes)");
         return;
@@ -1215,6 +1253,7 @@ fn parse_elf(bytes: &[u8], out: &mut ParsedContainer) {
             shstrndx: e_shstrndx,
         },
         out,
+        mask,
     );
 }
 
@@ -1338,6 +1377,7 @@ fn parse_elf_section_headers(
     meta: ElfMeta,
     table: ElfSectionTable,
     out: &mut ParsedContainer,
+    mask: Mask<'_>,
 ) {
     let ElfMeta { is_64, endian } = meta;
     let ElfSectionTable {
@@ -1478,7 +1518,7 @@ fn parse_elf_section_headers(
         let name = if let Some(tab) = shstrtab {
             match usize::try_from(sh_name)
                 .ok()
-                .and_then(|o| read_cstr_bounded(tab, o, MAX_SECTION_NAME_BYTES))
+                .and_then(|o| read_cstr_bounded(tab, o, MAX_SECTION_NAME_BYTES, mask))
             {
                 Some(n) => n,
                 None => {
@@ -2155,7 +2195,7 @@ fn macho_cpu_name(cputype: u32) -> String {
 // WebAssembly Parser (`.wasm`)
 // ---------------------------------------------------------------------------
 
-fn parse_wasm(bytes: &[u8], out: &mut ParsedContainer) {
+fn parse_wasm(bytes: &[u8], out: &mut ParsedContainer, mask: Mask<'_>) {
     out.architecture = "wasm32".to_string();
     out.bits = Some(32);
     out.endianness = Endianness::Little;
@@ -2221,9 +2261,9 @@ fn parse_wasm(bytes: &[u8], out: &mut ParsedContainer) {
         });
 
         if sec_id == 2 {
-            parse_wasm_imports(payload, &mut summary.imports, out);
+            parse_wasm_imports(payload, &mut summary.imports, out, mask);
         } else if sec_id == 7 {
-            parse_wasm_exports(payload, &mut summary.exports, out);
+            parse_wasm_exports(payload, &mut summary.exports, out, mask);
         }
 
         off += sec_size;
@@ -2254,14 +2294,13 @@ fn wasm_section_name(id: u8) -> String {
     }
 }
 
-fn parse_wasm_name(payload: &[u8], off: &mut usize) -> Option<String> {
+fn parse_wasm_name(payload: &[u8], off: &mut usize, mask: Mask<'_>) -> Option<String> {
     let (len_u32, consumed) = read_uleb128_u32(payload, *off)?;
     *off = off.checked_add(consumed)?;
     let len = usize::try_from(len_u32).ok()?;
     let raw = slice_checked(payload, *off, len)?;
     *off = off.checked_add(len)?;
-    let shown = &raw[..raw.len().min(MAX_WASM_NAME_BYTES)];
-    Some(String::from_utf8_lossy(shown).into_owned())
+    Some(cut_name(raw, MAX_WASM_NAME_BYTES, mask))
 }
 
 fn skip_wasm_limits(payload: &[u8], off: &mut usize) -> Option<()> {
@@ -2279,8 +2318,8 @@ fn skip_wasm_limits(payload: &[u8], off: &mut usize) -> Option<()> {
 /// Import and export names of a native binary, read by the reverse-engineering loader. A PE
 /// import is `library!name`. The loader refuses a damaged file whole; triage then keeps what
 /// the headers gave and says the names are missing.
-fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer) {
-    let image = match loader::load(bytes, &Control::default()) {
+fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer, mask: Mask<'_>) {
+    let image = match loader::load(bytes, &Control::default(), mask) {
         Ok(image) => image,
         Err(err) => {
             out.push_truncated(format!("imports and exports not read: {err}"));
@@ -2318,7 +2357,12 @@ fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer) {
         .collect();
 }
 
-fn parse_wasm_imports(payload: &[u8], imports: &mut Vec<String>, out: &mut ParsedContainer) {
+fn parse_wasm_imports(
+    payload: &[u8],
+    imports: &mut Vec<String>,
+    out: &mut ParsedContainer,
+    mask: Mask<'_>,
+) {
     let Some((count_u32, mut off)) = read_uleb128_u32(payload, 0) else {
         out.push_truncated("Wasm import section count ULEB128 invalid");
         return;
@@ -2332,11 +2376,11 @@ fn parse_wasm_imports(payload: &[u8], imports: &mut Vec<String>, out: &mut Parse
     let count = requested.min(MAX_IMPORTS);
 
     for _ in 0..count {
-        let Some(module) = parse_wasm_name(payload, &mut off) else {
+        let Some(module) = parse_wasm_name(payload, &mut off, mask) else {
             out.push_truncated("Wasm import module name truncated");
             break;
         };
-        let Some(field) = parse_wasm_name(payload, &mut off) else {
+        let Some(field) = parse_wasm_name(payload, &mut off, mask) else {
             out.push_truncated("Wasm import field name truncated");
             break;
         };
@@ -2389,7 +2433,12 @@ fn parse_wasm_imports(payload: &[u8], imports: &mut Vec<String>, out: &mut Parse
     }
 }
 
-fn parse_wasm_exports(payload: &[u8], exports: &mut Vec<String>, out: &mut ParsedContainer) {
+fn parse_wasm_exports(
+    payload: &[u8],
+    exports: &mut Vec<String>,
+    out: &mut ParsedContainer,
+    mask: Mask<'_>,
+) {
     let Some((count_u32, mut off)) = read_uleb128_u32(payload, 0) else {
         out.push_truncated("Wasm export section count ULEB128 invalid");
         return;
@@ -2403,7 +2452,7 @@ fn parse_wasm_exports(payload: &[u8], exports: &mut Vec<String>, out: &mut Parse
     let count = requested.min(MAX_IMPORTS);
 
     for _ in 0..count {
-        let Some(name) = parse_wasm_name(payload, &mut off) else {
+        let Some(name) = parse_wasm_name(payload, &mut off, mask) else {
             out.push_truncated("Wasm export name truncated");
             break;
         };
@@ -2966,11 +3015,11 @@ pub fn query_sections_paged(
 
     let mut parsed = ParsedContainer::default();
     match format {
-        BinaryFormat::Elf => parse_elf(binary, &mut parsed),
+        BinaryFormat::Elf => parse_elf(binary, &mut parsed, &str::to_string),
         BinaryFormat::Pe => parse_pe(binary, &mut parsed),
         BinaryFormat::MachO => parse_macho(binary, &mut parsed),
         BinaryFormat::MachOFat => parse_macho_fat(binary, &mut parsed),
-        BinaryFormat::Wasm => parse_wasm(binary, &mut parsed),
+        BinaryFormat::Wasm => parse_wasm(binary, &mut parsed, &str::to_string),
         BinaryFormat::Dex => parse_dex(binary, &mut parsed),
         BinaryFormat::Unknown => {}
     }

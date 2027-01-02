@@ -38,9 +38,10 @@ pub(crate) fn run(command: &ReCommands) -> Result<(), String> {
             let report = inspect(read(file)?).map_err(|e| format!("{}: {e}", file.display()))?;
             (to_value(report), *json)
         }
-        ReCommands::Compare { old, new, json } => {
-            (to_value(compare(&read(old)?, &read(new)?)?), *json)
-        }
+        ReCommands::Compare { old, new, json } => (
+            to_value(compare(&read(old)?, &read(new)?, &str::to_string)?),
+            *json,
+        ),
     };
     let report = report.map_err(|e| e.to_string())?;
     if as_json {
