@@ -1610,6 +1610,8 @@ fn start_job(app: &mut App, p: Pending) {
     let words = crate::i18n::words();
     let started = std::time::SystemTime::now();
     let scope = host.scope_snapshot();
+    // Read when it is awaited, not here.
+    let scope_now = host.scope_snapshot();
     let Pending {
         manifest,
         action,
@@ -1625,14 +1627,16 @@ fn start_job(app: &mut App, p: Pending) {
                 let bytes = read_output_file(&dirs.plugin_dir, rel)?;
                 String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))
             });
-            let refused =
-                still_allowed(&manifest, &action, &values, &dirs, &start, &scope.await).err();
-            let (outcome, search_dir) = match (refused, start) {
+            let allowed = |scope: &ScopePolicy| {
+                still_allowed(&manifest, &action, &values, &dirs, &start, scope)
+            };
+            let refused = allowed(&scope.await).err();
+            let (outcome, search_dir) = match (refused, &start) {
                 (Some(why), _) => (Err(why), dirs.run_dir.clone()),
                 (None, Start::Host { plan, proxy }) => {
                     let cwd = plan.cwd.clone();
                     let out =
-                        run_host_plan(&plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
+                        run_host_plan(plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
                             .await;
                     (out, cwd)
                 }
@@ -1656,27 +1660,32 @@ fn start_job(app: &mut App, p: Pending) {
                     let out = match prepared {
                         None => Ok(StreamedOutcome::Cancelled { duration_ms: 0 }),
                         Some(Err(e)) => Err(e),
-                        Some(Ok(client)) => {
-                            run_tier2_job(
-                                &argv,
-                                &name,
-                                &client,
-                                &vault,
-                                &dirs.run_dir,
-                                limits,
-                                on_output,
-                                cancel_rx,
-                            )
-                            .await
-                        }
+                        // Preparing can take seconds, in which the scope may have ended.
+                        Some(Ok(client)) => match allowed(&scope_now.await) {
+                            Err(why) => Err(why),
+                            Ok(()) => {
+                                run_tier2_job(
+                                    argv,
+                                    name,
+                                    &client,
+                                    &vault,
+                                    &dirs.run_dir,
+                                    limits,
+                                    on_output,
+                                    cancel_rx,
+                                )
+                                .await
+                            }
+                        },
                     };
                     (out, dirs.run_dir.clone())
                 }
                 (None, Start::Binary { exe, args, proxy }) => {
-                    let profile = tier1_profile(&manifest, &action, &dirs, proxy, env, limits);
+                    let profile =
+                        tier1_profile(&manifest, &action, &dirs, proxy.clone(), env, limits);
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
-                        &args,
+                        args,
                         &profile,
                         on_output,
                         cancel_rx,
