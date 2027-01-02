@@ -1144,6 +1144,7 @@ struct WsUpgraded {
     sanitized_url: String,
     /// The URL as the scope judged it, without credentials.
     judged_url: String,
+    opened: dial::OpenTo,
     sent_headers: HeaderList,
     handshake_status: u16,
     handshake_headers: HeaderList,
@@ -1347,6 +1348,7 @@ async fn dial_ws_upgrade(
         stream: Box::new(TimedStream::new(stream, timeouts)),
         sanitized_url,
         judged_url: sanitize_url_for_display(&http_equiv_url),
+        opened: route.opened(),
         sent_headers,
         handshake_status,
         handshake_headers,
@@ -1372,6 +1374,7 @@ async fn run_ws_exchange(
         mut stream,
         sanitized_url,
         judged_url: _,
+        opened: _,
         sent_headers,
         handshake_status,
         handshake_headers,
@@ -1572,6 +1575,7 @@ enum RepeaterCommand {
 pub struct WsRepeaterSession {
     connection_id: i64,
     judged_url: String,
+    opened: dial::OpenTo,
     handshake_status: u16,
     handshake_headers: HeaderList,
     commands: mpsc::Sender<RepeaterCommand>,
@@ -1611,7 +1615,7 @@ impl WsRepeaterSession {
     #[must_use]
     pub fn refusal(&self, scope: &ScopePolicy) -> Option<String> {
         match scope.evaluate_url(&self.judged_url, ActionRisk::Active) {
-            PolicyDecision::Allow => None,
+            PolicyDecision::Allow => self.opened.address_refusal(scope),
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 Some(reason)
             }
@@ -1735,6 +1739,7 @@ async fn open_ws_repeater_now(
     let session = WsRepeaterSession {
         connection_id,
         judged_url: upgraded.judged_url.clone(),
+        opened: upgraded.opened.clone(),
         handshake_status: upgraded.handshake_status,
         handshake_headers: upgraded.handshake_headers.clone(),
         commands,

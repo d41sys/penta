@@ -864,6 +864,28 @@ struct HeldEntry {
     tx: oneshot::Sender<WsHoldDecision>,
 }
 
+/// Takes a held message out of the queue when the wait for its decision is dropped: its
+/// connection closed, and nothing would be sent. A decided one is already gone from the queue.
+struct HeldGuard<'a> {
+    control: &'a WsInterceptController,
+    id: u64,
+}
+
+impl Drop for HeldGuard<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let removed = self.control.lock_held().remove(&id);
+        if removed.is_some() {
+            self.control.inner.bus.publish_with_payload(
+                Actor::System,
+                EventKind::TrafficInterceptResolved,
+                format!("WebSocket frame #{id} released: its connection closed"),
+                json!({ "channel": "websocket", "held_id": id, "action": "connection_closed" }),
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct WsRuleSet {
     rules: Vec<WsRewriteRule>,
@@ -1033,7 +1055,8 @@ impl WsInterceptController {
     }
 
     /// Hold a message until the operator decides; forwards at once when holding is off for
-    /// `direction` or the queue is full.
+    /// `direction` or the queue is full. Dropping the returned future (the connection closed)
+    /// takes the message out of the queue.
     pub async fn hold(
         &self,
         connection_id: Option<i64>,
@@ -1061,6 +1084,7 @@ impl WsInterceptController {
             };
             held.insert(id, HeldEntry { frame, tx });
         }
+        let _guard = HeldGuard { control: self, id };
         self.inner.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficInterceptPaused,
@@ -1128,12 +1152,32 @@ pub struct WsRelayContext {
     pub from_crawler: bool,
 }
 
+impl WsRelayContext {
+    /// Leave a `notice` row in the connection's message list, and an event.
+    fn notice(&self, owner: WsFrameOwner, direction: WsDirection, text: &str) {
+        self.bus
+            .publish(Actor::System, EventKind::WebSocketFrameCaptured, text);
+        if self.record {
+            record_ws_notice(
+                &self.store,
+                &self.blobs,
+                &self.bus,
+                owner,
+                direction.as_str(),
+                text,
+            );
+        }
+    }
+}
+
 struct PumpState {
     ctx: Arc<WsRelayContext>,
     owner: WsFrameOwner,
     direction: WsDirection,
     /// Pauses the workspace's limit on silence while a message is held.
     pauses: Pauses,
+    /// Set once the limit on silence closed the connection and said so.
+    closed_by_silence: Arc<AtomicBool>,
 }
 
 enum FrameOutcome {
@@ -1184,17 +1228,20 @@ pub async fn relay_ws_connection<C, U>(
     let pauses = upstream.pauses();
     let (c_read, c_write) = tokio::io::split(client);
     let (u_read, u_write) = tokio::io::split(upstream);
+    let closed_by_silence = Arc::new(AtomicBool::new(false));
     let to_server = PumpState {
         ctx: Arc::clone(&ctx),
         owner,
         direction: WsDirection::ClientToServer,
         pauses: pauses.clone(),
+        closed_by_silence: Arc::clone(&closed_by_silence),
     };
     let to_client = PumpState {
         ctx: Arc::clone(&ctx),
         owner,
         direction: WsDirection::ServerToClient,
         pauses,
+        closed_by_silence: Arc::clone(&closed_by_silence),
     };
     let closed = tokio::sync::Notify::new();
     // The connection counts as closed as soon as either side is gone.
@@ -1224,13 +1271,11 @@ pub async fn relay_ws_connection<C, U>(
     tokio::select! {
         () = relayed => {}
         reason = refused => {
-            if ctx.record {
-                record_ws_notice(
-                    &ctx.store,
-                    &ctx.blobs,
-                    &ctx.bus,
+            // Silence may have closed it just before, and one reason is enough.
+            if !closed_by_silence.load(Ordering::Relaxed) {
+                ctx.notice(
                     owner,
-                    WsDirection::ClientToServer.as_str(),
+                    WsDirection::ClientToServer,
                     &format!("Penta closed this connection: {reason}"),
                 );
             }
@@ -1288,6 +1333,7 @@ where
                 let Some(late) = WaitedTooLong::behind(&err) else {
                     break;
                 };
+                state.closed_by_silence.store(true, Ordering::Relaxed);
                 state.notice(&closed_by_limit(late));
                 let _ = writer.shutdown().await;
                 return true;
@@ -1331,21 +1377,8 @@ impl PumpState {
         ));
     }
 
-    /// Leave a `notice` row in the connection's message list, and an event.
     fn notice(&self, text: &str) {
-        self.ctx
-            .bus
-            .publish(Actor::System, EventKind::WebSocketFrameCaptured, text);
-        if self.ctx.record {
-            record_ws_notice(
-                &self.ctx.store,
-                &self.ctx.blobs,
-                &self.ctx.bus,
-                self.owner,
-                self.direction.as_str(),
-                text,
-            );
-        }
+        self.ctx.notice(self.owner, self.direction, text);
     }
 
     async fn process(&self, frame: WireWsFrame, assembler: &mut WsFrameDecoder) -> FrameOutcome {
@@ -1418,6 +1451,50 @@ impl PumpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_and_the_scope_in_one_moment_give_one_reason()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Which of the two is asked first changes from run to run.
+        for record in [true, false].repeat(10) {
+            let (bus, store) = (EventBus::new(), WorkspaceStore::open_in_memory()?);
+            let ctx = WsRelayContext {
+                store: store.clone(),
+                blobs: BlobStore::open(dir.path().join("blobs"))?,
+                bus: bus.clone(),
+                control: WsInterceptController::new(bus.clone()),
+                traffic_id: None,
+                url: "ws://app.test/".to_string(),
+                request_headers_json: "[]".to_string(),
+                record,
+                in_scope: true,
+                from_crawler: false,
+            };
+            let (client, _client_end) = tokio::io::duplex(1024);
+            let (upstream, _upstream_end) = tokio::io::duplex(1024);
+            let timeouts = TargetTimeouts {
+                idle: Some(1),
+                ..TargetTimeouts::default()
+            };
+            let refused = async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                "outside".to_string()
+            };
+            relay_ws_connection(client, upstream, timeouts, Vec::new(), ctx, refused).await;
+            let said = bus.snapshot();
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].summary.starts_with("Penta closed this connection"));
+            let connections = store.list_ws_connections(10)?;
+            assert_eq!(connections.len(), usize::from(record));
+            for one in connections {
+                assert!(one.closed_ms.is_some());
+                let frames = store.list_ws_connection_frames(one.id, None, 10)?;
+                assert_eq!(frames.len(), 1, "{frames:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn ws_rewrite_in_scope_only_rules_skip_out_of_scope_connections() -> Result<(), WsRuleError> {
