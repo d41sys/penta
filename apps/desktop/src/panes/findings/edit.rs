@@ -96,7 +96,7 @@ impl Draft {
         );
         if msg.remade {
             evidence.push_str("\n\n");
-            evidence.push_str(crate::i18n::text("findings.edit.remade"));
+            evidence.push_str(&crate::i18n::text("findings.edit.remade"));
         }
         Draft {
             host: if msg.host.is_empty() {

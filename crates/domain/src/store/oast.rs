@@ -8,15 +8,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rusqlite::{Connection, OptionalExtension, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Statement, named_params, params};
 
 use super::{
     OastCallbackRecord, StoreError, TrafficRecord, TrafficTool, WorkspaceStore, clamp_query_limit,
 };
 
 pub(super) const MIGRATION_0046_NAME: &str = "0046_oast_payloads";
-/// The identifiers the Collaborator pane kept in one key-value entry become payloads, and the
-/// callbacks that named one are tied to it.
+/// The identifiers the Collaborator pane kept in one key-value entry become payloads;
+/// [`tie_callbacks`] ties the callbacks that named one to it. The payload with no id counts the
+/// callbacks that name none that was handed out.
 pub(super) const MIGRATION_0046_SQL: &str = r#"
 CREATE TABLE oast_payloads (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,6 +44,7 @@ ALTER TABLE oast_callbacks ADD COLUMN payload_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE oast_callbacks ADD COLUMN caused INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE oast_callbacks ADD COLUMN seen_key TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_oast_callbacks_payload ON oast_callbacks(payload_id, caused, timestamp_ms);
+CREATE INDEX idx_oast_callbacks_kept ON oast_callbacks(payload_id, caused, id);
 CREATE UNIQUE INDEX idx_oast_callbacks_seen ON oast_callbacks(seen_key) WHERE seen_key <> '';
 INSERT OR IGNORE INTO oast_payloads (id, created_at_ms)
     SELECT lower(id), at FROM (
@@ -58,23 +60,74 @@ INSERT OR IGNORE INTO oast_payloads (id, created_at_ms)
     WHERE typeof(id) = 'text' AND length(id) >= 20 AND typeof(at) = 'integer'
     ORDER BY place;
 DELETE FROM workspace_kv WHERE key = 'collaborator_identifiers';
-UPDATE oast_callbacks SET payload_id = COALESCE((
-    SELECT p.id FROM oast_payloads AS p
-    WHERE instr(lower(oast_callbacks.token || ' ' || oast_callbacks.path || ' '
-                || oast_callbacks.headers_json || ' ' || oast_callbacks.body_preview), p.id) > 0
-    LIMIT 1), '');
-UPDATE oast_callbacks SET caused = 1
-    WHERE payload_id <> '' AND instr(lower(token || ' ' || path), payload_id) > 0;
+INSERT INTO oast_payloads (id, created_at_ms) VALUES ('', 0);
 "#;
+
+/// The data step of migration 0046. One pass over the callbacks, however many payloads there are.
+pub(super) fn tie_callbacks(tx: &Connection) -> Result<(), StoreError> {
+    let mut known = KnownIds::default();
+    known.refresh(tx)?;
+    if known.heads.is_empty() {
+        return Ok(());
+    }
+    let mut ties = Vec::new();
+    {
+        let mut handed_out = tx.prepare("SELECT 1 FROM oast_payloads WHERE id = ?1")?;
+        let mut callbacks =
+            tx.prepare("SELECT id, token, path, headers_json, body_preview FROM oast_callbacks")?;
+        let mut rows = callbacks.query([])?;
+        while let Some(row) = rows.next()? {
+            let (token, path): (String, String) = (row.get(1)?, row.get(2)?);
+            let (headers, body): (String, String) = (row.get(3)?, row.get(4)?);
+            let texts = [&*token, &*path, &*headers, &*body];
+            if let Some(id) = payload_in(&known, texts, &mut handed_out)? {
+                let caused = is_caused(&id, &token, &path);
+                ties.push((row.get::<_, i64>(0)?, id, caused));
+            }
+        }
+    }
+    let mut tie =
+        tx.prepare("UPDATE oast_callbacks SET payload_id = ?2, caused = ?3 WHERE id = ?1")?;
+    for (callback, id, caused) in ties {
+        tie.execute(params![callback, id, caused])?;
+    }
+    Ok(())
+}
+
+/// The first payload any of `texts` names; `handed_out` finds one by its id.
+fn payload_in(
+    known: &KnownIds,
+    texts: [&str; 4],
+    handed_out: &mut Statement<'_>,
+) -> rusqlite::Result<Option<String>> {
+    let mut found = Vec::new();
+    for text in texts {
+        known.candidates(text, &mut found);
+    }
+    for id in found {
+        if handed_out.exists([&id])? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the payload `id` caused a callback. One that only repeats the id in what it says
+/// proves nothing.
+fn is_caused(id: &str, token: &str, path: &str) -> bool {
+    [token, path]
+        .iter()
+        .any(|text| text.to_ascii_lowercase().contains(id))
+}
 
 /// Callbacks kept of one payload, the first ones since the person last cleared the list: as many
 /// that it caused, and as many that only repeat its id. Whoever has a payload can call it
-/// without end.
+/// without end. Those that name no payload share one such number.
 pub const MAX_OAST_KEPT: usize = 200;
 /// A payload that is called again and again is told of once in this time.
 const TOLD_FOR_MS: i64 = 60 * 60 * 1000;
 /// What the person set in Collaborator. Callbacks up to its `cleared_through_id` are cleared
-/// from the list, and not deleted.
+/// from the list, and not deleted; [`WorkspaceStore::oast_cleared_through`] reads it.
 pub const COLLABORATOR_SETTINGS_KEY: &str = "collaborator_settings";
 
 /// The id up to which callbacks are cleared. One past every callback, as somebody else's workspace
@@ -466,7 +519,8 @@ impl WorkspaceStore {
     pub fn list_oast_payloads(&self, limit: usize) -> Result<Vec<OastPayload>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stmt = conn.prepare(&format!(
-            "SELECT {PAYLOAD_COLUMNS} FROM oast_payloads WHERE run = '' ORDER BY seq DESC LIMIT ?1"
+            "SELECT {PAYLOAD_COLUMNS} FROM oast_payloads WHERE run = '' AND id <> ''
+             ORDER BY seq DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map([clamp_query_limit(limit)], payload_of)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -499,7 +553,7 @@ impl WorkspaceStore {
     /// Forget the payloads a person asked for: a callback to one is unknown from here on.
     pub fn forget_oast_payloads(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        conn.execute("DELETE FROM oast_payloads WHERE run = ''", [])?;
+        conn.execute("DELETE FROM oast_payloads WHERE run = '' AND id <> ''", [])?;
         let kept: HashSet<String> = conn
             .prepare("SELECT id FROM oast_payloads")?
             .query_map([], |row| row.get(0))?
@@ -562,7 +616,7 @@ impl WorkspaceStore {
     }
 
     /// Write down a callback and tie it to the payload it names, if that was handed out. Past
-    /// [`MAX_OAST_KEPT`] of a payload it is only counted.
+    /// [`MAX_OAST_KEPT`] of a payload, or of none, it is only counted.
     pub fn record_oast_callback(&self, cb: &OastCallbackRecord) -> Result<OastWritten, StoreError> {
         // Without a key nothing is taken for a repeat.
         self.record_oast_callback_once(cb, "")
@@ -577,67 +631,49 @@ impl WorkspaceStore {
     ) -> Result<OastWritten, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction()?;
+        if !seen_key.is_empty()
+            && tx
+                .prepare_cached("SELECT 1 FROM oast_callbacks WHERE seen_key = ?1")?
+                .exists([seen_key])?
+        {
+            return Ok(OastWritten::Repeat);
+        }
         let payload_id = {
-            let mut found = Vec::new();
             let mut known = self.oast_ids.lock().unwrap_or_else(PoisonError::into_inner);
             known.refresh(&tx)?;
-            for text in [&cb.token, &cb.path, &cb.headers_json, &cb.body_preview] {
-                known.candidates(text, &mut found);
-            }
-            drop(known);
             let mut handed_out = tx.prepare_cached("SELECT 1 FROM oast_payloads WHERE id = ?1")?;
-            let mut payload = String::new();
-            for id in found {
-                if handed_out.exists([&id])? {
-                    payload = id;
-                    break;
-                }
-            }
-            payload
+            let texts = [&*cb.token, &*cb.path, &*cb.headers_json, &*cb.body_preview];
+            payload_in(&known, texts, &mut handed_out)?.unwrap_or_default()
         };
-        // One that only repeats the id proves nothing, and must not take the place of one that
-        // does.
-        let caused = !payload_id.is_empty()
-            && [&cb.token, &cb.path]
-                .iter()
-                .any(|text| text.to_ascii_lowercase().contains(&payload_id));
-        if !payload_id.is_empty() {
-            let repeat = !seen_key.is_empty()
-                && tx
-                    .prepare_cached("SELECT 1 FROM oast_callbacks WHERE seen_key = ?1")?
-                    .exists([seen_key])?;
-            if repeat {
-                return Ok(OastWritten::Repeat);
+        // One that only repeats the id must not take the place of one that proves something.
+        let caused = !payload_id.is_empty() && is_caused(&payload_id, &cb.token, &cb.path);
+        let most = clamp_query_limit(MAX_OAST_KEPT);
+        let cleared = cleared_through(&tx)?;
+        let kept: i64 = tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM oast_callbacks
+                 WHERE payload_id = ?1 AND caused = ?2 AND id > ?3 LIMIT ?4)",
+            )?
+            .query_row(params![payload_id, caused, cleared, most], |row| row.get(0))?;
+        if kept >= most {
+            let last = last_called(&tx, &payload_id)?;
+            drop(tx);
+            let mut drops = self
+                .oast_drops
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let count = drops.entry(payload_id.clone()).or_default();
+            let quiet = cb.timestamp_ms.saturating_sub(last.max(count.last_ms));
+            let after_quiet = quiet >= TOLD_FOR_MS;
+            count.unwritten += 1;
+            count.last_ms = count.last_ms.max(cb.timestamp_ms);
+            // One that cannot be written is counted here and tried again with the next. What
+            // is told of is written: it is not to be told again after a crash.
+            let noted = (after_quiet || count.is_due()) && count.write(&conn, &payload_id).is_ok();
+            if noted {
+                count.is_written();
             }
-            let most = clamp_query_limit(MAX_OAST_KEPT);
-            let cleared = cleared_through(&tx)?;
-            let kept: i64 = tx
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM oast_callbacks
-                     WHERE payload_id = ?1 AND caused = ?2 AND id > ?3 LIMIT ?4)",
-                )?
-                .query_row(params![payload_id, caused, cleared, most], |row| row.get(0))?;
-            if kept >= most {
-                let last = last_called(&tx, &payload_id)?;
-                drop(tx);
-                let mut drops = self
-                    .oast_drops
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let count = drops.entry(payload_id.clone()).or_default();
-                let quiet = cb.timestamp_ms.saturating_sub(last.max(count.last_ms));
-                let after_quiet = quiet >= TOLD_FOR_MS;
-                count.unwritten += 1;
-                count.last_ms = count.last_ms.max(cb.timestamp_ms);
-                // One that cannot be written is counted here and tried again with the next. What
-                // is told of is written: it is not to be told again after a crash.
-                let noted =
-                    (after_quiet || count.is_due()) && count.write(&conn, &payload_id).is_ok();
-                if noted {
-                    count.is_written();
-                }
-                return Ok(OastWritten::Dropped { noted, after_quiet });
-            }
+            return Ok(OastWritten::Dropped { noted, after_quiet });
         }
         let written = tx.execute(
             "INSERT INTO oast_callbacks (token, label, method, path, headers_json, body_preview,
@@ -734,6 +770,14 @@ impl WorkspaceStore {
             Ok((id, count))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The callback up to which the person cleared the list. It is what the workspace holds,
+    /// whether its settings are allowed on this computer or not: it only says which of the
+    /// callbacks there are were seen.
+    pub fn oast_cleared_through(&self) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(cleared_through(&conn)?)
     }
 
     /// Callbacks that were only counted since the person last cleared the list.
@@ -833,5 +877,98 @@ impl WorkspaceStore {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicI64;
+
+    use super::*;
+    use crate::store::migrate;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const FIRST: &str = "aaaaaaaaaaaaaaaaaaa1";
+    const SECOND: &str = "bbbbbbbbbbbbbbbbbbb2";
+
+    /// A workspace from before the payloads, with these identifiers and callbacks (token, path,
+    /// headers, body).
+    fn old(
+        ids: &[String],
+        callbacks: &[[&str; 4]],
+    ) -> Result<Connection, Box<dyn std::error::Error>> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&mut conn, |name| name < MIGRATION_0046_NAME)?;
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "identifier": id, "created_at_ms": 7 }))
+            .collect();
+        conn.execute(
+            "INSERT INTO workspace_kv (key, value, updated_at_ms)
+             VALUES ('collaborator_identifiers', ?1, 1)",
+            [serde_json::to_string(&ids)?],
+        )?;
+        for callback in callbacks {
+            conn.execute(
+                "INSERT INTO oast_callbacks (token, method, path, headers_json, body_preview,
+                                             timestamp_ms)
+                 VALUES (?1, 'GET', ?2, ?3, ?4, 5)",
+                callback,
+            )?;
+        }
+        Ok(conn)
+    }
+
+    #[test]
+    fn old_callbacks_are_tied_to_the_payload_they_name() -> TestResult {
+        let upper = format!("/cb/{}", FIRST.to_ascii_uppercase());
+        let host = format!(r#"[["Host","x{SECOND}.cb.test"]]"#);
+        let body = format!("seen: {FIRST}");
+        let near = format!("/cb/{}9", &FIRST[..19]);
+        let rows = [
+            (["x", &upper, "[]", ""], FIRST, true),
+            ([SECOND, "/", "[]", ""], SECOND, true),
+            (["x", "/", &host, ""], SECOND, false),
+            (["x", "/", "[]", &body], FIRST, false),
+            (["x", &near, "[]", ""], "", false),
+        ];
+        let mut conn = old(
+            &[FIRST.to_ascii_uppercase(), SECOND.to_string()],
+            &rows.map(|(row, ..)| row),
+        )?;
+        migrate(&mut conn, |name| name == MIGRATION_0046_NAME)?;
+        let tied: Vec<(String, bool)> = conn
+            .prepare("SELECT payload_id, caused FROM oast_callbacks ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(tied, rows.map(|(_, id, caused)| (id.to_string(), caused)));
+        Ok(())
+    }
+
+    /// The workspace does not open before this is done.
+    #[test]
+    fn tying_old_callbacks_does_not_compare_each_with_every_payload() -> TestResult {
+        const ROWS: usize = 2_000;
+        const IDS: usize = 500;
+        let steps = |ids: usize| -> Result<i64, Box<dyn std::error::Error>> {
+            let ids: Vec<String> = (0..ids).map(|n| format!("{n:020}")).collect();
+            let mut conn = old(&ids, &[["x", "/none", "[]", ""]; ROWS])?;
+            let count = Arc::new(AtomicI64::new(0));
+            let counted = Arc::clone(&count);
+            conn.progress_handler(
+                100,
+                Some(move || {
+                    counted.fetch_add(100, Ordering::Relaxed);
+                    false
+                }),
+            )?;
+            migrate(&mut conn, |name| name == MIGRATION_0046_NAME)?;
+            Ok(count.load(Ordering::Relaxed))
+        };
+        let (few, many) = (steps(1)?, steps(IDS)?);
+        let product = i64::try_from(ROWS * IDS)?;
+        assert!(many - few < product / 4, "{few} and {many} steps");
+        Ok(())
     }
 }

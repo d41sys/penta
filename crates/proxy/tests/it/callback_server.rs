@@ -766,10 +766,12 @@ async fn a_stop_ends_the_writing_of_an_answer_and_loses_nothing_of_it() -> TestR
         standing(&server) == Some(ServerStanding::Listening)
     })
     .await?;
-    // Never handed out: of these any number is kept.
-    let stranger = server.zone_for_new().ok_or("no zone")?.payload_id();
-    for call in 0..CALLS {
-        fake.called(&stranger, http(&format!("/{call}")));
+    // As many of each payload as are kept.
+    for _ in 0..CALLS / domain::MAX_OAST_KEPT {
+        let id = hand_out(&store, &server)?;
+        for call in 0..domain::MAX_OAST_KEPT {
+            fake.called(&id, http(&format!("/{call}")));
+        }
     }
     server.ask_now();
     until("the first", || hits(&store) > 0).await?;

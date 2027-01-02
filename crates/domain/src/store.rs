@@ -969,6 +969,8 @@ fn migrate(conn: &mut Connection, wanted: impl Fn(&str) -> bool) -> Result<(), S
         // leave it marked applied with rows still in the legacy form.
         let applied = if name == MIGRATION_0017_NAME {
             apply_migration_with(conn, name, sql, convert_legacy_header_rows)?
+        } else if name == oast::MIGRATION_0046_NAME {
+            apply_migration_with(conn, name, sql, |tx| oast::tie_callbacks(tx))?
         } else {
             apply_migration(conn, name, sql)?
         };

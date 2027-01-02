@@ -505,6 +505,8 @@ fn an_issue_on_a_request_made_again_says_when_it_holds_a_value_never_sent() {
         (same, true, false),
     ] {
         let (_temp, mut rt) = window(port, &format!("GET {path} HTTP/1.1\nHost: a\n\n"), true);
+        let unsent = view::request_message(tab(&rt)).unwrap();
+        assert!(!unsent.remade, "it was never in History");
         send_it(&mut rt);
         let request = view::request_message(tab(&rt)).unwrap();
         if gone {
@@ -517,7 +519,7 @@ fn an_issue_on_a_request_made_again_says_when_it_holds_a_value_never_sent() {
         until(&mut rt, "the draft", |app| drafted(app).is_some());
         let summary = drafted(rt.state()).unwrap();
         assert!(summary.starts_with("GET http"), "{summary}");
-        assert_eq!(summary.contains(note), says, "{path}, {gone}: {summary}");
+        assert_eq!(summary.contains(&note), says, "{path}, {gone}: {summary}");
     }
 }
 

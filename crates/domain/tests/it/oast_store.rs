@@ -147,6 +147,63 @@ fn a_callback_with_an_id_nobody_was_given_is_unknown() -> TestResult {
     Ok(())
 }
 
+/// Anyone can send ids that were never handed out.
+#[test]
+fn callbacks_with_ids_nobody_was_given_share_one_limit() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    store.add_oast_payloads(&[payload(FIRST, "")])?;
+    let call = |n: usize| callback(&format!("{n:020}"), &format!("/cb/{n:020}"));
+    for n in 0..MAX_OAST_KEPT + 30 {
+        let written = store.record_oast_callback_once(&call(n), &format!("call {n}"))?;
+        assert_eq!(written.id().is_some(), n < MAX_OAST_KEPT, "{n}");
+    }
+    assert_eq!(
+        store.record_oast_callback_once(&call(0), "call 0")?,
+        OastWritten::Repeat
+    );
+    assert_eq!(store.count_oast_callbacks(0)?, MAX_OAST_KEPT);
+    assert_eq!(store.oast_dropped_since_clear()?, 30);
+    let listed = store.list_oast_payloads(10)?;
+    assert_eq!(listed.len(), 1, "what counts them is no payload");
+
+    let late = OastCallbackRecord {
+        timestamp_ms: 9 + 60 * 60 * 1000,
+        ..call(1)
+    };
+    let quiet = |written| {
+        matches!(
+            written,
+            OastWritten::Dropped {
+                after_quiet: true,
+                ..
+            }
+        )
+    };
+    assert!(quiet(store.record_oast_callback(&late)?));
+    assert!(!quiet(store.record_oast_callback(&late)?));
+
+    // A payload has its own room, and so have they once its list is forgotten and cleared.
+    assert!(
+        store
+            .record_oast_callback(&callback(FIRST, "/"))?
+            .id()
+            .is_some()
+    );
+    store.forget_oast_payloads()?;
+    store.record_oast_callback(&call(2))?;
+    assert_eq!(store.oast_dropped_since_clear()?, 33);
+    let newest = store.list_oast_hits(0, 1)?[0].callback.id;
+    store.set_kv(
+        domain::COLLABORATOR_SETTINGS_KEY,
+        &format!(r#"{{"cleared_through_id":{newest}}}"#),
+        1,
+    )?;
+    store.clear_oast_drops()?;
+    assert!(store.record_oast_callback(&call(3))?.id().is_some());
+    assert_eq!(store.oast_dropped_since_clear()?, 0);
+    Ok(())
+}
+
 #[test]
 fn a_callback_told_twice_is_kept_once() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
@@ -351,7 +408,9 @@ fn a_count_that_cannot_be_written_is_kept_until_it_can() -> TestResult {
     assert_eq!(count(&store)?.dropped, 3);
     db.execute_batch("DROP TRIGGER full")?;
     assert!(store.write_oast_drops()?);
-    let stored: i64 = db.query_row("SELECT dropped FROM oast_payloads", [], |row| row.get(0))?;
+    let stored: i64 = db.query_row("SELECT SUM(dropped) FROM oast_payloads", [], |row| {
+        row.get(0)
+    })?;
     assert_eq!(stored, 3);
     Ok(())
 }

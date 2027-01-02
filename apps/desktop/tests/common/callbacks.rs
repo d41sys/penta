@@ -102,6 +102,6 @@ pub fn seed_callbacks(folder: &Path) {
         "Subject: Your receipt\r\n\r\nThank you.\r\n",
     );
     rusqlite::Connection::open(&layout.db_file)
-        .and_then(|db| db.execute("UPDATE oast_payloads SET dropped = 4812", []))
+        .and_then(|db| db.execute("UPDATE oast_payloads SET dropped = 4812 WHERE id <> ''", []))
         .unwrap();
 }

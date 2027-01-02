@@ -63,7 +63,8 @@ pub struct CollaboratorSettings {
     pub port: u16,
     /// URL that reaches the listener root through a tunnel or DNS name; empty when unused.
     pub public_base_url: String,
-    /// Interactions with ids up to this one are hidden by "Clear view".
+    /// Interactions with ids up to this one are hidden by "Clear view". Read it with
+    /// [`WorkspaceStore::oast_cleared_through`].
     pub cleared_through_id: i64,
     pub dns_bind_address: String,
     pub dns_port: u16,
@@ -634,7 +635,7 @@ fn build_snapshot(
     limit: usize,
 ) -> Result<CollaboratorSnapshot, String> {
     let status = status_of(store, on);
-    let cleared = status.settings.cleared_through_id;
+    let cleared = store.oast_cleared_through().map_err(|e| e.to_string())?;
     let interactions: Vec<CollaboratorInteraction> = store
         .list_oast_hits(cleared, limit.clamp(1, MAX_INTERACTIONS))
         .map_err(|e| e.to_string())?
@@ -680,7 +681,7 @@ fn build_snapshot(
         .collect();
     let senders = origin::senders(store, &interactions, &payloads, &counts)?;
     let mut comments: BTreeMap<i64, String> = load_json(store, COMMENTS_KV);
-    comments.retain(|id, _| *id > status.settings.cleared_through_id);
+    comments.retain(|id, _| *id > cleared);
     Ok(CollaboratorSnapshot {
         status,
         identifiers,
@@ -3758,6 +3759,34 @@ mod tests {
         let words = crate::i18n::text("collaborator.toast.only_counted");
         let told = rt.state().shell.notes.iter().filter(|n| n.text == words);
         assert_eq!(told.count(), 1);
+    }
+
+    /// A workspace from somebody else may say that what is still to come was cleared.
+    #[test]
+    fn a_clear_ahead_of_every_callback_hides_none() {
+        let (_temp, rt) = window();
+        let host = rt.state().host.clone().unwrap();
+        let settings = CollaboratorSettings {
+            cleared_through_id: i64::MAX,
+            ..CollaboratorSettings::default()
+        };
+        save_json(&host.store, SETTINGS_KV, &settings).unwrap();
+        let call = hit(0, "", "/cb/aaaaaaaaaaaaaaaaaaa1").record;
+        let id = host
+            .store
+            .record_oast_callback(&call)
+            .unwrap()
+            .id()
+            .unwrap();
+        save_json(
+            &host.store,
+            COMMENTS_KV,
+            &BTreeMap::from([(id, "seen".to_string())]),
+        )
+        .unwrap();
+        let listed = host.runtime().block_on(host.collaborator_poll(50)).unwrap();
+        assert_eq!(listed.interactions.len(), 1);
+        assert_eq!((listed.older, listed.comments.len()), (0, 1));
     }
 
     fn window() -> (tempfile::TempDir, weft::Runtime<App>) {
