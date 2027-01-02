@@ -368,8 +368,15 @@ fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
         );
         let said = if st.is_baseline(run) {
             cx.text("workflows.bench.this_run").to_string()
+        } else if !baseline.same_suite() {
+            cx.text("workflows.bench.other_suite").to_string()
         } else if worse == 0 {
-            cx.text("workflows.bench.not_worse").to_string()
+            cx.text(if baseline.budget == run.budget {
+                "workflows.bench.not_worse"
+            } else {
+                "workflows.bench.not_worse_other_budget"
+            })
+            .to_string()
         } else {
             cx.plural(
                 "workflows.bench.worse_count",
@@ -377,7 +384,12 @@ fn summary_row(cx: &Cx, st: &super::State, run: &Run) -> El<App> {
                 &[("count", &worse)],
             )
         };
-        figures.push(("baseline", &against, said, worse == 0));
+        figures.push((
+            "baseline",
+            &against,
+            said,
+            worse == 0 && baseline.same_suite(),
+        ));
     }
     let mut line = wrap_row()
         .key("workflows-bench-summary")

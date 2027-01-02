@@ -99,7 +99,7 @@ impl Run {
 
     /// The baseline this run makes, if it may be one.
     fn baseline(&self) -> Option<BenchmarkBaseline> {
-        BenchmarkBaseline::from_checks(&self.cases, self.finished_ms)
+        BenchmarkBaseline::from_checks(&self.cases, &self.budget, self.finished_ms)
     }
 
     /// The failed cases' ids, in the suite's order.
@@ -178,7 +178,7 @@ pub struct State {
     pub(super) budget: BenchmarkBudget,
     pub(super) dialog: Option<BudgetDraft>,
     pub(super) baseline: Option<BenchmarkBaseline>,
-    /// Where the chosen run is worse than the baseline.
+    /// Where the chosen run is worse than the baseline; empty when they are not comparable.
     pub(super) regressions: Vec<BenchRegression>,
 }
 
@@ -230,7 +230,10 @@ impl State {
     fn compare(&mut self) {
         self.regressions = match (&self.baseline, self.chosen()) {
             (Some(baseline), Some(run)) if !self.is_baseline(run) => {
-                baseline.regressions(&run.cases, run.kind == RunKind::All && !run.stopped)
+                let whole = run.kind == RunKind::All && !run.stopped;
+                baseline
+                    .regressions(&run.cases, &run.budget, whole)
+                    .unwrap_or_default()
             }
             _ => Vec::new(),
         };
