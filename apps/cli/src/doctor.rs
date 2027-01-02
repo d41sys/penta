@@ -1638,7 +1638,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
             let passive_posture = if manifest.scope.passive_only_lock {
                 "passive_only_lock=true (NIST SP 800-82 active lock enabled)"
             } else {
-                "passive_only_lock=false (active testing permitted within allowlist)"
+                "passive_only_lock=false (this file does not hold active testing back)"
             };
             if manifest.scope.allow.is_empty() && !manifest.scope.allow_loopback_lab {
                 checks.push(DoctorCheck {

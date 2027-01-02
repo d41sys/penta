@@ -249,6 +249,7 @@ impl ScanRegistry {
             current_url: None,
             issue_counts: BTreeMap::new(),
             untested: 0,
+            stopped_by_scope: false,
             error: None,
         };
         let mut guard = self.lock();
@@ -752,6 +753,15 @@ fn passive_from_traffic(
     let record = history_record(store, id)?;
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    if record.answered_by_penta() {
+        return Err(LeftOut::new(
+            record.method.clone(),
+            crate::host::record_url(&record),
+            request_headers,
+            UntestedReason::NoAnswer,
+            "a match and replace rule answered it, not the server",
+        ));
+    }
     let raw_body = match record.response_blob_hash.as_deref().map(|h| blobs.get(h)) {
         Some(Ok(body)) => body,
         None => Vec::new(),
@@ -1667,6 +1677,7 @@ pub(crate) async fn run_task_in_registry(
         e.summary.current_url = None;
         e.summary.finished_at_ms = Some(now_ms());
         e.summary.state = e.final_state();
+        e.summary.stopped_by_scope = e.control.stopped_by_scope();
         let final_state = e.summary.state;
         e.log(
             "info",

@@ -173,7 +173,7 @@ fn answer_of(
 }
 
 /// The header lines under the first line of a message's head.
-fn headers_of(head: &str) -> HeaderList {
+pub(super) fn headers_of(head: &str) -> HeaderList {
     let mut headers = HeaderList::new();
     for (name, value) in head.lines().skip(1).filter_map(|line| line.split_once(':')) {
         headers.push(name.trim(), value.trim());

@@ -12,6 +12,7 @@ mod ai_probe;
 mod alerts_import_enrich;
 #[path = "../../../policy/tests/it/alone.rs"]
 mod alone;
+mod answer_rules;
 mod api_and_graphql_audit;
 mod api_formats;
 mod api_scan;

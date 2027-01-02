@@ -355,7 +355,7 @@ generic #shell @0,0,900,600
            button #settings-file @668.95,112.75,160.05,32 lb="Show settings.json" tab
             image @681.95,121.75,14,14 deco
             text @701.95,120.75,114.05,16 t="Show settings.json"
-          generic #settings-scroll @338,160.75,507,326.5 sc=0,0,0,597.5
+          generic #settings-scroll @338,160.75,507,326.5 sc=0,0,0,613.5
            generic #settings-scroll-fades @338,160.75,0,0
             generic #settings-scroll-fade-bottom @338,465.75,0,0
              image @338,466.25,507,0 deco trim_end=1 trim_start=0
@@ -380,86 +380,86 @@ generic #shell @0,0,900,600
              image @338,485.25,507,0 deco trim_end=1 trim_start=0
              image @338,486.25,507,0 deco trim_end=1 trim_start=0
              image @338,487.25,507,0 deco trim_end=1 trim_start=0
-           generic #settings-scope @354,160.75,475,908
-            generic #settings-scope-0 @354,160.75,475,380
-             generic #settings-scope-0-group @354,160.75,475,380
+           generic #settings-scope @354,160.75,475,924
+            generic #settings-scope-0 @354,160.75,475,396
+             generic #settings-scope-0-group @354,160.75,475,396
               generic @370,176.75,443,20
                text @370,176.75,41.77,20 t="Hosts"
-              generic #settings-scope-0-rows @370,208.75,443,316
-               generic #settings-scope-lock @370,208.75,443,108
-                generic @370,220.75,443,52
+              generic #settings-scope-0-rows @370,208.75,443,332
+               generic #settings-scope-lock @370,208.75,443,124
+                generic @370,220.75,443,68
                  text @370,220.75,110.31,18 t="Passive-only lock"
-                 text @370,240.75,419.19,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
-                generic @370,284.75,443,20
-                 generic @370,284.75,55.76,20
-                  text @379,288.25,37.76,13 t="Locked"
-               generic #settings-row-allow @370,316.75,443,104
-                generic @370,328.75,443,36
-                 text @370,328.75,88.22,18 t="Allowed hosts"
-                 text @370,348.75,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
-                generic @370,376.75,443,32
-                 generic #settings-scope-allow @370,376.75,443,32
-                  textbox #settings-scope-allow:input @377,377.75,429,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
-               generic #settings-row-deny @370,420.75,443,104
-                generic @370,432.75,443,36
-                 text @370,432.75,82.52,18 t="Denied hosts"
-                 text @370,452.75,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
-                generic @370,480.75,443,32
-                 generic #settings-scope-deny @370,480.75,443,32
-                  textbox #settings-scope-deny:input @377,481.75,429,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
-            generic #settings-scope-1 @354,564.75,475,232
-             generic #settings-scope-1-group @354,564.75,475,232
-              generic @370,580.75,443,20
-               text @370,580.75,66.73,20 t="Requests"
-              generic #settings-scope-1-rows @370,612.75,443,168
-               generic #settings-row-loopback @370,612.75,443,76
-                generic @370,624.75,391,52
-                 text @370,624.75,137.53,18 t="Allow loopback target"
-                 text @370,644.75,370.89,32 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
-                generic @777,640.75,36,20
-                 switch #settings-scope-loopback @777,640.75,36,20 lb="Allow loopback target" ck tab
-                  generic @777,640.75,36,20
-                   generic #settings-scope-loopback:pre @780,650.75,16,0
-                   generic #settings-scope-loopback:knob @796,643.75,14,14
-                   generic #settings-scope-loopback:post @810,650.75,0,0
-               generic #settings-row-record @370,688.75,443,92
-                generic @370,700.75,391,68
-                 text @370,700.75,173.84,18 t="Record out-of-scope traffic"
-                 text @370,720.75,389.75,48 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
-                generic @777,724.75,36,20
-                 switch #settings-record-out-of-scope @777,724.75,36,20 lb="Record out-of-scope traffic" ck tab
-                  generic @777,724.75,36,20
-                   generic #settings-record-out-of-scope:pre @780,734.75,16,0
-                   generic #settings-record-out-of-scope:knob @796,727.75,14,14
-                   generic #settings-record-out-of-scope:post @810,734.75,0,0
-            generic #settings-scope-2 @354,820.75,475,248
-             generic #settings-scope-2-group @354,820.75,475,224
-              generic @370,836.75,443,20
-               text @370,836.75,39.49,20 t="Rules"
-              generic #settings-scope-2-rows @370,868.75,443,160
-               generic #settings-row-rules @370,868.75,443,160
-                generic @370,880.75,443,36
-                 text @370,880.75,97.4,18 t="Advanced rules"
-                 text @370,900.75,329.81,16 t="Include and exclude rules by protocol, host, port and path."
-                generic @370,928.75,443,88
-                 generic @370,928.75,443,88
-                  generic @370,928.75,443,48
-                   generic #settings-scope-rule-0 @370,928.75,443,20
-                    generic @370,928.75,72,20
-                     generic @376.55,928.75,58.9,20
-                      text @385.55,932.25,40.9,13 t="Exclude"
-                    text @454,930.75,301.6,16 t="shop.example/admin" tip="shop.example/admin"
-                    text @767.6,930.75,45.4,16 t="Enabled"
-                   generic #settings-scope-rule-1 @370,956.75,443,20
-                    generic @370,956.75,72,20
-                     generic @377.9,956.75,56.21,20
-                      text @386.9,960.25,38.21,13 t="Include"
-                    text @454,958.75,297.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
-                    text @763.78,958.75,49.22,16 t="Disabled"
-                  button #settings-scope-rules-open @370,984.75,443,32 lb="Edit rules in Scope" tab
-                   text @535.18,992.75,112.64,16 t="Edit rules in Scope"
-             generic #settings-scope-2-notes @354,1052.75,475,16
-              text @370,1052.75,443,16 t="Saving here keeps the rules. Edit them in the Scope pane."
+                 text @370,240.75,421.47,48 t="penta.yaml or the signed scope locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
+                generic @370,300.75,443,20
+                 generic @370,300.75,55.76,20
+                  text @379,304.25,37.76,13 t="Locked"
+               generic #settings-row-allow @370,332.75,443,104
+                generic @370,344.75,443,36
+                 text @370,344.75,88.22,18 t="Allowed hosts"
+                 text @370,364.75,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
+                generic @370,392.75,443,32
+                 generic #settings-scope-allow @370,392.75,443,32
+                  textbox #settings-scope-allow:input @377,393.75,429,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
+               generic #settings-row-deny @370,436.75,443,104
+                generic @370,448.75,443,36
+                 text @370,448.75,82.52,18 t="Denied hosts"
+                 text @370,468.75,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
+                generic @370,496.75,443,32
+                 generic #settings-scope-deny @370,496.75,443,32
+                  textbox #settings-scope-deny:input @377,497.75,429,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
+            generic #settings-scope-1 @354,580.75,475,232
+             generic #settings-scope-1-group @354,580.75,475,232
+              generic @370,596.75,443,20
+               text @370,596.75,66.73,20 t="Requests"
+              generic #settings-scope-1-rows @370,628.75,443,168
+               generic #settings-row-loopback @370,628.75,443,76
+                generic @370,640.75,391,52
+                 text @370,640.75,137.53,18 t="Allow loopback target"
+                 text @370,660.75,370.89,32 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
+                generic @777,656.75,36,20
+                 switch #settings-scope-loopback @777,656.75,36,20 lb="Allow loopback target" ck tab
+                  generic @777,656.75,36,20
+                   generic #settings-scope-loopback:pre @780,666.75,16,0
+                   generic #settings-scope-loopback:knob @796,659.75,14,14
+                   generic #settings-scope-loopback:post @810,666.75,0,0
+               generic #settings-row-record @370,704.75,443,92
+                generic @370,716.75,391,68
+                 text @370,716.75,173.84,18 t="Record out-of-scope traffic"
+                 text @370,736.75,389.75,48 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
+                generic @777,740.75,36,20
+                 switch #settings-record-out-of-scope @777,740.75,36,20 lb="Record out-of-scope traffic" ck tab
+                  generic @777,740.75,36,20
+                   generic #settings-record-out-of-scope:pre @780,750.75,16,0
+                   generic #settings-record-out-of-scope:knob @796,743.75,14,14
+                   generic #settings-record-out-of-scope:post @810,750.75,0,0
+            generic #settings-scope-2 @354,836.75,475,248
+             generic #settings-scope-2-group @354,836.75,475,224
+              generic @370,852.75,443,20
+               text @370,852.75,39.49,20 t="Rules"
+              generic #settings-scope-2-rows @370,884.75,443,160
+               generic #settings-row-rules @370,884.75,443,160
+                generic @370,896.75,443,36
+                 text @370,896.75,97.4,18 t="Advanced rules"
+                 text @370,916.75,329.81,16 t="Include and exclude rules by protocol, host, port and path."
+                generic @370,944.75,443,88
+                 generic @370,944.75,443,88
+                  generic @370,944.75,443,48
+                   generic #settings-scope-rule-0 @370,944.75,443,20
+                    generic @370,944.75,72,20
+                     generic @376.55,944.75,58.9,20
+                      text @385.55,948.25,40.9,13 t="Exclude"
+                    text @454,946.75,301.6,16 t="shop.example/admin" tip="shop.example/admin"
+                    text @767.6,946.75,45.4,16 t="Enabled"
+                   generic #settings-scope-rule-1 @370,972.75,443,20
+                    generic @370,972.75,72,20
+                     generic @377.9,972.75,56.21,20
+                      text @386.9,976.25,38.21,13 t="Include"
+                    text @454,974.75,297.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
+                    text @763.78,974.75,49.22,16 t="Disabled"
+                  button #settings-scope-rules-open @370,1000.75,443,32 lb="Edit rules in Scope" tab
+                   text @535.18,1008.75,112.64,16 t="Edit rules in Scope"
+             generic #settings-scope-2-notes @354,1068.75,475,16
+              text @370,1068.75,443,16 t="Saving here keeps the rules. Edit them in the Scope pane."
           toolbar #settings-actions @338,487.25,507,56
            generic @354,507.25,164.94,16
             image @354,507.25,16,16 deco
