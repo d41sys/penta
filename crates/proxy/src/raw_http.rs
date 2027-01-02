@@ -240,8 +240,9 @@ pub(crate) struct RawResponse {
     pub reusable: bool,
     /// The protocol it came over.
     pub version: HttpVersion,
-    /// Why `body` is not all of it: its end was still to come when the time was up. Said of a
-    /// body that only the close ends; any other one that is cut is an error.
+    /// Why `body` is not all of it: its end was still to come when the time was up, or over
+    /// HTTP/2 its stream broke off. Over HTTP/1.1 this is said only of a body that the close
+    /// ends; any other one that is cut is an error.
     pub cut: Option<String>,
 }
 

@@ -213,8 +213,14 @@ fn request_line<'a>(
     Ok((method, target, version))
 }
 
-/// The editor text of `request`.
+/// The editor text of `request`, with what is unfit to show replaced: for a request somebody
+/// else wrote.
 pub fn request_text(request: &RawRequest) -> String {
+    ui::text::sanitize_display(typed_request_text(request))
+}
+
+/// The editor text of a request the user wrote: it is sent again, so no character is replaced.
+pub fn typed_request_text(request: &RawRequest) -> String {
     let mut out = format!(
         "{} {} {}\n",
         request.method, request.target, request.version
@@ -224,7 +230,7 @@ pub fn request_text(request: &RawRequest) -> String {
     }
     out.push('\n');
     out.push_str(&request.body);
-    ui::text::sanitize_display(out)
+    out
 }
 
 /// The editor text of a response: status line, headers, a blank line and `body`.
@@ -302,5 +308,12 @@ mod tests {
             response_text(r.status, &r.version, &r.headers, &r.body),
             text
         );
+    }
+
+    #[test]
+    fn a_request_keeps_the_characters_it_was_typed_with() {
+        let text = "POST / HTTP/1.1\nHost: a.test\n\nx\u{200b}y\u{1}";
+        assert_eq!(typed_request_text(&parse_request(text).unwrap()), text);
+        assert!(!request_text(&parse_request(text).unwrap()).contains('\u{1}'));
     }
 }

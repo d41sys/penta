@@ -398,7 +398,7 @@ pub(super) fn link_payloads(
 /// The scans under way that wait for their callbacks, by the name of their run.
 pub(super) type Runs = Arc<Mutex<BTreeSet<String>>>;
 
-/// Callbacks the workspace did not take since it was opened.
+/// Callbacks to this computer that were lost since the workspace was opened.
 #[derive(Debug, Default)]
 pub(super) struct Misses {
     count: AtomicU64,
@@ -482,7 +482,13 @@ impl WorkspaceStore {
         !self.oast_misses.missing.swap(!written, Ordering::SeqCst) && !written
     }
 
-    /// Callbacks to this computer that could not be written down since the workspace was opened.
+    /// A callback to this computer was turned away, and what it was is not known.
+    pub fn miss_oast_callback(&self) {
+        self.oast_misses.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Callbacks to this computer that could not be written down, or were turned away, since the
+    /// workspace was opened.
     #[must_use]
     pub fn missed_oast_callbacks(&self) -> u64 {
         self.oast_misses.count.load(Ordering::SeqCst)
@@ -722,34 +728,35 @@ impl WorkspaceStore {
 
     /// Write down what was counted and not yet written; whether there was any.
     pub fn write_oast_drops(&self) -> Result<bool, StoreError> {
-        self.write_drops(false)
+        self.write_drops(None)
     }
 
-    /// The person cleared the list: what was counted up to now is no news any more.
-    pub fn clear_oast_drops(&self) -> Result<(), StoreError> {
-        self.write_drops(true).map(drop)
+    /// The person cleared the list while it said `seen`, what [`Self::oast_dropped_since_clear`]
+    /// gave: that is no news any more, and what was counted after it still is.
+    pub fn clear_oast_drops(&self, seen: &HashMap<String, u64>) -> Result<(), StoreError> {
+        self.write_drops(Some(seen)).map(drop)
     }
 
-    fn write_drops(&self, clear: bool) -> Result<bool, StoreError> {
+    fn write_drops(&self, cleared: Option<&HashMap<String, u64>>) -> Result<bool, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut drops = self
             .oast_drops
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let any = drops.values().any(|count| count.unwritten > 0);
-        if !any && !clear {
+        if !any && cleared.is_none() {
             return Ok(false);
         }
         let tx = conn.transaction()?;
         for (id, count) in drops.iter().filter(|(_, count)| count.unwritten > 0) {
             count.write(&tx, id)?;
         }
-        if clear {
-            tx.execute(
-                "UPDATE oast_payloads SET dropped_cleared = dropped
-                 WHERE dropped > dropped_cleared",
-                [],
-            )?;
+        for (id, seen) in cleared.into_iter().flatten() {
+            tx.prepare_cached(
+                "UPDATE oast_payloads
+                 SET dropped_cleared = MIN(dropped, dropped_cleared + ?2) WHERE id = ?1",
+            )?
+            .execute(params![id, i64::try_from(*seen).unwrap_or(i64::MAX)])?;
         }
         tx.commit()?;
         drops.values_mut().for_each(Dropped::is_written);
@@ -797,21 +804,29 @@ impl WorkspaceStore {
         Ok(cleared_through(&conn)?)
     }
 
-    /// Callbacks that were only counted since the person last cleared the list.
-    pub fn oast_dropped_since_clear(&self) -> Result<u64, StoreError> {
+    /// Callbacks that were only counted since the person last cleared the list, by payload.
+    pub fn oast_dropped_since_clear(&self) -> Result<HashMap<String, u64>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        let written: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(dropped - dropped_cleared), 0) FROM oast_payloads
+        let mut stmt = conn.prepare(
+            "SELECT id, dropped - dropped_cleared FROM oast_payloads
              WHERE dropped > dropped_cleared",
-            [],
-            |row| row.get(0),
         )?;
+        let mut since = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.unsigned_abs(),
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
         let drops = self
             .oast_drops
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let unwritten: i64 = drops.values().map(|count| count.unwritten).sum();
-        Ok((written + unwritten).unsigned_abs())
+        for (id, count) in drops.iter().filter(|(_, count)| count.unwritten > 0) {
+            *since.entry(id.clone()).or_default() += count.unwritten.unsigned_abs();
+        }
+        Ok(since)
     }
 
     /// Callbacks written after the one with id `after`.

@@ -70,6 +70,7 @@ mod param_miner;
 mod passthrough_scope;
 mod phone;
 mod privacy_dsar_lab;
+mod proxy_messages;
 mod repeater_upstream;
 mod tls_profiles;
 mod tls_refusals;

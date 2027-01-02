@@ -1546,3 +1546,114 @@ async fn pictures_and_words_on_buttons_are_read_in_the_browser_too() -> TestResu
     assert!(asked("/api/more") && !asked("/api/wipe"), "{report:?}");
     Ok(())
 }
+
+const TRAPS: &str = r#"<!doctype html><title>Traps</title>
+<a href="/logout">bye</a> <a href="/kept">kept</a>
+<button onclick="confirm('Delete all?') ? fetch('/api/yes') : fetch('/api/no')">Go</button>
+<button onclick="alert(1); fetch('/api/after')">Hi</button>
+<button title="Delete user" onclick="fetch('/api/icon')">x</button>
+<a href="/signout" onclick="fetch('/api/onclick'); return false">see</a>"#;
+
+/// The first button puts a sign-out link where the second button was counted.
+const SHIFTING: &str = r#"<!doctype html><title>Shifting</title>
+<button onclick="this.insertAdjacentHTML('afterend', document.querySelector('template').innerHTML)">add</button>
+<button>second</button>
+<template><a href="/logout" onclick="fetch('/api/shifted'); return false">x</a></template>"#;
+
+/// `/` is [`TRAPS`] and `/away` redirects to `away`.
+async fn trap_app(away: String) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let away = away.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let away = away.clone();
+                    async move {
+                        let path = req.uri().path();
+                        let mut response = Response::builder().header("content-type", "text/html");
+                        if path == "/away" {
+                            response = response.status(302).header("location", away);
+                        }
+                        let body = match path {
+                            "/" => TRAPS,
+                            "/sub/base" => r#"<base href="/"><a href="based">on</a>"#,
+                            "/shift" => SHIFTING,
+                            _ => "<p>here</p>",
+                        };
+                        Ok::<_, Infallible>(
+                            response
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap_or_default(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn the_crawl_refuses_questions_and_leaves_what_signs_out_or_deletes() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    // Not in the scope: its buttons are not pressed.
+    let outside = start_app().await?;
+    let addr = trap_app(format!("http://{outside}/")).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let config = BrowserCrawlConfig {
+        max_depth: 1,
+        click_elements: true,
+        dom_hooks: false,
+        ..BrowserCrawlConfig::default()
+    };
+    let report = crawl_seeds(
+        &browser,
+        addr,
+        &["/", "/away", "/sub/base", "/shift"],
+        config,
+    )
+    .await?;
+    browser.close().await;
+
+    let asked: Vec<&str> = report
+        .script_requests
+        .iter()
+        .map(|r| r.url.as_str())
+        .collect();
+    let called = |path: &str| asked.contains(&format!("http://{addr}{path}").as_str());
+    assert!(called("/api/no") && called("/api/after"), "{asked:?}");
+    for path in ["/api/yes", "/api/icon", "/api/onclick", "/api/shifted"] {
+        assert!(!called(path), "{path}: {asked:?}");
+    }
+    assert!(
+        !asked.contains(&format!("http://{outside}/api/more").as_str()),
+        "{asked:?}"
+    );
+    assert_eq!(report.skipped_out_of_scope, 1);
+    let opened: Vec<&str> = report.pages.iter().map(|p| p.url.as_str()).collect();
+    assert!(
+        opened.contains(&format!("http://{addr}/kept").as_str()),
+        "{opened:?}"
+    );
+    assert!(!opened.iter().any(|u| u.ends_with("/logout")), "{opened:?}");
+    assert!(
+        opened.contains(&format!("http://{addr}/based").as_str()),
+        "{opened:?}"
+    );
+    let left: Vec<&str> = report.left_out.iter().map(|l| l.url.as_str()).collect();
+    assert!(
+        left.contains(&format!("http://{addr}/logout").as_str()),
+        "{left:?}"
+    );
+    assert_eq!(report.left_out_count, report.left_out.len());
+    Ok(())
+}

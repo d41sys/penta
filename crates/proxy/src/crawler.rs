@@ -36,7 +36,8 @@ use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
 use crate::intruder::AttackControl;
 use crate::login::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, SessionRegistry,
-    SignInMode, Standing, account_login, form_signs_out_or_destroys, send_as, unsafe_to_follow,
+    SignInMode, Standing, account_login, form_signs_out_or_destroys, found_address_unsafe, send_as,
+    unsafe_to_follow,
 };
 use crate::replay::{ReplayError, ReplayOptions, ReplayRequest};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
@@ -657,7 +658,7 @@ impl<'a> CrawlState<'a> {
         if self.ended() {
             return false;
         }
-        if unsafe_to_follow("GET", url) {
+        if found_address_unsafe(url) {
             self.leave_out(url, LeftOutWhy::MaySignOutOrDelete);
             return false;
         }
@@ -1863,7 +1864,9 @@ pub struct HtmlExtraction {
 /// Extract links, forms, hidden links (bounded by `config.max_hidden_links`), SPA fragment routes,
 /// and inline `<script>` JS endpoints from an HTML document in linear time.
 #[must_use]
-pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) -> HtmlExtraction {
+pub fn extract_html_surface(html: &str, page_url: &Url, config: &CrawlConfig) -> HtmlExtraction {
+    // What relative addresses on the page are relative to.
+    let base_url = &base_of(html, page_url);
     let cfg = config.clamped();
     let mut out = HtmlExtraction::default();
     let mut seen_links = HashSet::new();
@@ -2028,8 +2031,9 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                     forms.push(prev);
                 }
                 let action_raw = tag.attr("action").unwrap_or("").trim();
+                // A form with no action goes to the page itself, whatever the base says.
                 let mut resolved_action = if action_raw.is_empty() {
-                    base_url.clone()
+                    page_url.clone()
                 } else {
                     base_url
                         .join(&decode_basic_entities(action_raw))
@@ -2084,7 +2088,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             }
             "input" | "select" | "textarea" | "button" => {
                 let text = if tag.name == "button" {
-                    consume_raw_element_body(html, idx, "button").0
+                    button_words(html, idx)
                 } else {
                     ""
                 };
@@ -2480,6 +2484,68 @@ pub(crate) fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
     } else {
         TagParseOutcome::MalformedAdvance(i)
     }
+}
+
+/// The address of the page's first `<base href>`, else of the page.
+fn base_of(html: &str, page_url: &Url) -> Url {
+    let mut from = 0;
+    while let Some(at) = html[from..].find('<').map(|at| from + at) {
+        // What a comment or a script writes is no element of the page.
+        if html[at..].starts_with("<!--") {
+            let Some(end) = html[at + 4..].find("-->") else {
+                break;
+            };
+            from = at + 4 + end + 3;
+            continue;
+        }
+        match parse_html_tag(html, at) {
+            TagParseOutcome::Parsed(tag, next) => {
+                from = next;
+                if tag.is_closing {
+                    continue;
+                }
+                match tag.name.as_str() {
+                    "base" => {
+                        if let Some(href) = tag.attr("href")
+                            && let Ok(base) = page_url.join(decode_basic_entities(href).trim())
+                        {
+                            return base;
+                        }
+                    }
+                    "script" | "style" | "textarea" | "title" if !tag.is_self_closing => {
+                        from = consume_raw_element_body(html, next, &tag.name).1;
+                    }
+                    _ => {}
+                }
+            }
+            TagParseOutcome::MalformedAdvance(next) => from = next,
+            TagParseOutcome::Eof => break,
+        }
+    }
+    page_url.clone()
+}
+
+const MAX_BUTTON_WORDS_BYTES: usize = 8 * 1024;
+
+/// A button's inside: up to its end tag, or to the next button or the end of the form when it has
+/// none, so that a page of unclosed buttons is read once and not once for each of them.
+fn button_words(html: &str, start: usize) -> &str {
+    let rest = &html[start..];
+    let bytes = rest.as_bytes();
+    let mut cap = bytes.len().min(MAX_BUTTON_WORDS_BYTES);
+    while !rest.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let ends = [b"</button".as_slice(), b"<button", b"</form"];
+    let end = (0..cap).find(|&at| {
+        bytes[at] == b'<'
+            && ends.iter().any(|tag| {
+                bytes[at..]
+                    .get(..tag.len())
+                    .is_some_and(|here| here.eq_ignore_ascii_case(tag))
+            })
+    });
+    &rest[..end.unwrap_or(cap)]
 }
 
 fn consume_raw_element_body<'a>(html: &'a str, start: usize, tag_name: &str) -> (&'a str, usize) {
@@ -3296,5 +3362,38 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::button_words;
+
+    #[test]
+    fn an_unclosed_button_ends_where_the_next_one_or_the_form_does() {
+        assert_eq!(button_words("one<button>two", 0), "one");
+        assert_eq!(button_words("one</FORM>two", 0), "one");
+        assert_eq!(
+            button_words("<img alt=x>go</button>rest", 0),
+            "<img alt=x>go"
+        );
+        assert!(button_words(&"é".repeat(10_000), 0).len() <= super::MAX_BUTTON_WORDS_BYTES);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod base_tests {
+    use super::base_of;
+    use url::Url;
+
+    #[test]
+    fn a_base_element_moves_what_relative_addresses_are_relative_to() {
+        let page = Url::parse("http://t.test/a/page").unwrap();
+        let base = base_of(r#"<head><base href="/">"#, &page);
+        assert_eq!(base.as_str(), "http://t.test/");
+        assert_eq!(base_of("<p>no base</p>", &page), page);
+        let hidden = r#"<!-- <base href="/c/"> --><script>"<base href='/s/'>"</script>"#;
+        assert_eq!(base_of(hidden, &page), page);
     }
 }

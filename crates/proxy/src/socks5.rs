@@ -136,8 +136,7 @@ pub async fn start_socks5_proxy_with_config(
         loop {
             tokio::select! {
                 _ = &mut rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { break };
+                stream = next_client(|| listener.accept()) => {
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                         drop(stream);
                         continue;
@@ -176,6 +175,20 @@ pub async fn start_socks5_proxy_with_config(
         running: Some(running),
         stopped,
     })
+}
+
+/// The next connection `accept` gives. An error of it does not end the listener.
+async fn next_client<F>(mut accept: impl FnMut() -> F) -> TcpStream
+where
+    F: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    loop {
+        if let Ok((stream, _peer)) = accept().await {
+            return stream;
+        }
+        // Out of descriptors, most likely: it fails again until some are closed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn flush_and_close_reply(client: &mut TcpStream, bytes: &[u8]) {
@@ -499,10 +512,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socks5_brackets_ipv6_for_scope_and_ssrf_checks()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let Ok(echo_v6) = TcpListener::bind("[::1]:0").await else {
-            return Ok(());
+    async fn socks5_brackets_ipv6_for_the_scope_check() -> Result<(), Box<dyn std::error::Error>> {
+        let echo_v6 = match TcpListener::bind("[::1]:0").await {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("IPv6 loopback cannot be bound ({err}); skipping");
+                return Ok(());
+            }
         };
         let echo_addr = echo_v6.local_addr()?;
         tokio::spawn(async move {
@@ -519,7 +535,6 @@ mod tests {
         let bus = EventBus::new();
         let mut socks = start_socks5_proxy("127.0.0.1:0", scope, Upstream::direct(), bus).await?;
 
-        // 1. Authorized IPv6 loopback ATYP 0x04 succeeds
         let mut c = TcpStream::connect(socks.listen_addr).await?;
         c.write_all(&[0x05, 0x01, 0x00]).await?;
         let mut g = [0_u8; 2];
@@ -539,7 +554,17 @@ mod tests {
         c.read_exact(&mut echoed).await?;
         assert_eq!(&echoed, b"ipv6-ok");
 
-        // 2. Link-local IPv6 fe80::1 blocked by scope/SSRF with 0x02
+        socks.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_refuses_a_link_local_ipv6_target() -> Result<(), Box<dyn std::error::Error>> {
+        let scope = Arc::new(ScopePolicy::new(vec!["[::1]:80".to_string()], vec![], true));
+        let bus = EventBus::new();
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, Upstream::direct(), bus).await?;
+        let mut g = [0_u8; 2];
+        let mut rep = [0_u8; 10];
         let mut c2 = TcpStream::connect(socks.listen_addr).await?;
         c2.write_all(&[0x05, 0x01, 0x00]).await?;
         c2.read_exact(&mut g).await?;
@@ -555,38 +580,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socks5_enforces_handshake_timeout_and_max_connections()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_failed_accept_does_not_end_the_listener() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _client = TcpStream::connect(listener.local_addr()?).await?;
+        let listener = &listener;
+        let mut failures = 1;
+        let next = next_client(move || {
+            let fails = failures > 0;
+            failures = 0;
+            async move {
+                if fails {
+                    return Err(std::io::Error::other("no descriptors left"));
+                }
+                listener.accept().await
+            }
+        });
+        timeout(LONG, next).await?;
+        Ok(())
+    }
+
+    /// Ends a test that hangs; no result depends on it.
+    const LONG: Duration = Duration::from_secs(60);
+
+    async fn limited(
+        config: Socks5Config,
+    ) -> Result<RunningSocks5Proxy, Box<dyn std::error::Error>> {
         let scope = Arc::new(ScopePolicy::new(
             vec!["127.0.0.1:80".to_string()],
             vec![],
             true,
         ));
-        let bus = EventBus::new();
-        let config = Socks5Config {
-            handshake_timeout: Duration::from_millis(80),
-            connect_timeout: Duration::from_millis(200),
-            max_connections: 1,
-        };
-        let mut socks =
-            start_socks5_proxy_with_config("127.0.0.1:0", scope, Upstream::direct(), bus, config)
-                .await?;
+        let (upstream, bus) = (Upstream::direct(), EventBus::new());
+        Ok(start_socks5_proxy_with_config("127.0.0.1:0", scope, upstream, bus, config).await?)
+    }
 
-        // Slowloris client 1 holds the sole concurrency permit without finishing handshake
+    #[tokio::test]
+    async fn socks5_turns_away_connections_over_its_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut socks = limited(Socks5Config {
+            handshake_timeout: LONG * 10,
+            max_connections: 1,
+            ..Socks5Config::default()
+        })
+        .await?;
+        // Connections are taken in the order they came, so the first has the one place.
+        let mut first = TcpStream::connect(socks.listen_addr).await?;
+        first.write_all(&[0x05]).await?;
+        let mut excess = TcpStream::connect(socks.listen_addr).await?;
+        let read = timeout(LONG, excess.read(&mut [0_u8; 1])).await?;
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        socks.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socks5_ends_a_handshake_that_takes_too_long() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut socks = limited(Socks5Config {
+            handshake_timeout: Duration::from_millis(80),
+            ..Socks5Config::default()
+        })
+        .await?;
         let mut slow = TcpStream::connect(socks.listen_addr).await?;
         slow.write_all(&[0x05]).await?;
-        tokio::time::sleep(Duration::from_millis(15)).await;
-
-        // Client 2 arrives while max_connections == 1 is saturated -> dropped immediately
-        let mut excess = TcpStream::connect(socks.listen_addr).await?;
-        let mut byte = [0_u8; 1];
-        let excess_read = timeout(Duration::from_millis(150), excess.read(&mut byte)).await?;
-        assert!(matches!(excess_read, Ok(0) | Err(_)));
-
-        // Slowloris client 1 is disconnected once handshake_timeout elapses
-        let slow_read = timeout(Duration::from_millis(300), slow.read(&mut byte)).await?;
-        assert!(matches!(slow_read, Ok(0) | Err(_)));
-
+        let read = timeout(LONG, slow.read(&mut [0_u8; 1])).await?;
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
         socks.shutdown().await;
         Ok(())
     }

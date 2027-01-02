@@ -51,7 +51,8 @@ const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 pub struct SmtpLimits {
     /// Longest command or message line, its CRLF included (RFC 5321 text line: 1000).
     pub max_line_bytes: usize,
-    /// Largest message (after dot-unstuffing, CRLFs included); advertised as `SIZE`.
+    /// Largest message (after dot-unstuffing, CRLFs included). Not advertised: a client that
+    /// knows its mail is larger gives up before it names the recipient.
     pub max_message_bytes: usize,
     pub max_recipients: usize,
     /// Mail transactions one connection may record before it is closed.
@@ -595,11 +596,9 @@ impl Conn {
                 "EHLO" => {
                     self.restart(&text, kept);
                     self.pending.conversation.helo = arg.to_string();
-                    let size = self.limits.max_message_bytes;
                     // The client's name is not echoed: it may hold a bare CR.
                     self.reply(&format!("250-{}", *SERVER_NAME)).await
                         && self.reply("250-PIPELINING").await
-                        && self.reply(&format!("250-SIZE {size}")).await
                         && self.reply("250 8BITMIME").await
                 }
                 "HELO" => {
@@ -646,20 +645,9 @@ impl Conn {
                 .await;
             return false;
         }
-        let Some((address, params)) = parse_path(arg, "FROM:") else {
+        let Some(address) = parse_path(arg, "FROM:") else {
             return self.reject("501 5.5.4 Syntax: MAIL FROM:<address>").await;
         };
-        let declared = params.split_whitespace().find_map(|p| {
-            let (key, value) = p.split_once('=')?;
-            key.eq_ignore_ascii_case("SIZE")
-                .then(|| value.parse::<usize>().ok())
-                .flatten()
-        });
-        if declared.is_some_and(|size| size > self.limits.max_message_bytes) {
-            return self
-                .reply("552 5.3.4 Message size exceeds fixed maximum message size")
-                .await;
-        }
         self.pending.open = true;
         self.pending.conversation.mail_from = address.to_string();
         self.reply("250 2.1.0 Ok").await
@@ -669,7 +657,7 @@ impl Conn {
         if !self.pending.open {
             return self.reject("503 5.5.1 Need MAIL command").await;
         }
-        let Some((address, _)) = parse_path(arg, "TO:").filter(|(a, _)| !a.is_empty()) else {
+        let Some(address) = parse_path(arg, "TO:").filter(|a| !a.is_empty()) else {
             return self.reject("501 5.5.4 Syntax: RCPT TO:<address>").await;
         };
         if self.pending.conversation.rcpt_to.len() >= self.limits.max_recipients {
@@ -734,24 +722,24 @@ impl Conn {
     }
 }
 
-/// `<address>` and the parameters after it from `FROM:<a> SIZE=1` (`prefix` matched ignoring
-/// case, the brackets optional); `None` when the syntax is wrong or the address holds spaces or
+/// The address in `FROM:<a> SIZE=1` (`prefix` matched ignoring case, the brackets optional, the
+/// parameters after it ignored); `None` when the syntax is wrong or the address holds spaces or
 /// control characters or is longer than RFC 5321's 256-octet path.
-fn parse_path<'a>(arg: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+fn parse_path<'a>(arg: &'a str, prefix: &str) -> Option<&'a str> {
     let head = arg.get(..prefix.len())?;
     if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
     let rest = arg[prefix.len()..].trim_start();
-    let (address, params) = match rest.strip_prefix('<') {
-        Some(inner) => inner.split_once('>')?,
-        None => rest.split_once(' ').unwrap_or((rest, "")),
+    let address = match rest.strip_prefix('<') {
+        Some(inner) => inner.split_once('>')?.0,
+        None => rest.split_once(' ').map_or(rest, |(address, _)| address),
     };
     let valid = address.len() <= 256
         && !address
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>');
-    valid.then_some((address, params.trim()))
+    valid.then_some(address)
 }
 
 /// The client half of [`TestMailTarget::send`].
@@ -892,7 +880,7 @@ mod tests {
         client.send(b"EHLO target.example\r\n").await?;
         let ehlo = client.reply().await?;
         assert!(ehlo.iter().any(|l| l.ends_with("PIPELINING")), "{ehlo:?}");
-        assert!(ehlo.iter().any(|l| l.ends_with("SIZE 65536")), "{ehlo:?}");
+        assert!(!ehlo.iter().any(|l| l.contains("SIZE")), "{ehlo:?}");
         assert!(
             !ehlo
                 .iter()
@@ -1109,19 +1097,11 @@ mod tests {
         let (_c, store) = catcher(limits).await?;
         let mut client = Client::connect(_c.listen_addr).await?;
         client.code().await?;
+        // The size it declares is over the limit, and the recipient is still asked for.
         client
-            .send(b"HELO x\r\nMAIL FROM:<a@x> SIZE=500\r\n")
+            .send(b"HELO x\r\nMAIL FROM:<a@x> SIZE=500\r\nRCPT TO:<b@y>\r\nDATA\r\n")
             .await?;
-        assert_eq!(client.code().await?, "250");
-        assert_eq!(
-            client.code().await?,
-            "552",
-            "a declared SIZE over the limit"
-        );
-        client
-            .send(b"MAIL FROM:<a@x>\r\nRCPT TO:<b@y>\r\nDATA\r\n")
-            .await?;
-        for want in ["250", "250", "354"] {
+        for want in ["250", "250", "250", "354"] {
             assert_eq!(client.code().await?, want);
         }
         let line = format!("{}\r\n", "x".repeat(40));
@@ -1132,6 +1112,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         let conv = SmtpConversation::of(&records[0]).ok_or("no conversation")?;
         assert_eq!(conv.outcome, SmtpOutcome::MessageTooLarge);
+        assert_eq!(records[0].token, "b");
         assert!(
             records[0].body_preview.len() <= 100,
             "stored message stays within the limit"

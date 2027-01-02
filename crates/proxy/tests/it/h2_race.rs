@@ -23,13 +23,13 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::ScopePolicy;
 use policy::stop::{self, WorkKind};
-use proxy::WorkspaceCa;
 use proxy::egress::{
     HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook,
 };
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::race::{LastByteRaceReport, RaceRelease, run_last_byte_race};
 use proxy::replay::{HttpVersion, RedirectMode, ReplayError, ReplayOptions, ReplayRequest};
+use proxy::{ListenerSettings, SecretChanges, TargetTimeouts, WorkspaceCa};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -67,6 +67,10 @@ struct Behaviour {
     stall_ping: bool,
     /// Never answer a request.
     silent: bool,
+    /// Start every answer and never end it.
+    unfinished: bool,
+    /// Start every answer, then reset its stream.
+    breaks_off: bool,
 }
 
 #[derive(Default)]
@@ -235,6 +239,15 @@ async fn serve(io: TcpStream, tls: TlsAcceptor, how: Behaviour, log: Log) -> io:
                 continue;
             }
             answered.insert(id);
+            if how.unfinished || how.breaks_off {
+                frame(&mut out, HEADERS, END_HEADERS, id, &[0x88]);
+                frame(&mut out, DATA, 0, id, b"ok");
+                if how.breaks_off {
+                    // INTERNAL_ERROR.
+                    frame(&mut out, RST_STREAM, 0, id, &2_u32.to_be_bytes());
+                }
+                continue;
+            }
             answer(&mut out, id);
             if how.goaway {
                 let mut last = id.to_be_bytes().to_vec();
@@ -573,6 +586,43 @@ async fn a_reset_stream_or_a_goaway_loses_no_other_answer() -> TestResult {
                 .all(|o| o.status_code.is_some() != o.error.is_some()),
             "{report:?}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_that_does_not_end_keeps_its_status_and_what_came() -> TestResult {
+    for how in [
+        Behaviour {
+            unfinished: true,
+            ..Behaviour::default()
+        },
+        Behaviour {
+            breaks_off: true,
+            ..Behaviour::default()
+        },
+    ] {
+        let (addr, _) = start(how).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        // Only the silence in a body is short: the headers have all of `WAIT`.
+        ListenerSettings {
+            timeouts: TargetTimeouts {
+                idle: Some(1),
+                ..TargetTimeouts::default()
+            },
+            ..ListenerSettings::default()
+        }
+        .save(&store, SecretChanges::default())?;
+        let report = race(addr, &vec![post(addr, "/a", b"x=1"); 2], &store, WAIT).await?;
+        for outcome in &report.outcomes {
+            assert_eq!(
+                (outcome.status_code, outcome.body_len, outcome.cut),
+                (Some(200), 2, true),
+                "{report:?}"
+            );
+            assert!(outcome.traffic_id.is_some() && outcome.error.is_some());
+        }
+        assert_eq!(store.list_traffic(5)?.len(), 2);
     }
     Ok(())
 }

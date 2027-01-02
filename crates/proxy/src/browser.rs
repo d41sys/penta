@@ -25,8 +25,11 @@ use url::Url;
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_import::shown_url;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
+use crate::crawler::{LeftOut, LeftOutWhy, MAX_LISTED_ADDRESSES};
 use crate::intruder::{AttackContext, AttackControl};
-use crate::login::{DESTRUCTIVE_WORDS, form_signs_out_or_destroys, unsafe_to_follow};
+use crate::login::{
+    DESTRUCTIVE_WORDS, form_signs_out_or_destroys, found_address_unsafe, unsafe_to_follow,
+};
 use crate::recorded::RecordedPart;
 use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
@@ -1139,6 +1142,12 @@ pub struct BrowserCrawlReport {
     #[serde(default)]
     pub second_visits: usize,
     pub skipped_out_of_scope: usize,
+    /// Links that may sign out or delete and so were not followed, [`MAX_LISTED_ADDRESSES`] at
+    /// most.
+    #[serde(default)]
+    pub left_out: Vec<LeftOut>,
+    #[serde(default)]
+    pub left_out_count: usize,
     /// The page limit stopped the crawl.
     pub truncated: bool,
 }
@@ -1228,6 +1237,7 @@ pub async fn browser_crawl(
         .map(|s| (s, 0))
         .collect();
     let mut visited = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
     while let Some((url, depth)) = queue.pop_front() {
         if !control.proceed().await {
             break;
@@ -1264,7 +1274,15 @@ pub async fn browser_crawl(
             });
             continue;
         }
-        let extracted = crawl.evaluate(EXTRACT_JS).await.unwrap_or(Value::Null);
+        // A redirect may have led out of the scope: such a page is neither read nor clicked.
+        if crawl.left_the_scope(&mut on_event).await {
+            crawl.report.skipped_out_of_scope += 1;
+            continue;
+        }
+        let extracted = crawl
+            .evaluate(EXTRACT_JS, &mut on_event)
+            .await
+            .unwrap_or(Value::Null);
         let mut links: Vec<String> = extracted["links"]
             .as_array()
             .into_iter()
@@ -1338,9 +1356,23 @@ pub async fn browser_crawl(
         on_event(BrowserCrawlEvent::Page { page });
         if depth < config.max_depth {
             for link in links {
-                if !visited.contains(&link) {
-                    queue.push_back((link, depth + 1));
+                if visited.contains(&link) {
+                    continue;
                 }
+                // Only what a person typed is opened whatever its name.
+                if Url::parse(&link).is_ok_and(|url| found_address_unsafe(&url)) {
+                    if left_out.insert(link.clone()) {
+                        crawl.report.left_out_count += 1;
+                        if crawl.report.left_out.len() < MAX_LISTED_ADDRESSES {
+                            crawl.report.left_out.push(LeftOut {
+                                url: link,
+                                why: LeftOutWhy::MaySignOutOrDelete,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                queue.push_back((link, depth + 1));
             }
         }
         if let Some(taint) = crawl.taint() {
@@ -1534,14 +1566,39 @@ impl Crawl<'_> {
         self.cdp.call(Some(self.session), method, params).await
     }
 
-    async fn evaluate(&self, expression: &str) -> Result<Value, BrowserError> {
-        let out = self
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
-            )
-            .await?;
-        Ok(out["result"]["value"].clone())
+    /// Run `expression` in the page. A dialog holds the answer back until it is closed, so events
+    /// are handled while it is awaited.
+    async fn evaluate(
+        &mut self,
+        expression: &str,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<Value, BrowserError> {
+        let method = "Runtime.evaluate";
+        let params =
+            json!({ "expression": expression, "returnByValue": true, "awaitPromise": true });
+        let mut answer = self.cdp.start(Some(self.session), method, params)?;
+        let deadline = Instant::now() + CDP_CALL_TIMEOUT;
+        while Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                out = &mut answer => return match out {
+                    Ok(Ok(out)) => Ok(out["result"]["value"].clone()),
+                    Ok(Err(e)) => Err(BrowserError::Protocol(format!("{method}: {e}"))),
+                    Err(_) => Err(BrowserError::Protocol("browser connection closed".into())),
+                },
+                handled = self.pump_one(deadline, on_event) => if !handled { break },
+            }
+        }
+        Err(BrowserError::Protocol(format!("{method} timed out")))
+    }
+
+    /// Whether the page now open is a web page outside the scope.
+    async fn left_the_scope(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) -> bool {
+        let at = self.evaluate("location.href", on_event).await;
+        at.ok()
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|at| at.starts_with("http") && in_scope_host(at, self.policy).is_none())
     }
 
     /// Run the hooks in every new document. `taint` names the reads that return a canary.
@@ -1857,8 +1914,10 @@ impl Crawl<'_> {
                 }
             }
             "Page.javascriptDialogOpening" => {
+                // A question gets "no": "yes" to "Delete all?" would delete.
+                let accept = matches!(p["type"].as_str(), Some("alert" | "beforeunload"));
                 let _ = self
-                    .call("Page.handleJavaScriptDialog", json!({ "accept": true }))
+                    .call("Page.handleJavaScriptDialog", json!({ "accept": accept }))
                     .await;
             }
             "Network.requestWillBeSent" => {
@@ -2121,22 +2180,39 @@ impl Crawl<'_> {
         // Words the page is not to be clicked on, as a JavaScript list.
         let words = serde_json::Value::from(DESTRUCTIVE_WORDS);
         let clickables = CLICKABLES_JS.replace("__WORDS__", &words.to_string());
-        let count = self
-            .evaluate(&format!("({clickables})().length"))
-            .await
-            .ok()
-            .and_then(|v| v.as_u64())
-            .map_or(0, |n| usize::try_from(n).unwrap_or(0))
-            .min(MAX_CLICKS_PER_PAGE);
-        for i in 0..count {
-            let before = self.evaluate("location.href").await.unwrap_or(Value::Null);
-            let _ = self
-                .evaluate(&format!(
-                    "(() => {{ const el = ({clickables})()[{i}]; if (el) el.click(); }})()"
-                ))
-                .await;
+        // Where each element leads, for those that are links to somewhere.
+        let targets = format!("({clickables})().map({LINK_TARGET_JS})");
+        let targets = match self.evaluate(&targets, on_event).await {
+            Ok(Value::Array(targets)) => targets,
+            _ => Vec::new(),
+        };
+        for (i, target) in targets.iter().take(MAX_CLICKS_PER_PAGE).enumerate() {
+            let unsafe_link = target
+                .as_str()
+                .and_then(|to| Url::parse(to).ok())
+                .is_some_and(|to| found_address_unsafe(&to));
+            if unsafe_link {
+                continue;
+            }
+            if self.left_the_scope(on_event).await {
+                break;
+            }
+            let before = self
+                .evaluate("location.href", on_event)
+                .await
+                .unwrap_or(Value::Null);
+            // A click before this one may have moved the elements: this one is pressed only while
+            // it leads where what was judged led, and that is said in the same script.
+            let click = format!(
+                "(() => {{ const el = ({clickables})()[{i}]; \
+                 if (el && ({LINK_TARGET_JS})(el) === {target}) el.click(); }})()"
+            );
+            let _ = self.evaluate(&click, on_event).await;
             self.settle(on_event).await;
-            let after = self.evaluate("location.href").await.unwrap_or(Value::Null);
+            let after = self
+                .evaluate("location.href", on_event)
+                .await
+                .unwrap_or(Value::Null);
             if after != before {
                 if let Some(url) = after.as_str().and_then(|u| normalize(u, &self.canary)) {
                     found.push(url);
@@ -2487,7 +2563,7 @@ fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
 
 /// Links, forms and title of the current page.
 const EXTRACT_JS: &str = r#"(() => {
-  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return null; } };
+  const abs = (u) => { try { return new URL(u, document.baseURI).href; } catch (_) { return null; } };
   const links = new Set();
   for (const el of document.querySelectorAll("a[href], area[href], iframe[src], frame[src]")) {
     const u = abs(el.getAttribute("href") || el.getAttribute("src"));
@@ -2521,10 +2597,18 @@ const EXTRACT_JS: &str = r#"(() => {
 const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
   'button, [role="button"], [onclick], a[href^="javascript:"], a[href="#"], input[type="button"]'
 )].filter((el) => {
-  const text = (el.innerText || el.value || el.getAttribute("aria-label") || "").toLowerCase();
+  // Every word it says, those of an icon inside it too.
+  const text = [el, ...el.querySelectorAll("img, [aria-label], [title]")]
+    .flatMap((e) => ["value", "alt", "title", "aria-label"]
+      .map((key) => e.getAttribute(key)).concat(e.innerText))
+    .concat(el.value).filter(Boolean).join(" ").toLowerCase();
   return el.offsetParent !== null && !el.closest("form") && !el.form &&
     !__WORDS__.some((word) => text.normalize("NFC").includes(word));
 })"##;
+
+/// Where an element of [`CLICKABLES_JS`] leads: its address for a link to somewhere, else `null`.
+const LINK_TARGET_JS: &str = r##"(el) => { const h = el.getAttribute("href");
+  return h && !h.startsWith("#") && !/^\s*javascript:/i.test(h) ? el.href : null }"##;
 
 /// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
 /// navigation to an address the canary's source decides is reported too, and cancelled; one to a

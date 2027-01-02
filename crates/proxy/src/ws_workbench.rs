@@ -1803,9 +1803,8 @@ async fn run_repeater(
     let mut read_buf = vec![0_u8; 16 * 1024];
     'session: loop {
         if !pending.is_empty() {
-            let Ok(frames) = decoder.push_and_drain(&pending) else {
-                break;
-            };
+            let mut frames = Vec::new();
+            let decoded = decoder.drain_into(&pending, &mut frames);
             pending.clear();
             for mut frame in frames {
                 let compressed = inflate_frame(inflater.as_mut(), &mut frame);
@@ -1832,6 +1831,13 @@ async fn run_repeater(
                         break 'session;
                     }
                 }
+            }
+            if let Err(err) = decoded {
+                notice(
+                    WsDirection::ServerToClient,
+                    &format!("Penta closed this connection: {err}"),
+                );
+                break;
             }
         }
         tokio::select! {
@@ -1871,10 +1877,14 @@ async fn run_repeater(
             },
             read = reader.read(&mut read_buf) => match read {
                 Ok(0) => break,
+                // Many servers close without ending TLS first.
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(err) => {
-                    if let Some(late) = WaitedTooLong::behind(&err) {
-                        notice(WsDirection::ServerToClient, &closed_by_limit(late));
-                    }
+                    let why = WaitedTooLong::behind(&err).map_or_else(
+                        || format!("The connection was lost: {err}"),
+                        closed_by_limit,
+                    );
+                    notice(WsDirection::ServerToClient, &why);
                     break;
                 }
                 Ok(n) => pending.extend_from_slice(&read_buf[..n]),
@@ -1986,7 +1996,7 @@ where
                     && let Ok(pong_wire) =
                         encode_ws_client_frame(true, WsOpcode::Pong, pong_mask, &frame.payload)
                 {
-                    let _ = tokio::time::timeout_at(deadline, stream.write_all(&pong_wire)).await;
+                    let _ = write_all_with_deadline(stream, &pong_wire, deadline, "").await;
                 }
             }
             Ok(false)
@@ -2612,6 +2622,29 @@ mod tests {
             read_and_verify_handshake(&mut raw, "acc", deadline, "ws://h/").await?;
         assert_eq!(status, 101);
         assert_eq!(headers.get_all("upgrade").count(), 2);
+        Ok(())
+    }
+
+    /// As over TLS, where what is written may stay behind until it is flushed.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_is_answered_at_once() -> Result<(), Box<dyn std::error::Error>> {
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut stream = tokio::io::BufWriter::new(near);
+        let ping = ParsedWsFrame {
+            fin: true,
+            opcode: 0x9,
+            masked: false,
+            compressed: false,
+            payload: b"hi".to_vec(),
+        };
+        let long = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + long;
+        let mut log = Vec::new();
+        assert!(!handle_server_frame(&mut stream, ping, None, "c", &mut log, deadline).await?);
+        // Two bytes of header, four of mask, two of payload.
+        let mut pong = [0_u8; 8];
+        tokio::time::timeout(long, far.read_exact(&mut pong)).await??;
+        assert_eq!(pong[0], 0x8a);
         Ok(())
     }
 

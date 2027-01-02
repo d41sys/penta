@@ -30,6 +30,7 @@ pub use account::{
     account_state, agent_send_error, confirm_standing, login_users, not_signed_in,
     recorded_account, send_as, strip_all_sessions, two_rules_named,
 };
+pub(crate) use destructive::found_address_unsafe;
 pub(crate) use destructive::{
     DESTRUCTIVE_WORDS, METHOD_OVERRIDES, form_signs_out_or_destroys, request_unsafe_to_follow,
 };

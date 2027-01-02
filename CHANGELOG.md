@@ -26,7 +26,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **Findings about a binary point at an address.** An agent, built in or over MCP, cites the file, its BLAKE3, the address and what stands there, and Penta refuses the finding when the file or the address says otherwise. An address inside an instruction is refused. A quote of pseudo-C may come from anywhere in the function that starts at the address. **Open in Reverse** shows the place, and SARIF exports carry the address.
 - **Four more file readers for agents and the CLI.** JavaScript with its obfuscation undone, WebAssembly, the manifest of an Android app, and what changed between two builds of a binary: `penta-cli re inspect <file>` and `penta-cli re compare <old> <new>`, both with `--json`. A problem in a script, a module or a manifest cannot be recorded as a finding yet; the agent says it in its answer.
 - **Know when a long job is done.** When a scan, crawl, Intruder attack or retest of more than 30 seconds ends while you are in another app, macOS shows how it ended and how many issues or requests there are, with no host or address. A job you stop yourself is not told; one that stops because its signed scope ended or was replaced is. Turn it off in Settings › General › Notifications. macOS asks for permission when you first start such a job.
-- **Compare two sides of the Site map.** Compare, beside Requests and JavaScript, holds two accounts or two spans of dates against each other: the places only one of them visited, and those that answered with another status, type or size. Numbers and ids in a path count as one place. Open both answers in Comparer, or hand the places shown to Authorization, which now can run on requests you choose. Nothing is sent to compare.
+- **Compare two sides of the Site map.** Compare, beside Requests and JavaScript, holds two accounts or two spans of dates against each other: the places only one of them visited, and those that answered with another status, type or size. Addresses that differ only in an id or a parameter's value count as one place. Open both answers in Comparer, or hand the places shown to Authorization, which now can run on requests you choose. Nothing is sent to compare.
 - **Workspaces take less disk.** New recorded bodies that shrink are stored compressed; older ones stay as they are. Settings › Advanced shows what the bodies take and what they hold, and `storage.max_blob_bytes` counts what they take. An older Penta does not open a workspace this version has opened; after going back to one with a backup, run Compact storage before recording. `penta-cli search-files` leaves recorded bodies alone: search them with `penta-cli search`.
 - **See a response as a page.** Show as page in a message's menu, under Engagement tools, draws an HTML or picture response as a browser does, on a desktop or a phone screen, and saves the picture. Styles, pictures and scripts come from what Penta recorded, and nothing is sent to the site; scripts are off until you turn them on. A file of the same login is used first, and the dialog says when one may be from another account. A page needs Chrome, Chromium, Edge or Brave installed.
 - **Answer a request yourself.** A rule in Match and replace can now answer in the server's place: a status code, headers, and a body you type or a file that is read each time. The server gets no request, and History says which rule answered. **Answer with this…** in a message's menu, under Engagement tools, makes such a rule from a recorded response.
@@ -49,20 +49,52 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
-- A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
+- A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans. A header in an older encoding keeps its bytes on the way, and History says that it cannot show them all.
+- The browser crawl no longer follows links that may sign out or delete, and lists what it left out. It answers no to a page's questions, and a dialog no longer stalls it.
+- The browser crawl does not click buttons or links that look destructive, and does not click on a site outside the scope that a redirect led to.
+- A page with very many unclosed buttons no longer hangs the crawler.
+- Both crawls resolve relative addresses against a page's `<base href>`.
+- In Repeater, Send to on a response that a redirect led to no longer carries the first request to the other host.
+- A closed Repeater tab's number is not given to a new tab, so a late answer does not land there.
+- With Update Content-Length off, an unchanged body keeps its line ends.
+- A binary body that was not kept is no longer replaced by the words shown for it when you send.
+- Repeater keeps the characters of a request as typed, such as zero-width spaces.
+- A request with a very deep path no longer makes Site map use gigabytes of memory.
+- Comparer no longer says there are no changes between two different binary bodies from History, or when the differences are past line 500.
+- Unencrypted WebSockets and HTTP that a client sends through a tunnel work, and History says so when Penta cannot read what is in a tunnel. Unencrypted WebSockets to sites outside the scope work too when that traffic passes through.
+- When a server refuses a WebSocket, the body of its answer reaches the client and History.
+- A request edited in Intercept that then fails is shown in History as it was edited. One edited to an invalid method, or with an invalid header name, is refused with the reason.
+- Match and replace no longer damages a body it cannot unpack: header rules still apply, and History says why the body was left alone. A rule with an invalid header name is not saved.
+- Trailers, which gRPC needs, are no longer lost when Penta reads a message whole, and HTTP/2 messages with more than 16 KB of headers go through.
+- A compressed event stream that History keeps only in part can be read and searched.
+- An IPv6 address without a port in the Host header is read correctly, and an invalid port is refused instead of being replaced.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
 - A WebSocket message held in Intercept leaves the list when the side it is for closes the connection; it stayed there, and Forward sent it nowhere. When only the side that sent it has closed, it stays, and Forward still delivers it.
+- The end of a WebSocket message over TLS no longer waits in Penta for the next message.
+- A WebSocket message too large to record no longer stops the recording of those after it, and the message list says it was left out.
+- A Repeater WebSocket connection that ends on a message that is too large, or is lost, says why and keeps the messages before it.
+- When one connection of an HTTP/1.1 race breaks, the answers to the other requests are still shown and recorded. A race over HTTP/2 also keeps an answer whose body did not end.
+- The SOCKS5 listener keeps running after a connection it could not accept.
+- A routing rule for an IPv6 address applies however the address is written, and one with a mistyped port is refused.
 - When the scope closes a Repeater WebSocket connection, a notice and its message list say why.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front. Outside agents, such as Claude Code and Codex, now notify too, when a turn ends and when they wait for your permission. The mark on the Dock icon goes away when you come back. If macOS blocks the notifications, Settings says so beside the switches.
 - Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.
 - Stop all has a shortcut, Option-Command-S on macOS, and works from the menu, the palette and the shortcut while a dialog is open.
 - **A Retest of a proof made with a saved role works after a restart.** The check names the role and signs in with what is saved for it at that time, for agents' findings too. A check whose sign-in cannot be had again says so and asks for a new proof.
+- The number of requests an Authorization run checks counts only those it can check. Requests outside the scope, or with part of the answer only, took places in it, and the run could say that nothing matched.
 - **Ctrl-C no longer hangs a bash terminal.** In macOS's bash 3.2, a Ctrl-C that came while bash drew its prompt or what was typed could leave the tab dead, with no way out but to close it. One that came while Penta checked a line or made the prompt could switch the check off. Penta now holds the key until bash is ready for it, a second at most. This does not cover a bash started inside another shell.
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
 - Listed as not tested, so that the scan ends Incomplete: an input whose answers change by themselves, when the boolean SQL check could not compare them; a timing check in which Penta had to sign in again; and an endpoint too slow for the timing probes of request smuggling, which now still gets the CL.0 probe. A CL.0 probe that hangs, or that a busy server turns away, counts as not tested too.
 - A callback to the callback catcher is a finding also when the request that caused it got no answer.
+- A callback to Collaborator's HTTP listener that is too large, too slow or broken off is kept with what arrived of it.
+- A mail to Collaborator that declares a size over the limit is recorded, with the first part of its text. The text of a mail is shown also when it came from a callback server or its conversation was cut.
+- Clear view in Collaborator no longer clears callbacks that arrived after the list was last shown.
+- When too many connections to Collaborator's HTTP listener are open, it says that a callback may be lost, and a running scan counts its out-of-band inputs as not tested.
+- Collaborator's settings show what you saved also when a callback arrives before you open it, and Start HTTP in its empty list shows the question about the network instead of doing nothing.
+- Callbacks are still fetched from your callback server after a stop that only ends what is being sent.
+- Collaborator's DNS listener no longer answers packets that are themselves answers.
 - A later scan that proves a finding with more certainty updates its text and adds the new evidence.
 - A rescan no longer makes the text of a finding name other requests than its evidence.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.

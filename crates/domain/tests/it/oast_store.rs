@@ -21,6 +21,11 @@ fn payload(id: &str, run: &str) -> OastPayload {
     }
 }
 
+/// Callbacks to any payload that were only counted since the list was cleared.
+fn dropped(store: &WorkspaceStore) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(store.oast_dropped_since_clear()?.values().sum())
+}
+
 fn callback(token: &str, path: &str) -> OastCallbackRecord {
     OastCallbackRecord {
         id: 0,
@@ -160,7 +165,7 @@ fn callbacks_to_no_payload_are_counted_when_their_row_is_gone() -> TestResult {
     store.write_oast_drops()?;
     drop(store);
     let again = WorkspaceStore::open(&path)?;
-    assert_eq!(again.oast_dropped_since_clear()?, 2);
+    assert_eq!(dropped(&again)?, 2);
     assert_eq!(again.oast_payload("")?, None);
     Ok(())
 }
@@ -180,7 +185,7 @@ fn callbacks_with_ids_nobody_was_given_share_one_limit() -> TestResult {
         OastWritten::Repeat
     );
     assert_eq!(store.count_oast_callbacks(0)?, MAX_OAST_KEPT);
-    assert_eq!(store.oast_dropped_since_clear()?, 30);
+    assert_eq!(dropped(&store)?, 30);
     let listed = store.list_oast_payloads(10)?;
     assert_eq!(listed.len(), 1, "what counts them is no payload");
 
@@ -209,16 +214,16 @@ fn callbacks_with_ids_nobody_was_given_share_one_limit() -> TestResult {
     );
     store.forget_oast_payloads()?;
     store.record_oast_callback(&call(2))?;
-    assert_eq!(store.oast_dropped_since_clear()?, 33);
+    assert_eq!(dropped(&store)?, 33);
     let newest = store.list_oast_hits(0, 1)?[0].callback.id;
     store.set_kv(
         domain::COLLABORATOR_SETTINGS_KEY,
         &format!(r#"{{"cleared_through_id":{newest}}}"#),
         1,
     )?;
-    store.clear_oast_drops()?;
+    store.clear_oast_drops(&store.oast_dropped_since_clear()?)?;
     assert!(store.record_oast_callback(&call(3))?.id().is_some());
-    assert_eq!(store.oast_dropped_since_clear()?, 0);
+    assert_eq!(dropped(&store)?, 0);
     Ok(())
 }
 
@@ -325,6 +330,24 @@ fn count(store: &WorkspaceStore) -> Result<OastCount, Box<dyn std::error::Error>
     Ok(*store.oast_counts(&[FIRST])?.get(FIRST).ok_or("gone")?)
 }
 
+/// Also of a payload that had none when the list was shown, and written down or not.
+#[test]
+fn what_was_counted_after_the_list_was_shown_is_not_cleared() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    fill(&store)?;
+    store.record_oast_callback(&callback(FIRST, "/"))?;
+    let shown = store.oast_dropped_since_clear()?;
+    store.write_oast_drops()?;
+    store.record_oast_callback(&callback(FIRST, "/"))?;
+    for _ in 0..MAX_OAST_KEPT + 1 {
+        store.record_oast_callback(&callback("x", "/"))?;
+    }
+    store.clear_oast_drops(&shown)?;
+    let left = store.oast_dropped_since_clear()?;
+    assert_eq!((left.len(), left[FIRST], left[""]), (2, 1, 1));
+    Ok(())
+}
+
 #[test]
 fn clearing_the_list_gives_a_payload_its_room_again() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
@@ -333,21 +356,21 @@ fn clearing_the_list_gives_a_payload_its_room_again() -> TestResult {
     for _ in 0..3 {
         store.record_oast_callback(&callback(FIRST, "/"))?;
     }
-    assert_eq!(store.oast_dropped_since_clear()?, 3);
+    assert_eq!(dropped(&store)?, 3);
     let newest = store.list_oast_hits(0, 1)?[0].callback.id;
     store.set_kv(
         domain::COLLABORATOR_SETTINGS_KEY,
         &format!(r#"{{"cleared_through_id":{newest}}}"#),
         1,
     )?;
-    store.clear_oast_drops()?;
+    store.clear_oast_drops(&store.oast_dropped_since_clear()?)?;
     for _ in 0..MAX_OAST_KEPT {
         let written = store.record_oast_callback(&callback(FIRST, "/"))?;
         assert!(written.id().is_some_and(|id| id > newest), "{written:?}");
     }
-    assert_eq!(store.oast_dropped_since_clear()?, 0);
+    assert_eq!(dropped(&store)?, 0);
     store.record_oast_callback(&callback(FIRST, "/"))?;
-    assert_eq!(store.oast_dropped_since_clear()?, 1);
+    assert_eq!(dropped(&store)?, 1);
     let all = count(&store)?;
     assert_eq!(
         (all.kept, all.dropped, all.dropped_since_clear),
@@ -366,7 +389,7 @@ fn clearing_the_list_gives_a_payload_its_room_again() -> TestResult {
         None
     );
     store.forget_oast_payloads()?;
-    assert_eq!(store.oast_dropped_since_clear()?, 0);
+    assert_eq!(dropped(&store)?, 0);
     Ok(())
 }
 

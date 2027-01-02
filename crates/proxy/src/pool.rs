@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
 use domain::HeaderList;
-use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::{Request, Response, Version};
@@ -30,6 +28,7 @@ use tokio::time::Instant;
 
 use crate::dial::{ReuseKey, Route};
 use crate::reach::TargetTimeouts;
+use crate::relay::ProxyBody;
 use crate::replay::{KEPT_CONNECTION_IDLE_LIMIT, asks_to_close};
 use crate::upstream::Upstream;
 
@@ -43,6 +42,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAM_WINDOW: u32 = 1 << 20;
 const CONNECTION_WINDOW: u32 = 32 << 20;
 const MAX_STREAMS: usize = (CONNECTION_WINDOW / STREAM_WINDOW) as usize - 1;
+/// The most header bytes one HTTP/2 message may have, from a client or from a server. The
+/// library's own 16 KB is less than many sites and the browsers on them use.
+pub(crate) const MAX_HEADER_LIST_BYTES: u32 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -69,8 +71,8 @@ impl Target<'_> {
 
 #[derive(Clone)]
 enum Sender {
-    H1(Arc<Mutex<Option<http1::SendRequest<Full<Bytes>>>>>),
-    H2(http2::SendRequest<Full<Bytes>>),
+    H1(Arc<Mutex<Option<http1::SendRequest<ProxyBody>>>>),
+    H2(http2::SendRequest<ProxyBody>),
 }
 
 /// One stream of an HTTP/2 connection, for as long as its response may still be coming.
@@ -224,7 +226,7 @@ impl Conn {
 
     pub(crate) async fn send(
         &mut self,
-        req: Request<Full<Bytes>>,
+        req: Request<ProxyBody>,
     ) -> Result<Response<Incoming>, SendError> {
         let before = self.received.load(Ordering::Acquire);
         let multiplexed = self.version() == Version::HTTP_2;
@@ -582,6 +584,7 @@ where
         let (sender, conn) = http2::Builder::new(TokioExecutor::new())
             .initial_stream_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)
+            .max_header_list_size(MAX_HEADER_LIST_BYTES)
             .handshake(TokioIo::new(io))
             .await
             .map_err(|err| format!("upstream HTTP/2 handshake failed: {err}"))?;
@@ -605,7 +608,8 @@ where
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use http_body_util::BodyExt;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
     use policy::{ActionRisk, PinnedResolver};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::WebPkiClientVerifier;
@@ -730,7 +734,9 @@ mod tests {
                 let mut conn = pool.connect(&target).await.unwrap();
                 let uri = format!("https://localhost:{port}/");
                 let uri = if h2 { uri.as_str() } else { "/" };
-                let request = Request::get(uri).body(Full::new(Bytes::new())).unwrap();
+                let request = Request::get(uri)
+                    .body(crate::relay::full(Bytes::new()))
+                    .unwrap();
                 let Ok(response) = conn.send(request).await else {
                     panic!("no response");
                 };

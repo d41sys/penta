@@ -99,7 +99,8 @@ pub async fn start_dns_catcher(
                 },
             };
             let Some(query) = parse_query(&buf[..len]) else {
-                if len >= 12 {
+                // Only a query is answered, never an answer.
+                if len >= 12 && buf[2] & 0x80 == 0 {
                     let _ = socket
                         .send_to(&error_response(&buf[..len], RCODE_FORMERR), peer)
                         .await;
@@ -307,6 +308,31 @@ mod tests {
         assert_eq!(a.path, "x.abc123.oast.example.com");
         assert_eq!(a.label, "dns");
         assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_queries_are_answered() -> Result<(), Box<dyn std::error::Error>> {
+        let catcher = start_dns_catcher(
+            "127.0.0.1:0",
+            false,
+            "oast.example.com",
+            Ipv4Addr::LOCALHOST,
+            WorkspaceStore::open_in_memory()?,
+            EventBus::new(),
+        )
+        .await?;
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(catcher.listen_addr).await?;
+        // A response, then a query without its question: both only a header.
+        client
+            .send(&[0, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .await?;
+        client.send(&[0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        let mut buf = [0_u8; 512];
+        let n = client.recv(&mut buf).await?;
+        assert_eq!(&buf[..2], &[0, 2], "the response was answered");
+        assert_eq!((n, buf[3] & 0x0F), (12, RCODE_FORMERR));
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use domain::lookup_living_remediation;
 use proxy::active::{AuditIssue, Confidence, InsertionKind};
 use proxy::api_scan::EndpointFinding;
-use proxy::crawler::LeftOutWhy;
+use proxy::crawler::{LeftOut, LeftOutWhy};
 use proxy::scan_report::UntestedReason;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
@@ -826,11 +826,17 @@ enum Skipped {
     NotVisited,
 }
 
+/// What a crawl of either kind left out: those listed, and how many there were.
+fn left_out(detail: &ScanTaskDetail) -> (&[LeftOut], usize) {
+    match (&detail.crawl, &detail.browser) {
+        (Some(report), _) => (&report.left_out, report.left_out_count),
+        (None, Some(report)) => (&report.left_out, report.left_out_count),
+        (None, None) => (&[], 0),
+    }
+}
+
 fn skipped_count(detail: &ScanTaskDetail) -> usize {
-    detail
-        .crawl
-        .as_ref()
-        .map_or(0, |r| r.left_out_count + r.not_visited_count)
+    left_out(detail).1 + detail.crawl.as_ref().map_or(0, |r| r.not_visited_count)
 }
 
 impl Line {
@@ -870,27 +876,22 @@ fn lines_of(detail: &ScanTaskDetail) -> Vec<Line> {
         lines.extend((0..endpoints).map(Line::Endpoint));
     }
     lines.extend((0..detail.folded.len()).map(Line::Folded));
-    if let Some(report) = &detail.crawl {
-        for (list, listed, count) in [
-            (
-                Skipped::NotVisited,
-                report.not_visited.len(),
-                report.not_visited_count,
-            ),
-            (
-                Skipped::LeftOut,
-                report.left_out.len(),
-                report.left_out_count,
-            ),
-        ] {
-            if count == 0 {
-                continue;
-            }
-            lines.extend([Line::SkippedTitle(list, count), Line::SkippedHead(list)]);
-            lines.extend((0..listed).map(|at| Line::Skipped(list, at)));
-            if count > listed {
-                lines.push(Line::SkippedMore(list, count - listed));
-            }
+    let (not_visited, not_visited_count) = detail
+        .crawl
+        .as_ref()
+        .map_or((0, 0), |r| (r.not_visited.len(), r.not_visited_count));
+    let (left, left_count) = left_out(detail);
+    for (list, listed, count) in [
+        (Skipped::NotVisited, not_visited, not_visited_count),
+        (Skipped::LeftOut, left.len(), left_count),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        lines.extend([Line::SkippedTitle(list, count), Line::SkippedHead(list)]);
+        lines.extend((0..listed).map(|at| Line::Skipped(list, at)));
+        if count > listed {
+            lines.push(Line::SkippedMore(list, count - listed));
         }
     }
     let untested = &detail.untested;
@@ -1110,19 +1111,21 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
         }
         Line::SkippedHead(_) => skipped().head(),
         Line::Skipped(list, at) => {
-            let Some((url, why)) = detail.crawl.as_ref().and_then(|report| match list {
-                Skipped::LeftOut => report.left_out.get(at).map(|left| {
+            let found = match list {
+                Skipped::LeftOut => left_out(detail).0.get(at).map(|left| {
                     let why = match left.why {
                         LeftOutWhy::AnotherHost => "scans.left_out.another_host",
                         LeftOutWhy::MaySignOutOrDelete => "scans.left_out.unsafe",
                     };
                     (&left.url, cx.text(why).to_string())
                 }),
-                Skipped::NotVisited => report
-                    .not_visited
-                    .get(at)
+                Skipped::NotVisited => detail
+                    .crawl
+                    .as_ref()
+                    .and_then(|report| report.not_visited.get(at))
                     .map(|left| (&left.url, left.why.clone())),
-            }) else {
+            };
+            let Some((url, why)) = found else {
                 return col();
             };
             let cells = [

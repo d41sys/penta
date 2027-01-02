@@ -1403,6 +1403,51 @@ async fn stopping_everything_ends_a_removal_and_pauses_the_server() -> TestResul
     Ok(())
 }
 
+/// The signed scope ends what is being sent, also a poll or a removal; callbacks are still
+/// fetched afterwards.
+#[tokio::test]
+async fn a_stop_of_what_sends_does_not_end_the_fetching() -> TestResult {
+    if !alone()? {
+        return Ok(());
+    }
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let server = server(&store, &EventBus::new());
+    let _hook = server.pause_at_stop();
+    server.connect(&fake.url(), "").await?;
+    let id = hand_out(&store, &server)?;
+    until("listening", || {
+        standing(&server) == Some(ServerStanding::Listening)
+    })
+    .await?;
+    for (at, removes) in [false, true].into_iter().enumerate() {
+        fake.answer(Answers::VerySlow);
+        let polls = fake.state().polls;
+        let stop = async {
+            let asked = until("the poll under way", || fake.state().polls > polls).await;
+            policy::stop::stop_sending(Duration::from_secs(2)).await;
+            asked
+        };
+        if removes {
+            let (removed, asked) = tokio::join!(server.remove(false), stop);
+            asked?;
+            assert_eq!(removed, Err(ServerTrouble::Stopped));
+        } else {
+            server.ask_now();
+            stop.await?;
+        }
+        fake.answer(Answers::Ctr);
+        fake.called(&id, http(&format!("/after-{at}")));
+        until("the next callback", || hits(&store) == at + 1).await?;
+        until("listening again", || {
+            standing(&server) == Some(ServerStanding::Listening)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 fn overrides(store: &WorkspaceStore, hosts: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
     proxy::ListenerSettings {
         host_overrides: hosts

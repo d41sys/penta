@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use domain::{HeaderList, WorkspaceStore};
+use hyper::Method;
+use hyper::header::{HeaderName, HeaderValue};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -665,6 +667,31 @@ impl RewriteEngine {
         body: &mut Vec<u8>,
         in_scope: bool,
     ) -> Vec<RewriteTraceEntry> {
+        self.request_rules(method, host, path, headers, Some(body), in_scope)
+    }
+
+    /// The actions of [`Self::apply_request`] that leave the body alone, for one that stays
+    /// packed: a pattern for its text would damage it.
+    pub(crate) fn apply_request_head(
+        &self,
+        method: &mut String,
+        host: &str,
+        path: &mut String,
+        headers: &mut HeaderList,
+        in_scope: bool,
+    ) -> Vec<RewriteTraceEntry> {
+        self.request_rules(method, host, path, headers, None, in_scope)
+    }
+
+    fn request_rules(
+        &self,
+        method: &mut String,
+        host: &str,
+        path: &mut String,
+        headers: &mut HeaderList,
+        body: Option<&mut Vec<u8>>,
+        in_scope: bool,
+    ) -> Vec<RewriteTraceEntry> {
         let rules = self
             .rules
             .read()
@@ -672,11 +699,17 @@ impl RewriteEngine {
             .clone();
         let mut trace = Vec::new();
         let vars = self.variables();
+        let head_only = body.is_none();
+        let mut nothing = Vec::new();
+        let body = body.unwrap_or(&mut nothing);
         for rule in &rules {
             if !rule.matches(RewritePhase::Request, method, host, path, None, in_scope) {
                 continue;
             }
             for action in &rule.actions {
+                if head_only && matches!(action, CompiledAction::ReplaceBody(..)) {
+                    continue;
+                }
                 let message = Message {
                     method: &mut *method,
                     path: &mut *path,
@@ -789,7 +822,7 @@ impl RewriteEngine {
     }
 
     /// The status and header actions of [`Self::apply_response`], for a response whose body is
-    /// not here: a body pattern that matches nothing (`$`) would still write one.
+    /// not here or stays packed: a body pattern that matches nothing (`$`) would still write one.
     pub(crate) fn apply_response_head(
         &self,
         method: &str,
@@ -983,7 +1016,7 @@ fn replace_request_line(
     }
     let mut parts = updated.split_whitespace();
     let (new_method, new_path) = (parts.next()?, parts.next()?);
-    if !is_valid_header_name(new_method) || !new_path.starts_with('/') {
+    if Method::from_bytes(new_method.as_bytes()).is_err() || !new_path.starts_with('/') {
         return None;
     }
     *method = new_method.to_string();
@@ -1018,14 +1051,11 @@ fn replace_status_line(
 }
 
 fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b > 0x20 && b < 0x7f && b != b':' && b != b'\r' && b != b'\n')
+    HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
 fn is_valid_header_value(value: &str) -> bool {
-    !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    HeaderValue::from_bytes(value.as_bytes()).is_ok()
 }
 
 fn validate_header_name(rule_id: &str, name: &str) -> Result<(), RewriteError> {
@@ -1033,8 +1063,7 @@ fn validate_header_name(rule_id: &str, name: &str) -> Result<(), RewriteError> {
         return Err(RewriteError::InvalidHeader {
             rule_id: rule_id.to_string(),
             field: "name",
-            reason: "header name must be a non-empty ASCII token without CR/LF/colon/whitespace"
-                .to_string(),
+            reason: format!("'{name}' cannot be the name of a header"),
         });
     }
     Ok(())
@@ -1045,7 +1074,7 @@ fn validate_header_value(rule_id: &str, value: &str) -> Result<(), RewriteError>
         return Err(RewriteError::InvalidHeader {
             rule_id: rule_id.to_string(),
             field: "value",
-            reason: "header value must not contain CR, LF, or NUL bytes".to_string(),
+            reason: "header value must not have a line break or a control character".to_string(),
         });
     }
     Ok(())

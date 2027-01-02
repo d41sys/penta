@@ -198,6 +198,8 @@ pub struct State {
     masks_error: Option<String>,
     /// The first row of each run of differences, in the shown layout, and the one last moved to.
     hunks: Rc<[usize]>,
+    /// Runs of differences in the whole diff, those past the rows drawn too.
+    all_hunks: usize,
     hunk: Option<usize>,
     /// A workspace file's path to add, and whether it is being read.
     file_path: String,
@@ -232,6 +234,7 @@ impl Default for State {
             masks: DiffMasks::default(),
             masks_error: None,
             hunks: Rc::from([]),
+            all_hunks: 0,
             hunk: None,
             file_path: String::new(),
             loading_file: false,
@@ -336,6 +339,7 @@ impl State {
             self.line_marks = Rc::from([]);
             self.row_marks = Rc::from([]);
             self.hunks = Rc::from([]);
+            self.all_hunks = 0;
             return;
         };
         let (lines, rows): (Rc<[DiffLine]>, Rc<[SideBySideRow]>) = if self.mode == DiffMode::Bytes {
@@ -378,6 +382,7 @@ impl State {
                 .collect(),
         };
         self.hunks = hunk_starts(&changed, MAX_RENDERED_DIFF_LINES).into();
+        self.all_hunks = hunk_starts(&changed, usize::MAX).len();
         self.hunk = None;
     }
 
@@ -803,8 +808,35 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
     } else {
         format!("{} {what}", msg.source)
     };
+    let text = with_body_hash(app, msg.record, part, text);
     app.comparer.add(&source, text);
     app.open_pane(act, Pane::Comparer);
+}
+
+/// A binary body shows as words that tell its length only, or as nothing: the hash it is stored
+/// under goes after them, so that two different bodies do not compare as equal.
+fn with_body_hash(app: &App, record: Option<i64>, part: Part, mut text: String) -> String {
+    let unshown = text.ends_with("\n\n")
+        || text
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("[Binary body, "));
+    if !unshown {
+        return text;
+    }
+    let hash = app
+        .host
+        .as_ref()
+        .zip(record)
+        .and_then(|(host, id)| host.store.get_traffic_by_id(id).ok().flatten())
+        .and_then(|record| match part {
+            Part::Request => record.request_blob_hash,
+            Part::Response => record.response_blob_hash,
+        });
+    if let Some(hash) = hash {
+        text.push_str(&format!("\n[stored body {hash}]"));
+    }
+    text
 }
 
 /// Load `part` of both messages and show them: the first as A, the second as B.
@@ -877,11 +909,12 @@ fn add_exchange(app: &mut App, index: usize) {
         app.comparer.loading_exchange = false;
         match result {
             Ok(detail) => {
-                let (payload, what) = if detail.response_text.is_empty() {
-                    (detail.request_text, "request")
+                let (payload, part, what) = if detail.response_text.is_empty() {
+                    (detail.request_text, Part::Request, "request")
                 } else {
-                    (detail.response_text, "response")
+                    (detail.response_text, Part::Response, "response")
                 };
+                let payload = with_body_hash(app, Some(id), part, payload);
                 app.comparer.add(&format!("#{id} {what}"), payload);
                 app.comparer.adding = false;
             }
@@ -1447,7 +1480,7 @@ fn changes_words(words: &Strings, c: &State, computed: &ComputedDiff) -> String 
         let runs = d.ranges.iter().filter(|r| r.op != DiffOp::Equal).count();
         return if runs == 0 { none() } else { count(runs) };
     }
-    match (c.hunks.len(), c.hunk) {
+    match (c.all_hunks, c.hunk) {
         (0, _) => none(),
         (n, Some(at)) => words.format("comparer.change_of", &[("at", &(at + 1)), ("n", &n)]),
         (n, None) => count(n),
@@ -2397,5 +2430,15 @@ mod tests {
         c.add("B", "same".into());
         let computed = c.computed.clone().unwrap();
         assert_eq!(changes_words(&words(), &c, &computed), "No changes");
+    }
+
+    #[test]
+    fn a_difference_past_the_rows_drawn_is_still_counted() {
+        let mut state = State::default();
+        let same = "x\n".repeat(600);
+        state.add("a", same.clone());
+        state.add("b", format!("{same}y\n"));
+        assert!(state.hunks.is_empty());
+        assert_eq!(state.all_hunks, 1);
     }
 }

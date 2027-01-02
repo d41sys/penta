@@ -271,6 +271,73 @@ async fn header_values_outside_ascii_reach_both_sides() -> TestResult {
     Ok(())
 }
 
+/// The head of the HTTP/1 message that comes on `socket`, byte for byte.
+async fn read_head(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await?);
+    }
+    Ok(head)
+}
+
+#[tokio::test]
+async fn header_bytes_that_are_no_text_pass_as_they_came() -> TestResult {
+    const ASKS_UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let has = |head: &[u8], line: &[u8]| {
+        let head = head.to_ascii_lowercase();
+        head.windows(line.len()).any(|at| at == line)
+    };
+    // Held until it is whole, passed on as it arrives, an event stream, and a WebSocket that is
+    // accepted or refused.
+    for (start, upgrade) in [
+        ("302 Found\r\nContent-Length: 0", ""),
+        (
+            "200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 2",
+            "",
+        ),
+        ("200 OK\r\nContent-Type: text/event-stream", ""),
+        (
+            "101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade",
+            ASKS_UPGRADE,
+        ),
+        ("403 Forbidden\r\nContent-Length: 2", ASKS_UPGRADE),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up = listener.local_addr()?;
+        let site = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let asked = read_head(&mut socket).await?;
+            let mut answer = format!("HTTP/1.1 {start}\r\nLocation: /caf").into_bytes();
+            answer.extend_from_slice(b"\xe9\r\n\r\nok");
+            socket.write_all(&answer).await?;
+            socket.shutdown().await?;
+            Ok::<_, std::io::Error>(asked)
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let proxy = proxy_for(up, &store).await?;
+        let mut raw =
+            format!("GET http://{up}/ HTTP/1.1\r\nHost: {up}\r\n{upgrade}X-Name: caf").into_bytes();
+        raw.extend_from_slice(b"\xe9\r\n\r\n");
+        let mut client = TcpStream::connect(proxy.addr).await?;
+        client.write_all(&raw).await?;
+        let got = tokio::time::timeout(STEP, read_head(&mut client)).await??;
+        let said = String::from_utf8_lossy(&got);
+        assert!(has(&got, b"location: /caf\xe9\r\n"), "{said}");
+        let asked = tokio::time::timeout(STEP, site).await???;
+        assert!(has(&asked, b"x-name: caf\xe9\r\n"), "{start}: {asked:?}");
+        drop(client);
+        proxy.shutdown().await;
+        let row = store.list_traffic(1)?.pop().ok_or("no row")?;
+        assert!(
+            row.state_reason
+                .contains("request header x-name is not UTF-8"),
+            "{start}: {}",
+            row.state_reason
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn request_emptied_at_breakpoint_arrives_without_stale_content_length() -> TestResult {
     let (up, mut rx) =

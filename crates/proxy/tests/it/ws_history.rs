@@ -30,6 +30,25 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Stri
     Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
+/// Take the upgrade a client asks for on `socket`.
+async fn upgrade(socket: &mut TcpStream) -> std::io::Result<()> {
+    let head = read_head(socket).await?;
+    let key = head
+        .lines()
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, v)| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    let accept = compute_ws_accept_key(&key);
+    let reply = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    socket.write_all(reply.as_bytes()).await
+}
+
 /// Echo server: replies to every text/binary message with the same payload and reports each
 /// payload it received on `seen`.
 async fn spawn_echo_server() -> std::io::Result<(SocketAddr, mpsc::UnboundedReceiver<Vec<u8>>)> {
@@ -40,23 +59,7 @@ async fn spawn_echo_server() -> std::io::Result<(SocketAddr, mpsc::UnboundedRece
         while let Ok((mut socket, _)) = listener.accept().await {
             let seen_tx = seen_tx.clone();
             tokio::spawn(async move {
-                let Ok(head) = read_head(&mut socket).await else {
-                    return;
-                };
-                let key = head
-                    .lines()
-                    .find_map(|l| {
-                        l.split_once(':')
-                            .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
-                            .map(|(_, v)| v.trim().to_string())
-                    })
-                    .unwrap_or_default();
-                let accept = compute_ws_accept_key(&key);
-                let reply = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
-                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                );
-                if socket.write_all(reply.as_bytes()).await.is_err() {
+                if upgrade(&mut socket).await.is_err() {
                     return;
                 }
                 let mut decoder = WsFrameDecoder::new();
@@ -311,6 +314,73 @@ async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResu
     .await?;
 
     proxy.shutdown().await;
+    Ok(())
+}
+
+/// Open a Repeater connection to a server that sends `sends` once it has a message and then, if
+/// `resets`, resets the connection. Gives what was recorded from the server by the end.
+async fn repeated_to_the_end(
+    sends: Vec<u8>,
+    resets: bool,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0_u8; 1024];
+        if upgrade(&mut socket).await.is_err() || socket.read(&mut buf).await.is_err() {
+            return;
+        }
+        let _ = socket.write_all(&sends).await;
+        if resets {
+            let _ = socket.set_zero_linger();
+            return;
+        }
+        while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    });
+    let blob_dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let session = open_ws_repeater(
+        &WsRepeaterTarget {
+            url: format!("ws://{addr}/"),
+            headers: HeaderList::new(),
+            connect_timeout_ms: 5_000,
+        },
+        &ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        &PinnedResolver::from_system()?,
+        WsRepeaterRecorder {
+            store: store.clone(),
+            blobs: BlobStore::open(blob_dir.path())?,
+            bus: EventBus::new(),
+            source_connection_id: None,
+        },
+    )
+    .await?;
+    session.send(WsOpcode::Text, b"go".to_vec()).await?;
+    eventually(|| (!session.is_open()).then_some(())).await?;
+    Ok(store
+        .list_ws_connection_frames(session.connection_id(), None, 10)?
+        .into_iter()
+        .filter(|f| f.direction == "server_to_client")
+        .map(|f| (f.opcode, f.payload_preview))
+        .collect())
+}
+
+#[tokio::test]
+async fn a_repeater_connection_that_ends_early_says_why() -> TestResult {
+    let mut sends = encode_ws_frame(true, 0, 0x1, None, b"small");
+    sends.extend(encode_ws_frame(true, 0, 0x1, None, &vec![b'a'; 300_000]));
+    let got = repeated_to_the_end(sends, false).await?;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0], ("text".to_string(), "small".to_string()));
+    assert_eq!(got[1].0, proxy::WS_NOTICE_OPCODE);
+    assert!(got[1].1.contains("300000 exceeds limit"), "{got:?}");
+
+    let got = repeated_to_the_end(Vec::new(), true).await?;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("connection was lost"), "{got:?}");
     Ok(())
 }
 

@@ -1014,7 +1014,7 @@ fn store_result(store: &WorkspaceStore, result: &AuthzResult) {
     }
 }
 
-fn is_static(path: &str) -> bool {
+pub(crate) fn is_static(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     path.rsplit_once('.').is_some_and(|(_, ext)| {
         STATIC_EXTENSIONS
@@ -1061,10 +1061,13 @@ fn build_original(blobs: &BlobStore, record: TrafficRecord) -> (ReplayRequest, u
     (request, record.status_code, response_body, record.id)
 }
 
+/// The recorded requests a run checks, newest first. The limit counts only those: what `policy`
+/// or a cut answer leaves out takes no place.
 fn run_records(
     store: &WorkspaceStore,
     spec: &AuthzRunSpec,
     config: &AuthzConfig,
+    policy: &policy::ScopePolicy,
 ) -> Result<Vec<TrafficRecord>, String> {
     let methods = if config.include_unsafe_methods {
         Vec::new()
@@ -1072,12 +1075,13 @@ fn run_records(
         SAFE_METHODS.map(String::from).to_vec()
     };
     let hosts = (!spec.hosts.is_empty()).then(|| spec.hosts.clone());
+    let hide_extensions = STATIC_EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
     let filter = if spec.traffic_ids.is_empty() {
         TrafficQueryFilter {
             hosts,
             tools: vec![TrafficTool::Proxy],
             status_classes: vec![2],
-            hide_extensions: STATIC_EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
+            hide_extensions,
             methods,
             ..TrafficQueryFilter::default()
         }
@@ -1085,28 +1089,42 @@ fn run_records(
         TrafficQueryFilter {
             ids: Some(spec.traffic_ids.clone()),
             hosts,
+            hide_extensions,
             methods,
             ..TrafficQueryFilter::default()
         }
     };
     let limit = spec.limit.clamp(1, MAX_RUN_EXCHANGES);
     let mut out = Vec::new();
+    let mut read = 0;
     while out.len() < limit {
         let page = store
             .query_traffic(
                 &filter,
                 TrafficSort::default(),
                 TrafficPage {
-                    offset: out.len() as u64,
-                    limit: PAGE.min(limit - out.len()),
+                    offset: read,
+                    limit: PAGE,
                 },
             )
             .map_err(|e| e.to_string())?;
         if page.rows.is_empty() {
             break;
         }
-        out.extend(page.rows.into_iter().map(|row| row.record));
+        read += page.rows.len() as u64;
+        out.extend(
+            page.rows
+                .into_iter()
+                .map(|row| row.record)
+                // A replay cannot be compared with part of the original answer.
+                .filter(|r| {
+                    !is_static(&r.path)
+                        && !r.response_body_cut()
+                        && policy.url_in_scope(&record_url(r))
+                }),
+        );
     }
+    out.truncate(limit);
     Ok(out)
 }
 
@@ -1300,13 +1318,13 @@ impl Host {
                 return Err(NOTHING_TO_RUN.to_string());
             }
             let policy = scope.lock().await.for_operator();
-            let raw_records = run_records(&store, &spec, &settings.config)?;
-            let records: Vec<TrafficRecord> = raw_records
-                .into_iter()
-                // A replay cannot be compared with part of the original answer.
-                .filter(|r| !is_static(&r.path) && policy.url_in_scope(&record_url(r)))
-                .filter(|r| !r.response_body_cut())
-                .collect();
+            let records = {
+                let (store, config, policy) =
+                    (store.clone(), settings.config.clone(), policy.clone());
+                tokio::task::spawn_blocking(move || run_records(&store, &spec, &config, &policy))
+                    .await
+                    .map_err(|e| e.to_string())??
+            };
             if records.is_empty() {
                 return Err(NO_HISTORY_MATCH.to_string());
             }
@@ -3083,7 +3101,23 @@ mod tests {
             hosts: Vec::new(),
             limit: 50,
         };
-        let picked = run_records(&host.store, &spec, &AuthzConfig::default()).unwrap();
+        let every_host = policy::ScopePolicy::default().for_operator();
+        let picked = run_records(&host.store, &spec, &AuthzConfig::default(), &every_host).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].path, "/api/orders/1");
+
+        // What the scope keeps out takes no place in the limit, however new it is.
+        for _ in 0..3 {
+            let mut other = mk("GET", "/ping", 200, TrafficTool::Proxy);
+            other.host = "elsewhere.test:443".into();
+            host.store.record_traffic(&other).unwrap();
+        }
+        let one = AuthzRunSpec {
+            limit: 1,
+            ..spec.clone()
+        };
+        let shop = policy::ScopePolicy::new(vec!["shop.test".to_string()], vec![], false);
+        let picked = run_records(&host.store, &one, &AuthzConfig::default(), &shop).unwrap();
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].path, "/api/orders/1");
 
@@ -3094,6 +3128,7 @@ mod tests {
             .list_site_exchanges()
             .unwrap()
             .into_iter()
+            .filter(|row| row.host == "shop.test:443" && !is_static(&row.path))
             .map(|row| Picked {
                 id: row.id,
                 method: row.method,
@@ -3101,10 +3136,10 @@ mod tests {
             })
             .collect();
         for (hosts, limit, left) in [
-            ("", "50", 4),
-            ("", "3", 3),
+            ("", "50", 3),
+            ("", "2", 2),
             ("other.test:443", "50", 0),
-            ("shop.test:443", "50", 4),
+            ("shop.test:443", "50", 3),
         ] {
             let state = State {
                 only: chosen.clone(),
@@ -3120,7 +3155,7 @@ mod tests {
                 hosts: parse_hosts(hosts),
                 limit: state.run_limit(),
             };
-            let run = run_records(&host.store, &spec, &state.saved.config).unwrap();
+            let run = run_records(&host.store, &spec, &state.saved.config, &shop).unwrap();
             assert_eq!((run.len(), state.only_checked()), (left, left), "{hosts}");
         }
 

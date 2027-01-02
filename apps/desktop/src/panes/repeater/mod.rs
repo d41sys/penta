@@ -32,7 +32,7 @@ use weft::kit::{ContextMenuModel, Tone};
 
 use crate::App;
 use crate::host::{Detail, SendSettings};
-use crate::http_text::{parse_request, parse_tagged_request, request_text};
+use crate::http_text::{parse_request, parse_tagged_request, typed_request_text};
 use crate::panes::Pane;
 use crate::panes::editor::view::{DetailView, Mode};
 use crate::panes::editor::{pair, tags};
@@ -415,6 +415,9 @@ pub struct State {
     groups: Vec<groups::TabGroup>,
     /// Closed tabs, the newest last, for Reopen closed tab.
     closed: Vec<Tab>,
+    /// The highest `rep-N` number given out, so that a send still in flight for a closed tab
+    /// never lands in a new one.
+    issued: u64,
     /// The group whose menu is open, and the menu.
     group_menu: ContextMenuModel,
     menu_group: Option<String>,
@@ -480,6 +483,7 @@ impl Default for State {
             active: 0,
             groups: Vec::new(),
             closed: Vec::new(),
+            issued: 1,
             group_menu: ContextMenuModel::default(),
             menu_group: None,
             renaming_group: None,
@@ -528,14 +532,20 @@ impl State {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    /// The number after the highest `rep-N` id (`nextRepTab`).
-    fn next_n(&self) -> u64 {
+    /// The highest `rep-N` number of a tab, open or closed.
+    fn highest_n(&self) -> u64 {
         self.tabs
             .iter()
+            .chain(&self.closed)
             .filter_map(|t| t.id.strip_prefix("rep-")?.parse::<u64>().ok())
             .max()
             .unwrap_or(0)
-            + 1
+    }
+
+    /// The number of a new `rep-N` id: one no tab has had.
+    fn new_n(&mut self) -> u64 {
+        self.issued = self.issued.max(self.highest_n()) + 1;
+        self.issued
     }
 
     fn push_tab(&mut self, tab: Tab) {
@@ -550,7 +560,7 @@ impl State {
             .tab()
             .is_some_and(|t| t.untouched(&self.default_target));
         if !fresh {
-            let tab = Tab::blank(self.next_n(), &self.default_target);
+            let tab = Tab::blank(self.new_n(), &self.default_target);
             self.push_tab(tab);
         }
         if let Some(tab) = self.tab_mut() {
@@ -611,6 +621,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
                         let saved = saved::deserialize(&json);
                         if !saved.tabs.is_empty() {
                             r.tabs = saved.tabs.into_iter().map(tab_of_saved).collect();
+                            r.issued = r.issued.max(r.highest_n());
                             r.groups = saved.groups;
                             groups::normalize(r);
                             r.active = saved
@@ -854,7 +865,7 @@ fn restore_shown(app: &mut App) {
 
 fn new_tab(app: &mut App) {
     let r = &mut app.repeater;
-    let tab = Tab::blank(r.next_n(), &r.default_target);
+    let tab = Tab::blank(r.new_n(), &r.default_target);
     r.push_tab(tab);
     changed(app);
 }
@@ -882,7 +893,7 @@ fn duplicate_tab(app: &mut App, id: &str) {
     let Some(at) = r.tabs.iter().position(|t| t.id == id) else {
         return;
     };
-    let n = r.next_n();
+    let n = r.new_n();
     let src = &r.tabs[at];
     let copy = Tab {
         target: src.target.clone(),
@@ -1293,7 +1304,7 @@ fn import_curl(app: &mut App) {
     let (target, text) = draft_from_request(&req.method, &req.url, &req.headers, &req.body);
     let r = &mut app.repeater;
     r.curl = None;
-    let mut tab = Tab::blank(r.next_n(), &r.default_target);
+    let mut tab = Tab::blank(r.new_n(), &r.default_target);
     tab.target = target;
     // A new tab updates Content-Length, so the text has the one its body needs.
     tab.text = sync_content_length(&text).unwrap_or(text);
@@ -1450,7 +1461,7 @@ fn with_header(
         }
         parsed.headers = headers;
     }
-    Ok(request_text(&parsed))
+    Ok(typed_request_text(&parsed))
 }
 
 /// The active tab's raw request, for find and replace.

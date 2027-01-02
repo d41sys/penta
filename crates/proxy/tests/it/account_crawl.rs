@@ -745,6 +745,8 @@ async fn a_sign_out_address_is_not_fetched_however_it_is_reached() -> TestResult
             "/logout",
             "/account/sign-out",
             "/menu?action=logout",
+            "/menu?page=logout",
+            "/menu?logout",
             "/go",
             "/kept",
         ],

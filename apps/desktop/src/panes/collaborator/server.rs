@@ -112,7 +112,7 @@ fn with_server<F>(
     app.spawn(what(host.callback_server.clone()), |app, _, res| {
         app.collaborator.busy = false;
         done(app, res);
-        poll(app, false, false);
+        poll(app, false);
     });
 }
 

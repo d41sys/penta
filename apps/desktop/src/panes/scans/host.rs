@@ -1189,6 +1189,15 @@ pub(crate) async fn run_task_in_registry(
                             }
                         ),
                     );
+                    if report.left_out_count > 0 {
+                        e.log(
+                            "info",
+                            format!(
+                                "{} address(es) left out: they may sign out or delete",
+                                report.left_out_count
+                            ),
+                        );
+                    }
                     e.browser = Some(report);
                 });
             }
