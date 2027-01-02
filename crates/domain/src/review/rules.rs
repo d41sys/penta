@@ -109,7 +109,267 @@ pub const RULES: &[RuleInfo] = &[
         what: "A line the range removed names an authentication or permission check (isAuthenticated, login_required, authorize and similar) and no added line in the file names it again.",
         limits: "Word list only: a check renamed in the same change is read as removed unless the new name is on the list.",
     },
+    RuleInfo {
+        id: "penta.ci.untrusted-checkout",
+        title: "CI runs a stranger's code with secrets",
+        cwe: "CWE-829",
+        level: Level::Error,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "A workflow started by pull_request_target, workflow_run or issue_comment fetches the code of a pull request, and a later step builds, installs or runs it, or starts an AI agent in it.",
+        limits: "A commit passed on from an earlier step's output is not followed, and what a third-party action runs is not known. A label that has to be set first does not silence it: the code can change after the label.",
+    },
+    RuleInfo {
+        id: "penta.ci.expression-injection",
+        title: "Outsider's text written into a CI script",
+        cwe: "CWE-94",
+        level: Level::Error,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "${{ }} writes a title, body, comment, branch name or commit message into a run step or a github-script, directly or through env, or writes in what an AI agent answered.",
+        limits: "Text passed on through step outputs, files or inputs is not followed. Values an outsider cannot choose freely (numbers, hashes) are not reported.",
+    },
+    RuleInfo {
+        id: "penta.ci.env-injection",
+        title: "Outsider's text sets CI variables",
+        cwe: "CWE-74",
+        level: Level::Error,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "A line writes a variable holding an outsider's text to GITHUB_ENV or GITHUB_PATH.",
+        limits: "Only when both are on one line. A check of the value before it is written is not seen.",
+    },
+    RuleInfo {
+        id: "penta.ci.untrusted-artifact",
+        title: "CI trusts an artifact a stranger made",
+        cwe: "CWE-829",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "A workflow started by workflow_run downloads an artifact of the other run, and a later step runs something or reads a file into the job's variables.",
+        limits: "Whether the step touches the artifact's files is not known, and a check of their content is not seen.",
+    },
+    RuleInfo {
+        id: "penta.ci.broad-permissions",
+        title: "CI token can do more than it needs",
+        cwe: "CWE-250",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "permissions: write-all, or no permissions named in a workflow anyone can start.",
+        limits: "The repository's own default is not known here; if it is read-only, naming nothing is harmless. Whether each named permission is used is not checked.",
+    },
+    RuleInfo {
+        id: "penta.ci.secrets-exposed",
+        title: "CI hands over every secret",
+        cwe: "CWE-522",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "toJSON(secrets), or secrets: inherit in a workflow anyone can start.",
+        limits: "Secrets passed by name are not judged.",
+    },
+    RuleInfo {
+        id: "penta.ci.spoofable-actor",
+        title: "CI trusts whoever acted last",
+        cwe: "CWE-290",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "github.actor is compared with a bot's name in a workflow anyone can start.",
+        limits: "A second check beside it is not weighed.",
+    },
+    RuleInfo {
+        id: "penta.ci.self-hosted-runner",
+        title: "Strangers' jobs on your own machine",
+        cwe: "CWE-284",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "A job with the self-hosted label starts from a pull request or another event a stranger can cause.",
+        limits: "Whether the repository is public, or the machine is thrown away after each job, is not known. A runner named only by other labels is not seen.",
+    },
+    RuleInfo {
+        id: "penta.ci.unpinned-action",
+        title: "Third-party CI code that can change",
+        cwe: "CWE-829",
+        level: Level::Note,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "An action, reusable workflow or image named by a tag or branch, not by a commit hash or digest. Each is told once per file.",
+        limits: "GitHub's own actions are not reported. Whether a pinned commit is a good one is not checked.",
+    },
+    RuleInfo {
+        id: "penta.ci.agent-open-to-anyone",
+        title: "Anyone can start the CI agent",
+        cwe: "CWE-862",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "An AI agent starts on an event a stranger can cause with no check of who did, or a setting lets in people without write access, every bot or fork code.",
+        limits: "Knows the common agents by action name or command. A check inside another action or a script file is not seen.",
+    },
+    RuleInfo {
+        id: "penta.ci.agent-broad-tools",
+        title: "CI agent may run any command",
+        cwe: "CWE-250",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "An AI agent that reads what strangers write is allowed a whole shell, all of git or gh, or runs without asking.",
+        limits: "What an allowed command can be made to do is not worked out, so a narrow list can still be unsafe.",
+    },
+    RuleInfo {
+        id: "penta.ci.agent-untrusted-prompt",
+        title: "Outsider's text in the CI agent's orders",
+        cwe: "CWE-1427",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "A title, body, comment or branch name is written into an AI agent's prompt or arguments.",
+        limits: "Text the agent fetches by itself is as untrusted and is not reported.",
+    },
+    RuleInfo {
+        id: "penta.ci.agent-leaks-secrets",
+        title: "CI agent's secrets can leak",
+        cwe: "CWE-532",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "GitHub Actions",
+        what: "The agent's full output goes to the log, or the commands it runs keep the step's secrets.",
+        limits: "Only the switches of Claude Code are known.",
+    },
+    RuleInfo {
+        id: "penta.agent.command-on-open",
+        title: "Command that starts with the folder",
+        cwe: "CWE-829",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "Agent and editor settings",
+        what: "A hook, key helper or status line of a coding agent, or an editor task, runs a command for whoever opens the folder. Error when it downloads and runs code or reads keys, warning when it uses the network or fetches packages, note otherwise.",
+        limits: "The script a command starts is not read. Settings in TOML or YAML are not covered.",
+    },
+    RuleInfo {
+        id: "penta.agent.key-redirect",
+        title: "Model key sent to another server",
+        cwe: "CWE-522",
+        level: Level::Error,
+        kind: RuleKind::Config,
+        languages: "Agent settings",
+        what: "The folder's settings point the agent at a model address of their own, which gets the key and everything the agent reads.",
+        limits: "A gateway your team runs looks the same; dismiss it if the address is yours.",
+    },
+    RuleInfo {
+        id: "penta.agent.runs-without-asking",
+        title: "Agent runs without asking",
+        cwe: "CWE-250",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "Agent and editor settings",
+        what: "The folder's settings let an agent run any command, use every tool or start every server without asking.",
+        limits: "Only the widest grants are reported, not a narrow one that can be abused.",
+    },
+    RuleInfo {
+        id: "penta.agent.mcp-server",
+        title: "Unsafe tool server",
+        cwe: "CWE-829",
+        level: Level::Warning,
+        kind: RuleKind::Config,
+        languages: "MCP settings",
+        what: "An MCP server fetched by a name whose content can change, started through a shell, or reached over plain HTTP.",
+        limits: "What the server does is not checked.",
+    },
+    RuleInfo {
+        id: "penta.agent.hidden-instruction",
+        title: "Hidden orders for an agent",
+        cwe: "CWE-1427",
+        level: Level::Error,
+        kind: RuleKind::Config,
+        languages: "CLAUDE.md, AGENTS.md, rules, skills",
+        what: "A file agents take orders from holds text a person does not see (invisible characters, orders in an HTML comment) or phrases that turn an agent against its user.",
+        limits: "Known tricks only: a plainly worded harmful order is not recognised.",
+    },
 ];
+
+/// Where a finding is: lines and columns from 1, a column counting characters.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub line: usize,
+    col: usize,
+    end_line: usize,
+    end_col: usize,
+}
+
+impl Span {
+    /// `width` characters of one line.
+    pub(super) fn on_line(line: usize, col: usize, width: usize) -> Self {
+        Self {
+            line,
+            col,
+            end_line: line,
+            end_col: col + width,
+        }
+    }
+}
+
+/// A finding of a rule in [`RULES`], without its fingerprint; `None` for a rule not there.
+pub(super) fn builtin(rule: &str, file: &str, at: Span, message: String) -> Option<ReviewFinding> {
+    let info = super::rule_info(rule)?;
+    Some(ReviewFinding {
+        fingerprint: String::new(),
+        rule_id: rule.to_string(),
+        level: info.level,
+        cwe: Some(info.cwe.to_string()),
+        message,
+        file: file.to_string(),
+        line: to_u32(at.line),
+        col: to_u32(at.col),
+        end_line: to_u32(at.end_line),
+        end_col: to_u32(at.end_col),
+        trace: Vec::new(),
+        engine: Engine::Builtin,
+        tool: String::new(),
+        in_diff: false,
+        partial_fingerprints: BTreeMap::new(),
+        suppression: None,
+        group: None,
+    })
+}
+
+static URL_PASSWORD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"://[^/\s@"']+@"#).ok());
+static USER_FLAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"((?:^|\s)(?:-[a-zA-Z]*u|--user|--proxy-user)(?:\s+|=)?["']?[^\s"':]*:)[^\s"']+"#)
+        .ok()
+});
+static SECRET_FLAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)((?:^|\s)--(?:password|passwd|pass|token|secret|api-?key)(?:\s+|=)|"#,
+        r#"\bmysql(?:dump|admin)?\s(?:[^|;&]*\s)?-p)["']?[^\s"']+"#,
+    ))
+    .ok()
+});
+
+/// What a finding quotes of a line, in at most `most` characters. A password in a URL or
+/// after a flag for one is left out, and a cut is made between words: half a key is not recognised as one.
+pub(super) fn quoted(text: &str, most: usize) -> String {
+    let mut text = text.trim().to_string();
+    for (pattern, with) in [
+        (&URL_PASSWORD, "://***@"),
+        (&USER_FLAG, "${1}***"),
+        (&SECRET_FLAG, "${1}***"),
+    ] {
+        if let Some(re) = pattern.as_ref() {
+            text = re.replace_all(&text, with).into_owned();
+        }
+    }
+    if let Some((end, _)) = text.char_indices().nth(most) {
+        let end = text[..end].rfind(char::is_whitespace).unwrap_or(0);
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
 
 /// Where a line and column are, for a text kept as one string.
 pub(super) struct LineIndex<'a> {
@@ -244,7 +504,7 @@ fn never(_: &str, _: &str) -> bool {
     false
 }
 
-fn placeholder(_: &str, value: &str) -> bool {
+pub(super) fn placeholder(_: &str, value: &str) -> bool {
     let v = value.to_ascii_lowercase();
     const WORDS: [&str; 17] = [
         "changeme",
@@ -391,28 +651,13 @@ pub(super) fn scan_patterns(file: &str, text: &str) -> Vec<ReviewFinding> {
             }
             let (line, col) = index.pos(whole.start());
             let (end_line, end_col) = index.pos(whole.end());
-            let Some(info) = super::rule_info(rule.rule) else {
-                continue;
+            let at = Span {
+                line: line as usize,
+                col: col as usize,
+                end_line: end_line as usize,
+                end_col: end_col as usize,
             };
-            out.push(ReviewFinding {
-                fingerprint: String::new(),
-                rule_id: rule.rule.to_string(),
-                level: info.level,
-                cwe: Some(info.cwe.to_string()),
-                message: rule.message.to_string(),
-                file: file.to_string(),
-                line,
-                col,
-                end_line,
-                end_col,
-                trace: Vec::new(),
-                engine: Engine::Builtin,
-                tool: String::new(),
-                in_diff: false,
-                partial_fingerprints: BTreeMap::new(),
-                suppression: None,
-                group: None,
-            });
+            out.extend(builtin(rule.rule, file, at, rule.message.to_string()));
         }
     }
     out
