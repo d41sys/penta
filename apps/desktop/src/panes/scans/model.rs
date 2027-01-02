@@ -869,7 +869,7 @@ pub fn upsert_task(tasks: &mut Vec<ScanTaskSummary>, next: ScanTaskSummary) {
     }
 }
 
-/// Parse seed URLs, one a line: a comma can be part of a URL.
+/// Parse seed URLs, one a line: a comma can be part of a URL, but two URLs on a line are refused.
 /// Prepends `https://` if no scheme is given; accepts only `http://` and `https://` with a host.
 pub fn parse_seeds(text: &str) -> (Vec<String>, Vec<String>) {
     let mut seeds = Vec::new();
@@ -879,6 +879,10 @@ pub fn parse_seeds(text: &str) -> (Vec<String>, Vec<String>) {
     for raw in text.lines() {
         let entry = raw.trim();
         if entry.is_empty() {
+            continue;
+        }
+        if entry.contains(",http://") || entry.contains(",https://") {
+            rejected.push(entry.to_string());
             continue;
         }
         let candidate = if has_scheme(entry) {

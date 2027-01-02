@@ -1241,7 +1241,7 @@ mod tests {
     #[test]
     fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
         let (seeds, rejected) = parse_seeds(
-            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app\nhttps://a.test/x?ids=1,2\r\nftp://bad.test/file\nnot a url\na.test,b.test",
+            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app\nhttps://a.test/x?ids=1,2\r\nftp://bad.test/file\nnot a url\na.test,b.test\nhttps://c.test/,https://d.test/",
         );
         assert_eq!(
             seeds,
@@ -1253,7 +1253,12 @@ mod tests {
         );
         assert_eq!(
             rejected,
-            vec!["ftp://bad.test/file", "not a url", "a.test,b.test"]
+            vec![
+                "ftp://bad.test/file",
+                "not a url",
+                "a.test,b.test",
+                "https://c.test/,https://d.test/"
+            ]
         );
         assert_eq!(
             parse_traffic_ids("#12, 15-20\n12 -3,7"),

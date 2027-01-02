@@ -312,6 +312,7 @@ fn finish(report: &AiProbeReport, say: &impl Fn(String)) -> Result<(), String> {
         ScanEnding::BudgetSpent => {
             return Err(format!("the limit of {sent} requests was reached"));
         }
+        ScanEnding::Halted { halt } => return Err(format!("ended early: {halt}")),
         ScanEnding::HistoryFailed { reason } | ScanEnding::Refused { reason } => {
             return Err(printable(reason));
         }
