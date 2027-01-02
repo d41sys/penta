@@ -5,6 +5,7 @@
 pub mod abuse_control;
 pub mod active;
 pub mod alerts;
+mod answer;
 pub mod api_audit;
 pub mod api_import;
 pub mod api_map;
@@ -128,6 +129,7 @@ pub use abuse_control::{
     default_ace_block_body_markers, default_ace_block_statuses, redact_ace_target_url,
     run_abuse_control_test, run_abuse_control_test_with_pacer,
 };
+pub use answer::{AnswerBody, MAX_RULE_BODY_BYTES};
 pub use api_audit::{
     API4_ARRAY_ITEM_THRESHOLD, API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditFinding,
     ApiAuditSeverity, ApiExchange, ApiProbeConfig, ApiProbeReport, DEFAULT_API_PROBE_TIMEOUT_MS,
@@ -1353,6 +1355,39 @@ async fn forward_http_exchange(
         }
     }
 
+    // "Only in-scope items" is decided once per exchange, on the URL the client asked for, and
+    // only a declared scope counts: an empty one would otherwise let such a rule (an injected
+    // token, say) reach every host.
+    let scheme_str = if upstream_tls { "https" } else { "http" };
+    let rewrite_in_scope = initial_policy
+        .url_in_declared_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
+        && asked.all_urls(scheme_str, &path_and_query, |url| {
+            initial_policy.url_in_declared_scope(url)
+        });
+    // A rule may answer in the server's place: before its name is looked up or anything is sent.
+    // Not the crawler: what it finds is said of the site.
+    if !state.from_crawler
+        && let Some(answer) =
+            rewrite.answer(&method_str, &host_port, &path_and_query, rewrite_in_scope)
+    {
+        let in_scope = |url: &str| initial_policy.url_in_scope(url);
+        let record = !state.passthrough_out_of_scope
+            || (in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
+                && asked.all_urls(scheme_str, &path_and_query, in_scope));
+        let asked = answer::Asked {
+            scheme: scheme_str,
+            host,
+            port,
+            host_port,
+            method: method_str,
+            path_and_query,
+            headers: req_headers,
+            record,
+        };
+        let controls = (pipeline, initial_policy);
+        return answer::give(req, state, controls, answer, asked, in_flight).await;
+    }
+
     let risk_of = |method: &str| match method {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
@@ -1487,15 +1522,7 @@ async fn forward_http_exchange(
         }
     };
 
-    // 1. Request-phase compiled rewrite rules. "Only in-scope items" is decided once per
-    // exchange, on the URL the client asked for, and only a declared scope counts: an empty
-    // one would otherwise let such a rule (an injected token, say) reach every host.
-    let scheme_str = if upstream_tls { "https" } else { "http" };
-    let rewrite_in_scope = initial_policy
-        .url_in_declared_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
-        && asked.all_urls(scheme_str, &path_and_query, |url| {
-            initial_policy.url_in_declared_scope(url)
-        });
+    // 1. Request-phase compiled rewrite rules.
     // A body rule reads the plain bytes, so a compressed request is unpacked for it.
     if req_headers.contains("content-encoding")
         && rewrite.request_body_rule_applies(
@@ -2092,6 +2119,7 @@ async fn forward_http_exchange(
             tool: traffic_tool(state.from_crawler),
             http_version,
             edited,
+            answered_here: false,
             remote_ip,
             upstream_cert_error,
             notes,
@@ -2288,6 +2316,7 @@ async fn forward_http_exchange(
             tool: traffic_tool(state.from_crawler),
             http_version,
             edited,
+            answered_here: false,
             remote_ip,
             upstream_cert_error,
             notes,
@@ -2470,6 +2499,7 @@ async fn forward_http_exchange(
         tool: traffic_tool(state.from_crawler),
         http_version,
         edited,
+        answered_here: false,
         remote_ip,
         upstream_cert_error,
         response_cut: cut.is_some(),

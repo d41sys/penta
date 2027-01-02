@@ -104,6 +104,7 @@ pub(crate) fn tested_by<'a>(
     for id in ids {
         exchanges.extend(store.get_traffic_by_id(id)?.filter(|exchange| {
             exchange.state == TrafficState::Complete
+                && !exchange.answered_by_penta()
                 && (surfaces.is_empty() || surfaces.iter().any(|s| s.was_reached_by(exchange)))
         }));
     }
@@ -164,10 +165,15 @@ pub(crate) fn check_coverage(
     // A cut answer shows that something is there, never that it is not.
     let finds = claim.outcome == CoverageOutcome::Reported;
     cited.retain(|exchange| {
-        exchange.state == TrafficState::Complete && (finds || !exchange.response_body_cut())
+        exchange.state == TrafficState::Complete
+            && !exchange.answered_by_penta()
+            && (finds || !exchange.response_body_cut())
     });
     if cited.is_empty() {
-        return Err("none of the exchanges got a response, so they show nothing".to_string());
+        return Err(
+            "none of the exchanges got a response from the server, so they show nothing"
+                .to_string(),
+        );
     }
     for target in targets(claim.surface) {
         if !cited.iter().any(|exchange| target.was_reached_by(exchange)) {
@@ -228,6 +234,7 @@ pub(crate) fn record_claim(
     for id in ids {
         let Some(exchange) = store.get_traffic_by_id(id)?.filter(|exchange| {
             exchange.state == TrafficState::Complete
+                && !exchange.answered_by_penta()
                 && !(clean && exchange.response_body_cut())
                 && surfaces.iter().any(|s| s.was_reached_by(exchange))
         }) else {
@@ -486,6 +493,20 @@ mod tests {
         for outcome in [CoverageOutcome::NoIssueFound, CoverageOutcome::RuledOut] {
             assert!(check_coverage(&store, &claim("/api", outcome, vec![cut])).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_of_pentas_own_shows_nothing_of_the_site() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let ours = store.record_traffic(&TrafficRecord {
+            state_reason: format!("{}: rule 'Forged'", domain::ANSWERED_REASON),
+            ..exchange("GET", "a.example", "/api", TrafficState::Complete)
+        })?;
+        let claim = claim("/api", CoverageOutcome::NoIssueFound, vec![ours]);
+        assert!(check_coverage(&store, &claim).is_err());
+        record(&store, &claim, "XSS")?;
+        assert!(store.tries()?.is_empty());
         Ok(())
     }
 

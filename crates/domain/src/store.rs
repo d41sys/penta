@@ -43,9 +43,9 @@ mod traffic_values;
 mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass, ScopeCheck, SiteExchange,
-    TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    ANSWERED_REASON, CAPTURE_CUT_REASON, CUT_BODY_REASON, MAX_SORTED_BY_VALUE, MimeClass,
+    ScopeCheck, SiteExchange, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow,
+    TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 pub use traffic_values::{
     CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, MAX_RULE_BYTES, Message,
@@ -1365,6 +1365,12 @@ impl TrafficRecord {
         [CUT_BODY_REASON, CAPTURE_CUT_REASON]
             .iter()
             .any(|reason| self.state_reason.contains(reason))
+    }
+
+    /// A rule of Penta's gave this answer: no server was asked, so it says nothing of the site.
+    #[must_use]
+    pub fn answered_by_penta(&self) -> bool {
+        self.state_reason.starts_with(ANSWERED_REASON)
     }
 
     /// Take from a login step's row what an agent is not shown: its headers and bodies. The
