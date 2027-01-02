@@ -37,13 +37,13 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Changed
 
-- `penta-cli protect vault audit-verify` checks the workspace's own log and notices entries cut from its end, and `audit-export` writes it to a file.
-- What you do in the vault is kept in the workspace's audit log.
 - **A scan that got no answer ends Incomplete.** API scan, content discovery and smuggling probes said Finished when the server did not answer. What got no answer, or was not sent, is now listed as not tested. Content discovery reports nothing in a directory where it cannot learn what a missing page looks like.
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
 - A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
 - The plugin list, in the app and in `penta-cli plugin list`, `plugin search` and `suite list`, says whether it is signed, says why when it cannot be read, and leaves out a plugin whose files differ from the list.
+- `penta-cli protect vault audit-verify` checks the workspace's own log and notices entries cut from its end, and `audit-export` writes it to a file.
+- What you do in the vault is kept in the workspace's audit log.
 - **The same flaw on two ports of one host is two findings.** `:3000` and `:8080` are two applications; before, the second was merged into the first. A finding you already have keeps its verdict, notes and evidence on the port it was found on. A code host that reads Penta's SARIF may reopen the alert of such a finding once, and an alert you dismissed there for an old finding on another port may cover the new finding on the default port. An older Penta cannot open a workspace this version has opened.
 - **A range in Code review is what the head changed since it left the base.** Commits the base got meanwhile no longer show up backwards, as checks your branch removed. Leave Head empty to review the files as they are now, new ones included.
 
