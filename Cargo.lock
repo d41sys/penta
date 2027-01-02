@@ -1335,6 +1335,7 @@ dependencies = [
  "re",
  "remote",
  "rusqlite",
+ "serde",
  "serde_json",
  "settings",
  "tar",
