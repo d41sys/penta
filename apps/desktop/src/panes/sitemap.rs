@@ -28,6 +28,7 @@ use crate::panes::{Pane, history, issues, repeater, scope};
 use ui::theme;
 use ui::{self, FadeScroll, Kind, Tokens, grid, space};
 
+mod compare;
 mod js;
 
 const TOOLBAR: &str = "sitemap-toolbar";
@@ -105,6 +106,12 @@ pub struct SiteMapRow {
     /// Findings and passive alerts (not yet promoted) raised on this exchange.
     pub findings: u32,
     pub mime: Mime,
+    /// How long the response's body is.
+    pub size: Option<u64>,
+    /// The account whose browser sent it, or empty.
+    pub account: String,
+    /// A rule of Penta's gave the answer, not the server.
+    pub answered_by_penta: bool,
 }
 
 /// The response's kind, by its `Content-Type`, as the Filter popover groups it.
@@ -340,6 +347,9 @@ impl Host {
                             status_code: record.status_code,
                             tool: record.tool,
                             mime: record.mime_type.map_or(Mime::Other, Mime::from),
+                            size: record.response_length,
+                            account: record.account,
+                            answered_by_penta: record.answered_by_penta,
                         }
                     })
                     .collect();
@@ -808,6 +818,8 @@ enum Section {
     #[default]
     Requests,
     Javascript,
+    /// Two accounts or two spans of dates, held against each other.
+    Compare,
 }
 
 /// The popover panel open, at most one.
@@ -844,7 +856,9 @@ impl Exchange {
 pub struct State {
     section: Section,
     js: js::State,
-    rows: Vec<SiteMapRow>,
+    compare: compare::State,
+    /// Shared with the comparison, which reads them off the UI thread.
+    rows: Arc<Vec<SiteMapRow>>,
     rows_by_id: HashMap<i64, usize>,
     /// Issues per host name, as Issues › Found counts them.
     host_issues: HashMap<String, usize>,
@@ -885,7 +899,8 @@ impl Default for State {
         Self {
             section: Section::default(),
             js: js::State::default(),
-            rows: Vec::new(),
+            compare: compare::State::default(),
+            rows: Arc::default(),
             rows_by_id: HashMap::new(),
             host_issues: HashMap::new(),
             tree: Vec::new(),
@@ -946,25 +961,26 @@ impl State {
         }
         if !same_shape || known != self.rows.len() {
             self.rows_by_id = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-            self.rows = rows;
+            self.rows = Arc::new(rows);
             self.rebuild_tree();
             return;
         }
         let mut rows: Vec<Option<SiteMapRow>> = rows.into_iter().map(Some).collect();
+        let held = Arc::make_mut(&mut self.rows);
         let mut touched = Vec::new();
         for (i, at) in changed {
             if let Some(r) = rows[at].take() {
-                self.rows[i] = r;
+                held[i] = r;
                 touched.push(i);
             }
         }
         for at in fresh {
             if let Some(r) = rows[at].take() {
-                self.rows_by_id.insert(r.id, self.rows.len());
+                self.rows_by_id.insert(r.id, held.len());
                 if keeps(&r, &self.filter, &needle) {
                     insert_row(&mut self.tree, &r);
                 }
-                self.rows.push(r);
+                held.push(r);
             }
         }
         for i in touched {
@@ -1005,6 +1021,10 @@ impl State {
         self.section == Section::Javascript
     }
 
+    fn on_compare(&self) -> bool {
+        self.section == Section::Compare
+    }
+
     /// The chosen node's host, as `scheme://host[:port]`.
     fn selected_origin(&self) -> Option<String> {
         self.selected_node()
@@ -1033,6 +1053,9 @@ impl State {
         if self.on_javascript() {
             self.selected_node()?;
             return self.js.exchange();
+        }
+        if self.on_compare() {
+            return self.compare.exchange();
         }
         let id = self.selected_exchange?;
         subtree_ids(self.selected_node()?)
@@ -1103,6 +1126,7 @@ fn reload(app: &mut App) {
                 s.apply_rows(rows);
                 load_chosen(app);
                 js::refresh(app);
+                compare::refresh(app);
             }
             Err(e) => {
                 app.sitemap.load_error = Some(e);
@@ -1242,11 +1266,12 @@ fn delete_host(app: &mut App, key: &str) {
     });
 }
 
-/// The part beside the tree shows the chosen node's requests, or what its host's JavaScript
-/// says.
+/// The part beside the tree shows the chosen node's requests, what its host's JavaScript says,
+/// or how two sides saw it.
 fn show_section(app: &mut App, section: Section) {
     app.sitemap.section = section;
     js::refresh(app);
+    compare::refresh(app);
     load_chosen(app);
 }
 
@@ -1298,6 +1323,7 @@ fn select_node(app: &mut App, key: String) {
     app.sitemap.selected_exchange = None;
     load_chosen(app);
     js::open(app);
+    compare::refresh(app);
 }
 
 fn select_exchange(app: &mut App, id: i64) {
@@ -1309,6 +1335,7 @@ fn select_exchange(app: &mut App, id: i64) {
 fn hide_exchange(app: &mut App, _act: &mut Act) {
     app.sitemap.selected_exchange = None;
     app.sitemap.js.chosen = None;
+    app.sitemap.compare.close();
     load_chosen(app);
 }
 
@@ -1348,6 +1375,7 @@ fn edit_filter(app: &mut App, f: impl FnOnce(&mut MapFilter)) {
     f(&mut app.sitemap.filter);
     app.sitemap.rebuild_tree();
     load_chosen(app);
+    compare::refresh(app);
 }
 
 fn toggle_in<T: PartialEq>(list: &mut Vec<T>, v: T) {
@@ -2050,7 +2078,12 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let mut bar = ui::header_tools(TOOLBAR);
     if !s.rows.is_empty() || !s.filter.text.is_empty() || s.filter.active() > 0 {
         let filter = (s.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
-        let labels = ["sitemap.requests", "sitemap.js.title"].map(|key| cx.text(key));
+        let labels = [
+            "sitemap.requests",
+            "sitemap.js.title",
+            "sitemap.compare.title",
+        ]
+        .map(|key| cx.text(key));
         let tk = Tokens::of(cx.theme());
         let labels_w = labels
             .iter()
@@ -2059,12 +2092,12 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             + 2.0 * space::XXS;
         let switch = ui::segmented("sitemap-view", cx.text("sitemap.show"), labels)
             .chrome()
-            .selected(Some(usize::from(s.on_javascript())))
+            .selected(Some(s.section as usize))
             .on_select(|app: &mut App, _, i| {
-                let section = if i == 0 {
-                    Section::Requests
-                } else {
-                    Section::Javascript
+                let section = match i {
+                    0 => Section::Requests,
+                    1 => Section::Javascript,
+                    _ => Section::Compare,
                 };
                 show_section(app, section);
             })
@@ -2171,14 +2204,18 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
     .bounds(0.05, 0.95);
     let right_w = split.layout().second.0;
-    let top = |width: f32| {
-        if s.on_javascript() {
-            js::part(app, cx, width)
-        } else {
-            requests_part(app, cx, width)
-        }
+    let top = |width: f32| match s.section {
+        Section::Requests => requests_part(app, cx, width),
+        Section::Javascript => js::part(app, cx, width),
+        Section::Compare => compare::part(app, cx, width),
     };
     let right = if s.chosen_exchange().is_some() {
+        let least_h = if s.section == Section::Compare {
+            // Some of a low window is left to the messages.
+            compare::LEAST_H.min(0.65 * split.layout().second.1)
+        } else {
+            0.0
+        };
         ui::split(
             "sitemap-right-split",
             cx.text("sitemap.resize_requests"),
@@ -2187,6 +2224,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8)
+        .min(least_h, 120.0)
         .build(cx, top(right_w), exchange_pair(app, cx, right_w), |app| {
             &mut app.sitemap.requests_ratio
         })
@@ -2232,6 +2270,9 @@ mod tests {
                 in_scope: true,
                 findings: 0,
                 mime: Mime::Json,
+                size: None,
+                account: String::new(),
+                answered_by_penta: false,
             })
             .collect();
         let started = std::time::Instant::now();
@@ -2309,6 +2350,9 @@ mod tests {
             in_scope,
             findings,
             mime: Mime::Html,
+            size: None,
+            account: String::new(),
+            answered_by_penta: false,
         }
     }
 
