@@ -90,7 +90,7 @@ pub enum UntestedReason {
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
