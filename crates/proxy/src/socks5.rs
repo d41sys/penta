@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use crate::ProxyError;
 use crate::dial;
-use crate::listener_task::ListenerTask;
+use crate::listener_task::{ListenerTask, STOPPED, Stopped};
 use crate::reach::{TimedStream, WaitedTooLong};
 use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::timeout;
 
 pub const DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,6 +48,9 @@ pub struct RunningSocks5Proxy {
     scope: Arc<RwLock<Arc<ScopePolicy>>>,
     upstream: Arc<RwLock<Arc<Upstream>>>,
     listening: ListenerTask,
+    /// What is open ends when this is gone.
+    running: Option<watch::Sender<()>>,
+    stopped: Stopped,
 }
 
 impl RunningSocks5Proxy {
@@ -71,9 +74,12 @@ impl RunningSocks5Proxy {
         Ok(())
     }
 
-    /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    /// Stop listening and wait until the socket is closed, so its port can be bound again. What
+    /// is open ends, as no change of the scope would reach it any more.
     pub async fn shutdown(&mut self) {
+        self.running = None;
         self.listening.stop().await;
+        self.stopped.relays_ended().await;
     }
 }
 
@@ -117,6 +123,8 @@ pub async fn start_socks5_proxy_with_config(
     let scope = Arc::new(RwLock::new(scope));
     let scope_now = Arc::clone(&scope);
 
+    let (running, stopped) = Stopped::new();
+    let following = stopped.clone();
     let (tx, mut rx) = oneshot::channel::<()>();
     let connections_total = Arc::new(AtomicU64::new(0));
     let conn_counter = Arc::clone(&connections_total);
@@ -140,6 +148,7 @@ pub async fn start_socks5_proxy_with_config(
                         Arc::clone(&current.read().unwrap_or_else(PoisonError::into_inner));
                     let ev_bus = bus.clone();
                     let counter = Arc::clone(&conn_counter);
+                    let stopped = following.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let _ = handle_socks5_client(
@@ -147,7 +156,7 @@ pub async fn start_socks5_proxy_with_config(
                             scope,
                             shared_resolver,
                             shared_upstream,
-                            ev_bus,
+                            (ev_bus, stopped),
                             counter,
                             config,
                         )
@@ -164,6 +173,8 @@ pub async fn start_socks5_proxy_with_config(
         scope,
         upstream,
         listening: ListenerTask::new(tx, task),
+        running: Some(running),
+        stopped,
     })
 }
 
@@ -280,7 +291,7 @@ async fn handle_socks5_client(
     scope: Arc<RwLock<Arc<ScopePolicy>>>,
     resolver: Arc<PinnedResolver>,
     upstream: Arc<Upstream>,
-    bus: EventBus,
+    (bus, stopped): (EventBus, Stopped),
     counter: Arc<AtomicU64>,
     config: Socks5Config,
 ) -> Result<(), std::io::Error> {
@@ -288,6 +299,9 @@ async fn handle_socks5_client(
         Ok(Ok(Some(pair))) => pair,
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(()),
     };
+    if stopped.is_now() {
+        return Ok(());
+    }
     let (host, port) = target;
     let scope_now = || Arc::clone(&scope.read().unwrap_or_else(PoisonError::into_inner));
     let policy = scope_now();
@@ -341,6 +355,7 @@ async fn handle_socks5_client(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
         .await?;
 
+    let _relay = stopped.relay();
     let opened = route.opened();
     let target = opened.target();
     let no_longer_allowed = policy::until_refused(|| opened.no_longer_allowed(&scope_now(), false));
@@ -355,6 +370,7 @@ async fn handle_socks5_client(
             }
         },
         reason = no_longer_allowed => format!("SOCKS5 closed {target}: {reason}"),
+        () = stopped.wait() => format!("SOCKS5 closed {target}: {STOPPED}"),
     };
     bus.publish(Actor::System, EventKind::TrafficExchangeCaptured, ended);
     Ok(())

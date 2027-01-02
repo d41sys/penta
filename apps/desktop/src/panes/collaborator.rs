@@ -1764,15 +1764,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 &[("n", &shown), ("total", &all.len())],
             )
         };
-        let dropped = s.snapshot.as_ref().map_or(0, |sn| sn.dropped);
-        let count = if dropped > 0 {
-            cx.format(
-                "collaborator.count.not_kept",
-                &[("count", &count), ("n", &dropped)],
-            )
-        } else {
-            count
-        };
         let panel = (s.panel == Panel::Filter).then(|| kinds_panel(app, cx));
         bar = bar
             .search(
@@ -2959,17 +2950,38 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     let selected = s
         .selected_interaction_id
         .and_then(|id| visible.iter().copied().find(|i| i.record.id == id));
-    let region = |body: El<App>| {
+    let part_of = |body: Vec<El<App>>| {
         ui::part("collaborator-interactions")
-            .body([body])
+            .body(body)
             .build(cx.theme())
             .w_full()
             .h_full()
     };
+    let region = |body: El<App>| part_of(vec![body]);
+
+    let dropped = s.snapshot.as_ref().map_or(0, |sn| sn.dropped);
+    // Under the rows, where it is in sight however narrow the pane and long the list.
+    let not_kept = (dropped > 0).then(|| {
+        let words = cx.plural(
+            "collaborator.list.not_kept",
+            dropped as f64,
+            &[("n", &dropped)],
+        );
+        let clear = ui::button(
+            cx,
+            "collaborator-not-kept-clear",
+            cx.text("collaborator.clear_view"),
+            Kind::Quiet,
+        )
+        .disabled(s.busy)
+        .on_press(|app: &mut App, _| clear_view(app))
+        .build(cx);
+        ui::tool::note(cx, "collaborator-not-kept", &words, Some(clear))
+    });
 
     if visible.is_empty() {
         if !all.is_empty() {
-            return region(ui::empty_state(
+            let none = ui::empty_state(
                 cx,
                 "collaborator-interactions-empty",
                 cx.text("collaborator.empty.no_match"),
@@ -2987,7 +2999,8 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                     })
                     .build(cx),
                 ),
-            ));
+            );
+            return part_of(std::iter::once(none).chain(not_kept).collect());
         }
         let running = s.snapshot.as_ref().is_some_and(|sn| sn.status.listens());
         let action = (!running).then(|| {
@@ -3078,7 +3091,11 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 .on_press(move |app: &mut App| origin::choose(app, id))
         })
         .collect();
-    let list = region(table.list(cx, "collaborator-hits", "collaborator-hit-rows", rows, None));
+    let list = part_of(
+        std::iter::once(table.list(cx, "collaborator-hits", "collaborator-hit-rows", rows, None))
+            .chain(not_kept)
+            .collect(),
+    );
     let Some(hit) = selected else {
         return list;
     };
