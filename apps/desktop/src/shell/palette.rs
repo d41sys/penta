@@ -1969,6 +1969,8 @@ pub(super) fn covered(app: &App) -> bool {
         || app.palette.is_open()
         || app.scope.open
         || app.message.results.is_some()
+        || app.message.page.is_some()
+        || app.tag_preview.is_some()
         || app.decoded.is_some()
         || app.crash_report.is_some()
         || crate::panes::files::is_asking(app)

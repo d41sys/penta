@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::ProxyError;
 use crate::dial;
 use crate::listener_task::ListenerTask;
-use crate::reach::TimedStream;
+use crate::reach::{TimedStream, WaitedTooLong};
 use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
@@ -341,14 +341,19 @@ async fn handle_socks5_client(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
         .await?;
 
-    let target = format!("{host}:{port}");
-    let no_longer_allowed =
-        policy::until_refused(|| dial::no_longer_allowed(&scope_now(), &target, false));
+    let opened = route.opened();
+    let target = opened.target();
+    let no_longer_allowed = policy::until_refused(|| opened.no_longer_allowed(&scope_now(), false));
     let ended = tokio::select! {
-        copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
-            let (to_up, to_client) = copied?;
-            format!("SOCKS5 tunnel {target} ({to_up}B tx / {to_client}B rx)")
-        }
+        copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => match copied {
+            Ok((to_up, to_client)) => {
+                format!("SOCKS5 tunnel {target} ({to_up}B tx / {to_client}B rx)")
+            }
+            Err(err) => {
+                let late = WaitedTooLong::behind(&err).ok_or(err)?;
+                format!("SOCKS5 closed {target}: {late}")
+            }
+        },
         reason = no_longer_allowed => format!("SOCKS5 closed {target}: {reason}"),
     };
     bus.publish(Actor::System, EventKind::TrafficExchangeCaptured, ended);
