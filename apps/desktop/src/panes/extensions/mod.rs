@@ -50,6 +50,8 @@ use checks::view_yaml_templates;
 use data::*;
 use scripts::view_luau_scripts;
 
+#[cfg(test)]
+pub(crate) use plugins::start_endless_job;
 pub(crate) use plugins::{confirm_exit, confirm_switch, license_tone, license_warning};
 
 /// Stop every running plugin job and wait (bounded) until each process group is killed and

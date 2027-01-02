@@ -84,3 +84,57 @@ fn cmd_w_closes_the_pane_and_nothing_else_has_it() {
     settle(&mut rt);
     assert_eq!(rt.state().shell.tabs.len(), tabs - 1);
 }
+
+/// Stop all is the emergency stop: no dialog of the window keeps it from working.
+#[test]
+fn stop_all_works_over_every_dialog() {
+    type Step = fn(&mut Runtime<App>);
+    let covers: [(&str, Step); 2] = [
+        ("settings", |rt| rt.update(crate::panes::settings::open)),
+        ("crash notice", |rt| {
+            rt.update(|app, _| app.crash_report = Some("crash.txt".into()));
+        }),
+    ];
+    let routes: [(&str, Step); 3] = [
+        ("menu", |rt| {
+            assert!(rt.press_menu(&["Tools", "Stop everything Penta is doing"]));
+        }),
+        ("shortcut", |rt| {
+            rt.key_down(&KeyEvent::new("s").cmd().alt());
+        }),
+        ("palette", |rt| {
+            rt.key_down(&KeyEvent::new("k").cmd());
+            settle(rt);
+            rt.type_text("stop everything");
+            settle(rt);
+            rt.key_down(&KeyEvent::new("Enter"));
+        }),
+    ];
+    for (cover, open) in covers {
+        for (route, stop) in routes {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = crate::backend::workspace_catalog::create_workspace_dir(
+                &temp.path().join("w"),
+                "W",
+            )
+            .unwrap();
+            let app = App::new(&dir, true);
+            let mut rt = Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+            crate::setup(&mut rt, true);
+            settle(&mut rt);
+            open(&mut rt);
+            settle(&mut rt);
+            assert!(super::palette::covered(rt.state()), "{cover}");
+            let said = |rt: &Runtime<App>| {
+                let shown = rt.state().toasts.shown();
+                shown
+                    .iter()
+                    .any(|t| t.text.contains("othing was running") || t.text.contains("topped"))
+            };
+            assert!(!said(&rt), "{cover}");
+            stop(&mut rt);
+            settle(&mut rt);
+            assert!(said(&rt), "{route} over {cover}");
+        }
+    }
+}

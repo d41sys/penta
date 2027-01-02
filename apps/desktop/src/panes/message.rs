@@ -1012,7 +1012,7 @@ pub struct Results {
 /// The message menu's own state: its dialogs.
 #[derive(Debug, Default)]
 pub struct State {
-    results: Option<Results>,
+    pub(crate) results: Option<Results>,
     page: Option<page::PageView>,
     /// The last find or drawing started; each new one takes the next number.
     requests: u64,

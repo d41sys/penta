@@ -127,6 +127,7 @@ pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
         "Show or hide files" => "settings.word.show_or_hide_files",
         "Filter files" => "settings.word.filter_files",
         "Quit Penta" => "settings.word.quit_penta",
+        "Stop all" => "shell.footer.stop_all",
         "Close pane" => "settings.word.close_pane",
         "Move pane left" => "settings.word.move_pane_left",
         "Move pane right" => "settings.word.move_pane_right",
@@ -453,7 +454,7 @@ fn shown_in(found: &[(Section, Vec<Group<App>>)], chosen: Section) -> Option<Sec
 #[derive(Debug, Default)]
 pub struct State {
     /// Whether the panel is on screen.
-    open: bool,
+    pub(crate) open: bool,
     section: Section,
     /// The nav's search.
     pub(crate) query: String,

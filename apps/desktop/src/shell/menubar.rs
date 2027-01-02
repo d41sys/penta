@@ -1,10 +1,10 @@
 //! The system menu bar (macOS and Windows): Penta, File, Edit, View, Tools, Window and Help.
 //!
 //! An item with a shortcut runs that shortcut's action, the others run what their command
-//! palette row runs; both are refused while a dialog covers the panes, and an item that could
-//! do nothing is disabled. The menu takes its chords before the window sees them, so a chord
-//! the window must have (one rebound away in Settings, or a terminal's Ctrl chords off macOS)
-//! is left off the item.
+//! palette row runs; both are refused while a dialog covers the panes, but for the shortcuts of
+//! `palette::OVER_DIALOGS`, and an item that could do nothing is disabled. The menu takes its
+//! chords before the window sees them, so a chord the window must have (one rebound away in
+//! Settings, or a terminal's Ctrl chords off macOS) is left off the item.
 
 use weft::{Command, Menu, MenuBar, MenuEntry, Standard};
 
@@ -252,9 +252,9 @@ impl<'a> Builder<'a> {
             ))
             .command(self.key(self.text("shell.menubar.drop_held"), "intercept-drop", held))
             .separator()
-            .command(self.row(
+            .command(self.key(
                 self.text("shell.footer.stop_all_tooltip"),
-                Run::StopAll,
+                "shell-stop-all",
                 true,
             ))
     }
