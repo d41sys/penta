@@ -387,7 +387,8 @@ impl App {
         } else {
             prefs.notify_turn_finished
         };
-        if !allowed || self.inline {
+        let seen = prefs.notify_in_background_only && self.shell.job_ended.in_front();
+        if !allowed || seen || self.inline {
             return;
         }
         act.notify("penta-agent", title, body);
@@ -979,6 +980,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 
 fn view(app: &App, cx: &Cx) -> El<App> {
     i18n::sync(cx);
+    app.shell.job_ended.look(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -1312,6 +1314,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     // stopped, waiting for their teardown, only after they agree). A system logout or shutdown
     // is held back for unsaved files only.
     rt.on_close_request(|app: &mut App, act| app.may_exit(act, &files::Leave::Window, true));
+    rt.on_focus_lost(|app: &mut App, _| app.shell.job_ended.left());
     rt.on_quit(|app: &mut App, act, reason| {
         let by_person = matches!(reason, weft::QuitReason::User);
         app.may_exit(act, &files::Leave::Quit, by_person)
