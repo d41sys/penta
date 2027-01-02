@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use proxy::{AttackControl, IntruderRow, OddReason};
 use weft::kit::{ContextMenu, Tone};
@@ -14,6 +15,7 @@ use super::{AttackStatus, OPTIONAL_COLUMNS, Panel, ResultSortKey, Tab, cut_reque
 use crate::App;
 use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::message::{self, MenuKind, Message};
+use crate::shell::job_ended::{Count, End, Ended, Job};
 use ui::theme;
 use ui::{self, FadeScroll, Tokens, grid};
 
@@ -53,6 +55,8 @@ pub fn start_attack(app: &mut App) {
     app.intruder.panel = super::Panel::None;
 
     let ui = app.ui.clone();
+    app.may_notify();
+    let began = Instant::now();
     app.spawn(
         host.run_intruder(attack_id, attack, control, ui),
         move |app, act, result| {
@@ -106,7 +110,26 @@ pub fn start_attack(app: &mut App) {
                 );
                 tone = Tone::Danger;
             }
-            if let Some(requests) = cut_requests(app, app.intruder.planned_for_run, result.asked) {
+            let cut = cut_requests(app, app.intruder.planned_for_run, result.asked);
+            let none_answered = failed > 0 && failed == app.intruder.rows.len();
+            // The person who stopped it knows; one that stopped itself is told.
+            let end = if result.sign_in.is_some() {
+                Some(End::Stopped)
+            } else if result.stopped {
+                None
+            } else if none_answered {
+                Some(End::Failed)
+            } else if cut.is_some() {
+                Some(End::Incomplete)
+            } else {
+                Some(End::Finished)
+            };
+            if let Some(end) = end {
+                let count = Some(Count::Requests(result.total_sent));
+                let job = Job::Attack;
+                app.job_ended(Ended { job, end, count }, began.elapsed());
+            }
+            if let Some(requests) = cut {
                 words.push(' ');
                 words.push_str(&app.format("intruder.limit_cut", &[("requests", &requests)]));
                 tone = Tone::Warning;

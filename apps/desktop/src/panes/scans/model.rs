@@ -1,6 +1,7 @@
 //! Pure-Rust data model, spec validation, target extraction, and formatting helpers for Scans.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use domain::HeaderList;
 use proxy::active::{
@@ -18,6 +19,8 @@ use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
 use proxy::scan_report::{Untested, UntestedReason};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
+
+use crate::shell::job_ended::{Count, End, Ended, Job};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -649,6 +652,38 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
         | ScanState::Failed => return None,
     };
     Some((tone, crate::i18n::plural(key, n as f64, &[("count", &n)])))
+}
+
+/// What a scan that just ended is told as by the system, and how long it took; `None` while it
+/// runs, and when the person stopped it.
+pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
+    let end = match task.state {
+        ScanState::Finished => End::Finished,
+        ScanState::Incomplete => End::Incomplete,
+        ScanState::Failed => End::Failed,
+        ScanState::Stopped
+        | ScanState::Crawling
+        | ScanState::Discovering
+        | ScanState::Auditing
+        | ScanState::Paused => {
+            return None;
+        }
+    };
+    let (job, count) = match task.kind {
+        ScanKind::Crawl | ScanKind::BrowserCrawl => {
+            (Job::Crawl, Count::Requests(task.requests_sent))
+        }
+        ScanKind::Discovery => (Job::Scan, Count::Paths(task.paths_found)),
+        ScanKind::ParamDiscovery => (Job::Scan, Count::Parameters(task.paths_found)),
+        _ => (Job::Scan, Count::Issues(issue_total(task))),
+    };
+    let took = task.finished_at_ms? - task.created_at_ms;
+    let ended = Ended {
+        job,
+        end,
+        count: Some(count),
+    };
+    Some((ended, Duration::from_millis(u64::try_from(took).ok()?)))
 }
 
 /// How far the work got: full only once it finished; a stopped or failed task keeps the share
