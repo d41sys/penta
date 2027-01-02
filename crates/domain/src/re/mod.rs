@@ -16,8 +16,10 @@
 //!   COFF symbol table is not read.
 
 pub mod analysis;
+mod cite;
 pub mod decompile;
 pub mod disasm;
+mod hidden;
 pub mod loader;
 pub mod project;
 #[cfg(any(test, feature = "samples"))]
@@ -29,10 +31,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::masked::Mask;
 use crate::static_re::{PagedReQuery, PagedReResult, ReQueryError};
 pub use analysis::{
     Block, Control, FunctionSource, MAX_RE_ANALYSIS_BYTES, MAX_RE_FUNCTIONS, MAX_RE_STRINGS,
     MAX_RE_XREFS, ReString, Stage, Xref, XrefKind,
+};
+pub use cite::{
+    BinaryPlace, MAX_QUOTE_CHARS, MIN_PSEUDO_C_QUOTE_CHARS, MIN_QUOTE_BYTES, MIN_QUOTE_CHARS,
+    QuoteError, is_blake3,
 };
 pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment, Symbol, SymbolKind};
 pub use project::{MAX_RE_PROJECT_BYTES, Project, project_path, validate_name};
@@ -50,6 +57,8 @@ pub fn content_hash(file: &[u8]) -> String {
 
 /// Largest binary accepted (256 MiB).
 pub const MAX_RE_BINARY_BYTES: usize = 256 * 1024 * 1024;
+/// Most characters of a string a listing or the pseudo-C shows.
+const MAX_LITERAL_CHARS: usize = 120;
 /// Most blocks the whole-file entropy map has.
 pub const MAX_RE_ENTROPY_BLOCKS: usize = 256;
 /// How many times the file's size the section and segment entropy readings may read in all.
@@ -242,6 +251,17 @@ impl Binary {
         slice: Option<usize>,
         ctl: &Control,
     ) -> Result<Self, ReError> {
+        Self::analyze_masked(file, slice, ctl, &str::to_string)
+    }
+
+    /// [`Self::analyze_slice`] for a reader that may not see every secret: `mask` hides them in
+    /// each text that is cut. The texts that are whole are left for the reader to mask.
+    pub fn analyze_masked(
+        file: Vec<u8>,
+        slice: Option<usize>,
+        ctl: &Control,
+        mask: Mask<'_>,
+    ) -> Result<Self, ReError> {
         if file.len() > MAX_RE_BINARY_BYTES {
             return Err(ReError::TooLarge {
                 actual: file.len(),
@@ -251,12 +271,12 @@ impl Binary {
         ctl.set(Stage::Loading, 0, 1);
         ctl.charge(file.capacity() as u64)?;
         let blake3 = content_hash(&file);
-        let mut image = loader::load_slice(&file, slice, ctl)?;
+        let mut image = loader::load_slice(&file, slice, ctl, mask)?;
         ctl.charge(image.footprint() as u64)?;
         ctl.check()?;
         let discovery = analysis::discover(&mut image, &file, ctl)?;
         let (mut by_from, xrefs_capped) = analysis::xrefs(&image, &discovery.functions, ctl)?;
-        let (strings, capped) = analysis::strings(&image, &file, ctl)?;
+        let (strings, capped) = analysis::strings(&image, &file, ctl, mask)?;
         let mut notes = std::mem::take(&mut image.notes);
         notes.extend(discovery.notes);
         if xrefs_capped {
@@ -379,6 +399,12 @@ impl Binary {
     #[must_use]
     pub fn blake3(&self) -> &str {
         &self.blake3
+    }
+
+    /// The whole file this was read from.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        &self.file
     }
 
     /// About how many bytes of memory this analysis holds once done: the file, the image's
@@ -1148,14 +1174,14 @@ fn c_literal(value: &str, utf16: bool) -> String {
         out.push('L');
     }
     out.push('"');
-    for c in value.chars().take(120) {
+    for c in value.chars().take(MAX_LITERAL_CHARS) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c => out.push(c),
         }
     }
-    if value.chars().count() > 120 {
+    if value.chars().count() > MAX_LITERAL_CHARS {
         out.push_str("...");
     }
     out.push('"');

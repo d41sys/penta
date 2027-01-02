@@ -412,6 +412,12 @@ pub struct SiteExchange {
     pub status_code: u16,
     pub tool: TrafficTool,
     pub mime_type: Option<MimeClass>,
+    /// How long the response's body is.
+    pub response_length: Option<u64>,
+    /// The account whose browser sent it, or empty.
+    pub account: String,
+    /// A rule of Penta's gave the answer, not the server.
+    pub answered_by_penta: bool,
 }
 
 impl WorkspaceStore {
@@ -422,7 +428,8 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, scheme, host, path, status_code, tool, mime_type
+            "SELECT id, timestamp_ms, method, scheme, host, path, status_code, tool, mime_type,
+                    response_length, account, state_reason
              FROM traffic_exchanges ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -438,6 +445,12 @@ impl WorkspaceStore {
                 mime_type: row
                     .get::<_, Option<String>>(8)?
                     .and_then(|m| MimeClass::from_db_str(&m)),
+                // A site, or an imported file, may have said a negative one.
+                response_length: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|n| u64::try_from(n).ok()),
+                account: row.get(10)?,
+                answered_by_penta: row.get::<_, String>(11)?.starts_with(ANSWERED_REASON),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1765,6 +1778,23 @@ mod tests {
         };
         assert_eq!(no_response.mime_type, None);
         assert_eq!(no_response.response_length, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_negative_length_a_site_gave_leaves_the_site_map_readable() -> Result<(), StoreError> {
+        let store = seeded()?;
+        let odd = store.record_traffic(&TrafficRecord {
+            method: "GET".into(),
+            host: "shop.test".into(),
+            path: "/odd".into(),
+            status_code: 200,
+            response_headers_json: r#"[["Content-Length","-1"]]"#.into(),
+            ..TrafficRecord::default()
+        })?;
+        let rows = store.list_site_exchanges()?;
+        assert_eq!(rows.len(), 7);
+        assert_eq!((rows[0].id, rows[0].response_length), (odd, None));
         Ok(())
     }
 

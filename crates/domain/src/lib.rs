@@ -25,6 +25,7 @@ pub mod headers;
 pub mod hosts;
 pub mod import;
 pub mod js_deobf;
+pub mod masked;
 pub mod monitor;
 pub mod notify;
 pub mod path_fold;
@@ -51,7 +52,7 @@ pub use apk_axml::{
     RES_XML_END_ELEMENT_TYPE, RES_XML_END_NAMESPACE_TYPE, RES_XML_RESOURCE_MAP_TYPE,
     RES_XML_START_ELEMENT_TYPE, RES_XML_START_NAMESPACE_TYPE, RES_XML_TYPE, TYPE_INT_BOOLEAN,
     TYPE_INT_DEC, TYPE_INT_HEX, TYPE_STRING, UTF8_FLAG, is_dangerous_android_permission,
-    parse_apk_manifest_axml,
+    parse_apk_manifest_axml, parse_apk_manifest_masked,
 };
 pub use app_log::{
     APP_LOG_PREFS_KV, AppLogEntry, AppLogError, AppLogLevel, AppLogPrefs, AppLogRingBuffer,
@@ -121,8 +122,8 @@ pub use export::{
     lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,
-    normalize_vuln_class, recorded_origin,
+    compute_binary_fingerprint, compute_finding_fingerprint, compute_source_fingerprint,
+    finding_origin, fingerprint_id, normalize_vuln_class, recorded_origin,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
@@ -166,8 +167,9 @@ pub use import::{
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
-    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js,
+    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, deobfuscate_js_masked,
 };
+pub use masked::{Mask, Masked};
 pub use monitor::{
     ChromeTraceEvent, FRAME_HISTORY_CAPACITY, FrameBudgetPreset, FramePhaseSample, FrameWakeReason,
     MAX_TRACE_EVENTS, MONITOR_PREFS_KV, MonitorError, MonitorPrefs, PerfSummary,
@@ -220,7 +222,7 @@ pub use static_re::{
     YaraCartItem, compute_byte_ground_proof, detect_format, detect_llm_injection_strings,
     extract_strings, generate_yara_x_rule, query_byte_slice, query_sections_paged,
     query_strings_paged, sanitize_re_text, scan_single_byte_xor, sha256_hex, shannon_entropy,
-    triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
+    triage_binary, triage_binary_masked, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
     ANSWERED_REASON, AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord,
@@ -287,7 +289,7 @@ pub use wasm_re::{
     WasmCustomSection, WasmDataSegmentMode, WasmDataSegmentSummary, WasmExport, WasmExportKind,
     WasmImport, WasmImportCategory, WasmImportKind, WasmLlmInjectionHit, WasmMemoryInfo,
     WasmReError, WasmRiskCategory, WasmRiskFinding, WasmRiskSeverity, WasmSectionInfo,
-    WasmSecurityReport, WasmTableElemType, WasmTableInfo, analyze_wasm_binary,
+    WasmSecurityReport, WasmTableElemType, WasmTableInfo, analyze_wasm_binary, analyze_wasm_masked,
     classify_wasm_import, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32, read_uleb128_u64,
 };
 pub use workspace::{

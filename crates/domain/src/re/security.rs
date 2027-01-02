@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ReError;
 use super::loader::{Names, Rd};
+use crate::masked::Masked;
 
 /// Most blobs one signature's index may list.
 const MAX_SIGNATURE_BLOBS: u64 = 64;
@@ -76,7 +77,7 @@ const CS_RUNTIME: u32 = 0x1_0000;
 /// holds no code directory.
 pub(super) fn parse_signature(
     blob: &[u8],
-    names: &mut Names,
+    names: &mut Names<'_>,
 ) -> Result<Option<Signature>, ReError> {
     let r = Rd { b: blob, be: true };
     if blob.len() as u64 > MAX_SIGNATURE_BYTES {
@@ -139,13 +140,9 @@ pub(super) fn parse_signature(
     let (entitlements, entitlements_cut) = match entitlements {
         Some(bytes) => {
             let cut = bytes.len() > MAX_RE_ENTITLEMENT_BYTES;
-            let bytes = &bytes[..bytes.len().min(MAX_RE_ENTITLEMENT_BYTES)];
-            (
-                Some(crate::static_re::sanitize_re_text(
-                    &String::from_utf8_lossy(bytes),
-                )),
-                cut,
-            )
+            let text = crate::static_re::sanitize_re_text(&String::from_utf8_lossy(bytes));
+            let text = Masked::before_cut(MAX_RE_ENTITLEMENT_BYTES, &text, names.mask);
+            (Some(text.cut(MAX_RE_ENTITLEMENT_BYTES).to_string()), cut)
         }
         None => (None, false),
     };

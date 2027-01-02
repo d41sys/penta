@@ -1,15 +1,81 @@
+use std::cell::Cell;
 use std::error::Error;
 
+use domain::re::Control;
 use domain::static_re::{
     BinaryFormat, ChaffCorpus, Endianness, EvidenceKind, HIGH_ENTROPY_THRESHOLD, MAX_FILE_BYTES,
     MAX_SECTIONS, Prevalence, StaticReError, StringEncoding, TriageAnomaly, YaraCartItem,
     detect_format, extract_strings, generate_yara_x_rule, scan_single_byte_xor, triage_binary,
-    triage_binary_with_corpus,
+    triage_binary_masked, triage_binary_with_corpus,
 };
+use domain::wasm_re::{WasmReError, analyze_wasm_masked};
 
 // ---------------------------------------------------------------------------
 // Synthetic Binary Builders (minimal spec-accurate ELF, PE, Mach-O, Wasm, DEX)
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_line_break_ends_a_string_and_offsets_stay_those_of_the_file() {
+    let text = "first\nab\r\nsecond\tthird";
+    let wide: Vec<u8> = text.bytes().flat_map(|b| [b, 0]).collect();
+    for (bytes, width) in [(text.as_bytes(), 1), (&wide[..], 2)] {
+        let file = [&[0, 0][..], bytes, &[0, 0]].concat();
+        let found: Vec<_> = extract_strings(&file, 10)
+            .into_iter()
+            .map(|s| (s.offset, s.value))
+            .collect();
+        let at = |char: u64| 2 + char * width;
+        assert_eq!(
+            found,
+            [
+                (at(0), "first".to_string()),
+                (at(10), "second".to_string()),
+                (at(17), "third".to_string()),
+            ]
+        );
+    }
+}
+
+/// A WebAssembly module with one data segment of fewer than 125 bytes.
+fn wasm_with(data: &[u8]) -> Vec<u8> {
+    let len = data.len() as u8;
+    [&b"\0asm\x01\0\0\0\x0b"[..], &[len + 3, 1, 1, len], data].concat()
+}
+
+#[test]
+fn short_lines_are_not_masked_and_a_stop_ends_the_reading_of_strings() {
+    let calls = Cell::new(0);
+    let control = Control::default();
+    let counting = |text: &str| {
+        calls.set(calls.get() + 1);
+        text.to_string()
+    };
+    let short = b"a\nb\n\0".repeat(20);
+    assert!(triage_binary_masked(&short, &control, &counting).is_ok());
+    assert!(analyze_wasm_masked(&wasm_with(&short), &control, &counting).is_ok());
+    assert_eq!(calls.get(), 0);
+
+    // Each text needs the mask, and the first one masked asks for the stop.
+    let long = b"a longer line\nb\0".repeat(5);
+    let (triage, wasm) = (Control::default(), Control::default());
+    let stopping = |control: &Control, text: &str| {
+        control.cancel();
+        counting(text)
+    };
+    assert_eq!(
+        triage_binary_masked(&long, &triage, &|text: &str| stopping(&triage, text)).err(),
+        Some(StaticReError::Cancelled)
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        analyze_wasm_masked(&wasm_with(&long), &wasm, &|text: &str| stopping(
+            &wasm, text
+        ))
+        .err(),
+        Some(WasmReError::Cancelled)
+    );
+    assert_eq!(calls.get(), 2);
+}
 
 fn build_high_entropy_bytes(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;

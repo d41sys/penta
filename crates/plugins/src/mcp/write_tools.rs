@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SEARCH_TRAFFIC_TOOL;
+use super::re_tools::{self, ReGuard, ReSession, ReToolKind, re_tool_kind};
 use crate::record::{
     Evidence, Ledger, MAX_EVIDENCE_ITEMS, MAX_PARAMETER_CHARS, MAX_SOURCE_FILE_BYTES,
     MAX_SUMMARY_CHARS, MAX_TITLE_CHARS, Report, Reporter, check_evidence_count,
@@ -149,6 +150,17 @@ pub struct McpTraffic {
     pub leases: Arc<StatefulLeaseRegistry>,
 }
 
+impl McpWriteContext<'_> {
+    pub(super) fn re_guard(&self) -> ReGuard<'_> {
+        ReGuard {
+            store: self.store,
+            blobs: self.blobs,
+            view: &self.view,
+            control: Default::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for McpWriteContext<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpWriteContext")
@@ -173,7 +185,13 @@ struct Intent {
 }
 
 type IntentFn = for<'a> fn(&McpWriteContext<'a>, &Value) -> Result<Intent, String>;
-type CallFn = for<'a> fn(&'a McpWriteContext<'a>, &'a Value, &'a ScopePolicy) -> ToolFuture<'a>;
+/// The binaries the server holds are `None` when it has no workspace folder.
+type CallFn = for<'a> fn(
+    &'a McpWriteContext<'a>,
+    &'a Value,
+    &'a ScopePolicy,
+    Option<&'a mut ReSession>,
+) -> ToolFuture<'a>;
 
 /// One entry of the table behind `tools/list` and `tools/call`.
 struct WriteTool {
@@ -200,7 +218,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: false,
         needs_verifier: false,
         intent: list_roles_intent,
-        call: |ctx, _, _| {
+        call: |ctx, _, _, _| {
             Box::pin(async move {
                 roles::list(ctx.store, &ctx.view.vault, &ctx.sessions)
                     .map(|roles| json!({ "roles": roles }))
@@ -217,7 +235,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: true,
         needs_verifier: false,
         intent: send_http_intent,
-        call: |ctx, args, policy| Box::pin(send_http(ctx, args, policy)),
+        call: |ctx, args, policy, _| Box::pin(send_http(ctx, args, policy)),
     },
     WriteTool {
         name: "repeat_request",
@@ -228,7 +246,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: true,
         needs_verifier: false,
         intent: repeat_request_intent,
-        call: |ctx, args, policy| Box::pin(repeat_request(ctx, args, policy)),
+        call: |ctx, args, policy, _| Box::pin(repeat_request(ctx, args, policy)),
     },
     WriteTool {
         name: "run_plugin_action",
@@ -238,7 +256,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: true,
         needs_verifier: false,
         intent: run_plugin_action_intent,
-        call: |ctx, args, policy| Box::pin(run_plugin_action(ctx, args, policy)),
+        call: |ctx, args, policy, _| Box::pin(run_plugin_action(ctx, args, policy)),
     },
     WriteTool {
         name: "source_list",
@@ -247,7 +265,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: false,
         needs_verifier: false,
         intent: source_intent,
-        call: |ctx, args, _| Box::pin(std::future::ready(source_list(ctx, args))),
+        call: |ctx, args, _, _| Box::pin(std::future::ready(source_list(ctx, args))),
     },
     WriteTool {
         name: "source_read",
@@ -257,7 +275,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: false,
         needs_verifier: false,
         intent: source_intent,
-        call: |ctx, args, _| Box::pin(std::future::ready(source_read(ctx, args))),
+        call: |ctx, args, _, _| Box::pin(std::future::ready(source_read(ctx, args))),
     },
     WriteTool {
         name: "source_grep",
@@ -267,22 +285,24 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: false,
         needs_verifier: false,
         intent: source_intent,
-        call: |ctx, args, _| Box::pin(std::future::ready(source_grep(ctx, args))),
+        call: |ctx, args, _, _| Box::pin(std::future::ready(source_grep(ctx, args))),
     },
     WriteTool {
         name: "record_finding",
-        description: "Record a finding as a candidate with its evidence (History IDs or \
-                      file:line) and what would show it is a false positive. A finding is one \
-                      weakness in one place: report each endpoint, parameter or source line on \
-                      its own. The first evidence item says where it is, so cite the vulnerable \
-                      request first. When that place already has a finding of the same CWE, \
-                      your evidence joins it and the reply gives its title and place. A finding \
-                      is never confirmed by this tool.",
+        description: "Record a finding as a candidate with its evidence (History IDs, \
+                      file:line, or an address in a binary with its BLAKE3 and what stands \
+                      there) and what would show it is a false positive. A finding is one \
+                      weakness in one place: report each endpoint, parameter, source line or \
+                      address on its own. The first evidence item says where it is, so cite the \
+                      vulnerable request first. When that place already has a finding of the same CWE, \
+                      that one stays as it is written, the History IDs you cite are added to it, \
+                      and the reply gives its title and place. A finding is never confirmed by \
+                      this tool.",
         schema: record_finding_schema,
         mutating: true,
         needs_verifier: false,
         intent: record_finding_intent,
-        call: |ctx, args, _| Box::pin(std::future::ready(record_finding(ctx, args))),
+        call: |ctx, args, _, re| Box::pin(std::future::ready(record_finding(ctx, args, re))),
     },
     WriteTool {
         name: "verify_poc",
@@ -298,7 +318,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         mutating: true,
         needs_verifier: true,
         intent: verify_poc_intent,
-        call: |ctx, args, policy| Box::pin(verify_poc(ctx, args, policy)),
+        call: |ctx, args, policy, _| Box::pin(verify_poc(ctx, args, policy)),
     },
 ];
 
@@ -344,7 +364,7 @@ pub fn is_write_tool(name: &str) -> bool {
         })
 }
 
-/// The authorize step of `re_load` (reads a workspace file) and of `re_rename` and
+/// The authorize step of the `re_*` tools that read a workspace file, and of `re_rename` and
 /// `re_comment` (write the binary's project file). `Err` is the refusal as a tool result.
 pub(super) fn authorize_re(
     ctx: &McpWriteContext<'_>,
@@ -357,22 +377,30 @@ pub(super) fn authorize_re(
             .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
             .unwrap_or_default()
     };
+    let edits = re_tool_kind(name) == Some(ReToolKind::Edit);
     let intent = Intent {
-        risk: if name == "re_load" {
-            ActionRisk::Passive
-        } else {
+        risk: if edits {
             ActionRisk::Active
+        } else {
+            ActionRisk::Passive
         },
         url: None,
         effect: Effect::Read,
         doubt: None,
-        subject: match name {
-            "re_load" => format!("re_load {}", truncate_chars(&arg("path"), 120)),
-            _ => format!(
+        subject: if edits {
+            format!(
                 "{name} {} at {}",
                 truncate_chars(&arg("handle"), 16),
                 truncate_chars(&arg("address"), 20)
-            ),
+            )
+        } else if name == "re_compare" {
+            format!(
+                "{name} {} {}",
+                truncate_chars(&arg("old"), 120),
+                truncate_chars(&arg("new"), 120)
+            )
+        } else {
+            format!("{name} {}", truncate_chars(&arg("path"), 120))
         },
     };
     authorize(ctx, name, &intent)
@@ -405,6 +433,7 @@ pub async fn call_write_tool(
     ctx: &McpWriteContext<'_>,
     name: &str,
     arguments: Option<&Value>,
+    re: Option<&mut ReSession>,
 ) -> Option<Value> {
     let tool = WRITE_TOOLS
         .iter()
@@ -415,7 +444,7 @@ pub async fn call_write_tool(
     let outcome = if let Some(why) = roles::unsendable(tool.name, args) {
         Err(why.to_string())
     } else {
-        run(ctx, tool, args).await
+        run(ctx, tool, args, re).await
     };
     Some(match outcome {
         Ok(value) => text_result(&value, false),
@@ -435,13 +464,18 @@ fn text_result(value: &Value, is_error: bool) -> Value {
     out
 }
 
-async fn run(ctx: &McpWriteContext<'_>, tool: &WriteTool, args: &Value) -> Result<Value, String> {
+async fn run(
+    ctx: &McpWriteContext<'_>,
+    tool: &WriteTool,
+    args: &Value,
+    re: Option<&mut ReSession>,
+) -> Result<Value, String> {
     if !args.is_object() {
         return Err(format!("{}: arguments must be an object", tool.name));
     }
     let intent = (tool.intent)(ctx, args).map_err(|e| format!("{}: {e}", tool.name))?;
     let policy = authorize(ctx, tool.name, &intent)?;
-    let call = (tool.call)(ctx, args, &policy);
+    let call = (tool.call)(ctx, args, &policy, re);
     let outcome = if matches!(tool.name, "send_http" | "repeat_request" | "verify_poc") {
         // Read for every call, so a change in the desktop app acts on the next one.
         let controls = saved_pipeline(
@@ -1565,6 +1599,43 @@ fn source_grep(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
 // ---------------------------------------------------------------------------
 
 fn record_finding_schema() -> Value {
+    let mut item = re_tools::citation_props();
+    item.insert(
+        "traffic_id".to_string(),
+        json!({ "type": "integer", "minimum": 1 }),
+    );
+    item.insert(
+        "line".to_string(),
+        json!({ "type": "integer", "minimum": 1 }),
+    );
+    let mut schema = finding_schema(
+        &json!({ "type": "object", "additionalProperties": false, "properties": item }),
+        "The first item is the place of the finding: cite the vulnerable request, line or address first. An item is {traffic_id}, {file, line} or {file, blake3, address, quote}.",
+    );
+    schema["properties"]["parameter"] = json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_PARAMETER_CHARS,
+        "description": "The vulnerable parameter of the first cited request, named as in the request. Give it whenever one parameter is at fault."
+    });
+    schema
+}
+
+/// The arguments of [`record_binary_finding`].
+#[must_use]
+pub fn binary_finding_schema() -> Value {
+    finding_schema(
+        &json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "blake3", "address", "quote"],
+            "properties": re_tools::citation_props()
+        }),
+        "The first item is the place of the finding: cite the vulnerable address first.",
+    )
+}
+
+fn finding_schema(evidence_item: &Value, evidence: &str) -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -1578,22 +1649,8 @@ fn record_finding_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_EVIDENCE_ITEMS,
-                "description": "The first item is the place of the finding: cite the vulnerable request, or the vulnerable line, first.",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "traffic_id": { "type": "integer", "minimum": 1 },
-                        "file": { "type": "string" },
-                        "line": { "type": "integer", "minimum": 1 }
-                    }
-                }
-            },
-            "parameter": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": MAX_PARAMETER_CHARS,
-                "description": "The vulnerable parameter of the first cited request, named as in the request. Give it whenever one parameter is at fault."
+                "description": evidence,
+                "items": evidence_item
             },
             "counterevidence": {
                 "type": "string",
@@ -1617,15 +1674,38 @@ fn record_finding_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent
     })
 }
 
-fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
+fn evidence_items(args: &Value) -> Result<&[Value], String> {
     let items = args
         .get("evidence")
         .and_then(Value::as_array)
         .ok_or("'evidence' is required and must be a list")?;
     check_evidence_count(items.len())?;
-    items
+    Ok(items)
+}
+
+/// Whether an evidence item means an address in a binary rather than a source line.
+fn cites_binary(item: &Value) -> bool {
+    ["blake3", "address", "quote"]
+        .iter()
+        .any(|key| item.get(key).is_some())
+}
+
+fn parse_evidence(
+    guard: &ReGuard<'_>,
+    mut re: Option<&mut ReSession>,
+    args: &Value,
+) -> Result<Vec<Evidence>, String> {
+    let mut read = BTreeMap::new();
+    evidence_items(args)?
         .iter()
         .map(|item| {
+            if cites_binary(item) {
+                return re
+                    .as_deref_mut()
+                    .ok_or("evidence: an address in a binary needs a workspace folder")?
+                    .cite(guard, &mut read, item)
+                    .map(Evidence::Binary);
+            }
             match (
                 item.get("traffic_id"),
                 item.get("file").and_then(Value::as_str),
@@ -1644,13 +1724,48 @@ fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
                         line,
                     })
                     .ok_or_else(|| "evidence 'line' must be a positive integer".to_string()),
-                _ => Err("each evidence item is either {traffic_id} or {file, line}".to_string()),
+                _ => Err(
+                    "each evidence item is {traffic_id}, {file, line} or {file, blake3, address, quote}"
+                        .to_string(),
+                ),
             }
         })
         .collect()
 }
 
-fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String> {
+fn record_finding(
+    ctx: &McpWriteContext<'_>,
+    args: &Value,
+    re: Option<&mut ReSession>,
+) -> Result<Value, String> {
+    report_finding(&ctx.re_guard(), ctx.repo.as_ref(), re, args)
+}
+
+/// Records a weakness in a binary of the workspace as a candidate. Every evidence item cites an
+/// address, and is checked against the file.
+///
+/// # Errors
+/// A field or a citation does not hold, or the store refused.
+pub fn record_binary_finding(
+    guard: &ReGuard<'_>,
+    re: &mut ReSession,
+    args: &Value,
+) -> Result<Value, String> {
+    if !evidence_items(args)?.iter().all(cites_binary) {
+        return Err(
+            "every evidence item must cite an address in a binary: {file, blake3, address, quote}"
+                .to_string(),
+        );
+    }
+    report_finding(guard, None, Some(re), args)
+}
+
+fn report_finding(
+    guard: &ReGuard<'_>,
+    repo: Option<&ConfinedRepo>,
+    re: Option<&mut ReSession>,
+    args: &Value,
+) -> Result<Value, String> {
     let counter = str_arg(args, "counterevidence")?.trim();
     if counter.is_empty() || counter.chars().count() > MAX_COUNTEREVIDENCE_CHARS {
         return Err(format!(
@@ -1661,11 +1776,15 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_str().unwrap_or_default()),
     };
+    let evidence = parse_evidence(guard, re, args)?;
+    if guard.control.is_cancelled() {
+        return Err("the call was stopped; nothing was recorded".to_string());
+    }
     let ledger = Ledger {
-        store: ctx.store,
-        blobs: ctx.blobs,
-        repo: ctx.repo.as_ref(),
-        view: &ctx.view,
+        store: guard.store,
+        blobs: guard.blobs,
+        repo,
+        view: guard.view,
     };
     let recorded = ledger.report(&Report {
         title: str_arg(args, "title")?,
@@ -1673,7 +1792,7 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         severity: str_arg(args, "severity")?,
         summary: str_arg(args, "summary")?,
         parameter,
-        evidence: &parse_evidence(args)?,
+        evidence: &evidence,
         by: Reporter::Agent {
             counterevidence: counter,
         },
@@ -1689,6 +1808,14 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
     if let Some(place) = recorded.place {
         reply["title"] = json!(recorded.title);
         reply["place"] = json!(place);
+        if evidence
+            .iter()
+            .any(|item| !matches!(item, Evidence::Traffic(_)))
+        {
+            reply["not_added"] = json!(
+                "the finding stays as it was first written: of this report only the History IDs were added to it"
+            );
+        }
     }
     Ok(reply)
 }

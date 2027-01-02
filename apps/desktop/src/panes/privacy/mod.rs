@@ -34,7 +34,8 @@ mod tests;
 use weft::kit::MenuOption;
 use weft::{Act, Builtin, Cx, El, col};
 
-use self::model::{Date, Saved};
+pub(crate) use self::model::Date;
+use self::model::Saved;
 use self::store::{SAVED_KEY, Writer};
 use crate::App;
 use crate::host::now_ms;
