@@ -100,10 +100,14 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
             let value = |key: &str, label: &str, control: El<App>| {
                 (form::Width::Medium, form::field(cx, key, label, control))
             };
-            let source = if st.registry_source == BUILTIN_SOURCE {
-                cx.text("workflows.suites.builtin_source").to_string()
-            } else {
-                st.registry_source.clone()
+            let source = match &st.registry_source {
+                RegistrySource::File(path) => path.display().to_string(),
+                RegistrySource::BuiltIn(None) => {
+                    cx.text("workflows.suites.builtin_source").to_string()
+                }
+                RegistrySource::BuiltIn(Some(why)) => {
+                    cx.format("workflows.suites.refused_source", &[("error", why)])
+                }
             };
             let facts = form::grid(
                 cx,

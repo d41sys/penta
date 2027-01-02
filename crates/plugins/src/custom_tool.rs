@@ -743,6 +743,11 @@ async fn execute_command_custom_tool(
         }
     }
 
+    // The program runs without a sandbox here, so its network cannot be taken away.
+    if let Some(reason) = policy.signed_refusal() {
+        return Err(format!("command custom tool blocked by policy: {reason}"));
+    }
+
     let (program, args) = parse_direct_command_argv(&dry.rendered_target)?;
 
     // Check any URL operands in argv against ScopePolicy as defense-in-depth.
@@ -1369,6 +1374,21 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert_eq!(res.stdout.trim(), "hello-penta");
         assert!(!res.truncated);
+
+        // While a signed scope lets nothing be sent, no program starts here: it is not sandboxed.
+        let held = policy
+            .clone()
+            .with_signed_scope(ws.path(), Err::<Option<String>, _>("unreadable"));
+        let refused = execute_custom_tool(
+            &echo_tool,
+            &params,
+            &held,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await;
+        assert!(refused.is_err_and(|why| why.contains("signed scope")));
 
         // 2. Destructive command blocked
         let rm_tool = CustomToolRecord {

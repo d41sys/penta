@@ -1147,15 +1147,16 @@ pub(crate) fn closed_by_limit(late: WaitedTooLong) -> String {
     format!("Penta closed this connection: {late}")
 }
 
-/// Relay an upgraded connection frame by frame until both sides finish, or until neither has
-/// sent anything for the limit in `timeouts`. `upstream_initial` holds server bytes that
-/// arrived together with the 101 response.
+/// Relay an upgraded connection frame by frame until both sides finish, until neither has sent
+/// anything for the limit in `timeouts`, or until `refused` resolves with why it may not stay
+/// open. `upstream_initial` holds server bytes that arrived together with the 101 response.
 pub async fn relay_ws_connection<C, U>(
     client: C,
     upstream: U,
     timeouts: TargetTimeouts,
     upstream_initial: Vec<u8>,
     ctx: WsRelayContext,
+    refused: impl Future<Output = String>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -1202,22 +1203,40 @@ pub async fn relay_ws_connection<C, U>(
             let _ = ctx.store.close_ws_connection(id, now_ms());
         }
     };
-    tokio::join!(
-        async {
-            tokio::select! {
-                _ = pump(c_read, u_write, Vec::new(), to_server) => {}
-                () = closed.notified() => {}
+    let relayed = async {
+        tokio::join!(
+            async {
+                tokio::select! {
+                    _ = pump(c_read, u_write, Vec::new(), to_server) => {}
+                    () = closed.notified() => {}
+                }
+                mark_closed();
+            },
+            async {
+                let by_limit = pump(u_read, c_write, upstream_initial, to_client).await;
+                mark_closed();
+                if by_limit {
+                    closed.notify_one();
+                }
+            },
+        );
+    };
+    tokio::select! {
+        () = relayed => {}
+        reason = refused => {
+            if ctx.record {
+                record_ws_notice(
+                    &ctx.store,
+                    &ctx.blobs,
+                    &ctx.bus,
+                    owner,
+                    WsDirection::ClientToServer.as_str(),
+                    &format!("Penta closed this connection: {reason}"),
+                );
             }
             mark_closed();
-        },
-        async {
-            let by_limit = pump(u_read, c_write, upstream_initial, to_client).await;
-            mark_closed();
-            if by_limit {
-                closed.notify_one();
-            }
-        },
-    );
+        }
+    }
 }
 
 /// Relay one direction until it ends; `true` when the workspace's limit on silence ended it.

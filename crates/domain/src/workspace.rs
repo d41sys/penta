@@ -1,7 +1,7 @@
 //! Portable engagement workspace folder management (`penta.yaml`, `notes.md`, `findings/*.md`).
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Maximum accepted byte size for a workspace `penta.yaml` manifest (1 MiB).
@@ -146,6 +146,72 @@ pub fn init_workspace_with_passive_lock(
 }
 
 pub fn load_manifest(layout: &WorkspaceLayout) -> io::Result<WorkspaceManifest> {
+    serde_yaml_ng::from_str(&read_manifest(layout)?).map_err(io::Error::other)
+}
+
+/// Replace the `scope` of `penta.yaml` with `scope`, leaving every other line as it is. A
+/// passive-only lock the file already has stays on.
+pub fn set_manifest_scope(
+    layout: &WorkspaceLayout,
+    scope: &WorkspaceScopeConfig,
+) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Block<'a> {
+        scope: &'a WorkspaceScopeConfig,
+    }
+    let raw = read_manifest(layout)?;
+    let mut wanted: WorkspaceManifest = serde_yaml_ng::from_str(&raw).map_err(io::Error::other)?;
+    wanted.scope = WorkspaceScopeConfig {
+        passive_only_lock: scope.passive_only_lock || wanted.scope.passive_only_lock,
+        ..scope.clone()
+    };
+    let block = serde_yaml_ng::to_string(&Block {
+        scope: &wanted.scope,
+    })
+    .map_err(io::Error::other)?;
+
+    let mut text = String::with_capacity(raw.len() + block.len());
+    let mut in_scope = false;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("scope:") {
+            in_scope = true;
+            text.push_str(&block);
+        } else if in_scope && line.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '#') {
+            in_scope = false;
+        }
+        if !in_scope {
+            text.push_str(line);
+        }
+    }
+    // A file laid out in a way the lines above do not cover is not guessed at.
+    if serde_yaml_ng::from_str::<WorkspaceManifest>(&text)
+        .ok()
+        .as_ref()
+        != Some(&wanted)
+    {
+        return Err(io::Error::other(format!(
+            "the scope in '{}' is laid out in a way Penta cannot replace; write it as a \
+             `scope:` block",
+            layout.config_file.display()
+        )));
+    }
+    // What lies at the temporary name came with the folder or from a write that broke off. It is
+    // removed, never written through: it may be a link to a file outside the workspace.
+    let tmp = layout.root.join(".penta.yaml.tmp");
+    match fs::remove_file(&tmp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
+    fs::rename(tmp, &layout.config_file)
+}
+
+fn read_manifest(layout: &WorkspaceLayout) -> io::Result<String> {
     let meta = fs::symlink_metadata(&layout.config_file)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -178,9 +244,7 @@ pub fn load_manifest(layout: &WorkspaceLayout) -> io::Result<WorkspaceManifest> 
             ),
         ));
     }
-    let raw =
-        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    serde_yaml_ng::from_str(&raw).map_err(io::Error::other)
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 pub fn export_finding_markdown(
@@ -397,6 +461,28 @@ plugins: []
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    /// Two writers of a workspace folder may be two people: a link left at the temporary name
+    /// must not turn a scope change into a write somewhere else.
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_scope_never_writes_through_a_planted_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let layout = init_workspace(&dir.path().join("ws"), "lab", &["old.example".to_string()])?;
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "untouched")?;
+        std::os::unix::fs::symlink(&outside, layout.root.join(".penta.yaml.tmp"))?;
+
+        let scope = WorkspaceScopeConfig {
+            allow: vec!["new.example".to_string()],
+            ..load_manifest(&layout)?.scope
+        };
+        set_manifest_scope(&layout, &scope)?;
+        assert_eq!(fs::read_to_string(&outside)?, "untouched");
+        assert_eq!(load_manifest(&layout)?.scope.allow, ["new.example"]);
         Ok(())
     }
 }

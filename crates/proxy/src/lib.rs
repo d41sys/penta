@@ -530,6 +530,37 @@ impl ProxyState {
         )
     }
 
+    /// Resolves with the reason once the scope in force no longer allows an open connection to
+    /// `target` (`host:port`): the scope was changed, or the dates of a signed one are over.
+    async fn no_longer_allowed(&self, target: &str) -> String {
+        policy::until_refused(|| {
+            dial::no_longer_allowed(
+                &self.scope_snapshot(),
+                target,
+                self.passthrough_out_of_scope,
+            )
+        })
+        .await
+    }
+
+    /// Relay a tunnel byte for byte until either side ends it or the scope no longer allows it.
+    async fn relay_tunnel<C, U>(&self, client: &mut C, upstream: &mut U, target: &str)
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(client, upstream) => {}
+            reason = self.no_longer_allowed(target) => {
+                self.bus.publish(
+                    Actor::System,
+                    EventKind::AssetUpdated,
+                    format!("Closed the connection to {target}: {reason}"),
+                );
+            }
+        }
+    }
+
     fn upstream_snapshot(&self) -> Arc<Upstream> {
         Arc::clone(
             &self
@@ -1058,7 +1089,10 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
         Ok(TlsPlan::Tunnel(upstream, timeouts)) => {
             let mut upstream = reach::TimedStream::new(upstream, timeouts);
             if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                let target = format!("{host}:{port}");
+                state
+                    .relay_tunnel(&mut stream, &mut upstream, &target)
+                    .await;
             }
         }
         Ok(TlsPlan::Mitm(server_cfg)) => {
@@ -2771,12 +2805,15 @@ where
             in_scope,
             from_crawler: state.from_crawler,
         };
+        let target = host_port.to_string();
+        let relaying = Arc::clone(&state);
         tokio::spawn(async move {
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
             let client = TokioIo::new(upgraded);
-            relay_ws_connection(client, upstream, timeouts, trailing, relay).await;
+            let refused = relaying.no_longer_allowed(&target);
+            relay_ws_connection(client, upstream, timeouts, trailing, relay, refused).await;
         });
     }
 
@@ -2841,7 +2878,10 @@ async fn handle_connect(
         match plan {
             TlsPlan::Tunnel(upstream, timeouts) => {
                 let mut upstream = reach::TimedStream::new(upstream, timeouts);
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let target = format!("{host}:{port}");
+                state
+                    .relay_tunnel(&mut client, &mut upstream, &target)
+                    .await;
             }
             TlsPlan::Mitm(server_cfg) => {
                 let target = (host, port);

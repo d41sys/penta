@@ -117,6 +117,30 @@ async fn a_stop_ends_a_child_and_its_descendants_even_when_they_ignore_term() ->
 }
 
 #[tokio::test]
+async fn a_stop_of_what_sends_leaves_the_rest_and_the_switches_alone() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    let switch = stop::on_stop(|| vec!["switched off".to_string()]);
+    let model = stop::begin(WorkKind::ModelRequest);
+    let waiting = tokio::spawn(stop::run(
+        WorkKind::Scan,
+        tokio::time::sleep(Duration::from_secs(600)),
+    ));
+
+    let report = stop::stop_sending(Duration::from_secs(5)).await;
+
+    assert_eq!(report.stopped.get(&WorkKind::Scan), Some(&1), "{report:?}");
+    assert!(report.running.is_empty(), "{report:?}");
+    assert!(report.notes.is_empty(), "{report:?}");
+    assert!(matches!(waiting.await, Ok(Err(stop::Stopped))));
+    assert!(!model.is_stopped());
+    drop(model);
+    drop(switch);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_hook_that_hangs_does_not_hold_the_stop_past_its_limit() -> Outcome {
     if !alone()? {
         return Ok(());

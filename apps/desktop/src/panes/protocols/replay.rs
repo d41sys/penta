@@ -248,6 +248,10 @@ pub async fn replay(
                     .map_err(|e| e.to_string())?,
             ),
         };
+        // The connection was let through when it was opened; the dates may be over since.
+        if let Some(reason) = egress.policy.signed_refusal() {
+            return Err(reason);
+        }
         let (reply, outcome, ms) =
             exchange(&mut stream, payload, wait, EXCHANGE_DEADLINE, cancel).await;
         let status = if outcome.failed() { 503 } else { 200 };

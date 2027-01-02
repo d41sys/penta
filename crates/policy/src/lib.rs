@@ -19,6 +19,7 @@ mod shared;
 pub use shared::{ListenerNote, announce_listener, live_listeners};
 pub mod shell_ast;
 pub mod shell_launch;
+pub mod signed_scope;
 pub mod signing;
 pub mod stop;
 pub mod workspace_writer;
@@ -72,13 +73,19 @@ pub use scope::{
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,
-    evaluate_shell_command_with_policy, parse_shell_commands,
+    evaluate_shell_command_with_policy, is_network_command, parse_shell_commands,
 };
 pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
+pub use signed_scope::{
+    Damaged, EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SENDING_CHECK, SIGNED_SCOPE_KEY,
+    ScopeSigner, SignedEngagementScope, SignedRefusal, SignedScope, SignedScopeError, SignedStop,
+    SignedWatch, accept_clock, forget_scope_signer, held_file_problem, hold_workspace,
+    parse_scope_time, release_workspace, scope_signers, scope_time_text, sign_engagement_scope,
+    trust_scope_signer, until_refused,
+};
 pub use signing::{
-    ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
-    SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,
-    verify_ed25519_hex, verify_engagement_scope_strict,
+    SignatureError, SigningKeyPair, public_key_from_hex, sign_domain_payload,
+    verify_domain_payload_strict,
 };
 pub use workspace_writer::{
     Entry, GUEST_LOCK_FILE, WRITER_LOCK_FILE, WorkspaceHold, WorkspaceLockError, lock_workspace,
@@ -200,26 +207,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn ed25519_signing_accepts_valid_and_rejects_tampered_or_wrong_key()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let kp = SigningKeyPair::generate();
-        let other = SigningKeyPair::generate();
-        let payload = b"penta-registry-v1-signed-manifest";
-        let sig = kp.sign_hex(payload);
-
-        verify_ed25519_hex(&kp.public_key_hex(), payload, &sig)?;
-        assert!(matches!(
-            verify_ed25519_hex(&kp.public_key_hex(), b"tampered", &sig),
-            Err(SignatureError::VerificationFailed)
-        ));
-        assert!(matches!(
-            verify_ed25519_hex(&other.public_key_hex(), payload, &sig),
-            Err(SignatureError::VerificationFailed)
-        ));
         Ok(())
     }
 

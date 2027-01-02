@@ -10,9 +10,10 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use plugins::{
     ArtifactDownloadPolicy, EphemeralPluginDir, InstallError, InstallProgressEvent,
-    InstallProgressStage, PluginRegistry, RegistryError, install_artifact_from_url_with_progress,
-    sha256_hex, validate_oci_image_digest, validate_registry_digests,
-    validate_sha256_digest_strict, verify_and_load_signed_registry, verify_plugin_bundle,
+    InstallProgressStage, PluginRegistry, PluginSignature, ProvenanceError, RegistryError,
+    RegistrySignature, TrustRoots, TrustedKey, Unsigned, install_artifact_from_url_with_progress,
+    sha256_hex, sign_registry_trusting, validate_oci_image_digest, validate_sha256_digest_strict,
+    verify_plugin_bundle,
 };
 use policy::SigningKeyPair;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -292,10 +293,8 @@ fn shipped_registry_entries_pass_strict_sha256_and_match_repo_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = repo_root();
     let reg_path = root.join("registry/registry.json");
-    let reg = PluginRegistry::load(&reg_path)?;
+    let (reg, _) = PluginRegistry::load(&reg_path)?;
     assert!(!reg.plugins.is_empty());
-
-    validate_registry_digests(&reg)?;
 
     for entry in &reg.plugins {
         let manifest_path = root.join(&entry.manifest_path);
@@ -385,82 +384,104 @@ fn strict_digest_and_oci_validation_rejects_placeholders_uppercase_and_malformed
     }
 }
 
+/// A build that trusts a registry key reads the registry it came with only as it was signed.
 #[test]
-fn canonical_and_raw_ed25519_verification_fail_closed_on_tamper_wrong_key_malleability_and_bad_digest()
+fn a_registry_that_is_changed_unsigned_or_signed_by_another_key_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = repo_root();
-    let raw_reg = fs::read(root.join("registry/registry.json"))?;
-    let reg = PluginRegistry::load(root.join("registry/registry.json"))?;
+    let shipped = fs::read(repo_root().join("registry/registry.json"))?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("registry.json");
+    let sig_file = dir.path().join("registry.json.sig");
+    fs::write(&file, &shipped)?;
 
-    let kp = SigningKeyPair::generate();
-    let wrong_kp = SigningKeyPair::generate();
+    let key = SigningKeyPair::generate();
+    let plugin_key = SigningKeyPair::generate();
+    let trusted = |id: &str, key: &SigningKeyPair| TrustedKey {
+        id: id.to_string(),
+        public_key: key.public_key_hex(),
+    };
+    let trust = TrustRoots {
+        keys: vec![trusted("plugin-key", &plugin_key)],
+        registry_keys: vec![trusted("registry-key", &key)],
+        ..TrustRoots::default()
+    };
+    // As a release loads it: what is not signed is refused.
+    let load = || PluginRegistry::load_trusting(&file, &trust, Unsigned::Refuse);
 
-    // 1. Canonical signature succeeds and survives JSON formatting / whitespace differences
-    let canonical_sig = reg.sign_canonical(&kp)?;
-    reg.verify_canonical_signature(&kp.public_key_hex(), &canonical_sig)?;
-    let compact_json = serde_json::to_vec(&reg)?;
-    let verified_compact = PluginRegistry::from_canonical_signed_json(
-        &compact_json,
-        &kp.public_key_hex(),
-        &canonical_sig,
-    )?;
-    assert_eq!(verified_compact.plugins.len(), reg.plugins.len());
-
-    // 2. Wrong Ed25519 key fails closed
+    assert!(matches!(load(), Err(RegistryError::Unsigned)));
+    // A key for plugins cannot sign the registry, and nothing is written for it.
     assert!(matches!(
-        reg.verify_canonical_signature(&wrong_kp.public_key_hex(), &canonical_sig),
-        Err(RegistryError::InvalidSignature(_))
+        sign_registry_trusting(&file, &plugin_key, &trust),
+        Err(RegistryError::UnknownKey(_))
     ));
+    assert!(!sig_file.exists());
 
-    // 3. Tampered registry metadata fails closed
-    let mut tampered = reg.clone();
-    tampered.plugins[0].version = "9.9.9-tampered".to_string();
+    assert_eq!(sign_registry_trusting(&file, &key, &trust)?, "registry-key");
+    let (registry, signature) = load()?;
+    assert!(!registry.plugins.is_empty());
+    assert_eq!(
+        signature,
+        RegistrySignature::Signed {
+            key_id: "registry-key".to_string()
+        }
+    );
+
+    // One byte more, and the same with the digest in the signature file changed to match.
+    let good = fs::read(&sig_file)?;
+    let mut changed = shipped.clone();
+    changed.push(b'\n');
+    fs::write(&file, &changed)?;
     assert!(matches!(
-        tampered.verify_canonical_signature(&kp.public_key_hex(), &canonical_sig),
-        Err(RegistryError::InvalidSignature(_))
+        load(),
+        Err(RegistryError::Signature(
+            ProvenanceError::DigestMismatch { .. }
+        ))
     ));
-
-    // 4. Malleable Ed25519 (R, S + L) signature fails `verify_strict`
-    let mut raw_sig = hex::decode(&canonical_sig)?;
-    let s_orig: [u8; 32] = raw_sig[32..64].try_into()?;
-    let s_malleated = add_le_32(&s_orig, &ED25519_ORDER_L_LE);
-    raw_sig[32..64].copy_from_slice(&s_malleated);
-    let malleated_sig = hex::encode(raw_sig);
+    let mut relabelled: PluginSignature = serde_json::from_slice(&good)?;
+    relabelled.sha256 = sha256_hex(&changed);
+    fs::write(&sig_file, serde_json::to_vec(&relabelled)?)?;
     assert!(matches!(
-        reg.verify_canonical_signature(&kp.public_key_hex(), &malleated_sig),
-        Err(RegistryError::InvalidSignature(_))
+        load(),
+        Err(RegistryError::Signature(ProvenanceError::BadSignature))
     ));
+    // A wrong signature is refused by a debug build too.
+    assert!(PluginRegistry::load_trusting(&file, &trust, Unsigned::Allow).is_err());
 
-    // 5. Even a validly signed raw JSON registry with a placeholder digest fails closed
-    let mut placeholder_reg = reg.clone();
-    placeholder_reg.plugins[0].manifest_sha256 =
-        Some("0000000000000000000000000000000000000000000000000000000000000001".to_string());
-    let bad_raw = serde_json::to_vec(&placeholder_reg)?;
-    let bad_raw_sig = kp.sign_hex(&bad_raw);
+    // The second encoding of the same signature (S + L) is no signature.
+    fs::write(&file, &shipped)?;
+    let mut malleated: PluginSignature = serde_json::from_slice(&good)?;
+    let mut raw = hex::decode(&malleated.signature)?;
+    let s: [u8; 32] = raw[32..64].try_into()?;
+    raw[32..64].copy_from_slice(&add_le_32(&s, &ED25519_ORDER_L_LE));
+    malleated.signature = hex::encode(raw);
+    fs::write(&sig_file, serde_json::to_vec(&malleated)?)?;
     assert!(matches!(
-        verify_and_load_signed_registry(&bad_raw, &kp.public_key_hex(), &bad_raw_sig),
-        Err(InstallError::Checksum(RegistryError::InvalidDigest(_)))
+        load(),
+        Err(RegistryError::Signature(ProvenanceError::BadSignature))
     ));
+    Ok(())
+}
 
-    // 6. Missing digest fails closed
-    let mut missing_reg = reg.clone();
-    missing_reg.plugins[0].manifest_sha256 = None;
-    assert!(matches!(
-        validate_registry_digests(&missing_reg),
-        Err(RegistryError::InvalidDigest(_))
-    ));
-
-    // 7. Raw signed shipped registry succeeds, tampered raw fails closed
-    let raw_sig_hex = kp.sign_hex(&raw_reg);
-    let loaded = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &raw_sig_hex)?;
-    assert_eq!(loaded.plugins.len(), reg.plugins.len());
-    let mut tampered_raw = raw_reg;
-    tampered_raw.push(b'\n');
-    assert!(matches!(
-        verify_and_load_signed_registry(&tampered_raw, &kp.public_key_hex(), &raw_sig_hex),
-        Err(InstallError::Signature(_))
-    ));
-
+#[test]
+fn a_registry_entry_without_a_real_digest_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (registry, _) = PluginRegistry::load(repo_root().join("registry/registry.json"))?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("registry.json");
+    for digest in [
+        None,
+        Some("0000000000000000000000000000000000000000000000000000000000000001".to_string()),
+    ] {
+        let (mut manifest, mut bundle) = (registry.clone(), registry.clone());
+        manifest.plugins[0].manifest_sha256.clone_from(&digest);
+        bundle.plugins[0].bundle_sha256 = digest;
+        for bad in [manifest, bundle] {
+            fs::write(&file, serde_json::to_vec(&bad)?)?;
+            assert!(matches!(
+                PluginRegistry::load(&file),
+                Err(RegistryError::InvalidDigest(_))
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -612,6 +612,13 @@ fn render_action_args(
             PolicyDecision::Deny { reason } => return Err(RunnerError::PolicyDenied(reason)),
         }
     }
+    // Not every action names a target the scope can judge; one with a network is refused as a
+    // whole while the signed scope lets nothing be sent.
+    if manifest.network_for(action_name) != "none"
+        && let Some(reason) = policy.signed_refusal()
+    {
+        return Err(RunnerError::PolicyDenied(reason));
+    }
     let effective_risk = manifest.risk.max(action.risk);
     let dash_guard = manifest.runtime.tier == 3;
 

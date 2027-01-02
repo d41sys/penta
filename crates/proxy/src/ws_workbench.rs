@@ -1142,6 +1142,8 @@ struct WsDialTarget<'a> {
 struct WsUpgraded {
     stream: Box<dyn WsIo>,
     sanitized_url: String,
+    /// The URL as the scope judged it, without credentials.
+    judged_url: String,
     sent_headers: HeaderList,
     handshake_status: u16,
     handshake_headers: HeaderList,
@@ -1344,6 +1346,7 @@ async fn dial_ws_upgrade(
     Ok(WsUpgraded {
         stream: Box::new(TimedStream::new(stream, timeouts)),
         sanitized_url,
+        judged_url: sanitize_url_for_display(&http_equiv_url),
         sent_headers,
         handshake_status,
         handshake_headers,
@@ -1368,6 +1371,7 @@ async fn run_ws_exchange(
     let WsUpgraded {
         mut stream,
         sanitized_url,
+        judged_url: _,
         sent_headers,
         handshake_status,
         handshake_headers,
@@ -1567,6 +1571,7 @@ enum RepeaterCommand {
 #[derive(Debug)]
 pub struct WsRepeaterSession {
     connection_id: i64,
+    judged_url: String,
     handshake_status: u16,
     handshake_headers: HeaderList,
     commands: mpsc::Sender<RepeaterCommand>,
@@ -1599,6 +1604,18 @@ impl WsRepeaterSession {
     #[must_use]
     pub const fn handshake_headers(&self) -> &HeaderList {
         &self.handshake_headers
+    }
+
+    /// Why `scope` no longer lets this connection send. It was judged when it was opened; the
+    /// scope may have changed since, or the dates of a signed one may be over.
+    #[must_use]
+    pub fn refusal(&self, scope: &ScopePolicy) -> Option<String> {
+        match scope.evaluate_url(&self.judged_url, ActionRisk::Active) {
+            PolicyDecision::Allow => None,
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                Some(reason)
+            }
+        }
     }
 
     #[must_use]
@@ -1717,6 +1734,7 @@ async fn open_ws_repeater_now(
     let (commands, rx) = mpsc::channel(32);
     let session = WsRepeaterSession {
         connection_id,
+        judged_url: upgraded.judged_url.clone(),
         handshake_status: upgraded.handshake_status,
         handshake_headers: upgraded.handshake_headers.clone(),
         commands,
