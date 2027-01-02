@@ -239,7 +239,8 @@ impl Shot {
 /// with All, as `seed` leaves it.
 const WEB_API: &str = "webapi-";
 
-/// A workspace held to a scope somebody signed, whose key nobody trusted on this computer yet.
+/// A workspace held to a scope somebody signed, whose key nobody trusted on this computer yet,
+/// and which denies more than that scope does.
 fn seed_signed_scope(folder: &Path) {
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
@@ -259,6 +260,18 @@ fn seed_signed_scope(folder: &Path) {
     .unwrap();
     store
         .set_kv(policy::SIGNED_SCOPE_KEY, &signed.to_json().unwrap(), T0)
+        .unwrap();
+    let saved = serde_json::json!({
+        "allow": ["shop.example", "*.api.shop.example"],
+        "deny": [
+            "pay.shop.example", "ads.shop.example", "bank.shop.example", "chat.shop.example",
+            "login.shop.example", "mail.shop.example", "status.shop.example",
+        ],
+        "allow_loopback_lab": false,
+        "rules": [{ "kind": "exclude", "host": "shop.example", "path": "/logout" }],
+    });
+    store
+        .set_kv(policy::SAVED_SCOPE_KEY, &saved.to_string(), T0)
         .unwrap();
 }
 
