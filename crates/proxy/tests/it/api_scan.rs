@@ -208,3 +208,72 @@ async fn a_request_with_no_answer_is_listed_as_not_tested() -> TestResult {
     assert_eq!(report.untested.total(), 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn each_graphql_address_gets_only_its_own_login() -> TestResult {
+    use std::sync::{Arc, Mutex};
+    // A server that keeps every Authorization value it is sent.
+    async fn server() -> Result<(SocketAddr, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        if let Some(value) = req.headers().get("authorization")
+                            && let Ok(mut seen) = kept.lock()
+                        {
+                            seen.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+                        }
+                        async {
+                            Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(SCHEMA))))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        Ok((addr, seen))
+    }
+    let (first, first_seen) = server().await?;
+    let (second, second_seen) = server().await?;
+    let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
+        "paths":{"/graphql":{"post":{"requestBody":{"content":{"application/json":
+          {"example":{"query":"{ me { id } }"}}}}}}}}"#;
+    let mut requests = Vec::new();
+    for (addr, token) in [(first, "Bearer first"), (second, "Bearer second")] {
+        let headers = HeaderList::from_iter([("Authorization", token)]);
+        requests.extend(requests_from_spec(spec, &format!("http://{addr}"), &headers)?.requests);
+    }
+
+    let policy = ScopePolicy::new(Vec::new(), Vec::new(), true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    run_api_scan(
+        &requests,
+        ApiScanOptions::default(),
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    for (seen, token) in [(first_seen, "Bearer first"), (second_seen, "Bearer second")] {
+        let seen = seen.lock().map_err(|_| "lock")?;
+        assert!(!seen.is_empty(), "{token}");
+        assert!(seen.iter().all(|value| value == token), "{token}: {seen:?}");
+    }
+    Ok(())
+}

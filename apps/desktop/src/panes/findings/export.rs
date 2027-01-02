@@ -31,12 +31,27 @@ fn generate_export(app: &mut App, format: ExportFormat) {
     );
 }
 
+/// Makes the preview from what is stored now: one from before may show what has since been
+/// masked on a screenshot, or a finding as it was. A typed file name stays.
+fn render_again(app: &mut App) {
+    let name = std::mem::take(&mut app.findings.export_filename);
+    let format = app.findings.export_format;
+    generate_export(app, format);
+    if !name.is_empty() {
+        app.findings.export_filename = name;
+    }
+}
+
+/// A finding or a picture of one has been stored: a preview on screen is made again.
+pub(super) fn changed(app: &mut App) {
+    if app.findings.tab == FindingsTab::Export {
+        render_again(app);
+    }
+}
+
 pub(super) fn open(app: &mut App) {
     app.findings.tab = FindingsTab::Export;
-    if app.findings.current_export().is_none() {
-        let fmt = app.findings.export_format;
-        generate_export(app, fmt);
-    }
+    render_again(app);
 }
 
 fn copy_export(app: &mut App, act: &mut Act) {

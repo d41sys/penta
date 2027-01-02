@@ -38,6 +38,7 @@ impl Host {
         let blobs = self.blobs.clone();
         let scope = std::sync::Arc::clone(&self.scope);
         let folder = self.workspace_dir.join(EXPORT_DIR);
+        let vault = self.vault.clone();
         async move {
             let scope = scope.lock().await.clone();
             tokio::task::spawn_blocking(move || {
@@ -67,8 +68,9 @@ impl Host {
                 std::fs::create_dir_all(&folder)
                     .map_err(|e| format!("create {}: {e}", folder.display()))?;
                 let path = folder.join(format!("history-{}.har", now_ms()));
+                let held = protect::HeldSecrets::of(&vault);
                 let scanner = protect::SecretScanner::new();
-                let redact = |text: &str| scanner.redact_safe(text).0;
+                let redact = |text: &str| scanner.redact_safe(&held.redact(text).0).0;
                 let written = save_traffic_har(&store, &ids, &path, |record| {
                     export_traffic_har_redacted(
                         std::slice::from_ref(record),

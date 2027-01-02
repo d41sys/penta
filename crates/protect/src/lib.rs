@@ -53,7 +53,7 @@ pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, Stor
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
 pub use known::{KnownSecrets, SecretMatcher};
-pub use model_visible::{ModelVisibleScrubber, header_secrets, is_ordinary_cookie};
+pub use model_visible::{HeldSecrets, ModelVisibleScrubber, header_secrets, is_ordinary_cookie};
 pub use pam::{
     DynamicLeaseKind, DynamicLeaseRecord, IssuedDynamicLease, MachineIdentitySummary,
     PamAndLeaseBroker, PamDecisionStatus, PamElevationRecord, PamError, ScopedSessionToken,
