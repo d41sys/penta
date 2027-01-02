@@ -2011,7 +2011,7 @@
   "agent.notify.why": "Open Penta to see why.",
   "agent.gate.now_refused": "Not allowed, because the scope changed while this waited: {reason}",
   "agent.finish.scope_ended": "Stopped because its signed scope no longer holds",
-  "agent.side.changed": "The agent settings changed, so your question was not sent. Check which model answers, then press Ask.",
+  "agent.side.changed": "The agent settings changed, so your question was not sent. It would now go to {model}. Press Ask to send it.",
   "agent.said.settings_changed": "The agent settings changed, so nothing was sent. Check the model under the message box, then try again.",
   "agent.models.or": "{model}, or {others} if it fails",
   "agent.models.small": "Long chats are shortened by {model}.",

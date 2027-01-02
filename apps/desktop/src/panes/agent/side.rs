@@ -12,7 +12,7 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_for, slash};
-use super::backend::provider_error_words;
+use super::backend::{provider_error_words, who};
 use super::model::{Backend, ChatId};
 use super::said::said;
 use super::settings::Endpoint;
@@ -242,6 +242,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
         .as_ref()
         .map(|a| (a.attachment.document.history_id, a.attachment.label.clone()));
     let kept = label.clone();
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
@@ -266,7 +267,8 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             // Another Penta may have changed the settings since this one read them: a request
             // goes to no model the person was not told of.
             if attached.is_some() && named.as_ref() != Some(&models) {
-                return Ok(None);
+                let all = entries.iter().map(|e| (e.model.as_str(), e.name.as_str()));
+                return Ok(Err(who(&words, "agent.models.or", all)));
             }
             let model = models.into_iter().next().unwrap_or_default();
             // The provider's model can be changed in Settings while the panel stands.
@@ -274,7 +276,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
                 .as_ref()
                 .is_some_and(|a| a.model.as_ref().is_some_and(|had| *had != model));
             if moved && retry {
-                return Ok(Some((None, name, kind, base_url, (model, moved))));
+                return Ok(Ok((None, name, kind, base_url, (model, moved))));
             }
             let documents: Vec<ContextDocument> = attached
                 .filter(|_| !moved)
@@ -294,18 +296,19 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             )
             .await
             .response;
-            Ok::<_, String>(Some((Some(answer), name, kind, base_url, (model, moved))))
+            Ok::<_, String>(Ok((Some(answer), name, kind, base_url, (model, moved))))
         },
         move |app, _, result| {
             let turn = match result {
-                Ok(None) => {
+                Ok(Err(model)) => {
                     app.agent.side.busy = false;
                     type_in(app, &asked);
-                    app.toast(Tone::Warning, app.text("agent.side.changed"));
+                    let words = app.format("agent.side.changed", &[("model", &model)]);
+                    app.toast(Tone::Warning, words);
                     super::load_agent_settings(app);
                     return;
                 }
-                Ok(Some((answer, name, kind, base_url, (model, moved)))) => {
+                Ok(Ok((answer, name, kind, base_url, (model, moved)))) => {
                     let gone = app.text("agent.side.retry_gone");
                     let side = &mut app.agent.side;
                     if moved {

@@ -41,6 +41,23 @@ pub(crate) struct Linked {
     pub roles: ModelRoleRouting,
 }
 
+/// Names the first of `all`, each a model and its provider's name, or words `key` with it as
+/// `{model}` and the rest as `{others}`.
+pub fn who<'a>(
+    words: &Strings,
+    key: &str,
+    all: impl Iterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut named = all.map(|(model, name)| format!("{model} ({name})"));
+    let first = named.next().unwrap_or_default();
+    let others = named.collect::<Vec<_>>().join(", ");
+    if others.is_empty() {
+        first
+    } else {
+        words.format(key, &[("model", &first), ("others", &others)])
+    }
+}
+
 impl Linked {
     pub fn from_view(view: &AgentSettingsView) -> Self {
         Self {
@@ -95,14 +112,9 @@ impl Linked {
     /// Names everyone a send to `first` can go to: that model alone, or `key` with the `{model}`
     /// and the `{others}` asked when it fails.
     pub fn who(&self, words: &Strings, key: &str, first: &ProviderView) -> String {
-        let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
-        let others = self.others(&first.base_url, &first.model).map(named);
-        let others = others.collect::<Vec<_>>().join(", ");
-        if others.is_empty() {
-            named(first)
-        } else {
-            words.format(key, &[("model", &named(first)), ("others", &others)])
-        }
+        let others = self.others(&first.base_url, &first.model);
+        let all = std::iter::once(first).chain(others);
+        who(words, key, all.map(|p| (p.model.as_str(), p.name.as_str())))
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {

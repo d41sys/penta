@@ -2132,7 +2132,7 @@
   "agent.notify.why": "Mở Penta để xem lý do.",
   "agent.gate.now_refused": "Không được phép, vì phạm vi đã thay đổi trong lúc chờ: {reason}",
   "agent.finish.scope_ended": "Đã dừng vì phạm vi có chữ ký không còn hiệu lực",
-  "agent.side.changed": "Cài đặt agent đã đổi nên câu hỏi của bạn chưa được gửi. Hãy xem model nào trả lời rồi nhấn Hỏi.",
+  "agent.side.changed": "Cài đặt agent đã đổi nên câu hỏi của bạn chưa được gửi. Giờ nó sẽ được gửi tới {model}. Nhấn Hỏi để gửi.",
   "agent.said.settings_changed": "Cài đặt agent đã đổi nên chưa có gì được gửi. Hãy xem model bên dưới ô tin nhắn rồi thử lại.",
   "agent.models.or": "{model} (nếu lỗi thì {others})",
   "agent.models.small": "Cuộc trò chuyện dài được rút gọn bởi {model}.",

@@ -302,7 +302,7 @@ pub(super) fn open(app: &mut App) {
                     shown: shown_words(&messages),
                     tokens: estimate_request_tokens(&body),
                     bytes,
-                    provider: format!("{} ({})", entry.name, entry.base_url),
+                    provider: format!("{}, {}", entry.name, entry.base_url),
                     model: entry.model,
                     others: others.collect::<Vec<_>>().join(", "),
                     to: settings::endpoints(&all),

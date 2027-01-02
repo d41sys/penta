@@ -41,6 +41,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - CSV files exported from History and Logger are readable by you only.
 - The plugin list, in the app and in `penta-cli plugin list`, `plugin search` and `suite list`, says whether it is signed, says why when it cannot be read, and leaves out a plugin whose files differ from the list.
 - **The same flaw on two ports of one host is two findings.** `:3000` and `:8080` are two applications; before, the second was merged into the first. A finding you already have keeps its verdict, notes and evidence on the port it was found on. A code host that reads Penta's SARIF may reopen the alert of such a finding once, and an alert you dismissed there for an old finding on another port may cover the new finding on the default port. An older Penta cannot open a workspace this version has opened.
+- **Code review and chats say who else can get what you send.** The review dialog and the tip of the chat's model button name the fallback providers too, and nothing is sent when another Penta changed them since. Saving a terminal's transcript leaves out a line with wide characters that a program moved after a resize.
 - **A range in Code review is what the head changed since it left the base.** Commits the base got meanwhile no longer show up backwards, as checks your branch removed. Leave Head empty to review the files as they are now, new ones included.
 
 ### Fixed

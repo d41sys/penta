@@ -230,7 +230,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     };
     let body = if size == Size::Compact {
         if side_on {
-            side::side_part(app, cx, w)
+            side::side_part(app, cx, w).h_full()
         } else if rail_on {
             list::rail(app, cx, size)
         } else {
