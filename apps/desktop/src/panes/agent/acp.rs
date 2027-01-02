@@ -325,12 +325,16 @@ fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
     persist(app, id);
 }
 
-/// Ends the running turn of chat `id` as cancelled: Stop all ended its agent, so no tool of it
-/// runs or waits for an answer any more.
-fn end_stopped_turn(app: &mut App, id: ChatId) {
+/// Ends the running turn of chat `id`: a stop made since `started` ended its agent, so no tool
+/// of it runs or waits for an answer any more.
+fn end_stopped_turn(app: &mut App, id: ChatId, started: policy::stop::Ticket) {
     app.agent.acp.permissions.clear();
     with_chat(app, id, |t| super::chats::cancel_open_tools(&mut t.entries));
-    end_turn(app, id, FinishReason::Cancelled, String::new());
+    let reason = match started.stopped_by() {
+        Some(policy::stop::Reach::Sending) => FinishReason::ScopeEnded,
+        _ => FinishReason::Cancelled,
+    };
+    end_turn(app, id, reason, String::new());
 }
 
 /// How the last turn of `entries` ended; `None` while it has not.
@@ -417,14 +421,14 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
             acp.status = BridgeStatus::Idle;
             acp.permissions.clear();
             acp.chat_id = None;
-            let stopped = acp.started.is_stopped();
+            let started = acp.started;
             if let Some(id) = chat {
                 let (had_turn, ended) =
                     with_chat(app, id, |t| (t.running, ending(&t.entries))).unwrap_or_default();
-                if stopped {
+                if started.is_stopped() {
                     // Between turns the toast of the stop says it all.
                     if had_turn {
-                        end_stopped_turn(app, id);
+                        end_stopped_turn(app, id, started);
                     } else {
                         sync(app);
                     }
@@ -1336,7 +1340,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                 }
                 acp.queued = None;
                 if started.is_stopped() {
-                    end_stopped_turn(app, chat_id);
+                    end_stopped_turn(app, chat_id, started);
                 } else {
                     end_turn(app, chat_id, FinishReason::Error, err);
                 }
@@ -1520,7 +1524,7 @@ fn prompt_ended(
     }
     // Agents answer a stop in their own ways: with an end, an error, or nothing.
     if started.is_stopped() && result.as_ref().map_or(true, |stop| stop != "end_turn") {
-        end_stopped_turn(app, chat_id);
+        end_stopped_turn(app, chat_id, started);
         return;
     }
     let mut silent = None;
@@ -2554,6 +2558,37 @@ mod tests {
                 (t.running, ending(&t.entries).is_some())
             });
             assert_eq!(ended, Some((false, true)));
+        }
+    }
+
+    /// Whether the agent's answer or its end is heard first.
+    #[test]
+    fn a_turn_of_an_outside_agent_its_signed_scope_stopped_is_told() {
+        if !crate::alone::alone().unwrap() {
+            return;
+        }
+        for answers in [true, false] {
+            let (_dir, mut rt, id) = at_work();
+            let started = policy::stop::Ticket::now();
+            rt.update(|app, _| app.agent.acp.started = started);
+            let host = rt.state().host.clone().unwrap();
+            let wait = std::time::Duration::from_secs(3);
+            host.runtime().block_on(policy::stop::stop_sending(wait));
+            rt.update(|app, _| {
+                if answers {
+                    prompt_ended(app, id, started, Ok("cancelled".to_string()));
+                } else {
+                    let reason = String::new();
+                    let generation = 1;
+                    apply_event(app, AcpUiEvent::Closed { generation, reason });
+                }
+            });
+            assert_eq!(
+                told(&mut rt),
+                (vec!["Agent stopped early".to_string()], false)
+            );
+            let ended = with_chat(rt.state(), id, |t| ending(&t.entries));
+            assert_eq!(ended, Some(Some(FinishReason::ScopeEnded)));
         }
     }
 
