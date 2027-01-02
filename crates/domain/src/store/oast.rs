@@ -77,6 +77,8 @@ const TOLD_FOR_MS: i64 = 60 * 60 * 1000;
 /// from the list, and not deleted.
 pub const COLLABORATOR_SETTINGS_KEY: &str = "collaborator_settings";
 
+/// The id up to which callbacks are cleared. One past every callback, as somebody else's workspace
+/// may hold, clears nothing: no callback after it would ever count.
 fn cleared_through(conn: &Connection) -> rusqlite::Result<i64> {
     let id = conn
         .prepare_cached(
@@ -88,7 +90,11 @@ fn cleared_through(conn: &Connection) -> rusqlite::Result<i64> {
             row.get::<_, Option<i64>>(0)
         })
         .optional()?;
-    Ok(id.flatten().unwrap_or_default())
+    let id = id.flatten().unwrap_or_default();
+    let newest: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(id), 0) FROM oast_callbacks")?
+        .query_row([], |row| row.get(0))?;
+    Ok(if id > newest { 0 } else { id })
 }
 
 /// When the payload `id` was last called, as far as it is written down.
@@ -494,6 +500,14 @@ impl WorkspaceStore {
     pub fn forget_oast_payloads(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         conn.execute("DELETE FROM oast_payloads WHERE run = ''", [])?;
+        let kept: HashSet<String> = conn
+            .prepare("SELECT id FROM oast_payloads")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        self.oast_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| kept.contains(id));
         Ok(())
     }
 

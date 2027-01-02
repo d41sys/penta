@@ -279,6 +279,19 @@ fn clearing_the_list_gives_a_payload_its_room_again() -> TestResult {
         (400, 4, 1)
     );
     assert_eq!(store.first_oast_hit(FIRST)?, first, "what proves is kept");
+
+    // Somebody else's workspace may say that what is still to come is cleared.
+    store.set_kv(
+        domain::COLLABORATOR_SETTINGS_KEY,
+        r#"{"cleared_through_id":9000000000000000000}"#,
+        1,
+    )?;
+    assert_eq!(
+        store.record_oast_callback(&callback(FIRST, "/"))?.id(),
+        None
+    );
+    store.forget_oast_payloads()?;
+    assert_eq!(store.oast_dropped_since_clear()?, 0);
     Ok(())
 }
 
@@ -300,6 +313,11 @@ fn a_full_payload_called_after_a_quiet_time_is_told_of_once() -> TestResult {
             }
         ))
     };
+    // So many that one more is not written down for its number.
+    for _ in 0..100 {
+        assert!(!told(&store, 0)?);
+    }
+    store.write_oast_drops()?;
     assert!(!told(&store, HOUR - 1)?, "the last was within the hour");
     assert!(told(&store, 2 * HOUR)?);
     assert!(!told(&store, 2 * HOUR + 1)?);

@@ -50,7 +50,6 @@ use crate::host::Host;
 
 pub const MAX_TASKS: usize = 64;
 pub const MAX_LOG_LINES: usize = 500;
-const COLLABORATOR_SETTINGS_KV: &str = "collaborator_settings";
 const POC_HOST: &str = "penta-poc.localhost";
 
 #[derive(Debug, Default, Deserialize)]
@@ -424,7 +423,7 @@ async fn collaborator_callback_base(
     let guard = active_oast.lock().await;
     let catcher = guard.as_ref()?;
     let public_base = store
-        .get_kv(COLLABORATOR_SETTINGS_KV)
+        .get_kv(domain::COLLABORATOR_SETTINGS_KEY)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<CollaboratorPublicSettings>(&raw).ok())
