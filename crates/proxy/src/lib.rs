@@ -1127,7 +1127,10 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     match plan_tls_target(&state, &host, port).await {
         Ok(TlsPlan::Tunnel(upstream, timeouts, opened)) => {
             let mut upstream = reach::TimedStream::new(upstream, timeouts);
-            if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
+            if !state.stopped.is_now()
+                && upstream.write_all(&hello).await.is_ok()
+                && upstream.flush().await.is_ok()
+            {
                 state
                     .relay_tunnel(&mut stream, &mut upstream, &opened)
                     .await;
