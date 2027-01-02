@@ -14,6 +14,8 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::answer::{Answer, AnswerBody, header_fault};
+
 #[derive(Debug, Error)]
 pub enum RewriteError {
     #[error("invalid regex in rule '{rule_id}': {source}")]
@@ -28,6 +30,8 @@ pub enum RewriteError {
         field: &'static str,
         reason: String,
     },
+    #[error("invalid answer in rule '{rule_id}': {reason}")]
+    InvalidAnswer { rule_id: String, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +100,14 @@ pub enum RewriteAction {
     SetStatus {
         code: u16,
     },
+    /// The client gets this answer and the request is not sent. The first rule that matches the
+    /// request as the client made it answers, whatever its phase.
+    AnswerWith {
+        code: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        body: AnswerBody,
+    },
 }
 
 impl RewriteAction {
@@ -115,7 +127,7 @@ impl RewriteAction {
             | Self::ReplaceFirstLine {
                 replacement: text, ..
             } => Some(text),
-            Self::RemoveHeader { .. } | Self::SetStatus { .. } => None,
+            Self::RemoveHeader { .. } | Self::SetStatus { .. } | Self::AnswerWith { .. } => None,
         }
     }
 }
@@ -208,6 +220,8 @@ enum CompiledAction {
     SetStatus {
         code: u16,
     },
+    /// Given by [`RewriteEngine::answer`]; it changes no message.
+    Answer,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +315,27 @@ impl CompiledRule {
                     false,
                 )?),
                 RewriteAction::SetStatus { code } => CompiledAction::SetStatus { code: *code },
+                RewriteAction::AnswerWith {
+                    code,
+                    headers,
+                    body,
+                } => {
+                    let fault = if (200..=599).contains(code) {
+                        headers
+                            .iter()
+                            .find_map(|(name, value)| header_fault(name, value))
+                            .or_else(|| body.fault())
+                    } else {
+                        Some("the status code must be from 200 to 599".to_string())
+                    };
+                    if let Some(reason) = fault {
+                        return Err(RewriteError::InvalidAnswer {
+                            rule_id: rule.id.clone(),
+                            reason,
+                        });
+                    }
+                    CompiledAction::Answer
+                }
             });
         }
         Ok(Self {
@@ -320,10 +355,19 @@ impl CompiledRule {
         status: Option<u16>,
         in_scope: bool,
     ) -> bool {
+        (self.raw.phase == RewritePhase::Both || self.raw.phase == phase)
+            && self.covers(method, host, path, status, in_scope)
+    }
+
+    fn covers(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: Option<u16>,
+        in_scope: bool,
+    ) -> bool {
         if !self.raw.enabled || (self.raw.matcher.in_scope_only && !in_scope) {
-            return false;
-        }
-        if self.raw.phase != RewritePhase::Both && self.raw.phase != phase {
             return false;
         }
         if let Some(m) = &self.raw.matcher.method
@@ -565,6 +609,50 @@ impl RewriteEngine {
         failures
     }
 
+    /// The answer of the first rule that gives one to this request, which is then not sent.
+    pub(crate) fn answer(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        in_scope: bool,
+    ) -> Option<Answer> {
+        let (rule, code, headers, body) = {
+            let rules = self
+                .rules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rules.iter().find_map(|rule| {
+                let (code, headers, body) = rule.raw.actions.iter().find_map(|a| match a {
+                    RewriteAction::AnswerWith {
+                        code,
+                        headers,
+                        body,
+                    } => Some((*code, headers, body)),
+                    _ => None,
+                })?;
+                rule.covers(method, host, path, None, in_scope)
+                    .then(|| (rule.raw.name.clone(), code, headers.clone(), body.clone()))
+            })?
+        };
+        let vars = self.variables();
+        let mut filled = HeaderList::new();
+        for (name, value) in headers {
+            filled.push(name, expand(&value, &vars, false));
+        }
+        Some(Answer {
+            rule,
+            code,
+            headers: filled,
+            body: match body {
+                AnswerBody::Text { text } => AnswerBody::Text {
+                    text: expand(&text, &vars, false),
+                },
+                other => other,
+            },
+        })
+    }
+
     /// Apply matching request-phase rewrite rules in priority order. First-line rules may
     /// change `method` and `path`. `in_scope`: the workspace scope includes the request's URL
     /// (rules marked in-scope only skip it otherwise).
@@ -788,6 +876,7 @@ fn apply_action(
     msg: Message<'_>,
 ) -> Option<String> {
     match action {
+        CompiledAction::Answer => None,
         CompiledAction::SetHeader { name, value } => {
             let value = &expand(value, vars, false);
             if !is_valid_header_name(name) || !is_valid_header_value(value) {

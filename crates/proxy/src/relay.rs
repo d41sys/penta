@@ -142,6 +142,8 @@ pub(crate) struct Exchange {
     pub tool: TrafficTool,
     pub http_version: &'static str,
     pub edited: bool,
+    /// Penta made the response: it says nothing about the site, so nothing is looked for in it.
+    pub answered_here: bool,
     pub remote_ip: String,
     pub upstream_cert_error: Option<String>,
     /// Why the row does not have everything, one reason each.
@@ -245,6 +247,7 @@ impl Exchange {
             tool,
             http_version,
             edited,
+            answered_here,
             remote_ip,
             upstream_cert_error,
             notes,
@@ -350,15 +353,17 @@ impl Exchange {
                     listener_port: Some(state.listen_port),
                 },
             );
-            let _ = passive::scan_and_persist_passive_alerts_with_context(
-                &state.store,
-                traffic_id,
-                &host_port,
-                &path_and_query,
-                &response_headers,
-                &resp_text,
-                &passive_ctx,
-            );
+            if !answered_here {
+                let _ = passive::scan_and_persist_passive_alerts_with_context(
+                    &state.store,
+                    traffic_id,
+                    &host_port,
+                    &path_and_query,
+                    &response_headers,
+                    &resp_text,
+                    &passive_ctx,
+                );
+            }
             let _ = passive::extract_and_persist_sse_events(
                 &state.store,
                 traffic_id,
