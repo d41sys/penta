@@ -9,6 +9,7 @@ use proxy::{RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_r
 use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
+use super::answer;
 use crate::App;
 use crate::panes::intercept::host::RewriteProblem;
 use crate::panes::intercept::table::{W, cell, head, note};
@@ -27,6 +28,7 @@ pub enum Kind {
     ReplacePathRegex,
     ReplaceBodyRegex,
     SetStatus,
+    AnswerWith,
 }
 
 /// Every action, in the order the editor offers them (`REWRITE_ACTION_KINDS`), with the key of
@@ -39,6 +41,7 @@ const KINDS: &[(Kind, &str)] = &[
     (Kind::ReplacePathRegex, "match_replace.kind.path"),
     (Kind::ReplaceBodyRegex, "match_replace.kind.body"),
     (Kind::SetStatus, "match_replace.kind.set_status"),
+    (Kind::AnswerWith, "match_replace.kind.answer"),
 ];
 
 const PHASES: &[(RewritePhase, &str)] = &[
@@ -72,7 +75,7 @@ impl Kind {
             Kind::ReplaceFirstLine => cx.text("match_replace.hint.first_line"),
             Kind::ReplacePathRegex => cx.text("match_replace.hint.path"),
             Kind::ReplaceBodyRegex => cx.text("match_replace.hint.body"),
-            Kind::SetHeader | Kind::RemoveHeader | Kind::SetStatus => "",
+            Kind::SetHeader | Kind::RemoveHeader | Kind::SetStatus | Kind::AnswerWith => "",
         }
     }
 }
@@ -96,6 +99,32 @@ pub struct Draft {
     /// Header value, replacement or status code.
     value: String,
     literal: bool,
+    pub(super) answer: answer::Form,
+}
+
+impl Draft {
+    pub(super) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// A new rule that gives `answer` to `method` requests to the host and path of `place`,
+    /// two patterns.
+    pub(super) fn answering(
+        name: String,
+        method: String,
+        place: (String, String),
+        answer: answer::Form,
+    ) -> Self {
+        Draft {
+            name,
+            method,
+            host_regex: place.0,
+            path_regex: place.1,
+            kind: Kind::AnswerWith,
+            answer,
+            ..Draft::default()
+        }
+    }
 }
 
 impl Default for Draft {
@@ -114,6 +143,7 @@ impl Default for Draft {
             target: String::new(),
             value: String::new(),
             literal: false,
+            answer: answer::Form::default(),
         }
     }
 }
@@ -502,6 +532,15 @@ pub fn draft_from_rule(rule: &RewriteRule) -> Draft {
             value: code.to_string(),
             ..base
         },
+        Some(RewriteAction::AnswerWith {
+            code,
+            headers,
+            body,
+        }) => Draft {
+            kind: Kind::AnswerWith,
+            answer: answer::Form::of(*code, headers, body),
+            ..base
+        },
         Some(RewriteAction::ReplaceBodyRegex {
             pattern: p,
             replacement,
@@ -548,6 +587,7 @@ fn action_from_draft(d: &Draft) -> Result<RewriteAction, String> {
     };
     let need_header = || crate::i18n::text("match_replace.err.need_header");
     Ok(match d.kind {
+        Kind::AnswerWith => d.answer.action()?,
         Kind::SetHeader if target.is_empty() => return Err(need_header()),
         Kind::SetHeader => RewriteAction::SetHeader {
             name: target.to_string(),
@@ -618,6 +658,8 @@ pub fn rule_from_draft(
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
     };
+    // The server is not asked: there is no response whose status could match.
+    let answers = d.kind == Kind::AnswerWith;
     let rule = RewriteRule {
         id: existing.map_or(new_id, |r| r.id.clone()),
         name: name.to_string(),
@@ -626,15 +668,23 @@ pub fn rule_from_draft(
             || rules.iter().map(|r| r.priority).max().unwrap_or(0).max(0) + 10,
             |r| r.priority,
         ),
-        phase: d.phase,
+        phase: if answers {
+            RewritePhase::Request
+        } else {
+            d.phase
+        },
         matcher: RewriteMatcher {
             host_regex: optional(&d.host_regex),
             method: optional(&d.method).map(|m| m.to_ascii_uppercase()),
             path_regex: optional(&d.path_regex),
-            status_code: parse_status(
-                &d.status_code,
-                &crate::i18n::text("match_replace.field.status_matcher"),
-            )?,
+            status_code: if answers {
+                None
+            } else {
+                parse_status(
+                    &d.status_code,
+                    &crate::i18n::text("match_replace.field.status_matcher"),
+                )?
+            },
             in_scope_only: d.in_scope_only,
         },
         actions: std::iter::once(action_from_draft(d)?)
@@ -676,6 +726,7 @@ pub fn describe_action(action: &RewriteAction) -> String {
             crate::i18n::format("match_replace.action.remove", &[("name", name)])
         }
         RewriteAction::SetStatus { code } => format!("Status → {code}"),
+        RewriteAction::AnswerWith { code, body, .. } => answer::describe(*code, body),
         RewriteAction::ReplaceBodyRegex {
             pattern: p,
             replacement,
@@ -1019,9 +1070,13 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule) -> ui::RailRow
     if rule.matcher != RewriteMatcher::default() {
         detail.push(describe_matcher(&rule.matcher));
     }
-    detail.push(phase_word(cx, rule.phase).to_string());
+    let answers = |a: &RewriteAction| matches!(a, RewriteAction::AnswerWith { .. });
+    if !rule.actions.iter().any(answers) {
+        detail.push(phase_word(cx, rule.phase).to_string());
+    }
     ui::rail_row(format!("intercept-rewrite-{n}"), rule.name.clone())
         .detail(detail.join("; "))
+        .wrap_name()
         .lead(on)
         .selected(chosen)
         .dim(!rule.enabled)
@@ -1079,12 +1134,18 @@ pub fn nothing(app: &App) -> bool {
     s.rules.is_empty() && s.editor.is_none()
 }
 
+impl State {
+    /// `draft` in the editor, as a rule not saved yet.
+    pub(super) fn edit_new(&mut self, draft: Draft) {
+        self.editor = Some(draft);
+        self.editor_error = None;
+        self.open = None;
+    }
+}
+
 /// A new rule in the editor.
 pub fn add_rule(app: &mut App) {
-    let r = &mut app.match_replace.http;
-    r.editor = Some(Draft::default());
-    r.editor_error = None;
-    r.open = None;
+    app.match_replace.http.edit_new(Draft::default());
 }
 
 fn close(app: &mut App) {
@@ -1144,7 +1205,7 @@ fn delete_selected(app: &mut App) {
     delete(app, id);
 }
 
-fn with_draft(app: &mut App, change: impl FnOnce(&mut Draft)) {
+pub(super) fn with_draft(app: &mut App, change: impl FnOnce(&mut Draft)) {
     if let Some(d) = &mut app.match_replace.http.editor {
         change(d);
     }
@@ -1226,7 +1287,7 @@ pub(super) fn editor_frame(cx: &Cx, key: &str, groups: Vec<El<App>>, bar: El<App
         .child(bar)
 }
 
-fn draft_input(
+pub(super) fn draft_input(
     cx: &Cx,
     key: &str,
     label: &str,
@@ -1252,7 +1313,7 @@ fn draft_input(
     )
 }
 
-fn draft_select<T: Copy + PartialEq + 'static>(
+pub(super) fn draft_select<T: Copy + PartialEq + 'static>(
     app: &App,
     cx: &Cx,
     key: &'static str,
@@ -1291,7 +1352,11 @@ fn faulty_field(d: &Draft, rules: &[RewriteRule]) -> &'static str {
     if d.name.trim().is_empty() {
         return "name";
     }
-    if parse_status(&d.status_code, "").is_err() {
+    if d.kind == Kind::AnswerWith {
+        if let Some(field) = d.answer.fault() {
+            return field;
+        }
+    } else if parse_status(&d.status_code, "").is_err() {
         return "status";
     }
     if d.kind == Kind::SetStatus && !matches!(parse_status(&d.value, ""), Ok(Some(_))) {
@@ -1314,10 +1379,11 @@ fn faulty_field(d: &Draft, rules: &[RewriteRule]) -> &'static str {
     {
         return "path";
     }
-    if d.kind == Kind::SetStatus {
-        "value"
-    } else {
-        "target"
+    match d.kind {
+        Kind::SetStatus => "value",
+        // What the proxy finds wrong with an answer that the form does not is in its headers.
+        Kind::AnswerWith => "headers",
+        _ => "target",
     }
 }
 
@@ -1396,7 +1462,11 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ),
     ];
-    if d.kind != Kind::SetStatus {
+    let answers = d.kind == Kind::AnswerWith;
+    if answers {
+        rule.extend(answer::fields(app, cx, d, &placeholders, error));
+    }
+    if !answers && d.kind != Kind::SetStatus {
         rule.push((
             Width::Full,
             draft_input(
@@ -1410,7 +1480,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ));
     }
-    if d.kind != Kind::RemoveHeader {
+    if !answers && d.kind != Kind::RemoveHeader {
         rule.push((
             Width::Full,
             draft_input(
@@ -1435,7 +1505,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             |s, on| with_draft(s, |d| d.literal = on),
         ));
     }
-    let applies = vec![
+    let phase = || {
         (
             Width::Short,
             draft_select(
@@ -1446,19 +1516,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 (PHASES, d.phase),
                 |d, v| d.phase = v,
             ),
-        ),
-        (
-            Width::Short,
-            draft_input(
-                cx,
-                "method",
-                cx.text("ui.method"),
-                "",
-                (&d.method, cx.text("match_replace.any_method")),
-                |d, v| d.method = v,
-                None,
-            ),
-        ),
+        )
+    };
+    let status = || {
         (
             Width::Medium,
             draft_input(
@@ -1470,7 +1530,23 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 |d, v| d.status_code = v,
                 error("status"),
             ),
+        )
+    };
+    let mut applies: Vec<(Width, El<App>)> = (!answers).then(phase).into_iter().collect();
+    applies.push((
+        if answers { Width::Full } else { Width::Short },
+        draft_input(
+            cx,
+            "method",
+            cx.text("ui.method"),
+            "",
+            (&d.method, cx.text("match_replace.any_method")),
+            |d, v| d.method = v,
+            None,
         ),
+    ));
+    applies.extend((!answers).then(status));
+    applies.extend([
         (
             Width::Medium,
             draft_input(
@@ -1495,7 +1571,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 error("path"),
             ),
         ),
-    ];
+    ]);
     let applies = vec![
         ui::form::grid(cx, inner, applies),
         switch_line(
@@ -1565,7 +1641,10 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "intercept-rewrite-rule",
                 cx.text(editor_title_key(d)),
-                None,
+                answers.then(|| {
+                    let words = cx.text("match_replace.answer.help");
+                    ui::info(cx, "intercept-rewrite-answer-info", words)
+                }),
                 rule,
             ),
             ui::form::group(

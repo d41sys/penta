@@ -821,8 +821,10 @@ impl ScopePolicy {
         !self.passive_only_lock() && self.signed_refusal_why().is_none()
     }
 
-    /// Whether the hosts in effect are still those of the signed scope. Somebody who changes
-    /// them by hand no longer has a signature for them; the dates go on holding.
+    /// Whether what is in effect is still what the signed scope allows. Somebody who allows
+    /// other hosts by hand, or lets a denied one through, no longer has a signature for them;
+    /// the dates go on holding. Denied hosts and exclude rules on top of the signed ones only
+    /// take away, so they leave it signed.
     #[must_use]
     pub fn is_as_signed(&self) -> bool {
         let Some(SignedScope::Trusted(signed)) = self.signed_scope() else {
@@ -830,11 +832,13 @@ impl ScopePolicy {
         };
         let signed = signed.spec.hosts();
         let set = |hosts: &[String]| hosts.iter().cloned().collect::<BTreeSet<_>>();
-        self.rules.is_empty()
+        self.rules
+            .iter()
+            .all(|rule| rule.spec().kind == ScopeRuleKind::Exclude)
             && !self.has_path_rules()
             && self.allow_loopback_lab == signed.allow_loopback_lab
             && set(&self.allow_hosts) == set(&signed.allow_hosts)
-            && set(&self.deny_hosts) == set(&signed.deny_hosts)
+            && set(&self.deny_hosts).is_superset(&set(&signed.deny_hosts))
     }
 
     /// Policy for traffic a person drives by hand: their own browser through the proxy and

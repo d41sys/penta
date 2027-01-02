@@ -12,7 +12,9 @@ pub use ipc::{
     verify_token,
 };
 pub use registry::{BlockInstance, BlockInstanceId, BlockRegistry, RegistryError};
-pub use signed_scope::{drop_signed_scope, forget_deleted_workspace, take_signed_scope};
+pub use signed_scope::{
+    DeniedBeside, denied_beside, drop_signed_scope, forget_deleted_workspace, take_signed_scope,
+};
 
 use std::path::PathBuf;
 

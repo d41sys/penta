@@ -360,6 +360,9 @@ pub struct ScanTaskSummary {
     /// Inputs (requests, for parameter mining) that were not tested, whatever the reason.
     #[serde(default)]
     pub untested: usize,
+    /// It was stopped because its signed scope no longer holds, not by a person.
+    #[serde(default)]
+    pub stopped_by_scope: bool,
     pub error: Option<String>,
 }
 
@@ -661,6 +664,7 @@ pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
         ScanState::Finished => End::Finished,
         ScanState::Incomplete => End::Incomplete,
         ScanState::Failed => End::Failed,
+        ScanState::Stopped if task.stopped_by_scope => End::Stopped,
         ScanState::Stopped
         | ScanState::Crawling
         | ScanState::Discovering
