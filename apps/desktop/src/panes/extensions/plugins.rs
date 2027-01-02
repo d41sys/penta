@@ -983,16 +983,20 @@ async fn install_files(
         }
     };
     let strict = plugins::ArtifactDownloadPolicy::strict();
-    let published =
-        match installer::fetch_program(ws, &mut incoming, &manifest, check, strict).await {
-            Ok(()) => installer::finalize_install(ws, &incoming, &manifest, replace, check),
-            Err(e) => Err(e),
-        };
+    let published = match installer::fetch_program(ws, &mut incoming, &manifest, check, strict)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|()| agent::claim_skill_folder(ws, &manifest.id))
+    {
+        Ok(()) => installer::finalize_install(ws, &incoming, &manifest, replace, check)
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
     match published {
         Ok(dir) => Ok((manifest, dir)),
         Err(e) => {
             installer::discard_incoming(ws, &incoming);
-            Err(e.to_string())
+            Err(e)
         }
     }
 }
@@ -1047,10 +1051,10 @@ pub(super) fn is_running(st: &Plugins, id: &str) -> bool {
         .any(|j| j.status == JobStatus::Running && j.plugin_id == id)
 }
 
-/// Delete `plugins/<id>` and the skill folder it copied, forget its approvals and secrets.
-/// Both folders are always tried, and the list is read again either way. When only one went,
-/// the failure stays on a row for `id` with a way to try again; trying again finishes, as a
-/// folder that is already gone counts as removed.
+/// Delete `plugins/<id>` and the skill folder it copied (a playbook of the person's own stays),
+/// forget its approvals and secrets. Both folders are always tried, and the list is read again
+/// either way. When only one went, the failure stays on a row for `id` with a way to try again;
+/// trying again finishes, as a folder that is already gone counts as removed.
 fn confirm_remove(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
@@ -1078,8 +1082,10 @@ fn confirm_remove(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
+                // The plugin's files tell whether the folder is its own, so the folder is first.
+                let skill = agent::claim_skill_folder(&ws, &id_owned)
+                    .and_then(|()| agent::remove_skill_folder(&ws, &id_owned));
                 let plugin = installer::remove_installed(&ws, &id_owned).map_err(|e| e.to_string());
-                let skill = agent::remove_skill_folder(&ws, &id_owned);
                 match (plugin, skill) {
                     (Ok(()), Ok(())) => Ok(()),
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
@@ -3606,13 +3612,13 @@ printf '# Report\n' > out/report.md
         domain::init_workspace(&ws, "lab", &[]).unwrap();
         let old = bundle(root.path(), "v1", "1.0.0", true);
         // The installed copy, as an earlier install left it: plugin folder and skill folder.
-        let installed = ws.join("plugins/skilly");
-        std::fs::create_dir_all(&installed).unwrap();
-        for file in ["plugin.yaml", "GUIDE.md"] {
-            std::fs::copy(old.join(file), installed.join(file)).unwrap();
+        std::fs::write(old.join("SKILL.md"), "# Skill\n").unwrap();
+        for folder in ["plugins/skilly", "skills/skilly"] {
+            std::fs::create_dir_all(ws.join(folder)).unwrap();
+            for file in ["plugin.yaml", "GUIDE.md", "SKILL.md"] {
+                std::fs::copy(old.join(file), ws.join(folder).join(file)).unwrap();
+            }
         }
-        std::fs::create_dir_all(ws.join("skills/skilly")).unwrap();
-        std::fs::write(ws.join("skills/skilly/SKILL.md"), "# Skill\n").unwrap();
         let scope = ScopePolicy::default();
         assert!(ws.join("skills/skilly/SKILL.md").is_file());
 

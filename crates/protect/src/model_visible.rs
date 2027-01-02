@@ -100,6 +100,46 @@ fn stretches(mut hits: Vec<Hit>) -> Vec<(usize, usize, bool)> {
     out
 }
 
+/// What a vault holds, to be taken out of what leaves the app, in whatever form it is written.
+/// It masks those values only: the patterns of a scanner go over the text after it.
+#[derive(Debug, Default)]
+pub struct HeldSecrets(Option<SecretMatcher>);
+
+impl HeldSecrets {
+    /// The values `vault` holds now.
+    #[must_use]
+    pub fn of(vault: &AgentVaultBroker) -> Self {
+        let values: Vec<(Arc<str>, bool)> = vault
+            .tracked_secrets()
+            .iter()
+            .flat_map(|value| secret_parts(value))
+            .map(|part| (Arc::from(part.as_str()), true))
+            .collect();
+        Self((!values.is_empty()).then(|| SecretMatcher::new(values)))
+    }
+}
+
+impl domain::ExportRedactor for HeldSecrets {
+    fn redact(&self, input: &str) -> (String, usize) {
+        let mut hits = Vec::new();
+        if let Some(matcher) = &self.0 {
+            matcher.hits(input, &mut hits);
+        }
+        if hits.is_empty() {
+            return (input.to_string(), 0);
+        }
+        let mut out = String::with_capacity(input.len());
+        let (mut done, mut count) = (0, 0);
+        for (start, end, _) in stretches(hits) {
+            out.push_str(&input[done..start]);
+            out.push_str(REDACTED_MARKER);
+            (done, count) = (end, count + 1);
+        }
+        out.push_str(&input[done..]);
+        (out, count)
+    }
+}
+
 impl<'a> ModelVisibleScrubber<'a> {
     /// Tracks every live secret of `vault`, including ones sealed after this call.
     #[must_use]
@@ -219,6 +259,22 @@ impl<'a> ModelVisibleScrubber<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_the_vault_holds_is_masked_wherever_it_is_written() {
+        use domain::ExportRedactor as _;
+        let vault = AgentVaultBroker::ephemeral();
+        vault
+            .seal_identities(&[("X-Login", "correct-horse-battery-staple")])
+            .unwrap();
+        let held = HeldSecrets::of(&vault);
+        let echoed = "welcome, correct-horse-battery-staple!";
+        assert_eq!(held.redact(echoed), ("welcome, [REDACTED]!".to_string(), 1));
+        let bytes = [&[0xff_u8, 0x00][..], echoed.as_bytes()].concat();
+        let (safe, _) = held.redact_bytes(&bytes);
+        assert!(!safe.windows(7).any(|w| w == b"battery"), "{safe:?}");
+        assert_eq!(HeldSecrets::default().redact(echoed).1, 0);
+    }
 
     #[test]
     fn credentials_written_in_text_are_masked_and_cookie_names_and_attributes_stay() {

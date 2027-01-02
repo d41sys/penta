@@ -13,8 +13,8 @@ use domain::{
     RetestVerdict, SlaPolicy, TrafficRecord, TrafficScheme, VerdictAnswer, VerdictBy,
     finding_verdict_label,
 };
-use protect::SecretScanner;
 use protect::screenshot::write_markdown_report;
+use protect::{HeldSecrets, SecretScanner};
 use proxy::{
     AccountLogin, AccountSend, Caller, LoginContext, ReplayError, ReplayOptions, ReplayRequest,
     ReplayResponse, SignInMode, Standing, agent_send_error, confirm_standing, not_signed_in,
@@ -600,10 +600,12 @@ impl Host {
         let workspace_name = self.name.clone();
         let scope = Arc::clone(&self.scope);
         let blobs = self.blobs.clone();
+        let vault = self.vault.clone();
         async move {
             let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {
-                render_redacted_export(&store, &blobs, &workspace_name, &hosts, format)
+                let held = HeldSecrets::of(&vault);
+                render_redacted_export(&store, &blobs, &workspace_name, &hosts, format, held)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -676,7 +678,9 @@ pub(super) fn report_content_to_write(
     let scanner = SecretScanner::new();
     let content = match content {
         ReportContent::Pdf(report) => {
-            return Ok(report.checked(&ScannerRedactor(scanner))?.to_string());
+            // What the vault holds was masked when the report was rendered.
+            let redactor = ScannerRedactor(scanner, HeldSecrets::default());
+            return Ok(report.checked(&redactor)?.to_string());
         }
         ReportContent::Linked(report) => {
             let judged = judged(&scanner, path, report);

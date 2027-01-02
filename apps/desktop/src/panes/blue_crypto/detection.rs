@@ -116,6 +116,8 @@ pub(super) struct State {
     pub(super) loaded: bool,
     /// The saved rules were read, or the editor was touched: do not replace its text.
     pub(super) touched: bool,
+    /// The Sigma rules and cases are the demo's: they are not saved over the person's own.
+    pub(super) demo: bool,
 }
 
 // ---- The job ------------------------------------------------------------------------------
@@ -253,11 +255,15 @@ pub(super) fn load(app: &mut App) {
     );
 }
 
+/// Saves the Sigma rules and cases, unless they are the demo's.
 fn save(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
     let st = &app.blue_crypto.detection;
+    if st.demo {
+        return;
+    }
     let doc = Saved {
         sigma: st.sigma.clone(),
         cases: st.cases.clone(),
@@ -311,7 +317,10 @@ fn import(app: &mut App) {
                     st.touched = true;
                     st.error = None;
                     match st.lang {
-                        Lang::Sigma => st.sigma = text,
+                        Lang::Sigma => {
+                            st.sigma = text;
+                            st.demo = false;
+                        }
                         Lang::Yara => st.yara = text,
                         Lang::Falco => st.falco = text,
                     }
@@ -353,11 +362,19 @@ level: low
 ";
 
 fn load_demo(app: &mut App) {
+    let st = &app.blue_crypto.detection;
+    let empty = st.sigma.trim().is_empty() && st.cases.is_empty();
+    if st.lang == Lang::Sigma && !st.demo && !empty {
+        // What was typed and never run is saved before the demo takes its place on screen.
+        save(app);
+        app.toast(Tone::Neutral, app.text("blue_crypto.det.demo_shown"));
+    }
     let st = &mut app.blue_crypto.detection;
     st.touched = true;
     st.error = None;
     match st.lang {
         Lang::Sigma => {
+            st.demo = true;
             st.sigma = DEMO_SIGMA.to_string();
             let title = "Scanner user agent on an admin path".to_string();
             st.cases = vec![
@@ -1179,6 +1196,7 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
                     let st = &mut s.blue_crypto.detection;
                     st.sigma = v;
                     st.touched = true;
+                    st.demo = false;
                 }),
             ),
         ),

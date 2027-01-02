@@ -22,8 +22,8 @@ use domain::{
     export_findings_markdown_linked, export_findings_sarif, export_workspace_attestation,
     export_workspace_pdf, finding_is_open, recorded_origin, redact_enriched_findings,
 };
-use protect::SecretScanner;
 use protect::screenshot::ScreenshotSanitizer;
+use protect::{HeldSecrets, SecretScanner};
 use proxy::ReplayResponse;
 use serde_json::json;
 
@@ -1201,11 +1201,14 @@ pub fn validate_coverage_entry(
 }
 
 /// [`SecretScanner`] as the redactor of structured finding fields.
-pub(super) struct ScannerRedactor(pub(super) SecretScanner);
+pub(super) struct ScannerRedactor(pub(super) SecretScanner, pub(super) HeldSecrets);
 
 impl ExportRedactor for ScannerRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
-        self.0.redact_safe(input)
+        // The vault's own secrets first, while they are whole.
+        let (input, held) = self.1.redact(input);
+        let (safe, found) = self.0.redact_safe(&input);
+        (safe, held + found)
     }
 }
 
@@ -1215,13 +1218,15 @@ impl ExportRedactor for ScannerRedactor {
 /// Markdown, JSON, CSV and SARIF are also masked as finished text, which keeps their structure;
 /// so is the attestation report. HTML and PDF are not: the first would lose markup, and masking
 /// a PDF would move the byte offsets its cross-reference table records. `scope` is the
-/// workspace's in-scope hosts, which the attestation report lists.
+/// workspace's in-scope hosts, which the attestation report lists; `held`, what the vault holds,
+/// is masked in every format.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
+    held: HeldSecrets,
 ) -> Result<RedactedExport, String> {
     let mut enriched = store.enriched_findings().map_err(|e| e.to_string())?;
     let screenshots = Screenshots {
@@ -1233,7 +1238,7 @@ pub fn render_redacted_export(
             .add_to(store, &mut enriched)
             .map_err(|e| e.to_string())?;
     }
-    let redactor = ScannerRedactor(SecretScanner::new());
+    let redactor = ScannerRedactor(SecretScanner::new(), held);
     let (masked, mut secrets_redacted) = redact_enriched_findings(&enriched, &redactor);
     let content = match format {
         ExportFormat::Html => {
@@ -1269,7 +1274,9 @@ pub fn render_redacted_export(
                 _ => export_findings_sarif(&masked),
             };
             let (content, found) = if format == ExportFormat::Csv {
-                redactor.0.redact_safe_csv(&rendered)
+                let (rendered, held) = redactor.1.redact(&rendered);
+                let (content, found) = redactor.0.redact_safe_csv(&rendered);
+                (content, held + found)
             } else {
                 redactor.redact(&rendered)
             };
@@ -1277,7 +1284,7 @@ pub fn render_redacted_export(
             ReportContent::Text(content)
         }
         ExportFormat::Pdf | ExportFormat::Attestation => {
-            return render_laid_out(store, screenshots, workspace_name, scope, format);
+            return render_laid_out(store, screenshots, workspace_name, scope, format, redactor);
         }
     };
     Ok(RedactedExport {
@@ -1296,8 +1303,8 @@ fn render_laid_out(
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
+    redactor: ScannerRedactor,
 ) -> Result<RedactedExport, String> {
-    let redactor = ScannerRedactor(SecretScanner::new());
     let (content, secrets_redacted, findings_count) = if format == ExportFormat::Pdf {
         let report = export_workspace_pdf(store, workspace_name, &redactor, now_ms(), screenshots)
             .map_err(|e| e.to_string())?;

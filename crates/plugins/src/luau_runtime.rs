@@ -12,7 +12,7 @@ use protocol::{DEFAULT_FRAME_CREDITS, PluginCapability, UiLimits, UiNode};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::luau::sandboxed_lua;
+use crate::luau::{load_script, sandboxed_lua};
 
 /// Default per-plugin Luau worker memory ceiling (16 MiB).
 pub const WORKER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
@@ -192,9 +192,8 @@ fn init_worker_vm(source: &str, ticks: Arc<AtomicU64>) -> Result<Lua, PluginWork
         }
         Ok(VmState::Continue)
     });
-    lua.load(source)
-        .set_mode(mlua::ChunkMode::Text)
-        .exec()
+    load_script(&lua, source, "=plugin.luau")
+        .and_then(|script| script.exec())
         .map_err(|e| map_worker_err("init", e))?;
     Ok(lua)
 }

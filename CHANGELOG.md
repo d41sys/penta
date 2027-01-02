@@ -47,6 +47,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
+- Storage clean-up and purge work on the database the app opens, never make an empty one, and keep stored bodies that a second database of the folder still needs. Salvage no longer mixes two databases.
+- Workspace archives carry your notes and intercept rules, and restoring one keeps the database it replaces in the backups folder. A backup restore that was interrupted can be finished by running it again.
+- A stored body damaged by a crash is repaired when the same body is captured again.
+- Making a note before the Notes pane has loaded keeps your other notes in the list, and loading the demo detection rules keeps your saved rules and cases.
+- Installing, updating or removing a plugin leaves a playbook of your own with the same name alone. Plugin scripts must be plain Luau text.
+- An API scan with GraphQL probes sends each address only the login of the requests that went there.
+- Report and History exports also mask what Penta's vault holds, and the report preview is made again each time, so a screenshot masked since is what gets saved.
+- `penta-cli search-files --replace --apply` keeps a file's permissions.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
 - A WebSocket message held in Intercept leaves the list when the side it is for closes the connection; it stayed there, and Forward sent it nowhere. When only the side that sent it has closed, it stays, and Forward still delivers it.
 - When the scope closes a Repeater WebSocket connection, a notice and its message list say why.

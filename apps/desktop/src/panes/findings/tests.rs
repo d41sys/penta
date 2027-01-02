@@ -338,6 +338,17 @@ fn a_superseded_render_of_the_same_format_is_not_shown() {
 }
 
 #[test]
+fn a_new_render_leaves_nothing_to_save_until_it_lands() {
+    let mut s = State::default();
+    let first = s.begin_export(ExportFormat::Html, 0);
+    s.finish_export(first, rendered(ExportFormat::Html, "unmasked"))
+        .unwrap();
+    // The same format again, as after a mask: the file from before may not be saved.
+    s.begin_export(ExportFormat::Html, 0);
+    assert!(s.current_export().is_none());
+}
+
+#[test]
 fn changing_format_leaves_nothing_to_save_until_its_render_lands() {
     let mut s = State::default();
     let html = s.begin_export(ExportFormat::Html, 0);
@@ -495,7 +506,15 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
 
     for fmt in ExportFormat::ALL {
         let scope = ["api.example.test".to_string()];
-        let exported = render_redacted_export(&store, &no_blobs(), "demo-ws", &scope, fmt).unwrap();
+        let exported = render_redacted_export(
+            &store,
+            &no_blobs(),
+            "demo-ws",
+            &scope,
+            fmt,
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(exported.findings_count, 1);
         let shown = match fmt {
             ExportFormat::Pdf => drawn(&exported.content),
@@ -513,8 +532,15 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         );
     }
 
-    let pdf =
-        render_redacted_export(&store, &no_blobs(), "demo-ws", &[], ExportFormat::Pdf).unwrap();
+    let pdf = render_redacted_export(
+        &store,
+        &no_blobs(),
+        "demo-ws",
+        &[],
+        ExportFormat::Pdf,
+        Default::default(),
+    )
+    .unwrap();
     assert!(
         pdf.content.starts_with("%PDF-1.") && drawn(&pdf.content).contains("ExposedGitHubToken")
     );
@@ -542,6 +568,7 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         "demo-ws",
         &[],
         ExportFormat::Attestation,
+        Default::default(),
     )
     .unwrap();
     assert!(attestation.content.contains("Exposed GitHub Token"));
@@ -593,7 +620,15 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
             )
             .unwrap();
     }
-    let pdf = render_redacted_export(&store, &no_blobs(), "shop", &[], ExportFormat::Pdf).unwrap();
+    let pdf = render_redacted_export(
+        &store,
+        &no_blobs(),
+        "shop",
+        &[],
+        ExportFormat::Pdf,
+        Default::default(),
+    )
+    .unwrap();
     assert_eq!(pdf.secrets_redacted, 0);
     let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
         .expect("a clean PDF is not refused");
@@ -1068,10 +1103,17 @@ fn every_report_export_masks_an_opaque_credential_header() {
     ]
     .into_iter()
     .map(|format| {
-        render_redacted_export(&store, &no_blobs(), "lab", &[HEADER.to_string()], format)
-            .unwrap()
-            .content
-            .to_string()
+        render_redacted_export(
+            &store,
+            &no_blobs(),
+            "lab",
+            &[HEADER.to_string()],
+            format,
+            Default::default(),
+        )
+        .unwrap()
+        .content
+        .to_string()
     })
     .collect();
     written.push(
@@ -1127,7 +1169,7 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
             .unwrap();
     }
     let export = |format| {
-        render_redacted_export(&store, &no_blobs(), "lab", &[], format)
+        render_redacted_export(&store, &no_blobs(), "lab", &[], format, Default::default())
             .unwrap()
             .content
             .to_string()
@@ -1148,6 +1190,46 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
 }
 
 /// A report is masked again as it is saved; a CSV keeps its columns through that.
+#[test]
+fn a_report_holds_no_value_the_vault_holds() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    store
+        .upsert_finding(
+            &FindingRecord {
+                id: "F-1".to_string(),
+                title: "Echoed login".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-532".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "The page greets us with correct-horse-battery-staple".to_string(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )
+        .unwrap();
+    let vault = protect::AgentVaultBroker::ephemeral();
+    vault
+        .seal_identities(&[("X-Login", "correct-horse-battery-staple")])
+        .unwrap();
+    for format in [
+        ExportFormat::Html,
+        ExportFormat::Markdown,
+        ExportFormat::Json,
+        ExportFormat::Csv,
+        ExportFormat::Sarif,
+    ] {
+        let held = protect::HeldSecrets::of(&vault);
+        let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format, held)
+            .unwrap()
+            .content
+            .to_string();
+        assert!(!out.contains("horse-battery"), "{format:?}: {out}");
+    }
+}
+
 #[test]
 fn saving_a_csv_report_keeps_its_columns() {
     let csv = "id,summary,severity\n1,Authorization: opaquecredentialvalue,high\n";
@@ -1183,10 +1265,11 @@ fn an_apostrophe_before_a_password_leaves_none_of_it_in_csv_or_markdown() {
         )
         .unwrap();
     for format in [ExportFormat::Csv, ExportFormat::Markdown] {
-        let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format)
-            .unwrap()
-            .content
-            .to_string();
+        let out =
+            render_redacted_export(&store, &no_blobs(), "lab", &[], format, Default::default())
+                .unwrap()
+                .content
+                .to_string();
         assert!(!out.contains("Zq7Lm2Xa4Kp9"), "{out}");
     }
 }
@@ -1315,7 +1398,9 @@ fn no_format_shows_a_credential_a_finding_quotes() {
             .unwrap();
     }
     for format in ExportFormat::ALL {
-        let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format).unwrap();
+        let out =
+            render_redacted_export(&store, &no_blobs(), "lab", &[], format, Default::default())
+                .unwrap();
         let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
         let saved = host::report_content_to_write(&name, &out.content).unwrap();
         let text = if format == ExportFormat::Pdf {
@@ -1479,7 +1564,7 @@ proptest! {
             .record_finding_retest("F-1", 2, "still_vulnerable", Some(200), &retest, None)
             .unwrap();
         for format in ExportFormat::ALL {
-            let out = render_redacted_export(&store, &no_blobs(), &workspace, &[], format).unwrap();
+            let out = render_redacted_export(&store, &no_blobs(), &workspace, &[], format, Default::default()).unwrap();
             let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
             let saved = host::report_content_to_write(&name, &out.content);
             prop_assert!(saved.is_ok(), "{:?}: {:?}", format, out.content.readable());
@@ -1562,7 +1647,7 @@ proptest! {
             (ExportFormat::Markdown, format!("](r.assets/{}", shot.id)),
             (ExportFormat::Html, "<img src=\"data:image/png;base64,".to_string()),
         ] {
-            let out = render_redacted_export(&store, &blobs, "lab", &[], format).unwrap();
+            let out = render_redacted_export(&store, &blobs, "lab", &[], format, Default::default()).unwrap();
             let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
             let saved = host::report_content_to_write(&name, &out.content).unwrap();
             prop_assert_eq!(saved.matches(&link).count(), 1, "{:?}: {}", format, saved);
@@ -1600,7 +1685,8 @@ fn a_report_saved_under_another_extension_still_writes_its_pictures() {
         (ExportFormat::Markdown, "as-markdown.json"),
         (ExportFormat::Html, "as-html.csv"),
     ] {
-        let out = render_redacted_export(&store, &blobs, "lab", &[], format).unwrap();
+        let out =
+            render_redacted_export(&store, &blobs, "lab", &[], format, Default::default()).unwrap();
         let saved = runtime
             .block_on(host.findings_save_report(name.to_string(), out.content))
             .unwrap();

@@ -322,8 +322,14 @@ pub fn replace_in_project(
             let tmp_name = format!("{rel}.penta-tmp-{}-{seq}", std::process::id());
             let mut open_opts = OpenOptions::new();
             open_opts.write(true).create_new(true);
+            // Nobody else may read it before it has the file's own permissions.
+            #[cfg(unix)]
+            cap_std::fs::OpenOptionsExt::mode(&mut open_opts, 0o600);
             let mut tmp_file = root.open_with(&tmp_name, &open_opts)?;
-            if let Err(err) = tmp_file.write_all(next.as_bytes()) {
+            let written = tmp_file
+                .write_all(next.as_bytes())
+                .and_then(|()| tmp_file.set_permissions(meta.permissions()));
+            if let Err(err) = written {
                 drop(tmp_file);
                 let _ = root.remove_file(&tmp_name);
                 return Err(ProjectSearchError::Io(err));
@@ -345,6 +351,33 @@ pub fn replace_in_project(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("penta-replace-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        for (name, mode) in [(".env", 0o600), ("run.sh", 0o755)] {
+            let file = root.join(name);
+            std::fs::write(&file, "old").expect("write");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        let opts = ProjectSearchOptions {
+            query: "old".into(),
+            ..ProjectSearchOptions::default()
+        };
+        replace_in_project(&root, &opts, "new", false).expect("replace");
+        for (name, mode) in [(".env", 0o600), ("run.sh", 0o755)] {
+            let file = root.join(name);
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), "new");
+            let now = std::fs::metadata(&file).expect("stat").permissions().mode();
+            assert_eq!(now & 0o777, mode, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn search_and_replace_respects_globs_skips_binary_and_applies_cleanly() {

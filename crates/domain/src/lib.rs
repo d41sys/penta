@@ -249,8 +249,8 @@ pub use store::{
 };
 pub use store::{
     BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
-    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
-    restore_backup, salvage_workspace, workspace_database,
+    DATABASE_NAMES, PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups,
+    newest_good_backup, other_database, restore_backup, salvage_workspace, workspace_database,
 };
 pub use store::{
     COLLABORATOR_SETTINGS_KEY, MAX_OAST_KEPT, OAST_ID_LEN, OAST_SERVER_ID_LEN, OastAttempt,

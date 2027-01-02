@@ -190,12 +190,7 @@ impl Host {
         let hold = policy::lock_workspace(&data_dir, "the Penta desktop app", policy::Entry::Main)
             .map_err(|e| e.to_string())?;
         let layout = WorkspaceLayout::from_root(&data_dir);
-        let legacy_db = data_dir.join("workspace.db");
-        let db_file = if legacy_db.exists() || !layout.config_file.exists() {
-            legacy_db
-        } else {
-            layout.db_file.clone()
-        };
+        let db_file = layout.db_file.clone();
         // Only alone may the app create or upgrade the database, and call every pending
         // exchange left over; agents and commands that are already there keep theirs.
         let store = if hold.is_alone() || !db_file.exists() {

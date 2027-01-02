@@ -96,8 +96,10 @@ impl Host {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let workspace_dir = self.workspace_dir.clone();
+        let vault = self.vault.clone();
         async move {
             tokio::task::spawn_blocking(move || {
+                let held = protect::HeldSecrets::of(&vault);
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let folder = match ids.as_slice() {
@@ -106,7 +108,8 @@ impl Host {
                         .join(format!("history-items-{}", super::now_ms())),
                 };
                 for &id in &ids {
-                    let bytes = raw_item(&store, &blobs, id)?;
+                    // The vault's own secrets too, which no pattern may know.
+                    let bytes = held.redact_bytes(&raw_item(&store, &blobs, id)?).0;
                     let rel = folder.join(format!("item-{id}.txt"));
                     root.write_bytes(&rel, &bytes)
                         .map_err(|e| format!("write {}: {e}", rel.display()))?;
@@ -130,11 +133,13 @@ impl Host {
         content: String,
     ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let workspace_dir = self.workspace_dir.clone();
+        let vault = self.vault.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new(EXPORT_DIR).join(&file_name);
+                let content = protect::HeldSecrets::of(&vault).redact(&content).0;
                 let scanner = protect::SecretScanner::new();
                 let safe = if rel.extension().is_some_and(|e| e == "json") {
                     // Value by value: masking the finished file could break its syntax.

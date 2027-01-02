@@ -302,10 +302,9 @@ impl Default for State {
 impl State {
     /// Starts a render of `format`; returns the number its result must carry.
     fn begin_export(&mut self, format: ExportFormat, now: i64) -> u64 {
-        if self.export_format != format {
-            // Another format's preview must not be copied or saved under this one's name.
-            self.export_preview = None;
-        }
+        // The preview shown until now may be of another format, or of findings as they were:
+        // neither may be copied or saved.
+        self.export_preview = None;
         self.export_format = format;
         self.export_filename = format.default_filename(now);
         self.export_busy = true;

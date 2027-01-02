@@ -472,6 +472,7 @@ pub(super) fn save_draft(app: &mut App) {
             app.toast(tone, words);
             if stored {
                 reload(app);
+                super::export::changed(app);
             }
         },
     );

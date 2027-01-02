@@ -44,8 +44,18 @@ enum Panel {
     Delete,
 }
 
+/// A note asked for before the notes were read.
+enum Wanted {
+    New,
+    For(Attach),
+}
+
 pub struct State {
     loaded: bool,
+    /// A read is on its way.
+    loading: bool,
+    /// What [`ready`] held back until the read lands, in order.
+    wanted: Vec<Wanted>,
     load_error: Option<String>,
     index: Vec<Meta>,
     /// Texts by file path.
@@ -69,6 +79,8 @@ impl Default for State {
     fn default() -> Self {
         State {
             loaded: false,
+            loading: false,
+            wanted: Vec::new(),
             load_error: None,
             index: Vec::new(),
             drafts: HashMap::new(),
@@ -173,7 +185,11 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 fn load(app: &mut App) {
+    if app.note.loading {
+        return;
+    }
     let Some(host) = app.host.clone() else { return };
+    app.note.loading = true;
     let ws = host.workspace_dir.clone();
     app.spawn(
         async move {
@@ -181,8 +197,38 @@ fn load(app: &mut App) {
                 .await
                 .map_err(|e| e.to_string())?
         },
-        |app, _, res| app.note.apply(res),
+        |app, act, res| {
+            app.note.loading = false;
+            app.note.apply(res);
+            for wanted in std::mem::take(&mut app.note.wanted) {
+                match wanted {
+                    Wanted::New => new_note(app, act),
+                    Wanted::For(attach) => open_for(app, act, attach),
+                }
+            }
+        },
     );
+}
+
+/// Whether the list of notes is known, so that one can be added to it: the list is saved
+/// whole, and adding to one not read yet would drop the others. Until the read lands `wanted`
+/// waits for it; after a read that failed it is refused.
+fn ready(app: &mut App, act: &mut Act, wanted: Wanted) -> bool {
+    if app.host.is_none() {
+        return false;
+    }
+    if app.note.load_error.is_some() {
+        app.toast(Tone::Danger, app.text("note.not_made"));
+        show(app, act);
+        return false;
+    }
+    if !app.note.loaded {
+        app.note.wanted.push(wanted);
+        load(app);
+        show(app, act);
+        return false;
+    }
+    true
 }
 
 /// Where the pane goes: wherever it already is; else a tab of its own, or beside the focused
@@ -253,6 +299,9 @@ fn copy_path(app: &mut App, act: &mut Act) {
 
 /// New note: an empty note beside the focused pane.
 pub fn new_note(app: &mut App, act: &mut Act) {
+    if !ready(app, act, Wanted::New) {
+        return;
+    }
     // Two notes of one name cannot be told apart, so a second one is numbered.
     let taken = |title: &str| app.note.index.iter().any(|m| m.title == title);
     let mut title = "Untitled note".to_string();
@@ -265,9 +314,6 @@ pub fn new_note(app: &mut App, act: &mut Act) {
 }
 
 fn add(app: &mut App, act: &mut Act, title: String, attach: Option<Attach>) {
-    if app.host.is_none() {
-        return;
-    }
     let id = fresh_id(&app.note.index, crate::host::now_ms().unsigned_abs());
     let meta = Meta { id, title, attach };
     let path = meta.path();
@@ -281,7 +327,6 @@ fn add(app: &mut App, act: &mut Act, title: String, attach: Option<Attach>) {
     app.note.index.push(meta);
     app.note.active = app.note.index.len();
     app.note.md.set("");
-    app.note.loaded = true;
     writer::save_index(app);
     show(app, act);
 }
@@ -294,6 +339,9 @@ pub fn open_workspace_note(app: &mut App, act: &mut Act) {
 
 /// The note attached to `attach` is shown, made first when there is none.
 pub fn open_for(app: &mut App, act: &mut Act, attach: Attach) {
+    if !ready(app, act, Wanted::For(attach.clone())) {
+        return;
+    }
     match app
         .note
         .index

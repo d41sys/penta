@@ -405,6 +405,7 @@ fn store_masks(app: &mut App) {
                 Ok(()) => {
                     reload(app);
                     load_preview(app);
+                    super::export::changed(app);
                 }
                 Err(e) => {
                     // What is stored is shown again.

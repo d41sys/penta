@@ -178,3 +178,46 @@ fn an_unreadable_proof_manifest_stops_a_purge_before_anything_is_deleted() -> Te
     }
     Ok(())
 }
+
+#[test]
+fn bodies_only_the_other_database_of_the_folder_names_stay() -> TestResult {
+    let Proof {
+        dir,
+        store,
+        blobs,
+        manifest,
+        observations,
+    } = proof("two-databases")?;
+    drop(store);
+    let used = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let orphan = blobs.put(b"named by neither", &domain::blobs::pin())?;
+    age(&dir, &orphan)?;
+
+    used.discard_blobs(&observations, &blobs)?;
+    let referenced = used.referenced_blob_hashes(&blobs)?;
+    for hash in observations.iter().chain([&manifest]) {
+        blobs.get(hash)?;
+        assert!(referenced.contains(hash));
+    }
+    assert!(!referenced.contains(&orphan));
+
+    // What the other one names cannot be known: nothing goes.
+    fs::write(dir.join("workspace.sqlite"), [b'x'; 8192])?;
+    let refused = used
+        .referenced_blob_hashes(&blobs)
+        .map(drop)
+        .map_err(|e| e.to_string());
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("workspace.sqlite") && e.contains("nothing was removed")),
+        "{refused:?}"
+    );
+    assert!(used.discard_blobs(&observations, &blobs).is_err());
+    for hash in &observations {
+        blobs.get(hash)?;
+    }
+    drop(used);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

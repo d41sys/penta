@@ -420,7 +420,8 @@ where
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
-    let mut graphql_targets: BTreeSet<String> = BTreeSet::new();
+    // Each GraphQL address with the login of a request that went there, and of no other.
+    let mut graphql_targets: BTreeMap<String, HeaderList> = BTreeMap::new();
     let limits = GraphQlAuditLimits::default();
     for (index, req) in requests.iter().enumerate() {
         if control.is_stopped() || sender.halted.is_some() || sender.signed_out.is_some() {
@@ -433,7 +434,16 @@ where
         });
         let graphql = is_graphql(req);
         if graphql {
-            graphql_targets.insert(without_query(&req.url));
+            let auth = graphql_targets.entry(without_query(&req.url)).or_default();
+            if auth.is_empty() {
+                *auth = req
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")
+                    })
+                    .collect();
+            }
             if let Ok(analysis) =
                 analyze_graphql_document(&String::from_utf8_lossy(&req.body), &limits)
             {
@@ -503,23 +513,10 @@ where
         }
     }
     if options.probe_graphql {
-        let auth: HeaderList = requests
-            .iter()
-            .find(|r| is_graphql(r))
-            .map(|r| {
-                r.headers
-                    .iter()
-                    .filter(|(k, _)| {
-                        k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for url in graphql_targets {
+        for (url, mut headers) in graphql_targets {
             if control.is_stopped() {
                 break;
             }
-            let mut headers = auth.clone();
             headers.push("Content-Type", "application/json");
             headers.push("Accept", "application/json");
             let probe = AuditRequest {

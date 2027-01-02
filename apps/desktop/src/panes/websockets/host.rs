@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use domain::store::{DeletedTraffic, WsFrameAnnotation};
-use domain::{HeaderList, WebSocketFrameRecord, WsConnectionRecord};
+use domain::{ExportRedactor, HeaderList, WebSocketFrameRecord, WsConnectionRecord};
 use policy::PinnedResolver;
 use proxy::{
     DEFAULT_WS_TIMEOUT_MS, HeldWsFrame, WsDirection, WsHandshakeAudit, WsLoggedFrame, WsOpcode,
@@ -263,6 +263,7 @@ impl Host {
     ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let detail = self.ws_frame_detail(frame_id);
         let workspace_dir = self.workspace_dir.clone();
+        let vault = self.vault.clone();
         let missing = crate::i18n::format("websockets.payload_missing", &[("id", &frame_id)]);
         async move {
             let d = detail.await?;
@@ -272,7 +273,7 @@ impl Host {
                     Some(text) => (
                         format!("ws-frame-{frame_id}.txt"),
                         protect::SecretScanner::new()
-                            .redact_safe(text)
+                            .redact_safe(&protect::HeldSecrets::of(&vault).redact(text).0)
                             .0
                             .into_bytes(),
                     ),
