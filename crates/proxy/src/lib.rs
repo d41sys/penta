@@ -482,11 +482,15 @@ struct ProxyState {
 }
 
 impl ProxyState {
-    /// Who sent `headers`. A program signs in only on the proxy's own address: what a paired
-    /// device may use is its grant.
+    /// Who sent `headers`. The key and a program's credentials count only on the proxy's own
+    /// address: what a paired device may use is its grant.
     async fn sender(&self, headers: &hyper::HeaderMap) -> Sender {
-        let vault = self.vault_broker.as_ref().filter(|_| self.device.is_none());
-        self.client_key.sender(headers, vault).await
+        if self.device.is_some() {
+            return Sender::Unknown;
+        }
+        self.client_key
+            .sender(headers, self.vault_broker.as_ref())
+            .await
     }
 
     /// [`dial::route`], and no further than the client may go.
