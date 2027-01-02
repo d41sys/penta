@@ -60,6 +60,7 @@ pub mod race;
 mod race_h2;
 mod raw_http;
 pub mod reach;
+pub mod recorded;
 mod relay;
 pub mod replay;
 pub mod rewrite;
