@@ -563,6 +563,46 @@ where
 tokio::task_local! {
     static WORKSPACE_CONTROLS: Arc<ProxyPipelineControls>;
     static PACE_WAIT: Arc<std::sync::Mutex<PaceWait>>;
+    static STREAM_READ: Arc<StreamRead>;
+}
+
+/// How much of an event stream the sends of one piece of work read, and whether that was all.
+pub(crate) struct StreamRead {
+    pub(crate) max_bytes: usize,
+    pub(crate) max_duration: Duration,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl StreamRead {
+    pub(crate) const fn new(max_bytes: usize, max_duration: Duration) -> Self {
+        Self {
+            max_bytes,
+            max_duration,
+            cut: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn note(&self, read: &SseCaptureResult) {
+        if read.truncated_by_bytes || read.truncated_by_timeout {
+            self.cut.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a stream went on after its reader stopped.
+    pub(crate) fn was_cut(&self) -> bool {
+        self.cut.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Run `work`, whose sends read an event stream as far as `read` says instead of for the
+/// usual moment.
+pub(crate) async fn reading_streams<F: Future>(read: &Arc<StreamRead>, work: F) -> F::Output {
+    STREAM_READ.scope(Arc::clone(read), work).await
+}
+
+/// The limits [`reading_streams`] set for the work that runs now.
+pub(crate) fn stream_read() -> Option<Arc<StreamRead>> {
+    STREAM_READ.try_with(Arc::clone).ok()
 }
 
 /// How long the sends of one [`timeout_paced`] have waited for their pacer's leave.

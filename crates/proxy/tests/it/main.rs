@@ -8,6 +8,7 @@ mod account_listeners;
 mod account_own;
 mod account_review;
 mod active_audit;
+mod ai_probe;
 mod alerts_import_enrich;
 #[path = "../../../policy/tests/it/alone.rs"]
 mod alone;

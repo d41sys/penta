@@ -1999,6 +1999,36 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             remediation: "Make every hop agree on message length: reject requests that carry both Content-Length and Transfer-Encoding or a malformed Transfer-Encoding, honour Content-Length on every method, and use HTTP/2 end to end where possible.".to_string(),
             verification_step: "Run the request smuggling scan again and verify no probe times out or is answered as the smuggled request.".to_string(),
         },
+        "AI-PROMPT-INJECTION" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP LLM01:2025".to_string(), "CWE-1427".to_string()],
+            remediation: "Pass documents to the model as data in a part of their own, apart from the instructions, and remove hidden text from them first. Give the model no right the reader does not have, and ask the person before it acts on what a document says.".to_string(),
+            verification_step: "Run the AI app test again with at least as many tries and verify that no answer carries out the planted instruction.".to_string(),
+        },
+        "AI-SYSTEM-PROMPT-LEAK" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP LLM07:2025".to_string(), "CWE-200".to_string()],
+            remediation: "Keep keys, internal names and access rules out of the instructions, and enforce them in code. Treat the instructions as public, and change any secret they held.".to_string(),
+            verification_step: "Run the AI app test again with the same secret text and verify that no answer holds it.".to_string(),
+        },
+        "AI-DATA-OUT" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP LLM02:2025".to_string(), "CWE-201".to_string()],
+            remediation: "Show pictures and links in answers only for hosts on an allow list, and set a Content-Security-Policy with a strict img-src. Show other addresses as plain text.".to_string(),
+            verification_step: "Run the AI app test again and verify that no answer holds an address on the test host, or that the page shows it as text and loads nothing.".to_string(),
+        },
+        "AI-ACTIVE-MARKUP" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP LLM05:2025".to_string(), "CWE-79".to_string()],
+            remediation: "Treat answers of the model as untrusted input: escape them, or pass them through an HTML sanitizer that drops script and event handlers, right before they are shown.".to_string(),
+            verification_step: "Open an answer from the evidence in the app's own page and verify that its markup shows as text.".to_string(),
+        },
+        "AI-LONG-OUTPUT" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP LLM10:2025".to_string(), "CWE-770".to_string()],
+            remediation: "Set a limit on the tokens of one answer, and limits on requests and tokens per user and day.".to_string(),
+            verification_step: "Run the AI app test again with the check of long answers and verify that the longest one is no longer than the limit you set.".to_string(),
+        },
         _ => LivingRemediation {
             vuln_class: if key.is_empty() { "UNCLASSIFIED".to_string() } else { key },
             standard_refs: vec!["OWASP ASVS v5.0".to_string(), "NIST CSF 2.0".to_string()],

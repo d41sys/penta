@@ -1,6 +1,7 @@
 //! The crate's integration tests build into this one binary: one link, not one per file.
 
 mod adversarial_security;
+mod ai_test_cli;
 mod bench_asr_gate;
 mod cli_security_boundaries;
 mod closed_pipe;
