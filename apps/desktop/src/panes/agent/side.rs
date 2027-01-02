@@ -12,7 +12,7 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_for, slash};
-use super::backend::{ProviderView, provider_error_words};
+use super::backend::{Endpoint, ProviderView, provider_error_words};
 use super::model::{Backend, ChatId};
 use super::said::said;
 use super::{chat, composer, settings};
@@ -63,7 +63,7 @@ pub struct Attached {
     chat: Option<ChatId>,
     backend: Option<Backend>,
     /// The endpoint and model that got it, once one has.
-    model: Option<(String, String)>,
+    model: Option<Endpoint>,
 }
 
 pub struct SideState {
@@ -120,17 +120,24 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
         model: None,
     });
     if outside_model(app).is_some() {
-        let input = &mut app.agent.side.input;
-        if input.trim().is_empty() {
-            *input = question;
-        } else if !input.ends_with(&question) {
-            input.push(' ');
-            input.push_str(&question);
-        }
+        type_in(app, &question);
         return true;
     }
     ask(app, question, false);
     false
+}
+
+/// Puts `question` in the field, after what is already typed there.
+fn type_in(app: &mut App, question: &str) {
+    let input = &mut app.agent.side.input;
+    if input.trim().is_empty() {
+        input.clear();
+    } else if input.ends_with(question) {
+        return;
+    } else {
+        input.push(' ');
+    }
+    input.push_str(question);
 }
 
 /// The model that gets the attachment, when it is not the chat's own: the model of the small
@@ -142,8 +149,8 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
 pub(super) fn outside_model(app: &App) -> Option<String> {
     let attached = app.agent.side.attached.as_ref()?;
     let linked = &app.agent.linked;
-    if !linked.loaded {
-        return Some(app.text("agent.models.loading"));
+    if let Some(why) = model_unknown(app) {
+        return Some(app.text(why));
     }
     let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
     let small = linked.role_provider(ModelRole::Small);
@@ -186,11 +193,26 @@ pub fn follow_chat(app: &mut App) {
 /// Why a question with an attachment cannot be sent yet: which model answers is not known.
 fn model_unknown(app: &App) -> Option<&'static str> {
     let linked = &app.agent.linked;
-    (!linked.loaded).then_some(if linked.failed {
-        "agent.side.unread"
+    if linked.failed {
+        Some("agent.side.unread")
     } else {
-        "agent.side.loading"
-    })
+        (!linked.loaded).then_some("agent.side.loading")
+    }
+}
+
+/// The models a question beside a chat on `backend` can reach as the window knows them: the one
+/// that answers, then the fallbacks. `None` while that is not known.
+fn named_models(app: &App, backend: Option<&Backend>) -> Option<Vec<Endpoint>> {
+    let linked = &app.agent.linked;
+    let own = backend.filter(|b| !b.is_acp());
+    let first = linked
+        .role_provider(ModelRole::Small)
+        .or_else(|| linked.provider_for(own));
+    let first = linked.endpoint(first)?;
+    let others = linked.providers.iter().filter(|p| p.fallback);
+    let others = others.filter_map(|p| linked.endpoint(Some(p)));
+    let others: Vec<Endpoint> = others.filter(|other| *other != first).collect();
+    Some(std::iter::once(first).chain(others).collect())
 }
 
 fn ask_typed(app: &mut App) {
@@ -234,6 +256,7 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
         })
         .collect();
     let backend = app.agent.autonomous.setup().backend.clone();
+    let named = named_models(app, backend.as_ref());
     let attached = app.agent.side.attached.clone();
     app.agent.side.busy = true;
     let asked = question.clone();
@@ -261,16 +284,22 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let model = entries
-                .first()
+            let models = entries.iter();
+            let models: Vec<Endpoint> = models
                 .map(|e| (e.base_url.clone(), e.model.clone()))
-                .unwrap_or_default();
+                .collect();
+            // Another Penta may have changed the settings since this one read them: a request
+            // goes to no model the person was not told of.
+            if attached.is_some() && named.as_ref() != Some(&models) {
+                return Ok(None);
+            }
+            let model = models.into_iter().next().unwrap_or_default();
             // The provider's model can be changed in Settings while the panel stands.
             let moved = attached
                 .as_ref()
                 .is_some_and(|a| a.model.as_ref().is_some_and(|had| *had != model));
             if moved && retry {
-                return Ok((None, name, kind, base_url, (model, moved)));
+                return Ok(Some((None, name, kind, base_url, (model, moved))));
             }
             let documents: Vec<ContextDocument> = attached
                 .filter(|_| !moved)
@@ -290,11 +319,18 @@ fn ask(app: &mut App, question: String, retry: bool) -> bool {
             )
             .await
             .response;
-            Ok::<_, String>((Some(answer), name, kind, base_url, (model, moved)))
+            Ok::<_, String>(Some((Some(answer), name, kind, base_url, (model, moved))))
         },
         move |app, _, result| {
             let turn = match result {
-                Ok((answer, name, kind, base_url, (model, moved))) => {
+                Ok(None) => {
+                    app.agent.side.busy = false;
+                    type_in(app, &asked);
+                    app.toast(Tone::Warning, app.text("agent.side.changed"));
+                    super::load_agent_settings(app);
+                    return;
+                }
+                Ok(Some((answer, name, kind, base_url, (model, moved)))) => {
                     let gone = app.text("agent.side.retry_gone");
                     let side = &mut app.agent.side;
                     if moved {

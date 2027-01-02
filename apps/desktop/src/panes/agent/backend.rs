@@ -4,6 +4,7 @@
 use agent::{LlmProviderKind, ModelRole, ModelRoleRouting};
 use weft::Strings;
 
+use super::autonomous::{FALLBACK_MODEL, FALLBACK_URL};
 use super::model::{Backend, Setup};
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
 
@@ -26,6 +27,11 @@ impl ProviderView {
         self.kind.into()
     }
 }
+
+/// Where a model is asked: the endpoint and the model's name. What a person was told about the
+/// model that answers is compared with it before anything is sent, because another Penta can
+/// change the settings meanwhile.
+pub(crate) type Endpoint = (String, String);
 
 /// The agent settings as the chat reads them: loaded once, refreshed by Reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,6 +70,15 @@ impl Linked {
             detected: view.detected.clone(),
             roles: view.settings.roles.clone(),
         }
+    }
+
+    /// Where a send to `first` goes as the window knows it, or to the model used when none is
+    /// linked; `None` while the settings are not read.
+    pub fn endpoint(&self, first: Option<&ProviderView>) -> Option<Endpoint> {
+        let (url, model) = first.map_or((FALLBACK_URL, FALLBACK_MODEL), |p| {
+            (p.base_url.as_str(), p.model.as_str())
+        });
+        self.loaded.then(|| (url.to_string(), model.to_string()))
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {

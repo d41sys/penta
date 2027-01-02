@@ -1312,6 +1312,66 @@ fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
     assert_eq!(bodies(&seen)[0]["model"], "model-b");
 }
 
+/// Saves `settings` as another Penta would: this one is not told.
+fn saved_by_another_penta(rt: &Runtime<App>, settings: AgentSettings) {
+    let host = rt.state().host.as_ref().unwrap();
+    super::settings::save_settings(host, settings, BTreeMap::new()).unwrap();
+}
+
+#[test]
+fn a_request_does_not_go_to_a_model_another_penta_set_before_it_is_named() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (addr, seen) = provider();
+    let folder = workspace("explain-changed", two_providers(addr));
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    let mut settings = two_providers(addr);
+    settings
+        .roles
+        .set(agent::ModelRole::Small, Some("p-b".to_string()));
+    saved_by_another_penta(&rt, settings);
+
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    until(&mut rt, "the new model's name", |a| {
+        super::side::outside_model(a).as_deref() == Some("model-b (Fake p-b)")
+    });
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unnamed model");
+
+    // What was read before a read that failed may be old.
+    rt.update(|app, _| {
+        app.agent.linked.failed = true;
+        let attachment = app.agent.side.attached.take().map(|a| a.attachment);
+        assert!(super::side::open_and_ask(app, "Why?".into(), attachment));
+        app.agent.linked.failed = false;
+    });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
+}
+
+#[test]
+fn a_message_does_not_go_to_a_model_another_penta_set_before_it_is_named() {
+    let (addr, seen) = provider();
+    let folder = workspace("chat-changed", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+    let mut settings = two_providers(addr);
+    settings.default_provider = "p-b".to_string();
+    saved_by_another_penta(&rt, settings);
+
+    send(&mut rt, &shots, "look at this");
+    until(&mut rt, "the refusal", chat_is_over);
+    until(&mut rt, "the new model", |a| {
+        a.agent.linked.default_provider == "p-b"
+    });
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unnamed model");
+    send(&mut rt, &shots, "look at this");
+    until(&mut rt, "the reply", |_| !seen.lock().unwrap().is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
+}
+
 #[test]
 fn explaining_asks_beside_the_chat_with_the_attached_request() {
     use crate::panes::message::{Agent, ask_agent};

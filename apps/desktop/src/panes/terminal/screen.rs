@@ -88,16 +88,35 @@ struct HRow {
     /// Only its last cell is empty. A wide character that does not fit there goes to the next
     /// row, and the emulator does not count that as wrapped.
     gap: bool,
-    /// It starts with a wide character.
-    wide: bool,
+    /// The columns where its wide characters start.
+    wide: Vec<u16>,
 }
 
-/// Whether the text of `rows[i]` goes on in the row after it. A line that ends one cell before
-/// the edge, with a wide character first on the next line, looks the same as a wrapped one and
-/// is taken for one: a secret must not be cut in two.
-fn goes_on(rows: &[Arc<HRow>], i: usize) -> bool {
-    rows.get(i)
-        .is_some_and(|row| row.wrapped || row.gap && rows.get(i + 1).is_some_and(|next| next.wide))
+/// Whether the text of `rows[i]` may go on in the row after it although the emulator did not
+/// wrap it: a wide character did not fit in its last cell. A line that ends one cell before the
+/// edge, with a wide character first on the next line, looks the same. So only a transcript
+/// takes the two for one line, where a secret must not be cut in two, and the terminal does not.
+/// `parted` has the rows, by absolute number, that this was true of in a grid of another width;
+/// `first` is the number of `rows[0]`.
+fn parts(rows: &[Arc<HRow>], parted: &[u64], first: u64, i: usize) -> bool {
+    let ends = |row: &Arc<HRow>| row.gap || parted.binary_search(&(first + i as u64)).is_ok();
+    rows.get(i).is_some_and(ends)
+        && rows
+            .get(i + 1)
+            .is_some_and(|next| next.wide.first() == Some(&0))
+}
+
+/// The cell of a line in a grid of `cols` columns that holds the line's cell `offset`. A wide
+/// character (`wide` has the cell each starts at) that would start in the last column goes to
+/// the next row, and everything after it moves on by one.
+fn landed(wide: &[usize], offset: usize, cols: usize) -> usize {
+    let mut moved = 0;
+    for at in wide.iter().take_while(|at| **at <= offset) {
+        if (at + moved) % cols == cols - 1 {
+            moved += 1;
+        }
+    }
+    offset + moved
 }
 
 /// The rows a screen held when it was asked, to be read away from the UI thread.
@@ -105,6 +124,8 @@ pub(super) struct Rows {
     /// The absolute number of `rows[0]`.
     first: u64,
     rows: Vec<Arc<HRow>>,
+    /// As [`Screen::parted`].
+    parted: Vec<u64>,
     /// Lines that are not whole any more, by their rows: those of [`Screen::torn`], and the
     /// rest of a line whose start is gone.
     torn: Vec<Range<u64>>,
@@ -113,6 +134,12 @@ pub(super) struct Rows {
 }
 
 impl Rows {
+    /// Whether the line of `rows[i]` goes on in the row after it.
+    fn goes_on(&self, i: usize) -> bool {
+        self.rows.get(i).is_some_and(|row| row.wrapped)
+            || parts(&self.rows, &self.parted, self.first, i)
+    }
+
     /// The text of the lines that have a row in `range`, each with the rows the terminal
     /// wrapped put together again, so that what was printed as one line is one line. A line that
     /// is not whole is left out: half a secret would not be known for one.
@@ -124,10 +151,10 @@ impl Rows {
         if from >= to {
             return out;
         }
-        while from > 0 && goes_on(&self.rows, from - 1) {
+        while from > 0 && self.goes_on(from - 1) {
             from -= 1;
         }
-        while to < self.rows.len() && goes_on(&self.rows, to - 1) {
+        while to < self.rows.len() && self.goes_on(to - 1) {
             to += 1;
         }
         for (i, row) in self.rows.iter().enumerate().take(to).skip(from) {
@@ -136,7 +163,7 @@ impl Rows {
                 continue;
             }
             out.extend(row.line.iter().map(|run| run.text.as_str()));
-            if !goes_on(&self.rows, i) {
+            if !self.goes_on(i) {
                 let kept = out[line_start..].trim_end().len();
                 out.truncate(line_start + kept);
                 out.push('\n');
@@ -262,6 +289,9 @@ pub(super) struct Screen {
     /// Rows the emulator may have cut, or whose wrap mark it may have dropped, as it resized
     /// them under a full-screen program: where a line ends is not known there.
     torn: Vec<Range<u64>>,
+    /// Rows, by absolute number, whose text may go on in the next one (see [`parts`]), which
+    /// their width no longer tells since the grid got another.
+    parted: Vec<u64>,
     /// The first of such rows while the full-screen program is still up.
     tearing: Option<u64>,
     /// Rows of the emulator's main grid or scrollback may be of another width than the grid.
@@ -322,6 +352,7 @@ impl Screen {
             gone: 0,
             cut: false,
             torn: Vec::new(),
+            parted: Vec::new(),
             tearing: None,
             uneven: false,
             pulled: 0,
@@ -525,21 +556,32 @@ impl Screen {
             },
         );
         parser.process(modes.as_bytes());
-        // Old logical line start -> where it starts now.
-        let mut starts: Vec<(u64, u64)> = Vec::new();
+        /// A logical line: the row it started at, the one it starts at now, and the cells its
+        /// wide characters start at.
+        struct Start {
+            old: u64,
+            new: u64,
+            wide: Vec<usize>,
+        }
+        let mut starts: Vec<Start> = Vec::new();
+        let mut parted = Vec::new();
         let mut at = 0;
-        let mut cursor_line: Option<(u64, usize)> = None;
         while at < phys.len() {
             let mut end = at;
-            while end + 1 < phys.len() && goes_on(&phys, end) {
+            while end + 1 < phys.len() && phys[end].wrapped {
                 end += 1;
             }
-            let old_start = first + at as u64;
             let hooks = parser.callbacks();
-            let new_start = hooks.absolute(parser.screen(), parser.screen().cursor_position().0);
-            starts.push((old_start, new_start));
+            let mut start = Start {
+                old: first + at as u64,
+                new: hooks.absolute(parser.screen(), parser.screen().cursor_position().0),
+                wide: Vec::new(),
+            };
             let mut bytes = String::new();
-            for row in &phys[at..=end] {
+            for (i, row) in phys[at..=end].iter().enumerate() {
+                let before = i * usize::from(old_cols);
+                let wide = row.wide.iter().map(|col| before + usize::from(*col));
+                start.wide.extend(wide);
                 for run in &row.line {
                     bytes.push_str(&sgr(run.style));
                     bytes.push_str(&run.text);
@@ -547,10 +589,10 @@ impl Screen {
             }
             bytes.push_str("\x1b[0m");
             parser.process(bytes.as_bytes());
-            if (old_start..=first + end as u64).contains(&cursor_abs) {
-                let offset = (cursor_abs - old_start) as usize * usize::from(old_cols)
-                    + usize::from(cur_col);
-                cursor_line = Some((new_start, offset));
+            starts.push(start);
+            if parts(&phys, &self.parted, first, end) {
+                let (row, _) = cursor_on_grid(parser.screen());
+                parted.push(parser.callbacks().absolute(parser.screen(), row));
             }
             if end + 1 < phys.len() {
                 parser.process(b"\r\n");
@@ -562,41 +604,38 @@ impl Screen {
             parser.callbacks().absolute(parser.screen(), row) + 1
         };
         for torn in &mut self.torn {
-            let line = starts.partition_point(|(old, _)| *old <= torn.start);
-            let after = starts.partition_point(|(old, _)| *old < torn.end);
-            *torn = line.checked_sub(1).map_or(0, |i| starts[i].1)
-                ..starts.get(after).map_or(end_row, |(_, new)| *new);
+            let line = starts.partition_point(|s| s.old <= torn.start);
+            let after = starts.partition_point(|s| s.old < torn.end);
+            *torn = line.checked_sub(1).map_or(0, |i| starts[i].new)
+                ..starts.get(after).map_or(end_row, |s| s.new);
         }
-        if let Some((start, offset)) = cursor_line {
-            let first_screen = parser.callbacks().absolute(parser.screen(), 0);
-            let row = (start + (offset / usize::from(cols)) as u64)
-                .saturating_sub(first_screen)
-                .min(u64::from(rows) - 1);
-            let col = (offset % usize::from(cols)).min(usize::from(cols) - 1);
-            parser.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
-        }
+        // Where the cell at an old row and column is now.
+        let place = |abs: u64, col: u16| {
+            let line = starts.partition_point(|s| s.old <= abs).checked_sub(1);
+            let Some(start) = line.map(|i| &starts[i]) else {
+                return (0, col);
+            };
+            let offset = (abs - start.old) as usize * usize::from(old_cols) + usize::from(col);
+            let cell = landed(&start.wide, offset, usize::from(cols));
+            (
+                start.new + (cell / usize::from(cols)) as u64,
+                (cell % usize::from(cols)) as u16,
+            )
+        };
+        let (row, col) = place(cursor_abs, cur_col);
+        let first_screen = parser.callbacks().absolute(parser.screen(), 0);
+        let row = row.saturating_sub(first_screen).min(u64::from(rows) - 1);
+        parser.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
         if hide {
             parser.process(b"\x1b[?25l");
         }
         self.parser = parser;
         self.uneven = false;
+        self.parted = parted;
         self.history.clear();
         self.main_len = 0;
         self.sync();
-        self.blocks.remap(|abs, col| {
-            let Some(i) = starts
-                .partition_point(|(old, _)| *old <= abs)
-                .checked_sub(1)
-            else {
-                return (0, col);
-            };
-            let (old, new) = starts[i];
-            let offset = (abs - old) as usize * usize::from(old_cols) + usize::from(col);
-            (
-                new + (offset / usize::from(cols)) as u64,
-                (offset % usize::from(cols)) as u16,
-            )
-        });
+        self.blocks.remap(place);
         self.blocks.forget_before(self.gone);
     }
 
@@ -606,6 +645,14 @@ impl Screen {
         (cols.get(), rows.get())
     }
 
+    /// Whether the text of scrollback row `i` may go on in the row after it.
+    fn may_go_on(&self, i: usize) -> bool {
+        self.history
+            .get(i)
+            .is_some_and(|row| row.wrapped || row.gap)
+            || self.parted.binary_search(&(self.gone + i as u64)).is_ok()
+    }
+
     /// Forgets the scrollback. The alternate screen has none, so it is kept while that is up.
     pub fn clear_history(&mut self) {
         if self.alternate() {
@@ -613,8 +660,8 @@ impl Screen {
         }
         self.parser.screen_mut().clear_scrollback();
         self.parser.callbacks_mut().dropped = 0;
-        if let Some(last) = self.history.back() {
-            self.cut = last.wrapped || last.gap;
+        if let Some(last) = self.history.len().checked_sub(1) {
+            self.cut = self.may_go_on(last);
         }
         self.gone += self.history.len() as u64;
         self.parser.callbacks_mut().gone = self.gone;
@@ -644,8 +691,8 @@ impl Screen {
             if entered > fresh {
                 // Rows went by unseen: how the last of them ended is not known.
                 self.cut = true;
-            } else if let Some(last) = leaving.checked_sub(1).and_then(|i| self.history.get(i)) {
-                self.cut = last.wrapped || last.gap;
+            } else if let Some(last) = leaving.checked_sub(1) {
+                self.cut = self.may_go_on(last);
             }
             self.history.drain(..leaving);
             self.gone += (stale + entered - fresh) as u64;
@@ -660,6 +707,7 @@ impl Screen {
             self.torn.push(from..to);
         }
         self.torn.retain(|t| t.start < t.end && t.end > self.gone);
+        self.parted.retain(|row| *row >= self.gone);
     }
 
     /// The emulator's scrollback rows `from..len` (`len` is its length), read by scrolling its
@@ -751,10 +799,16 @@ impl Screen {
     pub fn rows(&self) -> Rows {
         let screen = self.parser.screen();
         let on_screen = (0..self.size().1).map(|r| Arc::new(row_of(screen, r)));
-        let rows: Vec<_> = self.history.iter().cloned().chain(on_screen).collect();
+        let mut rows = Rows {
+            first: self.gone,
+            rows: self.history.iter().cloned().chain(on_screen).collect(),
+            parted: self.parted.clone(),
+            torn: Vec::new(),
+            resized: !self.torn.is_empty(),
+        };
         let goes_on = |abs: u64| {
             abs.checked_sub(self.gone)
-                .is_some_and(|i| goes_on(&rows, i as usize))
+                .is_some_and(|i| rows.goes_on(i as usize))
         };
         // A line that starts above torn rows, or goes on below them, is not whole either.
         let mut torn = self.torn.clone();
@@ -769,12 +823,8 @@ impl Screen {
                 t.end += 1;
             }
         }
-        Rows {
-            first: self.gone,
-            rows,
-            torn,
-            resized: !self.torn.is_empty(),
-        }
+        rows.torn = torn;
+        rows
     }
 
     /// The screen's rows down to the last one with something on it.
@@ -919,7 +969,9 @@ fn row_of(screen: &vt100::Screen, row: u16) -> HRow {
         line: line_of(screen, row, None, full),
         wrapped,
         gap,
-        wide: screen.cell(row, 0).is_some_and(vt100::Cell::is_wide),
+        wide: (0..cols)
+            .filter(|col| screen.cell(row, *col).is_some_and(vt100::Cell::is_wide))
+            .collect(),
     }
 }
 
@@ -1082,6 +1134,27 @@ mod tests {
         for cols in [30, 12, 20] {
             s.resize(cols, 6);
             assert_eq!(s.rows().text(0..u64::MAX), whole, "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_cursor_after_wide_characters_and_joins_no_lines() {
+        // The prompt's wide character does not fit on the first row of 20.
+        let apart = "key abcdefghijklmno秘密の鍵xyz";
+        let wrapped = format!("{}秘{}", "a".repeat(11), "b".repeat(9));
+        for (line, cols, rows, cursor) in [
+            (apart, 40, 2, (1, 11)),
+            (apart, 30, 2, (1, 11)),
+            (apart, 12, 3, (2, 11)),
+            // Wrapped at 20; at 12 the wide character starts the second row.
+            (wrapped.as_str(), 12, 2, (1, 11)),
+        ] {
+            let mut s = Screen::new(20, 6, 100);
+            s.feed(line.as_bytes());
+            s.resize(cols, 6);
+            assert_eq!(text_rows(&s).len(), rows, "{line} at {cols}");
+            assert_eq!(s.cursor_position(), cursor, "{line} at {cols}");
+            assert_eq!(s.rows().text(0..u64::MAX), format!("{line}\n"));
         }
     }
 

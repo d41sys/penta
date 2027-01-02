@@ -33,6 +33,8 @@ use crate::host::{Host, now_ms};
 
 /// The model a send falls back to when no provider is linked: a local Ollama's.
 pub(super) const FALLBACK_MODEL: &str = "llama3.1";
+pub(super) const FALLBACK_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
+pub(super) const SETTINGS_CHANGED: &str = "The agent settings changed, so nothing was sent. Check the model under the message box, then try again.";
 const MAX_TOOL_RESULT_DISPLAY: usize = 16 * 1024;
 const MAX_STREAM_CHARS: usize = 64 * 1024;
 
@@ -772,12 +774,15 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
     }
 
     let ui = app.ui.clone();
+    let linked = &app.agent.linked;
+    let named = linked.endpoint(linked.answering(&plan.setup));
     host.runtime().spawn(run_autonomous_task(RunRequest {
         host: Arc::clone(&host),
         registry,
         ui,
         chat_id,
         plan,
+        named,
         cancel,
     }));
     true
@@ -842,6 +847,8 @@ struct RunRequest {
     ui: Option<Proxy<App>>,
     chat_id: ChatId,
     plan: RunPlan,
+    /// The model the composer named, when it knew one.
+    named: Option<Endpoint>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1031,7 +1038,7 @@ fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result<Resolved, 
                 id: "ollama-local".to_string(),
                 name: "Ollama".to_string(),
                 provider: LlmProviderKind::Ollama,
-                base_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+                base_url: FALLBACK_URL.to_string(),
                 model: FALLBACK_MODEL.to_string(),
                 api_key: None,
                 enabled: true,
@@ -1083,6 +1090,7 @@ async fn run_autonomous_task(req: RunRequest) {
         ui,
         chat_id,
         plan,
+        named,
         cancel,
     } = req;
     let began = policy::stop::Ticket::now();
@@ -1126,6 +1134,14 @@ async fn run_autonomous_task(req: RunRequest) {
         }
     };
     let Resolved { entry, name, kind } = resolved;
+    if named.is_some_and(|(url, model)| url != entry.base_url || model != entry.model) {
+        if let Some(proxy) = &ui {
+            proxy.send(|app: &mut App, _| super::load_agent_settings(app));
+        }
+        finish_with_error(&registry, &ui, chat_id, SETTINGS_CHANGED.to_string());
+        persist_now(&host, &registry, chat_id).await;
+        return;
+    }
     let base_url = entry.base_url.clone();
     let entries = settings::llm_pool_entries(&host, entry);
     let session = format!("agent-task-{chat_id}-{}", now_ms());

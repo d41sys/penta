@@ -53,6 +53,10 @@ const SHAPES: &[(&str, &str)] = &[
         "agent.said.settings_unread",
     ),
     (
+        super::autonomous::SETTINGS_CHANGED,
+        "agent.said.settings_changed",
+    ),
+    (
         "The agent stopped. Send the message again to start a new session.",
         "agent.said.stopped",
     ),

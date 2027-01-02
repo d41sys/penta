@@ -49,6 +49,7 @@ pub(super) fn param_of(point: Option<&InsertionPoint>) -> ParamRef {
 const fn reason_of(reason: UntestedReason) -> TryReason {
     match reason {
         UntestedReason::NoAnswer => TryReason::NoAnswer,
+        UntestedReason::CallbacksUnknown => TryReason::CallbacksUnknown,
         UntestedReason::BudgetSpent => TryReason::BudgetSpent,
         UntestedReason::Stopped => TryReason::Stopped,
         UntestedReason::NotSent
@@ -83,15 +84,24 @@ pub(super) struct RequestTries {
 
 impl RequestTries {
     pub(super) fn new(request: &AuditRequest, run: &str, identities: &SavedIdentities) -> Self {
-        Self {
-            role: request_role(
+        Self::of(
+            request_subjects(&request.method, &request.url, &request.body),
+            run,
+            request_role(
                 &request.method,
                 &request.url,
                 &request.headers,
                 &request.body,
                 identities,
             ),
-            subjects: request_subjects(&request.method, &request.url, &request.body),
+        )
+    }
+
+    /// The tries of a request known by what it asked for.
+    pub(super) fn of(subjects: Vec<RequestSubject>, run: &str, role: Role) -> Self {
+        Self {
+            role,
+            subjects,
             run: run.to_string(),
             base: None,
             refusal: None,
