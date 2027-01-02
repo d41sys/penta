@@ -1,5 +1,4 @@
-//! Real JIT plugin downloader, Ed25519 + SHA-256 verifier, zip-slip-proof archive extractor,
-//! and OS-sandboxed Tier-1 executor with Luau output parsing.
+//! Real JIT plugin downloader, Ed25519 + SHA-256 verifier and zip-slip-proof archive extractor.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -11,22 +10,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{Actor, EventBus, EventKind, WorkspaceEvent};
 use flate2::read::GzDecoder;
-use policy::{
-    ActionRisk, PinnedResolver, SandboxBackend, SandboxProfile, ScopePolicy, run_sandboxed_command,
-    verify_ed25519_hex,
-};
+use policy::{ActionRisk, PinnedResolver, SandboxProfile, ScopePolicy, run_sandboxed_command};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::luau::run_sandboxed_parser;
 use crate::manifest::PluginManifest;
 use crate::provenance::{
     self, Content, PluginSignature, Provenance, ProvenanceCheck, ProvenanceError, TrustRoots,
 };
-use crate::registry::{PluginRegistry, RegistryError, verify_sha256};
-use crate::runner::{ParamValue, RunnerError, render_tier1_argv};
+use crate::registry::{RegistryError, verify_sha256};
 
 /// Maximum compressed artifact download size (128 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
@@ -158,8 +152,6 @@ pub enum InstallError {
     ArtifactTooLarge(usize),
     #[error("SHA-256 verification failed: {0}")]
     Checksum(#[from] RegistryError),
-    #[error("Ed25519 signature verification failed: {0}")]
-    Signature(String),
     #[error("archive security violation (zip-slip/symlink blocked): {0}")]
     ArchiveEscape(String),
     #[error("archive bomb / resource limit exceeded: {0}")]
@@ -193,19 +185,6 @@ pub struct InstalledArtifact {
     pub bytes_downloaded: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginExecutionReport {
-    pub plugin_id: String,
-    pub action: String,
-    pub backend: SandboxBackend,
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub parsed_output: Option<Value>,
-    pub truncated: bool,
-    pub duration_ms: u64,
-}
-
 /// Return the canonical `plugin.yaml` platform key for the current OS & CPU architecture.
 #[must_use]
 pub fn current_platform_key() -> String {
@@ -219,21 +198,6 @@ pub fn current_platform_key() -> String {
         other => other,
     };
     format!("{os}-{arch}")
-}
-
-/// Verify an Ed25519-signed `registry.json` payload before parsing any plugin metadata,
-/// enforcing schema and strict SHA-256 digest validation.
-pub fn verify_and_load_signed_registry(
-    raw_json: &[u8],
-    public_key_hex: &str,
-    signature_hex: &str,
-) -> Result<PluginRegistry, InstallError> {
-    verify_ed25519_hex(public_key_hex, raw_json, signature_hex)
-        .map_err(|e| InstallError::Signature(e.to_string()))?;
-    let reg: PluginRegistry =
-        serde_json::from_slice(raw_json).map_err(|e| InstallError::Archive(e.to_string()))?;
-    reg.validate()?;
-    Ok(reg)
 }
 
 /// Download policy controlling whether loopback HTTP endpoints (`127.0.0.1`, `[::1]`, `localhost`)
@@ -1198,77 +1162,6 @@ pub fn extract_zip_safe(
     Ok(extracted)
 }
 
-/// Gate, execute, and optionally Luau-parse a Tier-1 plugin action inside `penta-policy`'s OS sandbox.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_tier1_plugin_action(
-    manifest: &PluginManifest,
-    executable_path: &Path,
-    action_name: &str,
-    params: &BTreeMap<String, String>,
-    policy: &ScopePolicy,
-    approved: bool,
-    sandbox_profile: &SandboxProfile,
-    luau_parser_source: Option<&str>,
-    bus: Option<&EventBus>,
-) -> Result<PluginExecutionReport, RunnerError> {
-    let values = params
-        .iter()
-        .map(|(k, v)| (k.clone(), ParamValue::Text(v.clone())))
-        .collect();
-    let args = render_tier1_argv(
-        manifest,
-        action_name,
-        &values,
-        sandbox_profile.proxy_url.as_deref(),
-        policy,
-        approved,
-    )?;
-    let prog = executable_path.to_string_lossy().into_owned();
-    let outcome = run_sandboxed_command(&prog, &args, sandbox_profile)
-        .await
-        .map_err(|e| RunnerError::Invalid(format!("sandboxed execution failed: {e}")))?;
-
-    let parsed_output = if let Some(script) = luau_parser_source {
-        Some(
-            run_sandboxed_parser(script, &outcome.stdout)
-                .map_err(|e| RunnerError::Invalid(format!("Luau parser failed: {e}")))?,
-        )
-    } else {
-        None
-    };
-
-    if let Some(bus) = bus {
-        bus.publish_with_payload(
-            Actor::Plugin,
-            EventKind::PluginExecuted,
-            format!(
-                "Executed {}::{} (exit {}, {}ms, {:?})",
-                manifest.id, action_name, outcome.exit_code, outcome.duration_ms, outcome.backend
-            ),
-            json!({
-                "plugin_id": manifest.id,
-                "action": action_name,
-                "exit_code": outcome.exit_code,
-                "backend": outcome.backend,
-                "duration_ms": outcome.duration_ms,
-                "parsed": parsed_output.is_some(),
-            }),
-        );
-    }
-
-    Ok(PluginExecutionReport {
-        plugin_id: manifest.id.clone(),
-        action: action_name.to_string(),
-        backend: outcome.backend,
-        exit_code: outcome.exit_code,
-        stdout: outcome.stdout,
-        stderr: outcome.stderr,
-        parsed_output,
-        truncated: outcome.truncated,
-        duration_ms: outcome.duration_ms,
-    })
-}
-
 // ---- Install into the workspace plugin area (bundles and Git sources) ---------------------
 
 static INCOMING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1463,7 +1356,7 @@ fn copy_extra_files(
     from: &Path,
     manifest: &PluginManifest,
 ) -> Result<(), InstallError> {
-    for rel in &manifest.files {
+    for rel in manifest.extra_files() {
         ensure_no_symlink_components(from, Path::new(rel))?;
         let path = from.join(rel);
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {

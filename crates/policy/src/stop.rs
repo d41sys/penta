@@ -1,4 +1,5 @@
-//! Global Stop: the one path that ends everything a process is doing.
+//! Global Stop: the one path that ends everything a process is doing ([`stop_all`]), or only what
+//! can send ([`stop_sending`]), for when a signed scope no longer lets it.
 //!
 //! Work says it is running with [`begin`] (or [`run`]); the [`Work`] it gets is dropped when it
 //! has ended, which is how [`stop_all`] knows what really stopped. Work learns that it is to
@@ -47,6 +48,8 @@ pub enum WorkKind {
     AgentProcess,
     McpServer,
     Command,
+    /// A sandboxed command whose sandbox has no network.
+    OfflineCommand,
     Browser,
     Remote,
     Terminal,
@@ -58,7 +61,7 @@ pub enum WorkKind {
 }
 
 impl WorkKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Intruder,
         Self::Scan,
         Self::Crawl,
@@ -71,6 +74,7 @@ impl WorkKind {
         Self::AgentProcess,
         Self::McpServer,
         Self::Command,
+        Self::OfflineCommand,
         Self::Browser,
         Self::Remote,
         Self::Terminal,
@@ -97,6 +101,7 @@ impl WorkKind {
             Self::AgentProcess => "agent process",
             Self::McpServer => "MCP server",
             Self::Command => "sandboxed command",
+            Self::OfflineCommand => "sandboxed command without a network",
             Self::Browser => "browser",
             Self::Remote => "SSH command",
             Self::Terminal => "terminal command",
@@ -107,9 +112,46 @@ impl WorkKind {
             Self::CliCommand => "penta command",
         }
     }
+
+    /// Whether the work can reach a target. A model request goes to the model only; an agent
+    /// turn it belongs to is work of its own.
+    #[must_use]
+    pub const fn sends(self) -> bool {
+        !matches!(self, Self::ModelRequest | Self::OfflineCommand)
+    }
 }
 
-static EPOCH: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+/// What a stop is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Everything,
+    /// Only work that can reach a target ([`WorkKind::sends`]).
+    Sending,
+}
+
+/// The stops made so far.
+#[derive(Debug, Clone, Copy)]
+struct Stops {
+    everything: u64,
+    /// Of either reach.
+    any: u64,
+    last: Reach,
+}
+
+impl Stops {
+    /// How many of them were for work that `sends`, or does not.
+    const fn told(self, sends: bool) -> u64 {
+        if sends { self.any } else { self.everything }
+    }
+}
+
+static EPOCH: LazyLock<watch::Sender<Stops>> = LazyLock::new(|| {
+    watch::Sender::new(Stops {
+        everything: 0,
+        any: 0,
+        last: Reach::Everything,
+    })
+});
 static ENDED: LazyLock<Notify> = LazyLock::new(Notify::new);
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     next: 0,
@@ -119,12 +161,13 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
 });
 
 /// What a hook does when a stop is made; it returns what it could not do.
-type Hook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+type Hook = Arc<dyn Fn(Reach) -> Vec<String> + Send + Sync>;
 
 struct Registry {
     next: u64,
     work: BTreeMap<u64, Entry>,
-    hooks: BTreeMap<u64, Hook>,
+    /// With the narrowest stop each is called for.
+    hooks: BTreeMap<u64, (Reach, Hook)>,
     /// The process groups being watched, by their work's id.
     groups: BTreeMap<u64, Weak<Group>>,
 }
@@ -140,7 +183,10 @@ fn registry() -> MutexGuard<'static, Registry> {
 
 /// When a piece of work started, against the stops made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub struct Ticket {
+    at: u64,
+    sends: bool,
+}
 
 impl Default for Ticket {
     fn default() -> Self {
@@ -149,22 +195,37 @@ impl Default for Ticket {
 }
 
 impl Ticket {
+    /// For work that sends; what does not has the ticket of its [`Work`].
     #[must_use]
     pub fn now() -> Self {
-        Self(*EPOCH.borrow())
+        Self::of(true)
+    }
+
+    /// For a switch that stays on, such as the live checks: only a stop of everything ends it.
+    /// What it sends while it is on needs a ticket of its own.
+    #[must_use]
+    pub fn for_switch() -> Self {
+        Self::of(false)
+    }
+
+    fn of(sends: bool) -> Self {
+        Self {
+            at: EPOCH.borrow().told(sends),
+            sends,
+        }
     }
 
     /// Whether a stop was made since this ticket was taken.
     #[must_use]
     pub fn is_stopped(self) -> bool {
-        *EPOCH.borrow() != self.0
+        EPOCH.borrow().told(self.sends) != self.at
     }
 
     /// Resolves once a stop is made after this ticket was taken.
     pub async fn stopped(self) {
         let mut epoch = EPOCH.subscribe();
         // The sender is a static, so it cannot close.
-        let _ = epoch.wait_for(|now| *now != self.0).await;
+        let _ = epoch.wait_for(|now| now.told(self.sends) != self.at).await;
     }
 }
 
@@ -180,7 +241,7 @@ pub struct Work {
 pub fn begin(kind: WorkKind) -> Work {
     let mut reg = registry();
     // Read under the lock `stop_all` bumps the epoch under.
-    let ticket = Ticket::now();
+    let ticket = Ticket::of(kind.sends());
     reg.next += 1;
     let id = reg.next;
     reg.work.insert(id, Entry { kind, flag: None });
@@ -237,7 +298,10 @@ pub struct Stopped;
 
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Stopped by Stop all.")
+        f.write_str(match EPOCH.borrow().last {
+            Reach::Everything => "Stopped by Stop all.",
+            Reach::Sending => "Stopped: the signed scope it ran under no longer holds.",
+        })
     }
 }
 
@@ -298,16 +362,26 @@ impl Drop for HookGuard {
     }
 }
 
-/// Call `hook` at every stop, before running work is told. It does what a stop means for state
-/// that is not a running task (a saved switch, a queue), must not block for long, and returns
-/// what it could not do. The hooks run beside one another, in no order. Work a hook begins is
-/// reported when it is held until its ticket says stopped.
+/// Call `hook` at every stop of everything, before running work is told. It does what a stop
+/// means for state that is not a running task (a saved switch, a queue), must not block for
+/// long, and returns what it could not do. The hooks run beside one another, in no order. Work a
+/// hook begins is reported when it is held until its ticket says stopped.
 #[must_use]
 pub fn on_stop(hook: impl Fn() -> Vec<String> + Send + Sync + 'static) -> HookGuard {
+    add_hook(Reach::Everything, Arc::new(move |_| hook()))
+}
+
+/// [`on_stop`], called at a stop of what sends too, and told which it is.
+#[must_use]
+pub fn on_any_stop(hook: impl Fn(Reach) -> Vec<String> + Send + Sync + 'static) -> HookGuard {
+    add_hook(Reach::Sending, Arc::new(hook))
+}
+
+fn add_hook(from: Reach, hook: Hook) -> HookGuard {
     let mut reg = registry();
     reg.next += 1;
     let id = reg.next;
-    reg.hooks.insert(id, Arc::new(hook));
+    reg.hooks.insert(id, (from, hook));
     HookGuard(id)
 }
 
@@ -338,14 +412,29 @@ const HOOK_HEAD_START: Duration = Duration::from_millis(500);
 
 /// Stop everything this process is doing and wait up to `wait` for it to end.
 pub async fn stop_all(wait: Duration) -> StopReport {
+    stop(Reach::Everything, wait).await
+}
+
+/// [`stop_all`] for the work that can reach a target. The rest goes on, and the switches a stop
+/// of everything turns off stay as they are.
+pub async fn stop_sending(wait: Duration) -> StopReport {
+    stop(Reach::Sending, wait).await
+}
+
+async fn stop(reach: Reach, wait: Duration) -> StopReport {
     let deadline = Instant::now() + wait;
-    let hooks: Vec<Hook> = registry().hooks.values().cloned().collect();
+    let hooks: Vec<Hook> = registry()
+        .hooks
+        .values()
+        .filter(|(from, _)| reach == Reach::Everything || *from == reach)
+        .map(|(_, hook)| Arc::clone(hook))
+        .collect();
     // A hook writes to disk, which may be busy: it goes first, but holds nothing back. Each has
     // a thread of its own, so work another one begins, such as ending a terminal's command, is
     // there to be listed below.
     let mut hooking = JoinSet::new();
     for hook in hooks {
-        hooking.spawn_blocking(move || hook());
+        hooking.spawn_blocking(move || hook(reach));
     }
     let mut notes = Vec::new();
     let head_start = Instant::now() + HOOK_HEAD_START.min(wait);
@@ -356,11 +445,19 @@ pub async fn stop_all(wait: Duration) -> StopReport {
     // sees a stopped ticket sees the switch too.
     let waited: Vec<(u64, WorkKind)> = {
         let reg = registry();
-        for flag in reg.work.values().filter_map(|e| e.flag.as_ref()) {
+        let told = || {
+            let work = reg.work.iter();
+            work.filter(move |(_, e)| reach == Reach::Everything || e.kind.sends())
+        };
+        for flag in told().filter_map(|(_, e)| e.flag.as_ref()) {
             flag.store(true, Ordering::SeqCst);
         }
-        EPOCH.send_modify(|epoch| *epoch += 1);
-        reg.work.iter().map(|(id, e)| (*id, e.kind)).collect()
+        EPOCH.send_modify(|stops| {
+            stops.any += 1;
+            stops.everything += u64::from(reach == Reach::Everything);
+            stops.last = reach;
+        });
+        told().map(|(id, e)| (*id, e.kind)).collect()
     };
     until(deadline, || {
         let reg = registry();
@@ -452,6 +549,34 @@ fn note_descendants() {
                 .unwrap_or_else(PoisonError::into_inner) = descendants(pid, &parents);
         }
     }
+}
+
+/// The processes a shell started together as the process group `group`: the parts of a pipeline,
+/// without what those started. An editor is not taken for the network program it runs.
+#[cfg(unix)]
+#[must_use]
+pub fn pipeline(group: u32) -> Vec<u32> {
+    let listed = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,ppid=,pid="])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let members: Vec<(u32, u32)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<u32>);
+            let (of, parent, pid) = (ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?);
+            (of == group).then_some((parent, pid))
+        })
+        .collect();
+    if members.is_empty() {
+        return vec![group];
+    }
+    members
+        .iter()
+        .filter(|(parent, _)| !members.iter().any(|(_, pid)| pid == parent))
+        .map(|(_, pid)| *pid)
+        .collect()
 }
 
 /// `(pid, parent)` of every process.
