@@ -132,6 +132,13 @@ impl TaskEntry {
         self.ending = Some(ending);
     }
 
+    /// Whether it ended because its signed scope no longer holds. A run that is refused by it
+    /// stops itself, before the stop of all that sends comes.
+    pub(super) fn stopped_by_scope(&self) -> bool {
+        self.control.stopped_by_scope()
+            || self.ending == Some(ScanEnding::Stopped) && !self.control.is_stopped()
+    }
+
     /// The state a task that is through its work ends in.
     fn final_state(&self) -> ScanState {
         if self.summary.error.is_some() {
@@ -1563,7 +1570,7 @@ pub(crate) async fn run_task_in_registry(
         e.summary.current_url = None;
         e.summary.finished_at_ms = Some(now_ms());
         e.summary.state = e.final_state();
-        e.summary.stopped_by_scope = e.control.stopped_by_scope();
+        e.summary.stopped_by_scope = e.stopped_by_scope();
         let final_state = e.summary.state;
         e.log(
             "info",

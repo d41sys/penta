@@ -805,6 +805,27 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_stopped_itself_was_stopped_by_its_signed_scope() {
+        let registry = ScanRegistry::new();
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Discovery);
+        spec.seeds = vec!["https://shop.test/".into()];
+        let (id, _, _) = registry.insert_task(spec).unwrap();
+        let mut told = Vec::new();
+        registry.update(id, |e| {
+            told.push(e.stopped_by_scope());
+            e.end(
+                proxy::scan_report::ScanEnding::Stopped,
+                proxy::scan_report::Untested::default(),
+            );
+            told.push(e.stopped_by_scope());
+            e.control.stop();
+            told.push(e.stopped_by_scope());
+        });
+        // Running, ended by itself, stopped by the person.
+        assert_eq!(told, [false, true, false]);
+    }
+
+    #[test]
     fn a_scan_that_ended_is_told_by_its_kind_end_count_and_time() {
         use crate::shell::job_ended::{Count, End, Ended, Job};
 
