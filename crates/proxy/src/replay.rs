@@ -1658,12 +1658,11 @@ async fn send_h2(
     link: RawLink,
     req: Request<Full<Bytes>>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, ReplayError> {
-    let (mut sender, conn) =
-        hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .max_header_list_size(crate::pool::MAX_HEADER_LIST_BYTES)
-            .handshake(TokioIo::new(link.io))
-            .await
-            .map_err(|e| ReplayError::Transport(format!("HTTP/2 handshake failed: {e}")))?;
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .max_header_list_size(crate::pool::MAX_HEADER_LIST_BYTES)
+        .handshake(TokioIo::new(link.io))
+        .await
+        .map_err(|e| ReplayError::Transport(format!("HTTP/2 handshake failed: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });

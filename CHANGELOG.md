@@ -47,6 +47,13 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans. A header in an older encoding keeps its bytes on the way, and History says that it cannot show them all.
+- Unencrypted WebSockets and HTTP that a client sends through a tunnel work, and History says so when Penta cannot read what is in a tunnel. Unencrypted WebSockets to sites outside the scope work too when that traffic passes through.
+- When a server refuses a WebSocket, the body of its answer reaches the client and History.
+- A request edited in Intercept that then fails is shown in History as it was edited. One edited to an invalid method, or with an invalid header name, is refused with the reason.
+- Match and replace no longer damages a body it cannot unpack: header rules still apply, and History says why the body was left alone. A rule with an invalid header name is not saved.
+- Trailers, which gRPC needs, are no longer lost when Penta reads a message whole, and HTTP/2 messages with more than 16 KB of headers go through.
+- A compressed event stream that History keeps only in part can be read and searched.
+- An IPv6 address without a port in the Host header is read correctly, and an invalid port is refused instead of being replaced.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Stopping or restarting the proxy or the SOCKS5 listener closes the tunnels and WebSockets open through it, and the log says so; they ran on, and a later change of the scope did not reach them. Nothing that Intercept holds then goes to a target: a held request, which used to be sent, is answered with a 503 that says the proxy was stopped, as is one that has not gone out yet, such as a slow upload; a held WebSocket message is not sent; a held response goes on to the browser. A request that has gone to the target is still answered, to its end if the answer is a stream, except on the phone port, which is cut.
 - A WebSocket message held in Intercept leaves the list when the side it is for closes the connection; it stayed there, and Forward sent it nowhere. When only the side that sent it has closed, it stays, and Forward still delivers it.
