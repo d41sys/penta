@@ -545,6 +545,9 @@ struct AgentArgs {
     base_url: String,
     #[arg(long, default_value = "llama3.1")]
     model: String,
+    /// Model of the same provider that shortens a long run's history (default: `--model`).
+    #[arg(long, conflicts_with = "replay_session")]
+    small_model: Option<String>,
     #[arg(long)]
     api_key_env: Option<String>,
     /// Session the run's turns are recorded under; each run gets a new one by default.
@@ -4453,6 +4456,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             provider,
             base_url,
             model,
+            small_model,
             api_key_env,
             session_id,
             replay_session,
@@ -4475,7 +4479,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             });
             eprintln!("Session: {sid}");
             let mut cfg = AutonomousConfig::new(sid);
-            let options = AutonomousRunOptions {
+            let mut options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
                 pacer: Some(traffic_cmd::controls(&store, &bus, &layout.root)?.1),
                 controls: Some(traffic_cmd::unpaced(&store, &bus, &layout.root)),
@@ -4506,17 +4510,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     _ => LlmProviderKind::OpenAiCompatible,
                 };
                 let api_key = api_key_env.and_then(|env_name| std::env::var(env_name).ok());
-                let backend = HttpLlmBackend::new(
-                    ModelProfile {
-                        id: "cli".to_string(),
-                        provider: kind,
-                        base_url,
-                        model,
-                        limits_override: None,
-                    },
-                    api_key,
-                    agent::ModelGate::for_workspace(&store, "agent", cfg.session_id.clone()),
-                );
+                let gate = agent::ModelGate::for_workspace(&store, "agent", cfg.session_id.clone());
+                let backend = |model| {
+                    HttpLlmBackend::new(
+                        ModelProfile {
+                            id: "cli".to_string(),
+                            provider: kind,
+                            base_url: base_url.clone(),
+                            model,
+                            limits_override: None,
+                        },
+                        api_key.clone(),
+                        gate.clone(),
+                    )
+                };
+                options.small_backend =
+                    small_model.map(|model| Arc::new(backend(model)) as Arc<dyn agent::LlmBackend>);
+                let backend = backend(model);
                 run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
                     .await
                     .map_err(|e| e.to_string())?

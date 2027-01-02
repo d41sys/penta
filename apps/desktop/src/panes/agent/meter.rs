@@ -135,23 +135,20 @@ pub fn refresh(app: &mut App) {
     let effort = setup.effort.reasoning();
     // With no provider linked a send falls back to local Ollama; the count is of that request.
     let target = (!setup.backend.as_ref().is_some_and(Backend::is_acp)).then(|| {
-        app.agent
-            .linked
-            .provider_for(setup.backend.as_ref())
-            .map_or_else(
-                || Target {
-                    kind: LlmProviderKind::Ollama,
-                    model: FALLBACK_MODEL.to_string(),
-                    limits: ModelLimits::for_model(LlmProviderKind::Ollama, FALLBACK_MODEL),
-                    effort,
-                },
-                |p| Target {
-                    kind: p.profile_kind(),
-                    model: p.model.clone(),
-                    limits: ModelLimits::for_model(p.profile_kind(), &p.model),
-                    effort,
-                },
-            )
+        app.agent.linked.answering(&setup).map_or_else(
+            || Target {
+                kind: LlmProviderKind::Ollama,
+                model: FALLBACK_MODEL.to_string(),
+                limits: ModelLimits::for_model(LlmProviderKind::Ollama, FALLBACK_MODEL),
+                effort,
+            },
+            |p| Target {
+                kind: p.profile_kind(),
+                model: p.model.clone(),
+                limits: ModelLimits::for_model(p.profile_kind(), &p.model),
+                effort,
+            },
+        )
     });
     let (Some(target), Some(host)) = (target, app.host.clone()) else {
         let a = &mut app.agent.autonomous;

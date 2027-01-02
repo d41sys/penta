@@ -154,7 +154,7 @@ fn acp_workspace(name: &str, addr: SocketAddr) -> (PathBuf, PathBuf) {
 }
 
 /// A fresh workspace with `settings` saved the way Settings > Agents saves them.
-fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
+pub(super) fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("penta-weft-agent-live")
         .join(name);
@@ -168,7 +168,7 @@ fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
     folder
 }
 
-fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+pub(super) fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         rt.run_proxied();
@@ -189,7 +189,7 @@ fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
 }
 
 /// The app on the Agent pane of `folder`, its linked models read.
-fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
+pub(super) fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
     let shots = folder.parent().unwrap().join(format!(
         "shots-{}",
         folder.file_name().unwrap().to_string_lossy()
@@ -240,7 +240,7 @@ fn bodies(seen: &Bodies) -> Vec<Value> {
         .collect()
 }
 
-fn two_providers(addr: SocketAddr) -> AgentSettings {
+pub(super) fn two_providers(addr: SocketAddr) -> AgentSettings {
     AgentSettings {
         providers: vec![
             provider_entry("p-a", "model-a", addr),
@@ -1264,16 +1264,117 @@ fn explaining_beside_an_external_agents_chat_names_the_model_and_waits_for_you()
     rt.update(move |app, _| app.agent.side.input = question.clone());
     let named = |rt: &Runtime<App>| super::side::outside_model(rt.state()).unwrap();
     assert_eq!(named(&rt), "model-a (Fake p-a)");
-    rt.update(|app, _| {
-        let mut other = app.agent.linked.providers[0].clone();
-        (other.id, other.model, other.fallback) = ("p-b".into(), "model-b".into(), true);
-        app.agent.linked.providers.push(other);
+    let host = rt.state().host.clone().unwrap();
+    let mut settings = super::settings::load_settings(&host).unwrap();
+    settings.providers.push(LlmProvider {
+        fallback: true,
+        ..provider_entry("p-b", "model-b", addr)
     });
-    assert!(named(&rt).contains("model-b"), "a fallback may get it too");
+    super::settings::save_settings(&host, settings, BTreeMap::new()).unwrap();
+    rt.update(|app, _| super::load_agent_settings(app));
+    until(&mut rt, "the fallback, which may get it too", |a| {
+        super::side::outside_model(a).is_some_and(|who| who.contains("model-b"))
+    });
     assert!(rt.rect_of("agent-side-attached-note").is_some());
     assert!(rt.press_key("agent-side-send"));
     until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
     assert!(bodies(&seen)[0].to_string().contains("kept-header-7"));
+}
+
+#[test]
+fn a_request_for_the_model_of_small_jobs_waits_until_you_send_it() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (addr, seen) = provider();
+    let mut settings = two_providers(addr);
+    settings
+        .roles
+        .set(agent::ModelRole::Small, Some("p-b".to_string()));
+    let folder = workspace("explain-small", settings);
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "it was sent unasked");
+    let named = super::side::outside_model(rt.state());
+    assert_eq!(named.as_deref(), Some("model-b (Fake p-b)"));
+
+    // Nor does it go out while it is not known yet which model answers.
+    let read = rt.state().agent.linked.clone();
+    rt.update(|app, _| {
+        let attachment = app.agent.side.attached.take().map(|a| a.attachment);
+        app.agent.linked = Default::default();
+        assert!(super::side::open_and_ask(app, "Why?".into(), attachment));
+    });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unknown model");
+    rt.update(move |app, _| app.agent.linked = read.clone());
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
+}
+
+/// Saves `settings` as another Penta would: this one is not told.
+fn saved_by_another_penta(rt: &Runtime<App>, settings: AgentSettings) {
+    let host = rt.state().host.as_ref().unwrap();
+    super::settings::save_settings(host, settings, BTreeMap::new()).unwrap();
+}
+
+#[test]
+fn a_request_does_not_go_to_a_model_another_penta_set_before_it_is_named() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (addr, seen) = provider();
+    let folder = workspace("explain-changed", two_providers(addr));
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    let mut settings = two_providers(addr);
+    settings
+        .roles
+        .set(agent::ModelRole::Small, Some("p-b".to_string()));
+    saved_by_another_penta(&rt, settings);
+
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    until(&mut rt, "the new model's name", |a| {
+        super::side::outside_model(a).as_deref() == Some("model-b (Fake p-b)")
+    });
+    linger(&mut rt);
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unnamed model");
+
+    // What was read before a read that failed may be old.
+    rt.update(|app, _| {
+        app.agent.linked.failed = true;
+        let attachment = app.agent.side.attached.take().map(|a| a.attachment);
+        assert!(super::side::open_and_ask(app, "Why?".into(), attachment));
+        app.agent.linked.failed = false;
+    });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-side-send"));
+    until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
+}
+
+#[test]
+fn a_message_does_not_go_to_a_model_another_penta_set_before_it_is_named() {
+    let (addr, seen) = provider();
+    let folder = workspace("chat-changed", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+    let mut settings = two_providers(addr);
+    settings.default_provider = "p-b".to_string();
+    saved_by_another_penta(&rt, settings);
+
+    send(&mut rt, &shots, "look at this");
+    until(&mut rt, "the refusal", chat_is_over);
+    until(&mut rt, "the new model", |a| {
+        a.agent.linked.default_provider == "p-b"
+    });
+    assert!(seen.lock().unwrap().is_empty(), "sent to an unnamed model");
+    send(&mut rt, &shots, "look at this");
+    until(&mut rt, "the reply", |_| !seen.lock().unwrap().is_empty());
+    assert_eq!(bodies(&seen)[0]["model"], "model-b");
 }
 
 #[test]
@@ -1382,6 +1483,23 @@ fn acp_prompted(name: &str, on_prompt: &str) -> (Runtime<App>, PathBuf) {
     (rt, shots)
 }
 
+#[test]
+fn a_fork_made_while_the_external_agent_works_does_not_stop_it() {
+    let (mut rt, shots) = acp_prompted("acp-fork-busy", "sleep 2");
+    let original = rt.state().agent.autonomous.selected_id.unwrap();
+    until(&mut rt, "the session", |a| a.agent.acp.session.is_some());
+    send(&mut rt, &shots, "/fork try the other way");
+    let app = rt.state();
+    assert_ne!(app.agent.autonomous.selected_id, Some(original));
+    assert_eq!(app.agent.autonomous.prompt_text, "try the other way");
+    until(&mut rt, "the original's answer", |a| {
+        let chat = a.agent.autonomous.registry.view(original).unwrap();
+        chat.entries.iter().any(|e| {
+            matches!(e, AgentEntry::Finished { reason, .. } if *reason == FinishReason::Answered)
+        })
+    });
+}
+
 /// From here work runs beside the window, as in a real one: headless, the app waits for each
 /// piece of it, and there would be nothing left to stop.
 fn run_beside(rt: &mut Runtime<App>) {
@@ -1483,4 +1601,177 @@ fn a_turn_tried_again_ends_though_the_last_one_has() {
         endings(a).len() == 2
     });
     assert!(chat_is_over(rt.state()));
+}
+
+#[test]
+fn plans_and_side_questions_go_to_the_models_set_for_them() {
+    let (addr, seen) = provider();
+    let mut settings = two_providers(addr);
+    settings
+        .providers
+        .push(provider_entry("p-c", "model-c", addr));
+    settings
+        .roles
+        .set(agent::ModelRole::Small, Some("p-b".to_string()));
+    settings
+        .roles
+        .set(agent::ModelRole::Reasoning, Some("p-c".to_string()));
+    let folder = workspace("roles", settings);
+    let (mut rt, shots) = open(&folder);
+    let asked = |words: &str| {
+        bodies(&seen)
+            .iter()
+            .find(|b| b.to_string().contains(words))
+            .map(|b| b["model"].as_str().unwrap().to_string())
+    };
+
+    send(&mut rt, &shots, "act on this");
+    until(&mut rt, "the act reply", chat_is_over);
+    send(&mut rt, &shots, "/btw what is unverified?");
+    until(&mut rt, "the side answer", |a| !a.agent.side.busy);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-new-chat\ntick 100\npress agent-mode\ntick 100\npress agent-mode:menu:1\ntick 100",
+    );
+    send(&mut rt, &shots, "write me a plan");
+    until(&mut rt, "the plan", chat_is_over);
+    assert_eq!(asked("act on this").as_deref(), Some("model-a"));
+    assert_eq!(asked("what is unverified?").as_deref(), Some("model-b"));
+    assert_eq!(asked("write me a plan").as_deref(), Some("model-c"));
+}
+
+/// What was typed in each saved chat of `app`, by chat.
+fn typed(app: &App) -> BTreeMap<u64, Vec<String>> {
+    let registry = &app.agent.autonomous.registry;
+    registry
+        .rows()
+        .iter()
+        .map(|row| {
+            let chat = registry.view(row.meta.id).unwrap();
+            let words = chat.entries.iter().filter_map(|e| match e {
+                AgentEntry::User { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+            (row.meta.id, words.collect())
+        })
+        .collect()
+}
+
+#[test]
+fn a_fork_takes_the_earlier_turns_along_and_leaves_the_original_as_it_was() {
+    let (addr, seen) = provider();
+    let folder = workspace("fork", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+    let replied = |requests: usize| {
+        let seen = Arc::clone(&seen);
+        move |a: &App| seen.lock().unwrap().len() == requests && chat_is_over(a)
+    };
+
+    send(&mut rt, &shots, "first question");
+    until(&mut rt, "the first reply", replied(1));
+    send(&mut rt, &shots, "second question");
+    until(&mut rt, "the second reply", replied(2));
+    let original = rt.state().agent.autonomous.selected_id.unwrap();
+
+    // From the first reply, by the button under it.
+    let chat = rt.state().agent.autonomous.open.clone().unwrap();
+    let (idx, at_ms) = chat
+        .entries
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e {
+            AgentEntry::Assistant { at_ms, .. } => Some((i, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    step(
+        &mut rt,
+        &shots,
+        &format!("press agent-reply-{idx}-{at_ms}-fork\ntick 100"),
+    );
+    let fork = rt.state().agent.autonomous.selected_id.unwrap();
+    assert_ne!(fork, original);
+    send(&mut rt, &shots, "another way");
+    until(&mut rt, "the reply in the fork", replied(3));
+    let sent = bodies(&seen)[2].to_string();
+    assert!(sent.contains("first question") && sent.contains("another way"));
+    assert!(!sent.contains("second question"), "{sent}");
+
+    // From the end, with words after the command.
+    rt.update(|app, _| super::autonomous::select_chat(app, original));
+    send(&mut rt, &shots, "/fork third question");
+    until(&mut rt, "the reply in the second fork", replied(4));
+    let second = rt.state().agent.autonomous.selected_id.unwrap();
+    let sent = bodies(&seen)[3].to_string();
+    assert!(sent.contains("second question") && sent.contains("third question"));
+
+    let expected = BTreeMap::from(
+        [
+            (original, vec!["first question", "second question"]),
+            (fork, vec!["first question", "another way"]),
+            (
+                second,
+                vec!["first question", "second question", "third question"],
+            ),
+        ]
+        .map(|(id, words)| (id, words.into_iter().map(str::to_string).collect())),
+    );
+    assert_eq!(typed(rt.state()), expected);
+    let saved = |app: &App| {
+        let store = &app.host.as_ref().unwrap().store;
+        let raw = store.get_kv(&format!("agent_chat_v1_{second}")).unwrap();
+        raw.is_some_and(|raw| raw.matches("Done.").count() > 3)
+    };
+    until(&mut rt, "the last chat saved", saved);
+    drop(rt);
+    let (mut rt, _) = open(&folder);
+    until(&mut rt, "the saved chats", |a| typed(a).len() == 3);
+    assert_eq!(typed(rt.state()), expected);
+}
+
+#[test]
+fn an_external_agent_is_told_the_earlier_turns_of_a_fork_until_it_got_them() {
+    let (mut rt, shots, log) = acp_chat("acp-fork");
+    // The agent of the fork fails the first message it gets.
+    let script = log.with_extension("sh");
+    let failed = log.with_extension("failed");
+    let _ = std::fs::remove_file(&failed);
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!(
+            "*'\"method\":\"session/prompt\"'*)\n      if [ ! -e '{0}' ]; then : > '{0}'; printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":-32000,\"message\":\"rate limited\"}}}}\\n' \"$id\"; continue; fi\n",
+            failed.display()
+        ),
+    );
+    // A new file: the first agent's shell still reads the old one.
+    std::fs::remove_file(&script).unwrap();
+    std::fs::write(&script, source).unwrap();
+    send(&mut rt, &shots, "/fork go on from there");
+    let prompts = || -> Vec<String> {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let sent = log.lines().filter(|l| l.contains("session/prompt"));
+        sent.map(str::to_string).collect()
+    };
+    until(&mut rt, "the failed turn in the fork", |a| {
+        prompts().len() == 2 && chat_is_over(a)
+    });
+    rt.advance(0.1);
+    assert!(rt.press_key("agent-retry"));
+    until(&mut rt, "the turn in the fork", |a| {
+        prompts().len() == 3 && chat_is_over(a)
+    });
+    send(&mut rt, &shots, "and then");
+    until(&mut rt, "the next turn", |_| prompts().len() == 4);
+    let prompts = prompts();
+    for told in &prompts[1..3] {
+        assert!(told.contains("go on from there"), "{told}");
+        assert!(
+            told.contains("Operator: hello agent") && told.contains("acp-agent-answer"),
+            "{told}"
+        );
+    }
+    assert!(!prompts[3].contains("hello agent"), "{}", prompts[3]);
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(!chat.contains("does not remember"), "{chat}");
 }

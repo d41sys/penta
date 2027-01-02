@@ -186,10 +186,12 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     Some(AgentEntry::Assistant { .. } | AgentEntry::Tool { .. })
                 );
                 if reply_ends && (idle || idx < last) {
-                    out.push(chat::copy_reply(
+                    out.push(chat::reply_tools(
                         cx,
-                        &format!("agent-copy-{idx}-{at_ms}"),
+                        &format!("agent-reply-{idx}-{at_ms}"),
                         words,
+                        id,
+                        *at_ms,
                     ));
                 }
             }

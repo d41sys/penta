@@ -32,7 +32,15 @@ press terminal-block-1-fold
 tick 300
 settle
 expect terminal-block-1-folded w > 0
+== more-open
+press terminal-toolbar-more
+tick 100
+settle
+expect terminal-toolbar-more:menu:1 w > 0
 == unchecked
+key Escape
+tick 100
+settle
 press terminal-session:3
 tick 100
 settle
