@@ -74,8 +74,25 @@ press blue-crypto-det-lang:2
 tick 100
 settle
 
-# Audit tools: OAuth/OIDC, SAML, nonce and timing, zeroization, known-answer tests.
+# Coverage: add a technique, a blind spot with its Sigma rule.
 press blue-crypto-tabs:3
+tick 100
+settle
+press blue-crypto-cov-add-first
+tick 100
+settle
+focus blue-crypto-cov-id:input
+type T1059.001
+press blue-crypto-cov-new:2
+tick 100
+settle
+press blue-crypto-cov-dialog-primary
+tick 100
+settle
+expect blue-crypto-cov-stub w > 200
+
+# Audit tools: OAuth/OIDC, SAML, nonce and timing, zeroization, known-answer tests.
+press blue-crypto-tabs:4
 tick 100
 settle
 press blue-crypto-audit-empty-demo
@@ -94,7 +111,7 @@ settle
 expect blue-crypto-kat-row-0 w > 200
 
 # CTI and forensics: KEV and STIX, audit logs, purple team.
-press blue-crypto-tabs:4
+press blue-crypto-tabs:5
 tick 100
 settle
 press blue-crypto-cti-idle-demo
@@ -123,7 +140,7 @@ settle
 expect blue-crypto-purple-metrics w > 200
 
 # IR tabletop: start, answer an inject, then the after-action report.
-press blue-crypto-tabs:5
+press blue-crypto-tabs:6
 tick 100
 settle
 press blue-crypto-tt-start

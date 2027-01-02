@@ -51,6 +51,18 @@ pub struct GraphEdgeView {
     pub relation: String,
 }
 
+impl GraphEdgeView {
+    #[must_use]
+    pub fn new(source: String, target: String, relation: String) -> Self {
+        Self {
+            id: canonical_edge_id(&source, &target, &relation),
+            source,
+            target,
+            relation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSnapshot<N> {
     pub nodes: Vec<N>,
@@ -127,6 +139,23 @@ impl AssetGraph {
     }
 
     #[must_use]
+    pub fn node(&self, id: &str) -> Option<&AssetNode> {
+        self.graph.node_weight(*self.index.get(id)?)
+    }
+
+    /// The names of the relationships that lead from one asset straight to another.
+    #[must_use]
+    pub fn relations(&self, from_id: &str, to_id: &str) -> Vec<&str> {
+        let (Some(&from), Some(&to)) = (self.index.get(from_id), self.index.get(to_id)) else {
+            return Vec::new();
+        };
+        self.graph
+            .edges_connecting(from, to)
+            .map(|e| e.weight().as_str())
+            .collect()
+    }
+
+    #[must_use]
     pub fn node_count(&self) -> usize {
         self.graph.node_count()
     }
@@ -143,12 +172,7 @@ impl AssetGraph {
                     self.graph.edge_weight(edge_idx),
                 )
             {
-                edges.push(GraphEdgeView {
-                    id: canonical_edge_id(&s.id, &d.id, rel),
-                    source: s.id.clone(),
-                    target: d.id.clone(),
-                    relation: rel.clone(),
-                });
+                edges.push(GraphEdgeView::new(s.id.clone(), d.id.clone(), rel.clone()));
             }
         }
         GraphSnapshot { nodes, edges }
@@ -239,12 +263,7 @@ impl ExplorationGraph {
                     self.graph.edge_weight(edge_idx),
                 )
             {
-                edges.push(GraphEdgeView {
-                    id: canonical_edge_id(&s.id, &d.id, rel),
-                    source: s.id.clone(),
-                    target: d.id.clone(),
-                    relation: rel.clone(),
-                });
+                edges.push(GraphEdgeView::new(s.id.clone(), d.id.clone(), rel.clone()));
             }
         }
         GraphSnapshot { nodes, edges }

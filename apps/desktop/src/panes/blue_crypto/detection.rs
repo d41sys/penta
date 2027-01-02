@@ -20,7 +20,7 @@ use workflow::traffic_detection::{
 };
 use workflow::{
     DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport, MissingCases,
-    RuleOutcome, export_detection_rule_pack, run_detection_test_suite,
+    RuleOutcome, RuleProof, export_detection_rule_pack, run_detection_test_suite,
 };
 
 use super::inset;
@@ -162,8 +162,10 @@ pub(super) fn run(app: &mut App) {
                     st.busy = false;
                     match result {
                         Ok(run) => {
+                            let proofs = RuleProof::of_run(&run, crate::host::now_ms());
                             st.run = Some(Held::new(run));
                             st.new_rule = 0;
+                            super::coverage::change(app, None, move |c| c.record_run(proofs));
                         }
                         Err(e) => {
                             st.run = None;
@@ -190,30 +192,38 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let cases: Vec<DetectionTestCase> = if fixtures.trim().is_empty() {
-                    Vec::new()
+                let rule = DetectionRuleInput { kind, source };
+                let cases: Result<Vec<DetectionTestCase>, String> = if fixtures.trim().is_empty() {
+                    Ok(Vec::new())
                 } else {
                     serde_json::from_str(&fixtures)
-                        .map_err(|e| not_cases.replace("{error}", &e.to_string()))?
+                        .map_err(|e| not_cases.replace("{error}", &e.to_string()))
                 };
-                run_detection_test_suite(&DetectionRuleInput { kind, source }, &cases)
-                    .map_err(|e| e.to_string())
+                let report = cases.and_then(|cases| {
+                    run_detection_test_suite(&rule, &cases).map_err(|e| e.to_string())
+                });
+                // Cases that cannot run take back what the rule showed before.
+                let proof = RuleProof::of_test(&rule, report.as_ref().ok(), crate::host::now_ms());
+                (report, proof)
             })
             .await
-            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|e| (Err(e.to_string()), None))
         },
-        move |app, _, result| {
+        move |app, _, (report, proof)| {
             let st = &mut app.blue_crypto.detection;
             if st.generation != generation {
                 return;
             }
             st.busy = false;
-            match result {
+            match report {
                 Ok(report) => st.subset_report = Some(report),
                 Err(e) => {
                     st.subset_report = None;
                     st.error = Some(e);
                 }
+            }
+            if let Some(proof) = proof {
+                super::coverage::change(app, None, move |c| c.record(proof));
             }
         },
     );

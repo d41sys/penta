@@ -148,6 +148,66 @@ mod ui_path {
         w
     }
 
+    #[test]
+    fn a_techniques_outcome_is_still_there_when_the_workspace_is_opened_again() {
+        use workflow::{Basis, DetectionOutcome};
+        let mut w = window(|store, _| {
+            let capa = r#"{"rules":{"inject thread":{"meta":{"name":"inject thread",
+                "namespace":"host-interaction/process/inject",
+                "attack":[{"technique":"Process Injection","id":"T1055"}]},"matches":{}}}}"#;
+            agent::ingest_scan_output(agent::ScanFormat::CapaJson, capa, store).unwrap();
+        });
+        let technique = |w: &mut Window| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while w.rt.state().blue_crypto.coverage.chosen().is_none()
+                || w.rt.state().blue_crypto.coverage.busy
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "coverage did not load"
+                );
+                w.settle();
+            }
+            w.rt.state().blue_crypto.coverage.chosen().cloned().unwrap()
+        };
+        w.press("blue-crypto-tabs:3");
+        let found = technique(&mut w);
+        assert_eq!(found.id, "T1055");
+        assert_eq!(found.outcome, DetectionOutcome::BlindSpot);
+
+        // The rule to start from is a file of the workspace.
+        w.press("blue-crypto-cov-save");
+        let toast = w.rt.state().toasts.shown().last().unwrap().text.clone();
+        let saved = std::fs::read_dir(w.dir.join("reports"))
+            .unwrap_or_else(|e| panic!("{toast}: {e}"))
+            .map(|f| f.unwrap().path())
+            .next()
+            .unwrap();
+        let rule = std::fs::read_to_string(saved).unwrap();
+        assert!(rule.contains("attack.t1055"), "{rule}");
+
+        w.press("blue-crypto-cov-verdict:2");
+        assert_eq!(technique(&mut w).outcome, DetectionOutcome::Logged);
+
+        w.rt = Runtime::new(
+            App::new(&w.dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut w.rt, true);
+        w.settle();
+        w.rt.update(|app, act| app.open_pane(act, Pane::BlueCrypto));
+        w.settle();
+        w.press("blue-crypto-tabs:3");
+        let kept = technique(&mut w);
+        assert_eq!(
+            (kept.outcome, kept.basis),
+            (DetectionOutcome::Logged, Basis::Own)
+        );
+    }
+
     fn exchange(store: &WorkspaceStore, path: &str, agent: &str) -> i64 {
         let mut h = HeaderList::new();
         h.push("User-Agent", agent);

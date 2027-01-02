@@ -540,7 +540,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "workflow",
-            "Inspect and execute canonical standards-grounded YAML DAG workflows.",
+            "Inspect and execute canonical standards-grounded YAML DAG workflows, and find attack paths between identities in RBAC, IAM and BloodHound files.",
             true,
             true,
             true,
@@ -596,7 +596,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "bench",
-            "Run deterministic regression benchmarks or statistical eval comparisons.",
+            "Run deterministic regression benchmarks against a saved baseline, or statistical eval comparisons.",
             true,
             false,
             false,

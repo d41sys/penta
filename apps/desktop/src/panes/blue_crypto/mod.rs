@@ -9,6 +9,9 @@
 //!   TLS assessments, captured traffic and code review findings, and the CycloneDX 1.6 CBOM.
 //! - **Detection** ([`detection`]): Sigma rules (`sigma-rust`) run over captured traffic mapped to
 //!   log-like events, with per-rule test cases; YARA and Falco on Penta's subset interpreter.
+//! - **Coverage** ([`coverage`]): the ATT&CK techniques the findings and rules name, each
+//!   detected, only logged or a blind spot, with D3FEND countermeasures and a Sigma rule to
+//!   start from (`workflow::detection_coverage`).
 //! - **Audit tools** ([`audit`]): OAuth 2 and OIDC, SAML, nonce and timing, key zeroization and
 //!   the known-answer tests (`proxy::crypto_audit`).
 //! - **CTI and forensics** ([`cti`]): CISA KEV and STIX against the workspace, audit-log
@@ -19,6 +22,7 @@
 //! and held in memory only.
 
 mod audit;
+mod coverage;
 mod cti;
 mod detection;
 mod inventory;
@@ -62,10 +66,11 @@ use ui::{self, Kind, Tokens, grid, space};
 
 use samples::*;
 
-const TAB_KEYS: [&str; 6] = [
+const TAB_KEYS: [&str; 7] = [
     "blue_crypto.tab.tls",
     "blue_crypto.tab.inventory",
     "blue_crypto.tab.detection",
+    "blue_crypto.tab.coverage",
     "blue_crypto.tab.audit",
     "blue_crypto.tab.cti",
     "blue_crypto.tab.tabletop",
@@ -77,16 +82,18 @@ pub enum Tab {
     Tls,
     Inventory,
     Detection,
+    Coverage,
     Audit,
     Cti,
     Tabletop,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 7] = [
         Tab::Tls,
         Tab::Inventory,
         Tab::Detection,
+        Tab::Coverage,
         Tab::Audit,
         Tab::Cti,
         Tab::Tabletop,
@@ -112,6 +119,7 @@ pub struct State {
     tls: tls::State,
     inventory: inventory::State,
     detection: detection::State,
+    coverage: coverage::State,
     audit: audit::State,
     cti: cti::State,
     tabletop: tabletop::State,
@@ -132,8 +140,15 @@ pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(app: &mut App, index: usize) {
     app.blue_crypto.tab = Tab::from_index(index);
-    if app.blue_crypto.tab == Tab::Inventory {
-        inventory::refresh(app);
+    reread(app);
+}
+
+/// Makes the rows of the tab on show again, if it makes them from the workspace.
+fn reread(app: &mut App) {
+    match app.blue_crypto.tab {
+        Tab::Inventory => inventory::refresh(app),
+        Tab::Coverage => coverage::refresh(app),
+        _ => {}
     }
 }
 
@@ -144,6 +159,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         Tab::Tls => tls::header_tools(app, cx, tools),
         Tab::Inventory => inventory::header_tools(app, cx, tools),
         Tab::Detection => detection::header_tools(app, cx, tools),
+        Tab::Coverage => coverage::header_tools(app, cx, tools),
         Tab::Audit => audit::header_tools(app),
         Tab::Cti => cti::header_tools(app, cx, tools),
         Tab::Tabletop => tabletop::header_tools(app, cx, tools),
@@ -158,9 +174,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     app.blue_crypto.loaded = true;
     tls::load(app);
     detection::load(app);
-    if app.blue_crypto.tab == Tab::Inventory {
-        inventory::refresh(app);
-    }
+    reread(app);
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -169,6 +183,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Tls => tls::view(app, cx),
         Tab::Inventory => inventory::view(app, cx),
         Tab::Detection => detection::view(app, cx),
+        Tab::Coverage => coverage::view(app, cx),
         Tab::Audit => audit::view_crypto_tab(app, cx),
         Tab::Cti => cti::view_cti_forensics_tab(app, cx, width),
         Tab::Tabletop => tabletop::view_tabletop_tab(app, cx, width),

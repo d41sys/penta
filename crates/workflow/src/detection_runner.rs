@@ -185,6 +185,7 @@ pub fn run_detection_test_suite(
     }
 
     let compiled = compile_rule(rule)?;
+    compiled.as_its_tool_reads_it()?;
     let rule_name = compiled.name().to_string();
 
     let mut tp = 0usize;
@@ -272,12 +273,32 @@ pub fn export_detection_rule_pack(
 ) -> Result<DetectionRulePack, DetectionError> {
     validate_rule_bounds(&rule.source)?;
     let compiled = compile_rule(rule)?;
+    compiled.as_its_tool_reads_it()?;
 
     match compiled {
         CompiledRule::Sigma(sigma) => export_from_sigma(&sigma),
         CompiledRule::Yara(yara) => export_from_yara(&yara),
         CompiledRule::Falco(falco) => export_from_falco(&falco),
     }
+}
+
+/// The name of the one rule a test of `rule` tries, and the ATT&CK techniques that rule names.
+/// The text may hold other rules, and none of them is tried.
+pub(crate) fn tested_rule(
+    rule: &DetectionRuleInput,
+) -> Result<(String, Vec<String>), DetectionError> {
+    validate_rule_bounds(&rule.source)?;
+    let compiled = compile_rule(rule)?;
+    let labels = match &compiled {
+        CompiledRule::Yara(r) => &r.labels,
+        CompiledRule::Falco(r) => &r.labels,
+        // Only one document parses as a Sigma rule.
+        CompiledRule::Sigma(_) => &rule.source,
+    };
+    Ok((
+        compiled.name().to_string(),
+        domain::attack_techniques_in(labels),
+    ))
 }
 
 fn validate_rule_bounds(source: &str) -> Result<(), DetectionError> {
@@ -305,6 +326,19 @@ impl CompiledRule {
             Self::Yara(r) => &r.name,
             Self::Sigma(r) => &r.title,
             Self::Falco(r) => &r.name,
+        }
+    }
+
+    /// Refuses a rule that is readable, but that its own tool would run as another one.
+    fn as_its_tool_reads_it(&self) -> Result<(), DetectionError> {
+        match self {
+            Self::Yara(YaraRule {
+                refused: Some(why), ..
+            }) => Err(DetectionError::InvalidYara(why.clone())),
+            Self::Falco(FalcoRule {
+                refused: Some(why), ..
+            }) => Err(DetectionError::InvalidFalco(why.clone())),
+            _ => Ok(()),
         }
     }
 
@@ -402,9 +436,13 @@ enum YaraCondExpr {
 #[derive(Debug, Clone)]
 struct YaraRule {
     name: String,
+    /// Its name, tags and meta section, where it may name what it is for.
+    labels: String,
     description: Option<String>,
     strings: BTreeMap<String, YaraPattern>,
     condition: YaraCondExpr,
+    /// Why YARA would report no match of it, so that nothing is run with it.
+    refused: Option<String>,
 }
 
 impl YaraRule {
@@ -568,6 +606,12 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
     let rule_idx = trimmed
         .find("rule")
         .ok_or_else(|| DetectionError::InvalidYara("missing `rule <name>` header".to_string()))?;
+    let refused = trimmed[..rule_idx]
+        .split_whitespace()
+        .find(|word| matches!(*word, "private" | "global"))
+        .map(|kind| {
+            format!("a {kind} rule reports no match of its own, so a test of it shows nothing")
+        });
     let after_rule = trimmed[rule_idx + 4..].trim_start();
     let brace_open = after_rule
         .find('{')
@@ -607,11 +651,14 @@ fn parse_yara_rule(source: &str) -> Result<YaraRule, DetectionError> {
 
     let condition = parse_yara_condition(&cond_str, &strings)?;
 
+    let labels = format!("{header_part}\n{}", meta_sec.as_deref().unwrap_or(""));
     Ok(YaraRule {
         name,
+        labels,
         description,
         strings,
         condition,
+        refused,
     })
 }
 
@@ -1911,9 +1958,13 @@ enum FalcoExpr {
 #[derive(Debug, Clone)]
 struct FalcoRule {
     name: String,
+    /// Its name, description and tags, where it may name what it is for.
+    labels: String,
     desc: Option<String>,
     priority: Option<String>,
     condition: FalcoExpr,
+    /// Why Falco would read it as another rule, so that nothing is run with it.
+    refused: Option<String>,
 }
 
 impl FalcoRule {
@@ -1922,6 +1973,43 @@ impl FalcoRule {
         let matched = eval_falco_expr(&self.condition, event, &mut indicators);
         (matched, indicators)
     }
+}
+
+/// Whether `map` has something under `key`: not nothing, `false` or an empty list.
+fn is_set(map: &serde_yaml_ng::Mapping, key: &str) -> bool {
+    match map.get(key) {
+        None | Some(YamlValue::Null | YamlValue::Bool(false)) => false,
+        Some(YamlValue::Sequence(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn not_read(what: &str) -> String {
+    format!("Penta does not read `{what}`, and it changes what Falco matches")
+}
+
+/// Why Falco would read `rule` as another one than is read here: by a part of it that is not
+/// read, or by a later entry for the same rule.
+fn unlike_falco(doc: &YamlValue, rule: &serde_yaml_ng::Mapping) -> Option<String> {
+    let entries = || doc.as_sequence().into_iter().flatten();
+    let appended = entries()
+        .filter_map(YamlValue::as_mapping)
+        .filter(|item| item.contains_key("list"))
+        .find_map(|item| ["append", "override"].into_iter().find(|k| is_set(item, k)));
+    let unread = ["exceptions", "append", "override"]
+        .into_iter()
+        .find(|key| is_set(rule, key));
+    if let Some(key) = unread.or(appended) {
+        return Some(not_read(key));
+    }
+    let name = rule.get("rule");
+    if entries().filter(|item| item.get("rule") == name).count() > 1 {
+        return Some(
+            "the file has more than one entry for this rule, and Falco joins them".to_string(),
+        );
+    }
+    (rule.get("enabled").and_then(YamlValue::as_bool) == Some(false))
+        .then(|| "the rule is turned off (`enabled: false`), so Falco never fires it".to_string())
 }
 
 fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
@@ -1981,11 +2069,25 @@ fn parse_falco_rule(source: &str) -> Result<FalcoRule, DetectionError> {
         ));
     }
 
+    let tags: Vec<String> = rule_map
+        .get(YamlValue::String("tags".to_string()))
+        .and_then(YamlValue::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| yaml_scalar_to_string(tag).ok())
+        .collect();
+    let labels = format!(
+        "{name}\n{}\n{}",
+        desc.as_deref().unwrap_or(""),
+        tags.join("\n")
+    );
     Ok(FalcoRule {
         name,
+        labels,
         desc,
         priority,
         condition,
+        refused: unlike_falco(&doc, rule_map),
     })
 }
 

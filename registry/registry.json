@@ -318,7 +318,7 @@
       "suggest_tech": ["pe", "elf", "dotnet"],
       "manifest_path": "examples/plugins/capa/plugin.yaml",
       "manifest_sha256": "4454152063bd85cafa5406cecc133eec9cd9bfd17c1e3a1707ea9c784536a83e",
-      "bundle_sha256": "32ae83945617e2bd04203dfb6d42ea2fb096d49602c53f393eda21d2b0345041",
+      "bundle_sha256": "f1395052f159c2b618f39dba3549a58353cad8602605e5aa5573b6b684359d08",
       "ephemeral_supported": true
     },
     {
@@ -438,7 +438,7 @@
       "suggest_tech": ["sigma", "siem", "splunk", "elastic", "kql"],
       "manifest_path": "examples/plugins/sigma/plugin.yaml",
       "manifest_sha256": "a5e4e6d383b1fecba1704b9bd3a248dcc041beb10554c3745dd1c2c9e3dd3be2",
-      "bundle_sha256": "08e155c4bec1da17b90a4493d5a681a1c4436ee67eee3dbf2c160bb0e187b340",
+      "bundle_sha256": "506083693808ebf4536e6f011998bd89923586f031455b71f96f8c9b4da18f33",
       "ephemeral_supported": false
     },
     {

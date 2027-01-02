@@ -8,7 +8,7 @@
 
 ## When to Use
 - During DFIR triage to get an immediate behavioral profile of an unknown PE, ELF, or .NET executable before diving into full disassembly.
-- **Mapping into Penta Findings & Purple Team Graphs:** Ingest `capa -j` JSON output so extracted ATT&CK technique IDs (e.g., `T1055`, `T1027`, `T1547`) and MBC objectives attach directly to Penta findings and feed ATT&CK-to-D3FEND detection-coverage graphs.
+- **Mapping into Penta findings and detection coverage:** Ingest `capa -j` JSON output so ATT&CK technique IDs (e.g., `T1055`, `T1027`, `T1547`) attach to Penta findings. The Coverage tab beside Detection then lists each technique with its D3FEND countermeasures, and says whether a detection rule catches it.
 - **Offline Rules Packs:** Point `-r <rules_dir>` at a pinned local `capa-rules` snapshot (paired with Penta's air-gap-safe `data-templates` and `data-taxonomies` packs) for deterministic, reproducible offline scans.
 
 ## Common Flags
@@ -28,7 +28,7 @@
 
 ## Scoped Example
 ```bash
-# Emit MITRE ATT&CK and MBC capability JSON for Penta finding & Purple Team graph ingestion
+# Emit MITRE ATT&CK and MBC capability JSON for Penta findings and the detection coverage table
 capa -j ./workspace/artifacts/sample.exe
 
 # Run deterministically against a pinned offline capa-rules directory

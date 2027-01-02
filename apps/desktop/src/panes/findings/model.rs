@@ -1318,7 +1318,7 @@ fn render_laid_out(
     })
 }
 
-const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif", "pdf"];
+const REPORT_EXTENSIONS: &[&str] = &["html", "md", "json", "csv", "sarif", "pdf", "yml"];
 const MAX_REPORT_NAME_LEN: usize = 120;
 
 /// Validate a plain report filename inside `<workspace_dir>/reports/` to prevent path traversal.
@@ -1336,7 +1336,8 @@ pub fn validated_report_path(workspace_dir: &Path, file_name: &str) -> Result<Pa
         || file_name.len() > MAX_REPORT_NAME_LEN
     {
         return Err(format!(
-            "report file name '{file_name}' must be a plain name ending in .html, .md, .json, .csv, .sarif, or .pdf"
+            "report file name '{file_name}' must be a plain name ending in .{}",
+            REPORT_EXTENSIONS.join(", .")
         ));
     }
     Ok(workspace_dir.join("reports").join(file_name))

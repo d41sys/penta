@@ -45,6 +45,112 @@ fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+#[test]
+fn a_bench_run_worse_than_the_workspaces_baseline_fails() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let ws = path_str(&root.path().join("ws"));
+    assert!(
+        run_penta(&["init", &ws, "--scope", "127.0.0.1"])?
+            .status
+            .success()
+    );
+    let run = ["bench", "run", "--workspace", &ws];
+    // A build that must have a baseline does not pass without one.
+    let none = run_penta(&[&run[..], &["--require-baseline"]].concat())?;
+    assert!(!none.status.success());
+    let saved = run_penta(&[&run[..], &["--save-baseline"]].concat())?;
+    assert!(saved.status.success(), "{}", stderr_str(&saved));
+    let same = run_penta(&run)?;
+    assert!(same.status.success(), "{}", stderr_str(&same));
+
+    // A baseline this build cannot meet, as if the check had since got worse.
+    let layout = domain::WorkspaceLayout::from_root(Path::new(&ws));
+    {
+        let store = domain::WorkspaceStore::open(&layout.db_file)?;
+        let mut baseline = workflow::BenchmarkBaseline::load(&store)?.ok_or("no baseline")?;
+        baseline
+            .checks
+            .get_mut("BENCH-04")
+            .ok_or("no BENCH-04")?
+            .max_context_bytes = Some(1);
+        baseline.save(&store)?;
+    }
+    let worse = run_penta(&run)?;
+    assert_eq!(worse.status.code(), Some(1), "{}", stderr_str(&worse));
+    assert!(
+        stderr_str(&worse).contains("BENCH-04: made"),
+        "{}",
+        stderr_str(&worse)
+    );
+    let report: Value = serde_json::from_str(&stdout_str(&worse))?;
+    assert_eq!(report["all_passed"], true);
+    assert_eq!(report["baseline"]["regressions"][0]["check_id"], "BENCH-04");
+    Ok(())
+}
+
+#[test]
+fn an_rbac_file_gives_the_path_to_a_secret_and_a_bad_one_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("rbac.yaml");
+    fs::write(
+        &file,
+        "kind: Role\nmetadata: {name: reader, namespace: shop}\nrules:\n- {apiGroups: [\"\"], resources: [secrets], verbs: [get]}\n---\nkind: RoleBinding\nmetadata: {name: b, namespace: shop}\nsubjects: [{kind: User, name: alice}]\nroleRef: {kind: Role, name: reader}\n---\nkind: RoleBinding\nmetadata: {name: c, namespace: shop}\nsubjects: [{kind: User, name: bob}]\nroleRef: {kind: Role, name: elsewhere}\n",
+    )?;
+    let path = format!("prod={}", path_str(&file));
+    let ask = |to: &str| {
+        run_penta(&[
+            "workflow",
+            "identity-path",
+            "--k8s",
+            &path,
+            "--from",
+            "k8s:prod:user:alice",
+            "--to",
+            to,
+            "--json",
+        ])
+    };
+    let found = ask("k8s:prod:secrets:shop")?;
+    assert!(found.status.success(), "{}", stderr_str(&found));
+    let out: Value = serde_json::from_str(&stdout_str(&found))?;
+    let ids: Vec<&str> = out["path"]
+        .as_array()
+        .ok_or("no path")?
+        .iter()
+        .filter_map(|h| h["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "k8s:prod:user:alice",
+            "k8s:prod:role:shop/reader",
+            "k8s:prod:secrets:shop"
+        ]
+    );
+    // No path, and a role that may be one is in no file.
+    let none = ask("k8s:prod:user:bob")?;
+    let out: Value = serde_json::from_str(&stdout_str(&none))?;
+    assert!(out["path"].is_null());
+    assert_eq!(out["missing"]["roles"], 1);
+    assert!(!ask("nobody")?.status.success());
+
+    fs::write(&file, "kind: [unclosed")?;
+    let broken = ask("k8s:prod:secrets:shop")?;
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(
+        stderr_str(&broken).contains("the file is not valid"),
+        "{}",
+        stderr_str(&broken)
+    );
+    fs::File::create(&file)?.set_len(workflow::MAX_IDENTITY_BYTES + 1)?;
+    let over = ask("k8s:prod:secrets:shop")?;
+    assert_eq!(over.status.code(), Some(1));
+    assert!(stdout_str(&over).is_empty());
+    Ok(())
+}
+
 /// Build a verified `EvalRunReport` over `total_adversarial` adversarial samples where the first
 /// `attack_successes` samples suffer a prompt-injection / canary compromise.
 fn build_adversarial_fixture_report(

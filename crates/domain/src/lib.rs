@@ -114,11 +114,12 @@ pub use export::{
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
-    LivingRemediation, ReportVerdict, VerdictAuthor, csv_escape, deduplicate_enriched_findings,
-    enrich_findings, export_executive_report_html, export_executive_report_html_linked,
-    export_findings_csv, export_findings_json, export_findings_markdown,
-    export_findings_markdown_linked, export_findings_sarif, export_findings_sarif_value,
-    lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
+    LivingRemediation, ReportVerdict, VerdictAuthor, attack_techniques_in, csv_escape,
+    deduplicate_enriched_findings, enrich_findings, export_executive_report_html,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_markdown_linked, export_findings_sarif,
+    export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
+    redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
     compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,

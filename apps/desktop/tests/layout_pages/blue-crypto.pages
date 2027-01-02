@@ -41,6 +41,55 @@ settle
 press blue-crypto-inv-show:1
 tick 100
 settle
+== coverage-empty
+press blue-crypto-tabs:3
+tick 200
+settle
+== coverage-add
+press blue-crypto-cov-add-first
+tick 100
+settle
+focus blue-crypto-cov-id:input
+type T10
+tick 100
+settle
+expect blue-crypto-cov-id-error w > 100
+== coverage-blind-spot
+key a cmd
+type T1059.001
+press blue-crypto-cov-new:2
+tick 100
+settle
+press blue-crypto-cov-dialog-primary
+tick 300
+settle
+tick 10000
+settle
+expect blue-crypto-cov-stub w > 100
+== coverage-rows
+press blue-crypto-cov-add
+tick 100
+focus blue-crypto-cov-id:input
+type T1190
+press blue-crypto-cov-dialog-primary
+tick 300
+settle
+press blue-crypto-cov-add
+tick 100
+focus blue-crypto-cov-id:input
+type T1550.001
+press blue-crypto-cov-new:1
+press blue-crypto-cov-dialog-primary
+tick 300
+settle
+tick 10000
+settle
+expect blue-crypto-cov-row-2 w > 100
+== coverage-blind-spots-only
+press blue-crypto-cov-show:1
+tick 100
+settle
+expect-missing blue-crypto-cov-row-1
 == detection-empty
 press blue-crypto-tabs:2
 tick 100
@@ -89,8 +138,33 @@ expect blue-crypto-det-subset-summary w > 100
 press blue-crypto-det-lang:2
 tick 100
 settle
-== audit-empty
+== coverage-by-rule
+press blue-crypto-det-lang:1
+press blue-crypto-det-subset:0
+tick 100
+focus blue-crypto-det-yara:input
+key a cmd
+type rule encoded_powershell_command { meta: attack = "attack.t1059.001" strings: $a = "-enc" condition: $a }
+press blue-crypto-det-subset:1
+tick 100
+focus blue-crypto-det-yara-cases:input
+key a cmd
+type [{"id":"fires","expected_match":true,"payload":"powershell -enc AAAA"},{"id":"quiet","expected_match":false,"payload":"dir"}]
+press blue-crypto-det-run
+tick 400
+settle
 press blue-crypto-tabs:3
+tick 100
+press blue-crypto-cov-show:0
+tick 100
+press blue-crypto-cov-row-0
+press blue-crypto-cov-verdict:0
+tick 300
+settle
+tick 10000
+settle
+== audit-empty
+press blue-crypto-tabs:4
 tick 100
 settle
 == audit-demo
@@ -118,7 +192,7 @@ press blue-crypto-run-kat
 tick 100
 settle
 == cti-empty
-press blue-crypto-tabs:4
+press blue-crypto-tabs:5
 tick 100
 settle
 == cti-demo
@@ -144,6 +218,6 @@ press blue-crypto-purple-idle-demo
 tick 100
 settle
 == tabletop
-press blue-crypto-tabs:5
+press blue-crypto-tabs:6
 tick 100
 settle
