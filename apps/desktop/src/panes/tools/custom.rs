@@ -636,7 +636,7 @@ async fn execute_custom_tool_on_host(
             .as_ref()
             .map(|p| format!("http://{}", p.addr));
         let mut profile = SandboxProfile::for_workspace(host.folder.clone(), proxy_url);
-        profile.allow_network = !scope.passive_only_lock();
+        profile.allow_network = scope.lets_programs_online();
         profile.timeout_secs = CUSTOM_TOOL_TIMEOUT_SECS;
         profile.max_output_bytes = MAX_CUSTOM_TOOL_OUTPUT_BYTES;
 

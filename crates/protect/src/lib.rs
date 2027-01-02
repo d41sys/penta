@@ -34,6 +34,7 @@ pub mod pam;
 pub mod pki;
 pub mod privacy_lineage;
 pub mod private_file;
+mod review;
 pub mod scanner;
 pub mod screenshot;
 pub mod sealed;
@@ -73,6 +74,7 @@ pub use privacy_lineage::{
     parse_privacy_lineage_input_json, sanitize_mermaid_label,
 };
 pub use private_file::write_private_file;
+pub use review::{safe_review_findings, safe_review_sarif};
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,
     luhn_valid, shannon_entropy,

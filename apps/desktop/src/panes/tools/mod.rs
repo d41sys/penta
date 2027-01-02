@@ -96,6 +96,8 @@ pub struct State {
     catalog: Vec<registry::Tool>,
     /// A line for each registry entry that was left out, and why.
     registry_notes: Vec<String>,
+    /// Who signed the registry; `None` while none was read.
+    registry_signature: Option<::plugins::RegistrySignature>,
     plugin_query: String,
     plugin_filter: plugins::PluginFilter,
     /// The category (a suite's id) the list is held to.
@@ -170,6 +172,7 @@ impl Default for State {
             suites: Vec::new(),
             catalog: Vec::new(),
             registry_notes: Vec::new(),
+            registry_signature: None,
             plugin_query: String::new(),
             plugin_filter: plugins::PluginFilter::All,
             category: None,
@@ -307,6 +310,7 @@ fn refresh_all(app: &mut App) {
         app.tools.suites = loaded.suites;
         app.tools.catalog = loaded.tools;
         app.tools.registry_notes = loaded.notes;
+        app.tools.registry_signature = loaded.signature;
         if let Some(first) = app.tools.catalog.first().map(|t| t.plugin.id.clone()) {
             app.tools.choose_tool(&first, None);
         }
@@ -329,13 +333,14 @@ fn refresh_all(app: &mut App) {
                     suites,
                     tools: catalog,
                     notes,
+                    signature,
                 } = registry::load_tools(::plugins::resolve_registry_path().as_deref(), &words);
                 let custom_tools = store.list_custom_tools().map_err(|e| e.to_string());
                 let mcp_servers = load_remote_mcp_servers(&store);
                 (
                     suites,
                     catalog,
-                    notes,
+                    (notes, signature),
                     custom_tools,
                     mcp_servers,
                     lab_info,
@@ -346,10 +351,19 @@ fn refresh_all(app: &mut App) {
             .map_err(|e| e.to_string())
         },
         |app, _act, res| match res {
-            Ok((suites, catalog, notes, custom_tools, mcp_servers, lab_info, roles_count)) => {
+            Ok((
+                suites,
+                catalog,
+                (notes, signature),
+                custom_tools,
+                mcp_servers,
+                lab_info,
+                roles_count,
+            )) => {
                 app.tools.suites = suites;
                 app.tools.catalog = catalog;
                 app.tools.registry_notes = notes;
+                app.tools.registry_signature = signature;
                 match custom_tools {
                     Ok(list) => app.tools.custom_tools = list,
                     Err(err) => {

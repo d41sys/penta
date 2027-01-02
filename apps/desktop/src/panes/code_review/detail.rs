@@ -80,10 +80,10 @@ fn summary(app: &App, cx: &Cx) -> El<App> {
             cx.format("code.scan.fixed", &[("count", &sum.fixed)]),
         ));
     }
-    if sum.truncated {
-        c = c.child(ui::text::caption(t, cx.text("code.scan.truncated")));
+    if sum.incomplete {
+        c = c.child(ui::text::caption(t, cx.text("code.scan.incomplete")).max_lines(3));
     }
-    if sum.changed_files.is_some() {
+    if sum.names_head {
         c = c.child(ui::text::caption(t, cx.text("code.scan.as_now")).max_lines(3));
     }
     if let Some((count, tool)) = &sum.left_out {

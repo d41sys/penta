@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     MAX_AUDIT_FILE_BYTES, now_epoch_ms, open_reader, open_store, open_workspace_vault,
-    read_bounded_utf8_file, refuse_unwritable, scope_policy,
+    read_bounded_utf8_file, refuse_unwritable, sending_scope,
 };
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -690,7 +690,7 @@ pub(crate) async fn import_infisical(
     let failed = |e: protect::InfisicalSyncError| e.to_string();
     let policy = protect::infisical_policy(
         &args.server,
-        &scope_policy(&manifest, &store)?,
+        &sending_scope(&layout, &manifest, &store)?,
         store.local_only().on,
     )
     .map_err(failed)?;

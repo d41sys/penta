@@ -1,5 +1,5 @@
-//! Bounded declarative UI node intermediate representation (`UiNode`) for native plugin panes,
-//! command lenses, and custom HTTP message inspectors rendered onto Weft.
+//! Bounded declarative UI node intermediate representation (`UiNode`) for the results plugin
+//! parsers return and for command lenses, rendered onto Weft.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +12,7 @@ pub const DEFAULT_FRAME_CREDITS: u8 = 2;
 pub const MAX_UI_NODES: usize = 10_000;
 /// Hard ceiling on nesting depth of a single plugin UI tree.
 pub const MAX_UI_DEPTH: usize = 32;
-/// Hard ceiling on retained document state per plugin pane (16 MiB).
+/// Hard ceiling on retained document state per plugin view (16 MiB).
 pub const MAX_UI_STATE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Validation limits applied to every plugin-emitted `UiNode` tree.
@@ -78,24 +78,16 @@ pub struct UiSpan {
 pub enum UiKind {
     Col,
     Row,
-    Split,
     Card,
     Section,
     Text,
     Badge,
     Code,
-    Markdown,
     KeyValue,
     List,
     Table,
-    /// Large-dataset table backed by viewport windowing (`total_rows`, `offset`, `rows`).
-    VirtualTable,
     Button,
     Input,
-    Select,
-    Switch,
-    Tabs,
-    Progress,
     Empty,
 }
 
@@ -168,6 +160,13 @@ impl UiNode {
         Ok(nodes)
     }
 
+    /// Whether a person could press or type into some part of this tree.
+    #[must_use]
+    pub fn is_interactive(&self) -> bool {
+        matches!(self.kind, UiKind::Button | UiKind::Input)
+            || self.children.iter().any(Self::is_interactive)
+    }
+
     fn walk_bounds(
         &self,
         depth: usize,
@@ -191,6 +190,17 @@ impl UiNode {
             child.walk_bounds(depth + 1, limits, nodes)?;
         }
         Ok(())
+    }
+}
+
+/// A prop's value as a cell shows it: text as it is, a number or a switch as written, null as
+/// nothing.
+#[must_use]
+pub fn cell_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
     }
 }
 

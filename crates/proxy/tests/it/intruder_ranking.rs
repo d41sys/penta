@@ -77,6 +77,7 @@ fn attack_on(addr: SocketAddr, source: PayloadSource, default: &str) -> Intruder
             mode: IntruderMode::Sniper,
             payload_lists: Vec::new(),
             max_requests: 10_000,
+            tags: false,
         },
         payload_sets: vec![PayloadSet {
             source,

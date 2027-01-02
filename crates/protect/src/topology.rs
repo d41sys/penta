@@ -165,7 +165,8 @@ pub enum InfisicalSyncError {
 /// an address typed as this computer's reaches this computer. With `local_only` no other does.
 ///
 /// # Errors
-/// `base_url` is no address, or not on this computer though it has to be.
+/// `base_url` is no address, or not on this computer though it has to be, or the signed scope of
+/// the workspace lets nothing be sent now.
 pub fn infisical_policy(
     base_url: &str,
     workspace: &ScopePolicy,
@@ -175,6 +176,9 @@ pub fn infisical_policy(
     let host = url.host_str().unwrap_or_default();
     if local_only && !is_loopback(host) {
         return Err(InfisicalSyncError::LocalOnly);
+    }
+    if let Some(why) = workspace.signed_refusal() {
+        return Err(InfisicalSyncError::ScopeDenied(why));
     }
     let port = url.port_or_known_default().unwrap_or(443);
     Ok(ScopePolicy::new(
@@ -743,6 +747,11 @@ mod tests {
         assert!(!allowed("https://169.254.169.254"));
         assert!(!reached("https://infisical.example", true));
         assert!(reached("http://127.0.0.1:8080", true));
+        let held = workspace.clone().with_signed_scope(
+            &std::env::temp_dir(),
+            Err::<Option<String>, _>("unreadable"),
+        );
+        assert!(infisical_policy("https://infisical.example", &held, false).is_err());
     }
 
     #[tokio::test]

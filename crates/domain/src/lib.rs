@@ -289,6 +289,7 @@ pub use wasm_re::{
 pub use workspace::{
     WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, WorkspaceStorageConfig,
     export_finding_markdown, export_finding_markdown_redacted, init_workspace, load_manifest,
+    set_manifest_scope,
 };
 
 #[cfg(test)]

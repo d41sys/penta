@@ -74,6 +74,7 @@ pub mod show;
 pub mod socks5;
 mod sql_error;
 pub mod suite;
+pub mod tags;
 pub mod templates;
 pub mod tls_assess;
 pub mod tls_profile;
@@ -212,9 +213,9 @@ pub use intercept::{
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
     IntruderMode, IntruderPreview, IntruderRow, IntruderRunResult, MAX_INTRUDER_CONCURRENCY,
-    MAX_INTRUDER_REQUESTS, RequestTotal, ResourcePool, builtin_intruder_presets,
-    expand_intruder_requests, preview_intruder_attack, retargeted_host, run_intruder_attack,
-    run_intruder_batch,
+    MAX_INTRUDER_REQUESTS, Refused, RequestTotal, ResourcePool, builtin_intruder_presets,
+    expand_intruder_requests, first_request, preview_intruder_attack, retargeted_host,
+    run_intruder_attack, run_intruder_batch,
 };
 pub use intruder_rank::{OddReason, Oddity};
 pub use login::{
@@ -536,6 +537,36 @@ impl ProxyState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Resolves with the reason once the scope in force no longer allows an open connection to
+    /// `target` (`host:port`): the scope was changed, or the dates of a signed one are over.
+    async fn no_longer_allowed(&self, target: &str) -> String {
+        policy::until_refused(|| {
+            dial::no_longer_allowed(
+                &self.scope_snapshot(),
+                target,
+                self.passthrough_out_of_scope,
+            )
+        })
+        .await
+    }
+
+    /// Relay a tunnel byte for byte until either side ends it or the scope no longer allows it.
+    async fn relay_tunnel<C>(&self, client: &mut C, upstream: &mut RouteStream, target: &str)
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+    {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(client, upstream) => {}
+            reason = self.no_longer_allowed(target) => {
+                self.bus.publish(
+                    Actor::System,
+                    EventKind::AssetUpdated,
+                    format!("Closed the connection to {target}: {reason}"),
+                );
+            }
+        }
     }
 
     fn upstream_snapshot(&self) -> Arc<Upstream> {
@@ -1116,7 +1147,10 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     match plan_tls_target(&state, &host, port).await {
         Ok(TlsPlan::Tunnel(mut upstream)) => {
             if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                let target = format!("{host}:{port}");
+                state
+                    .relay_tunnel(&mut stream, &mut upstream, &target)
+                    .await;
             }
         }
         Ok(TlsPlan::Mitm(server_cfg)) => {
@@ -2830,11 +2864,14 @@ where
             in_scope,
             from_crawler: state.from_crawler,
         };
+        let target = host_port.to_string();
+        let relaying = Arc::clone(&state);
         tokio::spawn(async move {
             let Ok(upgraded) = on_upgrade.await else {
                 return;
             };
-            relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay).await;
+            let refused = relaying.no_longer_allowed(&target);
+            relay_ws_connection(TokioIo::new(upgraded), upstream, trailing, relay, refused).await;
         });
     }
 
@@ -2901,7 +2938,10 @@ async fn handle_connect(
         let mut client = TokioIo::new(upgraded);
         match plan {
             TlsPlan::Tunnel(mut upstream) => {
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let target = format!("{host}:{port}");
+                state
+                    .relay_tunnel(&mut client, &mut upstream, &target)
+                    .await;
             }
             TlsPlan::Mitm(server_cfg) => {
                 let target = (host, port);
