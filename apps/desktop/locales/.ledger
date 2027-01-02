@@ -3652,6 +3652,7 @@
   "graph.ingest.ingested": "dd8ea3f8cf18",
   "graph.ingest.known": "c9c08cb404e6",
   "graph.ingest.last": "ea3b74ea5a45",
+  "graph.ingest.missing_groups": "f9e935e77109",
   "graph.ingest.missing_policies": "942f406b13f4",
   "graph.ingest.missing_roles": "d5e4cde48583",
   "graph.ingest.need_payload": "1d77078dc315",

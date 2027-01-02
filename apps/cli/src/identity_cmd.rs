@@ -94,6 +94,12 @@ pub fn run(args: &IdentityPathArgs) -> Result<(), String> {
             graph.missing_policies
         );
     }
+    if graph.missing_groups > 0 {
+        eprintln!(
+            "warning: users are in {} AWS groups no file holds, so what those groups may do is not seen",
+            graph.missing_groups
+        );
+    }
     let nodes: Vec<&AssetNode> = graph.nodes().collect();
     match (&args.from, &args.to) {
         (Some(from), Some(to)) => path_between(&graph, &nodes, from, to, args.json),

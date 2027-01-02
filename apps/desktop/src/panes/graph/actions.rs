@@ -401,6 +401,7 @@ fn imported_words(app: &App, change: &IdentityChange) -> (Tone, String) {
     for (key, count) in [
         ("graph.ingest.missing_roles", change.missing_roles),
         ("graph.ingest.missing_policies", change.missing_policies),
+        ("graph.ingest.missing_groups", change.missing_groups),
     ] {
         if count > 0 {
             tone = Tone::Warning;

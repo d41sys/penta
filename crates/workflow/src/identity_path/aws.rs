@@ -47,7 +47,7 @@ pub(super) struct Facts {
     /// What the policy pasted for an identity, or those written into it, say.
     statements: Vec<(String, Vec<Statement>)>,
     trusts: Vec<Trust>,
-    /// A user and a group it is in.
+    /// A user and the name of a group it is in; the group may be in another file.
     members: Vec<(String, String)>,
     /// An identity and a managed policy it has; the policy may be in another file.
     attached: Vec<(String, String)>,
@@ -174,6 +174,11 @@ fn identity(arn: &str) -> Option<(&str, Kind)> {
         _ => return None,
     };
     (!account.is_empty() && !name.is_empty()).then_some((account, kind))
+}
+
+/// A group by its account and its name, which an account has once, in any case and on any path.
+fn group_key<'a>(account: &'a str, name: &str) -> (&'a str, String) {
+    (account, name.to_ascii_lowercase())
 }
 
 fn account_of(arn: &str) -> &str {
@@ -319,9 +324,6 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             facts.policies.insert(arn.to_string(), statements);
         }
     }
-    let groups: BTreeMap<&str, &str> = list(value, "GroupDetailList")
-        .filter_map(|g| Some((text_at(g, "/GroupName")?, text_at(g, "/Arn")?)))
-        .collect();
     for (details, inline) in [
         ("UserDetailList", "UserPolicyList"),
         ("GroupDetailList", "GroupPolicyList"),
@@ -346,9 +348,7 @@ fn read_account(value: &Value, facts: &mut Facts) -> Result<(), IdentityFileErro
             }
             facts.bounded(who, item);
             for group in strings(item.get("GroupList")) {
-                if let Some(arn) = groups.get(group.as_str()) {
-                    facts.members.push((who.to_string(), (*arn).to_string()));
-                }
+                facts.members.push((who.to_string(), group));
             }
             if details == "RoleDetailList" {
                 facts.trusts.extend(trust_of(who, item)?);
@@ -439,6 +439,8 @@ pub(super) struct World<'a> {
     boundaries: BTreeMap<&'a str, &'a [Statement]>,
     /// The policies a file names and none holds.
     missing: BTreeSet<&'a str>,
+    /// The groups, by account and name, a file puts a user in and none holds.
+    missing_groups: BTreeSet<(&'a str, String)>,
 }
 
 /// What holds for one identity.
@@ -501,7 +503,18 @@ impl<'a> World<'a> {
             groups: BTreeMap::new(),
             boundaries: BTreeMap::new(),
             missing: BTreeSet::new(),
+            missing_groups: BTreeSet::new(),
         };
+        let groups: BTreeMap<(&str, String), &str> = files
+            .iter()
+            .flat_map(|f| &f.identities)
+            .filter_map(|arn| match identity(arn)? {
+                (account, Kind::Group) => {
+                    Some((group_key(account, arn.rsplit('/').next()?), arn.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
         let policies: BTreeMap<&str, &[Statement]> = files
             .iter()
             .flat_map(|f| &f.policies)
@@ -542,7 +555,12 @@ impl<'a> World<'a> {
                 }
             }
             for (user, group) in &facts.members {
-                world.groups.entry(user).or_default().insert(group);
+                let key = group_key(account_of(user), group);
+                if let Some(arn) = groups.get(&key) {
+                    world.groups.entry(user).or_default().insert(arn);
+                } else {
+                    world.missing_groups.insert(key);
+                }
             }
         }
         world
@@ -600,6 +618,10 @@ impl<'a> World<'a> {
 
     pub(super) fn missing_policies(&self) -> usize {
         self.missing.len()
+    }
+
+    pub(super) fn missing_groups(&self) -> usize {
+        self.missing_groups.len()
     }
 
     pub(super) fn join(&self, links: &mut Links) -> Result<(), IdentityFileError> {

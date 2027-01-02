@@ -252,6 +252,8 @@ pub struct IdentityChange {
     pub missing_roles: usize,
     /// AWS policies that files name and none holds, which is as much unknown.
     pub missing_policies: usize,
+    /// AWS groups that users are in and no file holds.
+    pub missing_groups: usize,
 }
 
 impl IdentityFiles {
@@ -294,6 +296,7 @@ impl IdentityFiles {
             ));
         }
         let (missing_roles, missing_policies) = (graph.missing_roles, graph.missing_policies);
+        let missing_groups = graph.missing_groups;
         let (nodes, edges, edges_gone) = store
             .replace_asset_plane(PLANE, &graph.into_snapshot(), (FILES_KV, &raw), now_ms)
             .map_err(|e| e.to_string())?;
@@ -303,6 +306,7 @@ impl IdentityFiles {
             edges_gone,
             missing_roles,
             missing_policies,
+            missing_groups,
         })
     }
 
@@ -351,6 +355,7 @@ impl IdentityFiles {
             disabled: links.disabled,
             missing_roles,
             missing_policies: aws.missing_policies(),
+            missing_groups: aws.missing_groups(),
         })
     }
 }
@@ -387,6 +392,8 @@ pub struct IdentityGraph {
     pub missing_roles: usize,
     /// AWS policies that files name and none holds.
     pub missing_policies: usize,
+    /// AWS groups that users are in and no file holds.
+    pub missing_groups: usize,
 }
 
 /// A right: the identity at its other end, its name, and what it depends on.
@@ -1080,6 +1087,34 @@ items:
         };
         assert_eq!(seen(vec![bounded()]), (true, 1));
         assert_eq!(seen(vec![bounded(), policies("s3:*")]), (false, 0));
+    }
+
+    #[test]
+    fn a_user_has_the_rights_of_a_group_in_another_file() {
+        let user = "arn:aws:iam::123456789012:user/ann";
+        let users = || {
+            let text =
+                format!(r#"{{"UserDetailList": [{{"Arn": "{user}", "GroupList": ["Admins"]}}]}}"#);
+            read(IdentityFormat::AwsIam, &text)
+        };
+        let groups = |account: &str| {
+            let text = format!(
+                r#"{{"GroupDetailList": [{{"Arn": "arn:aws:iam::{account}:group/staff/Admins",
+                "GroupPolicyList": [{{"PolicyDocument": {{"Statement": [
+                    {{"Effect": "Allow", "Action": "iam:*", "Resource": "*"}}]}}}}]}}]}}"#
+            );
+            read(IdentityFormat::AwsIam, &text)
+        };
+        // Whether the user reaches its account, and how many groups are not seen.
+        let seen = |files: Vec<IdentityFile>| {
+            let all = graph(files);
+            let way = all.path(&format!("aws:iam:{user}"), "aws:admin:123456789012");
+            (way.is_some(), all.missing_groups)
+        };
+        assert_eq!(seen(vec![users()]), (false, 1));
+        assert_eq!(seen(vec![users(), groups("123456789012")]), (true, 0));
+        // A group of the same name in another account is another group.
+        assert_eq!(seen(vec![users(), groups("999999999999")]), (false, 1));
     }
 
     #[test]
