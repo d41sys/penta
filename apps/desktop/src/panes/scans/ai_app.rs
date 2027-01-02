@@ -270,8 +270,8 @@ pub fn open_for(app: &mut App, act: &mut Act, msg: &Message) {
 fn load(app: &mut App, text: String) {
     let form = &mut app.scans.wizard.ai;
     form.clear_request();
-    let id = parse_traffic_ids(&text).first().copied();
-    if id != parse_traffic_ids(&form.id_text).first().copied() {
+    let id = parse_traffic_ids(&text).0.first().copied();
+    if id != parse_traffic_ids(&form.id_text).0.first().copied() {
         form.forget_app();
     }
     form.id_text = text;

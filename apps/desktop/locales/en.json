@@ -6131,6 +6131,8 @@
   "scans.guessed.not_tested": {"one": "{count} not tested.", "other": "{count} not tested."},
   "scans.agree.hosts": "{method} is sent to the path of the address itself with every host name, up to {limit} requests. It can change or delete data on the server.",
   "scans.untested.answer_not_found": "No readable answer in the reply",
+  "scans.error.number": "{field}: enter a whole number, without separators or units.",
+  "scans.wizard.history_skipped": "Skipped {entries}: not an exchange number.",
   "tools.cmd.invisible": "The command holds an invisible character ({code}). Remove it first.",
   "tools.cmd.fill": "Fill in {name}.",
   "tools.cmd.control": "{name} holds a control or invisible character.",

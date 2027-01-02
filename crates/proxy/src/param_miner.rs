@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
+use domain::TryReason;
 use policy::{ActionRisk, PolicyDecision};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -19,6 +20,7 @@ use crate::discovery::{MAX_REMEMBERED, Tally, only_reads};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::intruder_rank::hash64;
 use crate::scan_report::{Halt, ScanEnding, Untested, UntestedReason};
+use crate::traffic_schema::unanswered;
 use crate::wordlists::{FileState, Word, WordSource, unreadable};
 
 const MAX_MINER_REQUESTS: usize = 20_000;
@@ -1391,7 +1393,7 @@ impl Mining<'_, '_, '_> {
         }
         if let Some(known) = nothing.iter_mut().find(|n| n.matches(&as_is)) {
             known.absorb(&as_is);
-            self.barred = heard && turns_away(plain.status);
+            self.barred = heard && (turns_away(plain.status) || self.asks_sign_in(&plain));
         } else {
             // An unknown name changes the response by itself: beside one, no other shows.
             batch = 1;
@@ -1436,6 +1438,12 @@ impl Mining<'_, '_, '_> {
         }
         self.turned_away(|look| nothing.iter().any(|n| n.matches(look)))
             .await
+    }
+
+    /// Whether `plain`, the answer to the request as it is, sends it to sign in.
+    fn asks_sign_in(&self, plain: &Probe) -> bool {
+        let location = plain.headers.get("location").unwrap_or_default();
+        unanswered(&self.req.url, plain.status, location) == Some(TryReason::SessionExpired)
     }
 
     /// Whether `plain`, the answer to the request as it is, turns it away with a status it did

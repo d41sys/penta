@@ -1753,6 +1753,17 @@ async fn search(
             unchecked,
             ..run.item(target, &reply, hidden)
         };
+        // A folder that only the filter hides is there, and so may be what it holds.
+        if goes_down
+            && hidden != Some(Hidden::Nothing)
+            && item.is_directory
+            && let Ok(below) = Url::parse(&format!("{}/", item.url))
+        {
+            state.queue.push_back(Folder {
+                url: below,
+                depth: folder.depth + 1,
+            });
+        }
         if let Some(why) = hidden {
             let listed = match why {
                 Hidden::Nothing => state.tally.nothing <= MAX_LISTED_HIDDEN,
@@ -1763,15 +1774,6 @@ async fn search(
                 report.hidden.push(item);
             }
             continue;
-        }
-        if goes_down
-            && item.is_directory
-            && let Ok(below) = Url::parse(&format!("{}/", item.url))
-        {
-            state.queue.push_back(Folder {
-                url: below,
-                depth: folder.depth + 1,
-            });
         }
         on_event(DiscoveryEvent::Found { item: item.clone() });
         report.found.push(item);

@@ -1538,6 +1538,27 @@ async fn a_filter_hides_without_losing_the_answer() -> TestResult {
     assert_eq!(report.found[0].shape.lines, 2);
     assert_eq!(report.found[0].shape.words, 4);
     assert_eq!(report.tally.filtered, 2);
+
+    // A folder the filter hides is searched, one that is not there is not.
+    let lab = Lab::start(|asked| match asked.target.as_str() {
+        "/admin" => Page(301, "Location: /admin/\r\n".into(), String::new()),
+        "/admin/users" => page(200, "every user"),
+        _ => page(404, ""),
+    })
+    .await?;
+    let below = DiscoveryConfig {
+        max_depth: 2,
+        filter: AnswerFilter {
+            only: Conditions {
+                status: "200".parse()?,
+                ..Conditions::default()
+            },
+            ..AnswerFilter::default()
+        },
+        ..lab.paths(&["admin", "users"])
+    };
+    assert_eq!(found(&lab.discover(&below).await), ["/admin/users"]);
+    assert!(lab.seen().iter().all(|a| !a.target.starts_with("/users/")));
     assert!(
         report
             .hidden
@@ -2283,6 +2304,25 @@ async fn a_request_always_refused_is_not_tested_and_ends_nothing() -> TestResult
     assert_eq!(rest.items_done, 2);
     assert_eq!(rest.untested.count(UntestedReason::Refused), 1);
     assert_eq!(rest.warning, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_always_sent_to_sign_in_is_not_tested() -> TestResult {
+    let lab = Lab::start(|asked| {
+        if asked.target.starts_with("/account") {
+            to("/login?next=/account")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let requests = ["/account?x=1", "/items?x=1"].map(|path| get(lab.url(path)));
+    let report = lab.mine(&requests, &query_of(&["one", "two"])).await;
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert!(report.discovered.is_empty());
+    assert_eq!(report.items_done, 1);
+    assert_eq!(report.untested.count(UntestedReason::Refused), 1);
     Ok(())
 }
 

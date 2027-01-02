@@ -6234,6 +6234,8 @@
   "scans.guessed.not_tested": {"other": "{count} chưa được thử."},
   "scans.agree.hosts": "{method} được gửi tới đúng đường dẫn của địa chỉ với từng tên host, tối đa {limit} request. Việc này có thể đổi hoặc xóa dữ liệu trên server.",
   "scans.untested.answer_not_found": "Response không có câu trả lời đọc được",
+  "scans.error.number": "{field}: nhập một số nguyên, không có dấu phân cách hay đơn vị.",
+  "scans.wizard.history_skipped": "Bỏ qua {entries}: không phải số trao đổi.",
   "tools.cmd.invisible": "Lệnh có ký tự ẩn ({code}). Hãy bỏ nó trước.",
   "tools.cmd.fill": "Hãy điền {name}.",
   "tools.cmd.control": "{name} chứa ký tự điều khiển hoặc ký tự ẩn.",

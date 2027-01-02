@@ -432,6 +432,11 @@ fn raw_request(msg: &Message) -> Result<AuditRequest, String> {
     }
     let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
     let skip = ["host", "content-length", "transfer-encoding", "connection"];
+    // A body that is not text is only described in the raw request.
+    let body = match &msg.request_body {
+        Some(bytes) => bytes.clone(),
+        None => raw.body.as_bytes().to_vec(),
+    };
     Ok(AuditRequest {
         method: msg.method.clone(),
         url: msg.url.clone(),
@@ -441,7 +446,7 @@ fn raw_request(msg: &Message) -> Result<AuditRequest, String> {
             .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect(),
-        body: raw.body.into_bytes(),
+        body,
     })
 }
 
@@ -787,7 +792,8 @@ mod tests {
     };
     use super::model::{
         ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
-        parse_seeds, requests_from_browser_crawl, requests_from_crawl, validate_spec,
+        parse_seeds, parse_traffic_ids, requests_from_browser_crawl, requests_from_crawl,
+        validate_spec,
     };
     use super::wizard::WizardState;
 
@@ -1235,16 +1241,53 @@ mod tests {
     #[test]
     fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
         let (seeds, rejected) = parse_seeds(
-            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app, ftp://bad.test/file, not a url",
+            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app\nhttps://a.test/x?ids=1,2\r\nftp://bad.test/file\nnot a url\na.test,b.test",
         );
         assert_eq!(
             seeds,
             vec![
                 "https://example.test/".to_string(),
-                "http://127.0.0.1:8080/app".to_string()
+                "http://127.0.0.1:8080/app".to_string(),
+                "https://a.test/x?ids=1,2".to_string()
             ]
         );
-        assert_eq!(rejected, vec!["ftp://bad.test/file", "not a url"]);
+        assert_eq!(
+            rejected,
+            vec!["ftp://bad.test/file", "not a url", "a.test,b.test"]
+        );
+        assert_eq!(
+            parse_traffic_ids("#12, 15-20\n12 -3,7"),
+            (vec![12, 7], vec!["15-20".to_string(), "-3".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_read_blocks_only_the_scan_it_is_for() {
+        let form = |kind| WizardState {
+            kind,
+            seeds_text: "https://shop.test/?q=1".into(),
+            ..WizardState::default()
+        };
+        let wrong: [(ScanKind, fn(&mut WizardState)); 4] = [
+            (ScanKind::Discovery, |w| {
+                w.discovery_max_requests = "1,000".into();
+            }),
+            (ScanKind::Crawl, |w| w.crawl_timeout_ms = "500ms".into()),
+            (ScanKind::ParamDiscovery, |w| {
+                w.param_batch_size = String::new();
+            }),
+            (ScanKind::Audit, |w| w.audit_max_requests = "1,000".into()),
+        ];
+        for (kind, mistype) in wrong {
+            let mut w = form(kind);
+            assert!(w.build_spec().is_ok(), "{kind:?}");
+            mistype(&mut w);
+            let why = w.build_spec().unwrap_err();
+            assert!(why.contains("whole number"), "{kind:?}: {why}");
+            // Another kind does not show the field, so it does not ask for it either.
+            w.kind = ScanKind::Desync;
+            assert!(w.build_spec().is_ok(), "{kind:?}");
+        }
     }
 
     #[test]
@@ -1959,7 +2002,7 @@ mod tests {
         );
 
         // 3. Enabled active YAML template helper loads cleanly from workspace store
-        assert!(enabled_active_checks(&deps.store).is_empty());
+        assert!(enabled_active_checks(&deps.store).0.is_empty());
 
         let active_yaml = proxy::templates::sample_active_template_yaml();
         deps.store
@@ -1972,7 +2015,7 @@ mod tests {
                 updated_at_ms: 1,
             })
             .unwrap();
-        assert_eq!(enabled_active_checks(&deps.store).len(), 1);
+        assert_eq!(enabled_active_checks(&deps.store).0.len(), 1);
 
         // 4. Real Active Audit + Desync tasks run through operator scope & pacer
         let mut audit_spec = ScanTaskSpec::default_for(ScanKind::Audit);
@@ -2104,6 +2147,12 @@ mod tests {
         assert_eq!(req.headers.get("content-length"), None);
         assert!(validate_spec(&spec).is_ok());
 
+        // Intercept gives the bytes of a body that is not text.
+        let mut binary = held(None);
+        binary.request_body = Some(vec![0x00, 0xff, 0xfe]);
+        let spec = super::message_spec(&binary, true).unwrap();
+        assert_eq!(spec.requests[0].body, [0x00, 0xff, 0xfe]);
+
         // A passive scan reads the response: a held message without one has nothing to read.
         assert!(super::message_spec(&held(None), false).is_err());
     }
@@ -2138,6 +2187,57 @@ mod tests {
                 .iter()
                 .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_a_scan_cannot_save_or_read_from_the_workspace_is_said() {
+        let (mut deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], false));
+        let db = dir.join("workspace.sqlite");
+        deps.store = WorkspaceStore::open(&db).unwrap();
+        deps.store
+            .upsert_audit_template(&domain::AuditTemplateRecord {
+                id: "broken".into(),
+                name: "Broken check".into(),
+                severity: "low".into(),
+                enabled: true,
+                yaml_text: "id: [".into(),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        let (checks, skipped) = enabled_active_checks(&deps.store);
+        assert!(checks.is_empty());
+        assert!(skipped[0].contains("Broken check"), "{skipped:?}");
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TABLE audit_templates; DROP TABLE passive_alerts;")
+            .unwrap();
+
+        let reg = Arc::new(ScanRegistry::new());
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\n\r\n<html>hi</html>";
+        let spec = super::message_spec(&held(Some(response)), false).unwrap();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            id,
+            spec,
+            Vec::new(),
+            control,
+        )
+        .await;
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.summary.state, ScanState::Failed);
+        for (level, words) in [
+            ("warn", "Custom checks were left out"),
+            ("error", "could not be saved"),
+        ] {
+            let said = detail
+                .log
+                .iter()
+                .any(|line| line.level == level && line.message.contains(words));
+            assert!(said, "{words}: {:?}", detail.log);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

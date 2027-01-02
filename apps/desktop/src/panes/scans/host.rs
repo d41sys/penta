@@ -473,15 +473,28 @@ pub(crate) fn log_marked_requests(entry: &mut TaskEntry, report: &BrowserCrawlRe
 }
 
 /// Enabled custom checks with an `active` section from the workspace store.
-pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> Vec<AuditTemplate> {
-    store
-        .list_audit_templates()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| t.enabled)
-        .filter_map(|t| parse_yaml_template(&t.yaml_text).ok())
-        .filter(|t| t.active.is_some())
-        .collect()
+///
+/// With them comes what was left out of all that are turned on, and why.
+pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> (Vec<AuditTemplate>, Vec<String>) {
+    let (mut checks, mut skipped) = (Vec::new(), Vec::new());
+    match store.list_audit_templates() {
+        Ok(templates) => {
+            for template in templates.into_iter().filter(|t| t.enabled) {
+                match parse_yaml_template(&template.yaml_text) {
+                    Ok(check) if check.active.is_some() => checks.push(check),
+                    Ok(_) => {}
+                    Err(why) => skipped.push(format!(
+                        "The custom check {} was left out: {why}",
+                        template.name
+                    )),
+                }
+            }
+        }
+        Err(why) => skipped.push(format!(
+            "Custom checks were left out, as they could not be read: {why}"
+        )),
+    }
+    (checks, skipped)
 }
 
 /// Effective OAST HTTP callback base (`<base>/cb`), or `None` if the catcher is stopped.
@@ -910,12 +923,16 @@ fn run_passive_scan(
             response,
         ));
     }
+    let (_, skipped) = enabled_active_checks(&deps.store);
     update_and_emit(registry, ui, id, |e| {
         e.summary.items_total = inputs.len();
         e.log(
             "info",
             format!("Reading {} response(s) passively", inputs.len()),
         );
+        for why in skipped {
+            e.log("warn", why);
+        }
     });
     for (index, input) in inputs.iter().enumerate() {
         let ctx = proxy::passive::PassiveScanContext {
@@ -925,7 +942,7 @@ fn run_passive_scan(
             set_cookie_headers: &[],
             timestamp_ms: now_ms(),
         };
-        let alerts = match input.traffic_id {
+        let (alerts, stored) = match input.traffic_id {
             Some(tid) => proxy::passive::scan_and_persist_passive_alerts_with_context(
                 &deps.store,
                 tid,
@@ -944,10 +961,8 @@ fn run_passive_scan(
                     &input.body,
                     &ctx,
                 );
-                for a in &alerts {
-                    let _ = deps.store.record_passive_alert(a);
-                }
-                alerts
+                let stored = proxy::passive::persist_passive_alerts(&deps.store, &alerts);
+                (alerts, stored)
             }
         };
         update_and_emit(registry, ui, id, |e| {
@@ -961,6 +976,14 @@ fn run_passive_scan(
                     "issue",
                     format!("{} at {}{} ({})", a.title, a.host, a.path, a.rule_id),
                 );
+            }
+            if let Err(why) = stored {
+                let error = format!(
+                    "An alert at {}{} could not be saved: {why}",
+                    input.host, input.path
+                );
+                e.log("error", error.as_str());
+                e.summary.error = Some(error);
             }
             if alerts.is_empty() {
                 e.log(
@@ -1527,7 +1550,15 @@ pub(crate) async fn run_task_in_registry(
             name: name.clone(),
             budget: Arc::clone(&budget),
         });
-        audit.custom_checks = enabled_active_checks(&deps.store);
+        let (custom_checks, skipped) = enabled_active_checks(&deps.store);
+        audit.custom_checks = custom_checks;
+        if !skipped.is_empty() {
+            update_and_emit(&registry, &ui, id, |e| {
+                for why in skipped {
+                    e.log("warn", why);
+                }
+            });
+        }
         audit.form_requests = form_requests;
         // As it is set now: the crawl before may have taken long.
         let callback_server = deps

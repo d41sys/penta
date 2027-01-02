@@ -47,7 +47,7 @@ pub enum ScanKind {
 }
 
 impl ScanKind {
-    pub const ALL: [ScanKind; 10] = [
+    pub const ALL: [ScanKind; 11] = [
         ScanKind::Crawl,
         ScanKind::CrawlAndAudit,
         ScanKind::Audit,
@@ -869,14 +869,14 @@ pub fn upsert_task(tasks: &mut Vec<ScanTaskSummary>, next: ScanTaskSummary) {
     }
 }
 
-/// Parse newline- or comma-separated seed URLs.
+/// Parse seed URLs, one a line: a comma can be part of a URL.
 /// Prepends `https://` if no scheme is given; accepts only `http://` and `https://` with a host.
 pub fn parse_seeds(text: &str) -> (Vec<String>, Vec<String>) {
     let mut seeds = Vec::new();
     let mut rejected = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for raw in text.split(['\n', ',']) {
+    for raw in text.lines() {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
@@ -926,7 +926,7 @@ fn normalize_http_url(input: &str) -> Option<String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains(['@', ',']) {
         return None;
     }
     let host_part = if authority.starts_with('[') {
@@ -971,19 +971,25 @@ pub fn parse_header_lines(text: &str) -> Result<HeaderList, String> {
     Ok(list)
 }
 
-pub fn parse_traffic_ids(text: &str) -> Vec<i64> {
-    let mut out = Vec::new();
+/// The History numbers in `text`, each once, and what in it is none.
+pub fn parse_traffic_ids(text: &str) -> (Vec<i64>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut rejected = Vec::new();
     let mut seen = BTreeSet::new();
-    for tok in text.split(|c: char| c == ',' || c.is_whitespace()) {
-        let tok = tok.trim().trim_start_matches('#');
-        if let Ok(id) = tok.parse::<i64>()
-            && id > 0
-            && seen.insert(id)
-        {
-            out.push(id);
+    for entry in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        if entry.is_empty() {
+            continue;
+        }
+        match entry.trim_start_matches('#').parse::<i64>() {
+            Ok(id) if id > 0 => {
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            _ => rejected.push(entry.to_string()),
         }
     }
-    out
+    (ids, rejected)
 }
 
 pub fn parse_csv_list(text: &str) -> Vec<String> {
