@@ -392,7 +392,7 @@ generic #shell @0,0,1280,800
                generic #settings-scope-lock @458,216.75,647,76
                 generic @458,228.75,575.24,52
                  text @458,228.75,110.31,18 t="Passive-only lock"
-                 text @458,248.75,566.04,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
+                 text @458,248.75,564.97,32 t="penta.yaml or the signed scope locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
                 generic @1049.24,244.75,55.76,20
                  generic @1049.24,244.75,55.76,20
                   text @1058.24,248.25,37.76,13 t="Locked"
