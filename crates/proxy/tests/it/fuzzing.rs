@@ -962,24 +962,115 @@ async fn a_folder_refused_with_the_page_of_a_lifted_block_does_not_end_the_run()
 
 #[tokio::test]
 async fn a_block_that_starts_while_a_folder_is_learned_ends_the_run() -> TestResult {
-    let lab = Lab::start(|asked| match asked.before {
-        0 => page(404, "not found"),
-        _ => page(403, "Forbidden"),
-    })
-    .await?;
-    let report = lab.discover(&lab.paths(&["one", "two"])).await;
-    assert_eq!(report.halt, Some(Halt::Blocked { status: 403 }));
-    assert_eq!(report.tally.tried, 0);
-    assert!(report.checkpoint.is_some());
+    let absent = [(404, "not found"), (200, "<p>Welcome to the shop</p>")];
+    let blocks = [
+        (403, "Forbidden"),
+        (200, "<h1>Prove that you are human</h1>"),
+    ];
+    for (nothing, from) in absent.into_iter().flat_map(|a| [(a, 1), (a, 2)]) {
+        for (status, body) in blocks {
+            let mood = Mood::default();
+            let held = mood.clone();
+            let lab = Lab::start(move |asked| {
+                if held.is_bad(asked) {
+                    return page(status, body);
+                }
+                match asked.target.as_str() {
+                    "/" => page(200, "<h1>The front page</h1>"),
+                    "/two" => page(200, "the second page"),
+                    _ => page(nothing.0, nothing.1),
+                }
+            })
+            .await?;
+            let cfg = lab.paths(&["one", "two"]);
+            let case = format!("{} then {status} from request {from}", nothing.0);
+            mood.from(from);
+            let first = lab.discover(&cfg).await;
+            assert_eq!(first.halt, Some(Halt::Blocked { status }), "{case}");
+            assert_eq!(first.tally.tried, 0, "{case}");
 
-    // A rule for long names is none.
-    let lab = Lab::start(|asked| match asked.target.len() {
-        ..12 => page(404, "not found"),
-        _ => page(403, "Forbidden"),
-    })
-    .await?;
-    let report = lab.discover(&lab.paths(&["one", "two"])).await;
-    assert_eq!((report.halt, report.tally.missing), (None, 2));
+            let control = AttackControl::default();
+            let at = first.checkpoint.ok_or("the run cannot go on")?;
+            let again =
+                resume_content_discovery(&cfg, Some(*at), lab.ctx(), &control, |_| {}).await;
+            assert_eq!(
+                again.halt,
+                Some(Halt::Blocked { status }),
+                "{case}, going on"
+            );
+
+            mood.from(0);
+            let at = again.checkpoint.ok_or("the run cannot go on")?;
+            let rest = resume_content_discovery(&cfg, Some(*at), lab.ctx(), &control, |_| {}).await;
+            assert_eq!((rest.halt, rest.tally.tried), (None, 2), "{case}");
+            assert_eq!(found(&rest), ["/two"], "{case}");
+        }
+        // A rule for long names is none.
+        let lab = Lab::start(move |asked| match asked.target.len() {
+            ..12 => page(nothing.0, nothing.1),
+            _ => page(403, "Forbidden"),
+        })
+        .await?;
+        let report = lab.discover(&lab.paths(&["one", "two"])).await;
+        assert_eq!((report.halt, report.tally.tried), (None, 2));
+        assert!(report.found.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_starts_while_a_folder_below_is_learned_ends_the_run() -> TestResult {
+    for banned in [false, true] {
+        let below = AtomicUsize::new(0);
+        let lab = Lab::start(move |asked| {
+            if asked.target.starts_with("/dir/") {
+                below.fetch_add(1, Ordering::SeqCst);
+            }
+            if banned && below.load(Ordering::SeqCst) > 1 {
+                return page(403, "Forbidden");
+            }
+            match asked.target.as_str() {
+                "/dir" => to("/dir/"),
+                _ => page(200, "<p>Welcome to the shop</p>"),
+            }
+        })
+        .await?;
+        let report = lab
+            .discover(&DiscoveryConfig {
+                max_depth: 1,
+                ..lab.paths(&["dir", "one"])
+            })
+            .await;
+        assert_eq!(found(&report), ["/dir"]);
+        let halt = banned.then_some(Halt::Blocked { status: 403 });
+        assert_eq!(report.halt, halt);
+        assert_eq!(report.tally.nothing, if banned { 1 } else { 3 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_looks_like_what_is_not_there_is_warned_about() -> TestResult {
+    for banned in [false, true] {
+        let ban = Ban::default();
+        let lab = Lab::start(move |asked| {
+            if banned && asked.target == "/two" {
+                ban.start(Ban::BLOCKED);
+            }
+            if let Some(page) = ban.page() {
+                return page;
+            }
+            match asked.target.as_str() {
+                "/" => page(200, "<h1>The front page</h1>"),
+                "/one" => page(200, "the first page"),
+                _ => page(403, "Forbidden"),
+            }
+        })
+        .await?;
+        let report = lab.discover(&lab.paths(&["one", "two", "three"])).await;
+        assert_eq!(found(&report), ["/one"]);
+        assert_eq!(report.warning.is_some(), banned);
+    }
     Ok(())
 }
 
@@ -1609,8 +1700,194 @@ async fn a_server_that_refuses_unknown_names_is_asked_one_name_at_a_time() -> Te
         .mine(&[get(lab.url("/api?a=1"))], &query_of(&WORDS))
         .await;
     assert_eq!(named(&report), [("role", "status")]);
-    // Four to learn, one for each name, and two to confirm.
-    assert_eq!(lab.arrived(), 4 + WORDS.len() + 2);
+    // Five to learn, one for each name, and two to confirm.
+    assert_eq!(lab.arrived(), 5 + WORDS.len() + 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_starts_while_a_request_is_learned_ends_mining() -> TestResult {
+    let blocks: [(u16, &str); 2] = [
+        (403, "Forbidden"),
+        (200, "<h1>Prove that you are human</h1>"),
+    ];
+    for (status, body) in blocks {
+        for from in 1..=4 {
+            let mood = Mood::default();
+            let held = mood.clone();
+            let lab = Lab::start(move |asked| {
+                if held.is_bad(asked) {
+                    page(status, body)
+                } else if query(asked).contains_key("role") {
+                    page(500, "broken")
+                } else {
+                    page(200, "items")
+                }
+            })
+            .await?;
+            let (requests, cfg) = ([get(lab.url("/items?a=1"))], query_of(&["one", "role"]));
+            let blocked = ScanEnding::Halted {
+                halt: Halt::Blocked { status },
+            };
+            let case = format!("{status} from request {from}");
+            mood.from(from);
+            let first = lab.mine(&requests, &cfg).await;
+            assert_eq!(first.ending, blocked, "{case}");
+            assert_eq!((first.items_done, first.tally.tried), (0, 0), "{case}");
+
+            let control = AttackControl::default();
+            let from = first.checkpoint.ok_or("the run cannot go on")?;
+            let again =
+                resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+            assert_eq!(again.ending, blocked, "{case}, going on");
+
+            mood.from(0);
+            let from = again.checkpoint.ok_or("the run cannot go on")?;
+            let rest =
+                resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+            assert_eq!(rest.ending, ScanEnding::Completed, "{case}");
+            assert_eq!(named(&rest), [("role", "status")], "{case}");
+            assert_eq!(rest.items_done, 1, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_that_looks_like_an_unknown_name_leaves_the_request_untested() -> TestResult {
+    for banned in [false, true] {
+        let ban = Ban::default();
+        let lab = Lab::start(move |asked| {
+            let names = query(asked);
+            if banned && names.contains_key("three") {
+                ban.start(Ban::BLOCKED);
+            }
+            if let Some(page) = ban.page() {
+                page
+            } else if names.len() > 1 {
+                page(403, "Forbidden")
+            } else {
+                page(200, "items")
+            }
+        })
+        .await?;
+        let report = lab
+            .mine(
+                &[get(lab.url("/items?a=1"))],
+                &query_of(&["one", "two", "three", "four"]),
+            )
+            .await;
+        assert_eq!(report.ending, ScanEnding::Completed);
+        assert_eq!(report.items_done, usize::from(!banned));
+        assert_eq!(
+            report.untested.count(UntestedReason::Refused),
+            usize::from(banned)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_challenge_that_starts_between_two_requests_is_said_at_the_end() -> TestResult {
+    for from in [0, 5] {
+        let mood = Mood::default();
+        mood.from(from);
+        let lab = Lab::start(move |asked| {
+            if mood.is_bad(asked) {
+                page(200, "<h1>Prove that you are human</h1>")
+            } else {
+                page(200, "items")
+            }
+        })
+        .await?;
+        let requests = ["/a?x=1", "/b?x=1", "/c?x=1"].map(|path| get(lab.url(path)));
+        let report = lab.mine(&requests, &query_of(&["one", "two"])).await;
+        assert_eq!(report.ending, ScanEnding::Completed);
+        // Five for each request, and the first one once more.
+        assert_eq!(lab.arrived(), 16);
+        let warned = report.warning.is_some_and(|w| w.contains("another page"));
+        assert_eq!(warned, from > 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_tells_of_a_block_is_not_lost_when_the_budget_ends_just_then() -> TestResult {
+    let says = |warning: Option<String>| warning.is_some_and(|w| w.contains("another page"));
+    let spent = ScanEnding::BudgetSpent;
+    // The second place begins with a challenge page, and nothing can be sent after it.
+    let mood = Mood::default();
+    mood.from(5);
+    let lab = Lab::start(move |asked| {
+        if mood.is_bad(asked) {
+            page(200, "<h1>Prove that you are human</h1>")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let cfg = ParamMinerConfig {
+        headers: true,
+        max_requests: 6,
+        ..query_of(&["one", "two"])
+    };
+    let report = lab.mine(&[get(lab.url("/items?a=1"))], &cfg).await;
+    assert_eq!(report.ending, spent);
+    assert!(says(report.warning));
+
+    // Unknown names are refused, then everything is, and the check at the end is not sent.
+    let ban = Ban::default();
+    let lab = Lab::start(move |asked| {
+        let names = query(asked);
+        if names.contains_key("two") {
+            ban.start(Ban::BLOCKED);
+        }
+        if let Some(page) = ban.page() {
+            page
+        } else if names.len() > 1 {
+            page(403, "Forbidden")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let cfg = ParamMinerConfig {
+        max_requests: 7,
+        ..query_of(&["one", "two"])
+    };
+    let requests = [get(lab.url("/items?a=1"))];
+    let first = lab.mine(&requests, &cfg).await;
+    assert_eq!(first.ending, spent);
+    assert_eq!(first.tally.tried, 2);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(rest.ending, ScanEnding::Completed);
+    assert!(says(rest.warning));
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_page_between_two_places_of_a_request_is_said() -> TestResult {
+    for from in [0, 5] {
+        let mood = Mood::default();
+        mood.from(from);
+        let lab = Lab::start(move |asked| {
+            if mood.is_bad(asked) {
+                page(200, "<h1>Prove that you are human</h1>")
+            } else {
+                page(200, "items")
+            }
+        })
+        .await?;
+        let cfg = ParamMinerConfig {
+            headers: true,
+            ..query_of(&["one", "two"])
+        };
+        let report = lab.mine(&[get(lab.url("/items?a=1"))], &cfg).await;
+        let warned = report.warning.is_some_and(|w| w.contains("another page"));
+        assert_eq!(warned, from > 0);
+    }
     Ok(())
 }
 

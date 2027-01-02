@@ -381,6 +381,14 @@ struct Entry {
     live: bool,
 }
 
+/// Whether two answers, `None` for a 404, are not the same page.
+fn differs(one: Option<&Look>, other: Option<&Look>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.is_another_page(other),
+        (one, other) => one.is_some() != other.is_some(),
+    }
+}
+
 /// What was learned about names that cannot exist.
 #[derive(Debug, Clone, Default)]
 struct Book {
@@ -396,15 +404,15 @@ impl Book {
         self.missing.contains(key) || self.of_key(key).next().is_some()
     }
 
-    /// Whether one of `looks`, got for names of `key`, is known for this kind of name or for
-    /// plain ones, there or in a folder above. What another kind gets says nothing: a server
-    /// often refuses a few names with the page it blocks with.
-    fn explains(&self, key: &Key, looks: &[Look]) -> bool {
+    /// Whether `look`, got for a name of `key`, is known for this kind of name or for plain
+    /// ones, there or in a folder above. What another kind gets says nothing: a server often
+    /// refuses a few names with the page it blocks with.
+    fn explains(&self, key: &Key, look: &Look) -> bool {
         self.entries
             .iter()
             .filter(|e| e.live && key.place.starts_with(&e.key.place))
             .filter(|e| e.key.kind == key.kind || e.key.kind == NameKind::Plain)
-            .any(|e| looks.iter().any(|look| e.nothing.matches(look)))
+            .any(|e| e.nothing.matches(look))
     }
 
     /// Learns names of `key` anew: some are `missing`, and the others are answered as `learned`.
@@ -419,6 +427,22 @@ impl Book {
         }
         for nothing in learned {
             self.learn(key, nothing);
+        }
+    }
+
+    /// Keeps the one answer `first` to a name of `key`, `None` for a 404, as what the server did
+    /// before it changed.
+    fn know(&mut self, key: &Key, first: Option<&Look>) {
+        match first {
+            None => {
+                self.missing.insert(key.clone());
+            }
+            Some(look) if self.find(key, look).is_none() => {
+                for nothing in Nothing::of(std::slice::from_ref(look)) {
+                    self.learn(key, nothing);
+                }
+            }
+            Some(_) => {}
         }
     }
 
@@ -923,6 +947,26 @@ impl<'a> Run<'a> {
         self.probed(&target, asked)
     }
 
+    /// [`Self::probe`] for an answer that decides what the others mean: a look, or `None` for a
+    /// 404. Nothing when the run is over, as it is without one.
+    async fn probe_firmly(&self, key: &Key, size: usize) -> Option<Option<Look>> {
+        let target = self.target(&key.place, &key.kind.impossible(size));
+        let probed = match &target {
+            Some(target) => self.probed(target, self.ask_firmly(target).await),
+            None => Probed::Refused,
+        };
+        match probed {
+            Probed::Look(look) => Some(Some(look)),
+            Probed::Missing => Some(None),
+            Probed::Over => None,
+            // The scope took the others, so it changed: the place is learned when it goes on.
+            Probed::Unknown | Probed::Refused => {
+                self.end(Halt::NoAnswer);
+                None
+            }
+        }
+    }
+
     fn probed(&self, target: &Target, asked: Asked) -> Probed {
         match asked {
             Asked::Got(reply) if reply.throttled => {
@@ -975,30 +1019,33 @@ impl<'a> Run<'a> {
                 place: plain.place.clone(),
                 kind,
             };
-            let (mut looks, mut answered, mut silent) = (Vec::new(), false, false);
-            // The last answer was no 404 any more, after one that was.
-            let mut changed = false;
+            // `None` is a 404.
+            let (mut answers, mut silent) = (Vec::new(), false);
             for size in 0..probes {
                 match self.probe(&key, size).await {
-                    Probed::Look(look) => {
-                        looks.push(look);
-                        changed = answered;
-                    }
-                    Probed::Missing => (answered, changed) = (true, false),
+                    Probed::Look(look) => answers.push(Some(look)),
+                    Probed::Missing => answers.push(None),
                     Probed::Unknown => silent = true,
                     Probed::Refused => {}
                     Probed::Over => return true,
                 }
             }
-            // A rule for long names, or a server that began to answer all so: a short one tells.
-            if changed {
-                match self.probe(&key, 0).await {
-                    Probed::Look(look) => looks.push(look),
-                    Probed::Over => return true,
-                    Probed::Missing | Probed::Unknown | Probed::Refused => changed = false,
+            // The last one is unlike the first: a rule for long names, or a server that began
+            // to answer all so. A short one tells, and then what it did before is known.
+            let mut changed = false;
+            if let [first, .., last] = &answers[..]
+                && differs(first.as_ref(), last.as_ref())
+            {
+                let Some(again) = self.probe_firmly(&key, 0).await else {
+                    return true;
+                };
+                changed = differs(first.as_ref(), again.as_ref());
+                if changed {
+                    lock(&self.book).know(&key, first.as_ref());
                 }
+                answers.push(again);
             }
-            if looks.is_empty() && !answered {
+            if answers.is_empty() {
                 if key.kind != NameKind::Plain {
                     continue;
                 }
@@ -1021,12 +1068,16 @@ impl<'a> Run<'a> {
                 }
                 return false;
             }
+            let missing = answers.iter().any(Option::is_none);
+            let mut looks: Vec<Look> = answers.into_iter().flatten().collect();
             let learned = Nothing::of(&looks);
             // An answer not seen before may be a rule of this folder, or the server turning the
             // run away since: what is known here says which, or else the folder it began with.
             let compared_in = {
                 let book = lock(&self.book);
-                if (answered && !changed) || book.explains(&key, &looks) {
+                let all = looks.len();
+                looks.retain(|look| !book.explains(&key, look));
+                if looks.is_empty() || (!changed && (missing || looks.len() < all)) {
                     None
                 } else if changed || book.knows(&key) {
                     Some(folder)
@@ -1035,10 +1086,11 @@ impl<'a> Run<'a> {
                 }
             };
             if let Some(known) = compared_in {
-                match self.turned_away(&key, &learned, known).await {
+                let new = Nothing::of(&looks);
+                match self.turned_away(&key, &new, known).await {
                     Turned::Over => return true,
                     Turned::Away => {
-                        self.blocked(&learned);
+                        self.blocked(&new);
                         return true;
                     }
                     // Not learned, so that each name is compared and none is hidden by it.
@@ -1046,7 +1098,7 @@ impl<'a> Run<'a> {
                     Turned::No => {}
                 }
             }
-            lock(&self.book).learn_anew(&key, learned, answered);
+            lock(&self.book).learn_anew(&key, learned, missing);
         }
         true
     }
@@ -1085,7 +1137,12 @@ impl<'a> Run<'a> {
         // of its own, so the one of the address says nothing.
         let all_hidden =
             tally.nothing > 0 && tally.nothing + tally.refused + tally.unusable == tally.tried;
-        if !all_hidden
+        // A server that refuses names that do not exist may have begun to refuse all the same way.
+        let refused = lock(&self.book)
+            .entries
+            .iter()
+            .any(|e| e.learned.hidden > 0 && turns_away(e.nothing.status()));
+        if !(all_hidden || refused)
             || self.cfg.hosts.is_some()
             // Its tries must not be what spends the budget of a run that is done.
             || self.sent.load(Ordering::Relaxed) + THROTTLED_TRIES > self.budget
@@ -1097,9 +1154,11 @@ impl<'a> Run<'a> {
         let Asked::Got(reply) = self.ask(&page).await else {
             return None;
         };
+        let look = reply.look(&page.sent);
         let same = lock(&self.book)
-            .find(&self.plain(&root), &reply.look(&page.sent))
-            .is_some();
+            .entries
+            .iter()
+            .any(|e| e.learned.hidden > 0 && e.nothing.matches(&look));
         same.then(|| {
             format!(
                 "{} itself is answered {} like names that do not exist, so what is there may be \

@@ -144,7 +144,78 @@ pub struct ParamMinerCheckpoint {
     tally: Tally,
     /// The page the run was turned away with.
     block: Vec<Nothing>,
+    witnesses: Vec<Witness>,
     file: Option<FileState>,
+}
+
+/// The first request of a server that it answered. It is sent once more at the end: a request
+/// that was first sent after a block began has no answer from before to tell it by.
+#[derive(Debug, Clone)]
+struct Witness {
+    server: Option<url::Origin>,
+    mark: u64,
+    plain: Look,
+    /// Something was tried since that only this can vouch for.
+    due: bool,
+}
+
+/// Keeps what `left` was answered with as it is; `unchecked` when the check at the end of its
+/// place got no answer.
+fn witness(witnesses: &mut Vec<Witness>, left: &Left, unchecked: bool) {
+    let Some(plain) = &left.plain else {
+        return;
+    };
+    let server = origin(&left.url);
+    let Some(known) = witnesses.iter_mut().find(|known| known.server == server) else {
+        witnesses.push(Witness {
+            server,
+            mark: left.mark,
+            plain: plain.clone(),
+            due: unchecked,
+        });
+        return;
+    };
+    known.due |= unchecked || known.mark != left.mark;
+    // One that was refused from the start would not show a block.
+    if turns_away(known.plain.status()) && !turns_away(plain.status()) {
+        known.mark = left.mark;
+        known.plain = plain.clone();
+    }
+}
+
+/// What the requests that stand for their servers get at the end of a run: how many get another
+/// page than before, and how many got no answer that tells.
+async fn look_again(
+    scan: &mut Scan<'_, '_>,
+    witnesses: &[Witness],
+    requests: &[AuditRequest],
+) -> (usize, usize) {
+    let (mut changed, mut unknown) = (0, 0);
+    for known in witnesses.iter().filter(|known| known.due) {
+        let req = requests.iter().find(|req| mark(req) == known.mark);
+        let probe = match req {
+            Some(req) => scan.send(req).await,
+            None => None,
+        };
+        match probe {
+            Some(probe) if !throttled(&probe) && !scan.dead => {
+                changed += usize::from(known.plain.is_another_page(&look_of(&probe, &[])));
+            }
+            _ => unknown += 1,
+        }
+    }
+    (changed, unknown)
+}
+
+/// How `probe` looks, which was asked with the names and values `sent`.
+fn look_of(probe: &Probe, sent: &[String]) -> Look {
+    Look::of(
+        probe.status,
+        probe.headers.get("location"),
+        &probe.body,
+        probe.body.len(),
+        sent,
+    )
 }
 
 impl ParamMinerCheckpoint {
@@ -175,7 +246,7 @@ struct Left {
     /// Why another of its places was not tested, which is said once it is worked through.
     missed: Option<UntestedReason>,
     /// What it was last answered with as it is, without a name added.
-    plain: Option<Nothing>,
+    plain: Option<Look>,
     /// The login's session was dead for what came after this.
     signed_out: bool,
     /// It could not be read for this part of the run.
@@ -704,6 +775,7 @@ pub async fn resume_param_miner(
         learned: Vec::new(),
         tally: Tally::default(),
         block: Vec::new(),
+        witnesses: Vec::new(),
         file: file.clone(),
     });
     if state.file != file {
@@ -719,7 +791,7 @@ pub async fn resume_param_miner(
     };
     let mut discovered = Vec::new();
     let mut unheard = false;
-    // A name was due, and the requests that get another page than before the run went on.
+    // A name was due, and the requests that get another page than they did before.
     let mut named = false;
     let mut changed = BTreeSet::new();
     // What waits for the run to go on: names without an answer, and every request to a server
@@ -796,8 +868,7 @@ pub async fn resume_param_miner(
                     ..left.clone()
                 });
             }
-            let refused =
-                (mined.barred && mined.found.is_empty()).then_some(UntestedReason::Refused);
+            let refused = mined.refused.then_some(UntestedReason::Refused);
             for param in mined.found {
                 on_event(ParamMinerEvent::Found {
                     param: param.clone(),
@@ -817,9 +888,10 @@ pub async fn resume_param_miner(
             }
             dead = mined.dead;
             named |= mined.named;
-            if resumed && mined.changed {
+            if mined.changed {
                 changed.insert(left.request);
             }
+            witness(&mut state.witnesses, &left, mined.unchecked);
             let missed = scan.missed.take();
             if dead || scan.over().is_some() {
                 break;
@@ -882,6 +954,12 @@ pub async fn resume_param_miner(
     }
     state.left.extend(waiting);
     let ending = scan.ending();
+    // After the ending, which a stop or a spent budget here does not change: all names are done.
+    let (now_other, not_seen) = if ending == ScanEnding::Completed {
+        look_again(&mut scan, &state.witnesses, requests).await
+    } else {
+        (0, 0)
+    };
     let tried = state.tally.tried + state.tally.unanswered;
     let no_names = ending == ScanEnding::Completed && state.items_done > 0 && !named && tried == 0;
     let begun = resumed || scan.sent > 0 || !matches!(ending, ScanEnding::Refused { .. });
@@ -897,9 +975,21 @@ pub async fn resume_param_miner(
             .then(|| format!("{unread} request(s) left to try could not be read from History")),
         (!changed.is_empty()).then(|| {
             format!(
-                "{} request(s) get another page than before the run stopped; if the server \
-                 blocks them now, hidden parameters were missed",
+                "{} request(s) got another page than before, with no name added; if that is a \
+                 block, hidden parameters were missed",
                 changed.len()
+            )
+        }),
+        (now_other > 0).then(|| {
+            format!(
+                "At the end {now_other} server(s) gave another page than at first for the same \
+                 request; if that is a block, hidden parameters were missed"
+            )
+        }),
+        (not_seen > 0).then(|| {
+            format!(
+                "Whether {not_seen} server(s) still answered as at first could not be checked at \
+                 the end"
             )
         }),
         no_names.then(|| "The wordlist has no names to try".to_string()),
@@ -1054,7 +1144,7 @@ struct Mining<'m, 'a, 'c> {
     /// How many names were done, here and by a run before this one.
     done: &'m mut usize,
     /// What the request was last answered with as it is.
-    plain: &'m mut Option<Nothing>,
+    plain: &'m mut Option<Look>,
     /// The server turns the request away, whatever the name and also without one.
     barred: bool,
     /// As it is, the request is answered otherwise than `plain` was.
@@ -1079,10 +1169,12 @@ struct Mined {
     unstable: bool,
     /// There was a name to try.
     named: bool,
-    /// As [`Mining::barred`].
-    barred: bool,
+    /// The server turns the request away, so that its names say nothing.
+    refused: bool,
     /// As [`Mining::changed`].
     changed: bool,
+    /// Whether the server refuses everything by now was due to be checked, and was not.
+    unchecked: bool,
 }
 
 /// Adds `param` unless its batch, which was tried again, gave it already.
@@ -1147,13 +1239,7 @@ impl Mining<'_, '_, '_> {
         }
         let mut sent = names.to_vec();
         sent.extend(names.iter().map(|name| self.value_of(name)));
-        let look = Look::of(
-            probe.status,
-            probe.headers.get("location"),
-            &probe.body,
-            probe.body.len(),
-            &sent,
-        );
+        let look = look_of(&probe, &sent);
         Some((probe, look))
     }
 
@@ -1223,8 +1309,11 @@ impl Mining<'_, '_, '_> {
         // What a limit or a dead session answers says nothing about the request.
         let heard = !throttled(&plain) && !self.scan.dead;
         if heard {
-            self.changed = self.plain.as_ref().is_some_and(|was| !was.matches(&as_is));
-            *self.plain = Nothing::of(std::slice::from_ref(&as_is)).pop();
+            self.changed = self
+                .plain
+                .as_ref()
+                .is_some_and(|was| was.is_another_page(&as_is));
+            *self.plain = Some(as_is.clone());
             // It answers again, so that page is no sign of a block any more: a request may
             // always be refused with it.
             if !turns_away(plain.status) {
@@ -1245,26 +1334,68 @@ impl Mining<'_, '_, '_> {
         };
         let (_, one) = self.ask_junk(1).await?;
         let (_, half) = self.ask_junk(batch.div_ceil(2)).await?;
+        // A block that began since shows in the last of them. It is told before they become one
+        // pattern, in which a page with the same status would be lost.
+        if heard
+            && as_is.is_another_page(&half)
+            && self.turned_away(|look| !half.is_another_page(look)).await?
+        {
+            self.blocked(Nothing::of(std::slice::from_ref(&half)));
+            return None;
+        }
         let mut nothing = Nothing::of(&[one, half, whole]);
         if nothing.len() > 1 {
             // Many names are answered otherwise than one, so they go one by one.
             batch = 1;
             nothing.truncate(1);
         }
-        match nothing.iter_mut().find(|n| n.matches(&as_is)) {
-            Some(known) => {
-                known.absorb(&as_is);
-                if heard {
-                    // It knows by more answers what changes from one to the next.
-                    *self.plain = Some(known.clone());
-                    self.barred = turns_away(plain.status);
-                }
-            }
+        if let Some(known) = nothing.iter_mut().find(|n| n.matches(&as_is)) {
+            known.absorb(&as_is);
+            self.barred = heard && turns_away(plain.status);
+        } else {
             // An unknown name changes the response by itself: beside one, no other shows.
-            None => batch = 1,
+            batch = 1;
         }
         self.learn(nothing);
         Some(batch)
+    }
+
+    /// Whether the server began to turn the run away: the request as it is, sent once more, gets
+    /// the page for names that cannot exist, which `is_new` tells, and not the one it had.
+    /// `None`: no answer, or the run is over.
+    async fn turned_away(&mut self, is_new: impl Fn(&Look) -> bool) -> Option<bool> {
+        let (probe, look) = self.ask_up_to(SILENT_TRIES, &[]).await?;
+        if throttled(&probe) {
+            self.end(Halt::RateLimited);
+            return None;
+        }
+        let another = match self.plain.as_ref() {
+            Some(was) => was.is_another_page(&look),
+            None => !self.is_nothing(&look),
+        };
+        Some(another && !self.scan.dead && is_new(&look))
+    }
+
+    /// Ends the run: everything is answered with the page `new`, which is kept to know it again.
+    fn blocked(&mut self, new: Vec<Nothing>) {
+        let status = new.first().map_or(0, Nothing::status);
+        self.block.extend(new);
+        self.end(Halt::Blocked { status });
+    }
+
+    /// Whether the names of a place that is done say nothing. A server that refuses unknown
+    /// names may have begun to refuse everything with the same page, which no name shows.
+    /// `None`: it could not be checked.
+    async fn is_refused(&mut self, found: bool) -> Option<bool> {
+        if self.barred {
+            return Some(!found);
+        }
+        let nothing = std::mem::take(&mut self.nothing);
+        if !nothing.iter().any(|n| turns_away(n.status())) {
+            return Some(false);
+        }
+        self.turned_away(|look| nothing.iter().any(|n| n.matches(look)))
+            .await
     }
 
     /// Whether `plain`, the answer to the request as it is, turns it away with a status it did
@@ -1317,11 +1448,12 @@ impl Mining<'_, '_, '_> {
             return mined;
         }
         mined.named = true;
-        let Some(batch) = self.calibrate(group.len()).await else {
+        let batch = self.calibrate(group.len()).await;
+        mined.changed = self.changed;
+        let Some(batch) = batch else {
             mined.dead = self.is_dead();
             return mined;
         };
-        (mined.barred, mined.changed) = (self.barred, self.changed);
         let mut relearned = 0;
         loop {
             let found_before = mined.found.len();
@@ -1374,6 +1506,9 @@ impl Mining<'_, '_, '_> {
             match refuse(self.scan, more).flatten() {
                 Some((more, rest)) if !more.is_empty() => (group, unusable) = (more, rest),
                 Some((_, rest)) => {
+                    let refused = self.is_refused(!mined.found.is_empty()).await;
+                    mined.refused = refused == Some(true);
+                    mined.unchecked = refused.is_none();
                     self.pass(0, rest, 0, 0);
                     return mined;
                 }
@@ -1497,34 +1632,39 @@ impl Mining<'_, '_, '_> {
     /// A name that cannot exist got the answer `first`, unlike before: learns what such names do
     /// now. False when the server turns the run away, which ends it.
     async fn relearn(&mut self, first: Look) -> bool {
-        let mut looks = vec![first];
+        let (mut looks, mut as_before) = (vec![first], false);
         for _ in 0..2 {
             let Some((_, look)) = self.ask_junk(1).await else {
                 return false;
             };
             if self.is_nothing(&look) {
-                // Both answers stand for nothing.
-                let new = Nothing::of(&looks);
-                self.nothing.extend(new);
-                return true;
+                as_before = true;
+                break;
             }
             looks.push(look);
         }
         let new = Nothing::of(&looks);
         let known = |status| self.nothing.iter().any(|n| n.status() == status);
-        let turned_away = new
+        let refuses = new
             .iter()
             .all(|n| turns_away(n.status()) && !known(n.status()));
-        let blocked = turned_away || {
-            let Some((_, as_is)) = self.ask_up_to(SILENT_TRIES, &[]).await else {
+        if as_before {
+            // Both answers stand for nothing, but for a refusal that came once: kept, it would
+            // hide a block that begins later.
+            if !refuses {
+                self.nothing.extend(new);
+            }
+            return true;
+        }
+        let blocked = refuses || {
+            let is_new = |look: &Look| new.iter().any(|n| n.matches(look));
+            let Some(away) = self.turned_away(is_new).await else {
                 return false;
             };
-            !self.is_nothing(&as_is) && new.iter().any(|n| n.matches(&as_is))
+            away
         };
         if blocked {
-            let status = new.first().map_or(0, Nothing::status);
-            self.block.extend(new);
-            self.end(Halt::Blocked { status });
+            self.blocked(new);
             return false;
         }
         self.learn(new);

@@ -206,6 +206,7 @@ impl CompiledFilter {
 }
 
 /// An answer as it is compared: what it repeats of the request set apart.
+#[derive(Debug, Clone)]
 pub(crate) struct Look {
     status: u16,
     location: Option<String>,
@@ -288,6 +289,19 @@ impl Look {
             own_words: all.difference(&sent).copied().collect(),
             words: all,
         }
+    }
+
+    pub(crate) const fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Whether `other` is another page, and not this one of another size or with another name,
+    /// time or token in it: less than half of their words are the same.
+    pub(crate) fn is_another_page(&self, other: &Self) -> bool {
+        let same = self.own_words.intersection(&other.own_words).count();
+        self.status != other.status
+            || self.location != other.location
+            || 2 * same < self.own_words.len().max(other.own_words.len())
     }
 }
 
