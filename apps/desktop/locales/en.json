@@ -4041,6 +4041,7 @@
   "message.agent.not_recorded": "Not in History",
   "message.agent.explain_question": "Explain the attached request: what it does, what in it the server decides on, and what is worth testing.",
   "message.agent.prove_prompt": "Prove or refute the most likely security issue in request #{id}, attached. Send the request that should show it and a control that should not, compare the two responses, and say which it is.",
+  "message.gone": "#{id} is no longer in History.",
   "dashboard.tab.overview": "Overview",
   "dashboard.tab.logger": "Logger",
   "dashboard.tab.logs": "Logs",

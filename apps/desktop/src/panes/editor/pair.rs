@@ -312,6 +312,8 @@ enum Body<'a> {
         on_text: OnText,
         /// The language the Raw view colours its text in; none: a plain text field.
         language: Option<&'static str>,
+        /// Whether its conversion tags run.
+        tags: bool,
     },
 }
 
@@ -426,6 +428,7 @@ impl<'a> Half<'a> {
             scope,
             on_text: Arc::new(on_text),
             language: None,
+            tags: false,
         });
         half.copy = Some(Rc::new(copy));
         half
@@ -437,6 +440,15 @@ impl<'a> Half<'a> {
     pub fn highlight(mut self, language: &'static str) -> Self {
         if let Body::Edit { language: l, .. } = &mut self.body {
             *l = Some(language);
+        }
+        self
+    }
+
+    /// Whether the conversion tags of an editable half's text run ([`proxy::tags`]): an edit in
+    /// its Headers view then keeps them as they are typed.
+    pub fn tags(mut self, on: bool) -> Self {
+        if let Body::Edit { tags, .. } = &mut self.body {
+            *tags = on;
         }
         self
     }
@@ -998,11 +1010,12 @@ fn side(
                 scope,
                 on_text,
                 language,
+                tags,
             } => edit(
                 cx,
                 (key, state, get),
                 which,
-                (text, scope),
+                (text, scope, tags),
                 (on_text, language),
             ),
         },
@@ -1089,7 +1102,7 @@ fn edit(
     cx: &Cx,
     (key, state, get): (&str, &State, Get),
     which: Which,
-    (text, scope): (&str, &str),
+    (text, scope, tags): (&str, &str, bool),
     (on_text, language): (OnText, Option<&'static str>),
 ) -> El<App> {
     let base = format!("{key}-{}", which.id());
@@ -1167,7 +1180,7 @@ fn edit(
                 &format!("{base}-inspector"),
                 &msg,
                 selected,
-                Some(edits),
+                Some(edits.tags(tags)),
             )
         }
         Mode::Pretty | Mode::Hex => {

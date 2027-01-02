@@ -161,6 +161,8 @@ pub struct Edits<'a> {
     of: StateOf,
     request: Option<OnText>,
     response: Option<OnText>,
+    /// Whether the request's conversion tags run.
+    tags: bool,
 }
 
 impl<'a> Edits<'a> {
@@ -174,7 +176,14 @@ impl<'a> Edits<'a> {
             of: Arc::new(of),
             request: None,
             response: None,
+            tags: false,
         }
+    }
+
+    /// Whether the request's conversion tags run ([`Raw::with_tags`]).
+    pub fn tags(mut self, on: bool) -> Self {
+        self.tags = on;
+        self
     }
 
     pub fn on_request(
@@ -288,7 +297,8 @@ pub fn inspector(
         parts.push(selected_section(cx, key, text));
     }
     if !msg.request.is_empty() {
-        let request = Rc::new(Raw::parse(&msg.request));
+        let tags = edits.as_ref().is_some_and(|e| e.tags);
+        let request = Rc::new(Raw::with_tags(&msg.request, tags));
         let taker = edits.as_ref().and_then(|e| e.taker(e.request.as_ref()));
         if let Some(edits) = &edits {
             let tokens = tokens_of(key, &msg.request);
@@ -761,9 +771,14 @@ fn write_and_select(
 }
 
 /// The request edits: Change request method, Change body encoding › the three encodings (the
-/// current one checked), Paste URL as request… (opens the caller's URL field).
-pub fn request_menu(text: &str, apply: &OnText, paste: Option<Paste>) -> Vec<MenuOption<App>> {
-    let req = Raw::parse(text);
+/// current one checked), Paste URL as request… (opens the caller's URL field). `tags`: whether
+/// the text's conversion tags run.
+pub fn request_menu(
+    (text, tags): (&str, bool),
+    apply: &OnText,
+    paste: Option<Paste>,
+) -> Vec<MenuOption<App>> {
+    let req = Raw::with_tags(text, tags);
     let is_request = req.request_line().2.starts_with("HTTP/");
     let current = raw::body_kind(&req);
     let method = {
@@ -823,10 +838,11 @@ fn decoded_item(
 pub type Paste = fn(&mut App, &mut Act);
 
 /// Every edit of a request's raw view: Edit selection decoded, Convert selection's groups,
-/// Insert Collaborator payload, then the request edits. `field` is the raw view's field.
+/// Insert Collaborator payload, then the request edits. `key` is the raw view's field, `tags`
+/// whether the text's conversion tags run.
 pub fn edit_menu(
     cx: &Cx,
-    text: &str,
+    (text, tags): (&str, bool),
     key: &str,
     (apply, current): (&OnText, &decoded::Current),
     paste: Option<Paste>,
@@ -840,7 +856,7 @@ pub fn edit_menu(
     items.extend(convert_menu(text, key, sel, (apply, current)));
     items.push(MenuOption::separator());
     items.push(insert_payload(text, key, at, (apply, current)));
-    items.extend(request_menu(text, apply, paste));
+    items.extend(request_menu((text, tags), apply, paste));
     items
 }
 
