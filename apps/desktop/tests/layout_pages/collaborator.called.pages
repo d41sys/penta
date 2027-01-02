@@ -5,6 +5,9 @@ settle
 press collaborator-hit-row-1
 tick 200
 settle
+== not-kept-fact
+scroll-to-end collaborator-facts-scroll
+settle
 == dns-facts
 press collaborator-detail-hide
 tick 100
