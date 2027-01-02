@@ -35,24 +35,20 @@ pub(crate) fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
                         last.is_some()
                     }
                 };
-                (last, changed, domain::trust_stamp())
+                // Each time, as the app's own saves are no change from elsewhere.
+                let network = proxy::ListenerSettings::load(&asked);
+                (last, changed, domain::trust_stamp(), network)
             });
-            let Ok((seen, changed, stamp)) = read.await else {
+            let Ok((seen, changed, stamp, now)) = read.await else {
                 return;
             };
             last = seen;
             let allowed = stamp != trusted;
             trusted = stamp;
+            // What was allowed may also be a hook the proxy runs.
+            let reaches_proxy = allowed || changed && now != network;
+            network = now;
             if changed || allowed {
-                let asked = store.clone();
-                let read =
-                    tokio::task::spawn_blocking(move || proxy::ListenerSettings::load(&asked));
-                let Ok(now) = read.await else {
-                    return;
-                };
-                // What was allowed may also be a hook the proxy runs.
-                let reaches_proxy = allowed || now != network;
-                network = now;
                 ui.send(move |app: &mut App, _| {
                     if app.workspace_epoch != epoch {
                         return;

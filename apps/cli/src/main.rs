@@ -3906,9 +3906,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 proxy::ListenerSettings::reset(&store)?;
                 println!(
-                    "Proxy settings reset. Certificates of targets need not verify, every host is \
-                     decrypted, and there is no upstream proxy, client certificate or host \
-                     override. Listener address, ports, time limits and TLS versions are the \
+                    "Proxy settings reset. Certificates of targets need not verify, every host in \
+                     scope is decrypted, and there is no upstream proxy, client certificate or \
+                     host override. Listener address, ports, time limits and TLS versions are the \
                      defaults."
                 );
                 return Ok(ExitCode::SUCCESS);

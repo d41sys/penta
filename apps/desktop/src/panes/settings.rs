@@ -1251,6 +1251,21 @@ mod tests {
         proxy::ListenerSettings::reset(&there).unwrap();
         until(&mut rt, "the reset", &|app| listed(app) == Some(0));
         until(&mut rt, "the proxy to forget it", &|_| !arrives());
+
+        // Also back to what they were before the app itself changed them.
+        let idle = |app: &App| {
+            let page = app.scope.proxy.as_ref();
+            page.and_then(|page| page.saved.timeouts.idle)
+        };
+        let mut own = proxy::ListenerSettings::load(&host.store).unwrap();
+        own.timeouts.idle = Some(91);
+        own.save(&host.store, proxy::SecretChanges::default())
+            .unwrap();
+        rt.update(|app, _| network_changed(app));
+        until(&mut rt, "the limit", &|app| idle(app) == Some(91));
+        std::thread::sleep(Duration::from_millis(2500));
+        proxy::ListenerSettings::reset(&there).unwrap();
+        until(&mut rt, "the limit to go", &|app| idle(app).is_none());
     }
 
     #[test]
