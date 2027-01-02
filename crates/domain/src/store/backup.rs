@@ -22,6 +22,8 @@ pub const BACKUPS_DIR: &str = "backups";
 pub const BACKUP_SETTINGS_KEY: &str = "backup_settings";
 /// Backups taken before an upgrade that are kept.
 const UPGRADES_KEPT: usize = 3;
+/// The workspace key that changes each time an older copy of the database is put in place.
+const RESTORED_KEY: &str = "restored_copy";
 /// What an upgrade backup leaves free for the upgrade itself.
 const UPGRADE_RESERVE_BYTES: u64 = 64 << 20;
 
@@ -728,6 +730,40 @@ fn refuse_in_use(db: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Write into `db`, an older copy about to be put in place, that it is one: what was ended since
+/// the copy was made is not ended in it.
+pub(crate) fn mark_restored(db: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open(db)?;
+    let lends: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'protect_sealed')",
+        [],
+        |row| row.get(0),
+    )?;
+    if lends {
+        // Into the file itself: a log beside it may not move with it.
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+        conn.execute(
+            "INSERT INTO workspace_kv (key, value, updated_at_ms)
+             VALUES (?1, lower(hex(randomblob(16))), ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                            updated_at_ms = excluded.updated_at_ms",
+            rusqlite::params![RESTORED_KEY, now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+impl WorkspaceStore {
+    /// Another value than before once a backup or an archive was restored over this workspace;
+    /// empty when none ever was.
+    ///
+    /// # Errors
+    /// The database cannot be read.
+    pub fn restored_copy(&self) -> Result<String, StoreError> {
+        Ok(self.get_kv(RESTORED_KEY)?.unwrap_or_default())
+    }
+}
+
 /// Put the backup `from` in place of the database `db`. The database that was there is moved
 /// into the backups folder, not deleted; its new path is returned. The workspace must be closed.
 pub fn restore_backup(db: &Path, from: &Path) -> Result<PathBuf, StoreError> {
@@ -757,6 +793,7 @@ pub fn restore_backup(db: &Path, from: &Path) -> Result<PathBuf, StoreError> {
     if log.exists() {
         fs::copy(&log, &incoming_log)?;
     }
+    mark_restored(&incoming)?;
     let aside = dir.join(format!("replaced-{}{OF}{}", now_ms(), database_name(db)));
     // The log belongs to the old database: left in place, it would be read into the new one.
     for suffix in ["-wal", "-shm", ""] {

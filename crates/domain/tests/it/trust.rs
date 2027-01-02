@@ -545,6 +545,10 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
         Err("where a decoy may be seen without an alarm; it lets nothing out"),
     ),
     (
+        "restored_copy",
+        Err("ends leases when it changes; it gives none"),
+    ),
+    (
         "protect_vault_idle_lock",
         Err("when this workspace's own vault locks"),
     ),

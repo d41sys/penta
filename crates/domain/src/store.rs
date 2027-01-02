@@ -57,6 +57,7 @@ pub use traffic_values::{
     VALUE_BODY_LIMIT, VALUE_CHARS, ValueCount, ValueKind, ValueRule, ValueSide, ValueTally,
 };
 mod backup;
+pub(crate) use backup::mark_restored;
 pub use backup::{
     BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,

@@ -7,11 +7,11 @@
 use std::path::PathBuf;
 
 use protect::{
-    CertState, CertTemplate, IssuedCertRecord, Lease, LeaseBroker, LeaseState, MachineIdentity,
-    PrivatePkiCa, RevocationReason, SealedState, SecretVault, write_private_file,
+    CaInfo, CertState, CertTemplate, IssuedCertRecord, Lease, LeaseBroker, LeaseState,
+    MachineIdentity, PrivatePkiCa, RevocationReason, SealedState, SecretVault, write_private_file,
 };
 use weft::kit::Tone;
-use weft::{Builtin, Cx, El, FileChoice, OpenOptions, SaveOptions, col};
+use weft::{Act, Builtin, Cx, El, FileChoice, OpenOptions, SaveOptions, col};
 
 use super::io::{self, Failure};
 use super::view::{dialog_error, said};
@@ -25,7 +25,7 @@ use ui::{self, Kind, Tokens, form};
 pub(super) const PROGRAM_FILE: &str = "protect-vault-program-file";
 pub(super) const CERT_FOLDER: &str = "protect-vault-cert-folder";
 pub(super) const CRL_FILE: &str = "protect-vault-crl-file";
-const CA_FILE: &str = "protect-vault-ca-file";
+pub(super) const CA_FILE: &str = "protect-vault-ca-file";
 
 /// Which list of an open vault is shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,11 +52,21 @@ pub(super) struct Books {
     pub programs: Vec<MachineIdentity>,
     pub leases: Vec<Lease>,
     pub certs: Vec<IssuedCertRecord>,
+    /// The private CAs, the one that issues first.
+    pub cas: Vec<CaInfo>,
     /// The time their states are shown for.
     pub now_ms: u64,
 }
 
 impl Books {
+    /// How many leases ended because their secret changed.
+    pub(super) fn changed_secrets(&self) -> usize {
+        self.leases
+            .iter()
+            .filter(|l| l.state(self.now_ms) == LeaseState::SecretChanged)
+            .count()
+    }
+
     /// Shows the states at `now_ms`, leases as the proxy takes them; whether one is another than
     /// before.
     pub(super) fn tick(&mut self, now_ms: u64) -> bool {
@@ -81,6 +91,7 @@ enum Menu {
     Time,
     Purpose,
     Lifetime,
+    Authority,
 }
 
 /// What the dialogs of the lists hold.
@@ -94,6 +105,7 @@ pub(super) struct Draft {
     time: usize,
     purpose: usize,
     lifetime: usize,
+    pub(super) authority: usize,
     menu: Option<Menu>,
 }
 
@@ -141,6 +153,25 @@ fn borrowers(st: &State) -> Vec<&MachineIdentity> {
         .iter()
         .filter(|p| p.revoked_at_ms.is_none())
         .collect()
+}
+
+/// How a program is called where one is chosen or named: of two with one name, its id first.
+fn program_label(st: &State, program: &MachineIdentity) -> String {
+    let same = |p: &&MachineIdentity| p.name.to_lowercase() == program.name.to_lowercase();
+    if st.books.programs.iter().filter(same).count() > 1 {
+        format!("{}, {}", program.client_id, program.name)
+    } else {
+        program.name.clone()
+    }
+}
+
+/// Whether a program holds `key` now.
+pub(super) fn lent(st: &State, key: &str) -> bool {
+    let active = |l: &Lease| l.state(st.books.now_ms) == LeaseState::Active;
+    st.books
+        .leases
+        .iter()
+        .any(|l| l.secret_key == key && active(l))
 }
 
 /// Runs `step` on the sealed lists off the UI thread, then shows them as they are stored.
@@ -225,20 +256,21 @@ fn end(app: &mut App, ending: Ending) {
             Ok(match ending {
                 Ending::Program { id, .. } => {
                     LeaseBroker::open(state)?.revoke_identity(&id)?;
-                    "protect.vault.program_revoked"
+                    ("protect.vault.program_revoked", String::new())
                 }
                 Ending::Lease { id, .. } => {
                     LeaseBroker::open(state)?.revoke_lease(&id)?;
-                    "protect.vault.lease_revoked"
+                    ("protect.vault.lease_revoked", String::new())
                 }
                 Ending::Certificate { serial, .. } => {
-                    PrivatePkiCa::new(state).revoke(&serial, RevocationReason::Unspecified)?;
-                    "protect.vault.cert_revoked"
+                    let cert =
+                        PrivatePkiCa::new(state).revoke(&serial, RevocationReason::Unspecified)?;
+                    ("protect.vault.cert_revoked", cert.authority)
                 }
             })
         },
-        |app, said| {
-            let words = app.text(said);
+        |app, (said, ca)| {
+            let words = app.format(said, &[("ca", &ca)]);
             finish(app, words);
         },
     );
@@ -289,14 +321,20 @@ pub(in crate::panes::protect) fn on_file_choice(app: &mut App, choice: &FileChoi
         }
         CRL_FILE | CA_FILE => {
             let crl = choice.tag == CRL_FILE;
+            let st = &app.protect.vault;
+            let name = st
+                .books
+                .cas
+                .get(st.draft.authority)
+                .map(|ca| ca.name.clone());
             change(
                 app,
                 move |state, _| {
                     let ca = PrivatePkiCa::new(state);
                     let pem = if crl {
-                        ca.signed_crl()?
+                        ca.signed_crl(name.as_deref())?
                     } else {
-                        ca.ca_cert_pem()?
+                        ca.ca_cert_pem(name.as_deref())?
                     };
                     write_private_file(&path, pem.as_bytes())
                         .map_err(|e| Failure::Other(e.to_string()))?;
@@ -316,6 +354,41 @@ fn save_as(title: String, name: &str, extension: &str) -> SaveOptions {
         extensions: vec![extension.to_string()],
         ..SaveOptions::default()
     }
+}
+
+/// Asks where the revocation list (`crl`), or else the certificate, of the chosen CA goes.
+fn pick_ca_file(app: &App, act: &mut Act, crl: bool) {
+    let (tag, title, name, extension) = if crl {
+        (
+            CRL_FILE,
+            "protect.vault.save_crl",
+            "penta-revoked.crl",
+            "crl",
+        )
+    } else {
+        (CA_FILE, "protect.vault.save_ca", "penta-ca.crt", "crt")
+    };
+    act.save_panel(tag, save_as(app.text(title), name, extension));
+}
+
+fn save_ca_file(app: &mut App, act: &mut Act, crl: bool) {
+    if app.protect.vault.books.cas.len() > 1 {
+        open_dialog(app, Dialog::CaFile { crl });
+    } else {
+        app.protect.vault.draft = Draft::default();
+        pick_ca_file(app, act, crl);
+    }
+}
+
+fn new_ca(app: &mut App) {
+    change(
+        app,
+        |state, _| Ok(PrivatePkiCa::new(state).replace_authority()?.name),
+        |app, name| {
+            let words = app.format("protect.vault.ca.made", &[("name", &name)]);
+            finish(app, words);
+        },
+    );
 }
 
 /// The open vault's header: which list shows, and what can be done in it.
@@ -386,27 +459,28 @@ pub(in crate::panes::protect) fn header_tools(
             |s, _| open_dialog(s, Dialog::Lend),
         ),
         Section::Certificates => {
-            let none = st.books.certs.is_empty();
+            let none = st.books.cas.is_empty();
             tools
                 .tool(
                     "protect-vault-ca-save",
                     cx.text("protect.vault.save_ca"),
                     icons::verified_check(),
                     none,
-                    |s, act| {
-                        let title = s.text("protect.vault.save_ca");
-                        act.save_panel(CA_FILE, save_as(title, "penta-ca.crt", "crt"));
-                    },
+                    |s, act| save_ca_file(s, act, false),
                 )
                 .tool(
                     "protect-vault-crl-save",
                     cx.text("protect.vault.save_crl"),
                     icons::slash(),
                     none,
-                    |s, act| {
-                        let title = s.text("protect.vault.save_crl");
-                        act.save_panel(CRL_FILE, save_as(title, "penta-revoked.crl", "crl"));
-                    },
+                    |s, act| save_ca_file(s, act, true),
+                )
+                .tool(
+                    "protect-vault-ca-new",
+                    cx.text("protect.vault.ca.new"),
+                    Builtin::Refresh,
+                    none,
+                    |s, _| open_dialog(s, Dialog::NewCa),
                 )
                 .primary(
                     "protect-vault-cert-new",
@@ -579,13 +653,13 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
             .programs
             .iter()
             .find(|p| p.client_id == lease.client_id)
-            .map_or(lease.client_id.as_str(), |p| p.name.as_str());
+            .map_or_else(|| lease.client_id.clone(), |p| program_label(st, p));
         let ends = stamp(lease.expires_at_ms);
         let (id, secret) = (lease.lease_id.clone(), lease.secret_key.clone());
         let cells = vec![
             grid::mono(&ink, lease.secret_key.as_str(), ink.strong)
                 .tooltip(format!("{program}\n{ends}")),
-            grid::words(&ink, program, ink.body),
+            grid::words(&ink, program.as_str(), ink.body),
             grid::words(&ink, ends, ink.body),
             state_cell(
                 cx,
@@ -593,6 +667,8 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
                     LeaseState::Active => "protect.vault.active",
                     LeaseState::Expired => "protect.vault.expired",
                     LeaseState::ClockSetBack => "protect.vault.clock_set_back",
+                    LeaseState::SecretChanged => "protect.vault.secret_changed",
+                    LeaseState::Restored => "protect.vault.backup_restored",
                     LeaseState::Revoked => "protect.vault.revoked",
                 },
                 state == LeaseState::Active,
@@ -623,23 +699,29 @@ fn certificates(app: &App, cx: &Cx) -> El<App> {
             "protect.vault.certs.empty.body",
         );
     }
-    let cols = [
+    // With one CA its name says nothing.
+    let several = st.books.cas.len() > 1;
+    let mut cols = vec![
         Col::fill(cx.text("ui.name"), 120.0),
         Col::text(cx.text("protect.vault.cert.for"), 140.0).drops(2),
-        Col::text(cx.text("protect.vault.serial"), 160.0).drops(3),
+        Col::text(cx.text("protect.vault.serial"), 184.0).drops(3),
         Col::text(cx.text("protect.vault.ends"), 136.0).drops(1),
         Col::text(cx.text("ui.state"), 104.0),
         Col::text("", action_w(cx)),
     ];
+    if several {
+        cols.insert(3, Col::text(cx.text("protect.vault.ca"), 200.0).drops(4));
+    }
     let rows = st.books.certs.iter().map(|cert| {
         let state = cert.state(st.books.now_ms);
         let live = matches!(state, CertState::Valid | CertState::ExpiresSoon);
         let (serial, name) = (cert.serial.clone(), cert.common_name.clone());
-        let cells = vec![
+        let mut cells = vec![
             grid::words(&ink, cert.common_name.as_str(), ink.strong).tooltip(format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 cert.sans.join(", "),
-                cert.serial
+                cert.serial,
+                cert.authority
             )),
             grid::words(&ink, cx.text(purpose_key(cert.template)), ink.body),
             grid::mono(&ink, cert.serial.as_str(), ink.body),
@@ -661,6 +743,9 @@ fn certificates(app: &App, cx: &Cx) -> El<App> {
                 }
             }),
         ];
+        if several {
+            cells.insert(3, grid::words(&ink, cert.authority.as_str(), ink.body));
+        }
         (cert.serial.clone(), cells)
     });
     table(app, cx, "protect-vault-certs", &cols, rows)
@@ -689,6 +774,9 @@ fn text_field(
     )
 }
 
+/// As wide as a dialog's fields, so that a long name is read whole.
+const CHOICE_W: f32 = 320.0;
+
 fn choice(
     cx: &Cx,
     st: &State,
@@ -713,6 +801,7 @@ fn choice(
                 set(&mut s.protect.vault.draft, i);
                 s.protect.vault.draft.menu = None;
             })
+            .max_w(CHOICE_W)
             .build(cx)
             .w_full(),
     )
@@ -767,7 +856,10 @@ pub(super) fn program_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
 
 pub(super) fn lend_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
     let d = &st.draft;
-    let programs = borrowers(st).iter().map(|p| p.name.clone()).collect();
+    let programs = borrowers(st)
+        .into_iter()
+        .map(|p| program_label(st, p))
+        .collect();
     let secrets = lendable(st).iter().map(|s| s.key.clone()).collect();
     ui::dialog("protect-vault-lend-dialog", cx.text("protect.vault.lend"))
         .field(choice(
@@ -862,6 +954,50 @@ pub(super) fn certificate_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
         )
         .on_dismiss(|s: &mut App, _| close(s))
         .build(cx)
+}
+
+/// Which CA's revocation list (`crl`), or else certificate, to save.
+pub(super) fn ca_file_dialog(cx: &Cx, st: &State, crl: bool) -> Vec<El<App>> {
+    let title = if crl {
+        "protect.vault.save_crl"
+    } else {
+        "protect.vault.save_ca"
+    };
+    let names = st.books.cas.iter().map(|ca| ca.name.clone()).collect();
+    ui::dialog("protect-vault-ca-file", cx.text(title))
+        .field(choice(
+            cx,
+            st,
+            ("protect-vault-ca-of", cx.text("protect.vault.ca")),
+            Menu::Authority,
+            (names, st.draft.authority),
+            |d, i| d.authority = i,
+        ))
+        .field(dialog_error(cx, st))
+        .primary_enabled(!st.busy)
+        .primary(cx.text("ui.save"), move |s: &mut App, act| {
+            pick_ca_file(s, act, crl);
+        })
+        .on_dismiss(|s: &mut App, _| close(s))
+        .build(cx)
+}
+
+pub(super) fn new_ca_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
+    let name = st.books.cas.first().map_or("", |ca| ca.name.as_str());
+    let words = |key| ui::text::body(cx.theme(), cx.format(key, &[("name", &name)])).w_full();
+    ui::dialog(
+        "protect-vault-ca-new-dialog",
+        cx.text("protect.vault.ca.new.title"),
+    )
+    .field(words("protect.vault.ca.new.body"))
+    .field(words("protect.vault.ca.new.leaked"))
+    .field(dialog_error(cx, st))
+    .primary_enabled(!st.busy)
+    .primary(cx.text("protect.vault.ca.new.ok"), |s: &mut App, _| {
+        new_ca(s)
+    })
+    .on_dismiss(|s: &mut App, _| close(s))
+    .build(cx)
 }
 
 pub(super) fn end_dialog(cx: &Cx, st: &State, ending: &Ending) -> Vec<El<App>> {

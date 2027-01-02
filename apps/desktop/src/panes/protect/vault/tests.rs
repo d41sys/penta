@@ -1038,6 +1038,18 @@ fn a_secret_is_lent_and_a_certificate_issued_and_both_are_taken_back() {
         lease.state(lease.issued_at_ms),
         protect::LeaseState::Revoked
     );
+    // Another value under the same name is not what was lent.
+    assert!(rt.press_key("protect-vault-lend"));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-lend-dialog-primary"));
+    settle(&mut rt);
+    add(&mut rt, "token", "another-value-5521");
+    let lease = rt.state().protect.vault.books.leases[0].clone();
+    assert_eq!(
+        lease.state(lease.issued_at_ms),
+        protect::LeaseState::SecretChanged
+    );
+    scene(&mut rt);
 
     assert!(rt.press_key("protect-vault-section:3"));
     settle(&mut rt);
@@ -1059,4 +1071,22 @@ fn a_secret_is_lent_and_a_certificate_issued_and_both_are_taken_back() {
             .unwrap()
             .contains("BEGIN X509 CRL")
     );
+
+    // A new CA issues from now on; the old one's list is still to be had, by choosing it.
+    rt.update(|app, _| app.protect.vault.dialog = Some(Dialog::NewCa));
+    scene(&mut rt);
+    assert!(rt.press_key("protect-vault-ca-new-dialog-primary"));
+    settle(&mut rt);
+    let cas = rt.state().protect.vault.books.cas.clone();
+    assert_eq!(cas.len(), 2);
+    assert!(cas[0].current && cas[0].name != cas[1].name);
+    let saved_of = |rt: &mut Runtime<App>, authority: usize| {
+        let file = temp.path().join(format!("ca-{authority}.crt"));
+        rt.update(|app, _| app.protect.vault.draft.authority = authority);
+        pick(rt, lists::CA_FILE, &file);
+        std::fs::read_to_string(&file).unwrap()
+    };
+    let old = std::fs::read_to_string(temp.path().join("penta-ca.crt")).unwrap();
+    assert_eq!(saved_of(&mut rt, 1), old);
+    assert_ne!(saved_of(&mut rt, 0), old);
 }

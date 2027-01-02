@@ -225,10 +225,12 @@ pub(super) fn books(
 ) -> Result<Books, Failure> {
     let sealed = SealedState::open(vault, &t.store, audit.clone());
     let (programs, leases) = LeaseBroker::open(sealed.clone())?.list()?;
+    let ca = PrivatePkiCa::new(sealed);
     Ok(Books {
         programs,
         leases,
-        certs: PrivatePkiCa::new(sealed).list()?,
+        certs: ca.list()?,
+        cas: ca.authorities()?,
         now_ms: u64::try_from(crate::host::now_ms()).unwrap_or(0),
     })
 }

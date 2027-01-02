@@ -240,6 +240,17 @@ pub struct SealedSecretRecord {
     pub integrity_mac: Option<String>,
 }
 
+impl SealedSecretRecord {
+    /// Which of its values may be used now, `None` once it is revoked. Each is sealed with a nonce
+    /// of its own, so the same words stored again are another value.
+    pub(crate) fn live_value(&self) -> Option<&str> {
+        self.versions
+            .iter()
+            .find(|v| !self.revoked && v.version == self.active_version)
+            .map(|v| v.nonce_b64.as_str())
+    }
+}
+
 /// Safe public summary of a secret record (guaranteed zero ciphertext and zero plaintext).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMetadataSummary {
@@ -1373,7 +1384,7 @@ pub(crate) fn normalize_secret_key(
     if !is_safe_segment(&clean_env) {
         return Err(ProtectVaultError::InvalidRef(
             env.to_string(),
-            "env must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "an environment has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     if !clean_folder.is_empty()
@@ -1383,13 +1394,13 @@ pub(crate) fn normalize_secret_key(
     {
         return Err(ProtectVaultError::InvalidRef(
             folder.to_string(),
-            "folder segments must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "each part of a folder has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     if !is_safe_segment(&clean_name) {
         return Err(ProtectVaultError::InvalidRef(
             name.to_string(),
-            "secret name must be 1..=48 lowercase alphanumerics, `_`, or `-`".to_string(),
+            "a name has 1 to 48 lowercase letters, digits, _ or -".to_string(),
         ));
     }
     let canonical = if clean_folder.is_empty() {

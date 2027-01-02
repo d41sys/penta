@@ -1226,6 +1226,19 @@ async fn a_certificate_is_written_for_its_owner_only_and_a_revoked_one_is_refuse
     let wrote = ws.protect("pki crl", &["--out", &crl]).await?;
     assert!(wrote.status.success(), "{}", stderr_str(&wrote));
     assert!(fs::read_to_string(&crl)?.contains("BEGIN X509 CRL"));
+
+    // A new CA is made only when that is said, and the old one's list can still be written.
+    let asked = ws.protect("pki new-ca", &[]).await?;
+    assert!(!asked.status.success());
+    let old = ws.json("pki list-cas", &[]).await?;
+    assert_eq!(old.as_array().map(Vec::len), Some(1));
+    let new = ws.json("pki new-ca", &["--yes"]).await?;
+    assert_ne!(new["name"], old[0]["name"]);
+    let name = old[0]["name"].as_str().ok_or("no name")?;
+    let wrote = ws
+        .protect("pki crl", &["--ca", name, "--out", &crl])
+        .await?;
+    assert!(wrote.status.success(), "{}", stderr_str(&wrote));
     Ok(())
 }
 

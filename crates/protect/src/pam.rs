@@ -3,6 +3,11 @@
 //! A program signs in to the proxy as a machine identity and may have a `{{vault:…}}` handle
 //! filled only while it holds a lease on that secret. [`LeaseBroker::check`] asks the workspace
 //! at each use, so a revocation from another window or command holds for the next request.
+//!
+//! A lease is for the value the secret had when it was lent ([`Lease::value_id`]). It ends with
+//! that value: when the secret is revoked, deleted, rolled back or given another one, whoever
+//! does it. Bringing the secret back, or adding another under its name, does not bring the lease
+//! back. What the secret's policy allows can change meanwhile and holds at once, either way.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::audit::{AuditDecision, now_ms};
 use crate::private_file::place;
 use crate::sealed::{SealedError, SealedState};
-use crate::vault::{SecretVault, canonicalize_lookup_key};
+use crate::vault::{SealedSecretRecord, SecretVault, canonicalize_lookup_key};
 
 /// Shortest and longest time a secret is lent for, in seconds.
 pub const MIN_LEASE_SECONDS: u64 = 30;
@@ -40,6 +45,8 @@ const CLOCK_SLACK_MS: u64 = 60_000;
 pub enum LeaseError {
     #[error("a machine identity needs a name of 1 to {MAX_NAME_CHARS} characters")]
     InvalidName,
+    #[error("there is a machine identity named '{0}' already: choose another name, or revoke it")]
+    NameInUse(String),
     #[error("there is no machine identity '{0}'")]
     IdentityNotFound(String),
     #[error("machine identity '{0}' has been revoked")]
@@ -48,6 +55,8 @@ pub enum LeaseError {
     LeaseNotFound(String),
     #[error("the vault holds no secret '{0}' that can be lent")]
     SecretNotFound(String),
+    #[error("the secret '{0}' was changed elsewhere: lock the vault, unlock it and lend it again")]
+    SecretChanged(String),
     #[error("a lease lasts {MIN_LEASE_SECONDS} seconds to 24 hours, not {0} seconds")]
     InvalidDuration(u64),
     #[error("the credentials could not be written: {0}")]
@@ -67,6 +76,12 @@ pub enum LeaseRefusal {
         "the lease of machine identity '{0}' was ended because this computer's clock was set back"
     )]
     ClockSetBack(String),
+    #[error(
+        "the lease of machine identity '{0}' has ended: the secret was revoked, deleted or given another value"
+    )]
+    SecretChanged(String),
+    #[error("the lease of machine identity '{0}' was ended because a backup was restored")]
+    Restored(String),
     #[error("the lease of machine identity '{0}' has been revoked")]
     Revoked(String),
     #[error("machine identity '{0}' has no lease on it")]
@@ -96,6 +111,10 @@ pub enum LeaseState {
     Expired,
     /// The clock was set back while it ran, so nobody can say how much of it is left.
     ClockSetBack,
+    /// The secret was revoked, deleted or given another value.
+    SecretChanged,
+    /// A backup or an archive was restored: it may have been revoked since that was made.
+    Restored,
     Revoked,
 }
 
@@ -107,6 +126,9 @@ pub struct Lease {
     pub secret_key: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    /// Which value of the secret is lent. One lent before this was kept is over.
+    #[serde(default)]
+    value_id: String,
     /// How it ended, once that was noticed; ask [`Lease::state`], which also reads the clock.
     ended: Option<LeaseState>,
 }
@@ -156,6 +178,9 @@ struct Book {
     /// How often the clock turned out to be set back, and `seen_ms` began anew.
     #[serde(default)]
     set_back: u64,
+    /// [`domain::WorkspaceStore::restored_copy`] when the leases were last looked at.
+    #[serde(default)]
+    restored: String,
 }
 
 impl Book {
@@ -206,7 +231,33 @@ impl LeaseBroker {
     }
 
     /// Bring `book` to this moment: its leases that are over are ended, and given back.
-    fn settle(&self, book: &mut Book) -> Vec<Lease> {
+    fn settle(&self, book: &mut Book) -> Result<Vec<Lease>, SealedError> {
+        let mut ended = self.settle_clock(book);
+        let restored = self.store().restored_copy()?;
+        for lease in book.leases.iter_mut().filter(|lease| lease.ended.is_none()) {
+            lease.ended = if book.restored != restored {
+                Some(LeaseState::Restored)
+            } else if self.live_value(&lease.secret_key)?.as_deref() != Some(&*lease.value_id) {
+                Some(LeaseState::SecretChanged)
+            } else {
+                continue;
+            };
+            ended.push(lease.clone());
+        }
+        book.restored = restored;
+        Ok(ended)
+    }
+
+    /// Which value of the secret `key` may be used, as it is stored now. Whoever fills the secret
+    /// in checks the row itself against the vault's key.
+    fn live_value(&self, key: &str) -> Result<Option<String>, SealedError> {
+        let row = self.store().vault_secret_row(key)?;
+        Ok(row
+            .and_then(|row| serde_json::from_str(&row.sealed_record_json).ok())
+            .and_then(|rec: SealedSecretRecord| rec.live_value().map(str::to_string)))
+    }
+
+    fn settle_clock(&self, book: &mut Book) -> Vec<Lease> {
         let now_ms = now_ms();
         let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
         if book.identities.is_empty() {
@@ -256,7 +307,7 @@ impl LeaseBroker {
     /// The stored leases cannot be opened.
     pub fn list(&self) -> Result<(Vec<MachineIdentity>, Vec<Lease>), LeaseError> {
         let mut book: Book = self.state.read(DOCUMENT)?;
-        self.settle(&mut book);
+        self.settle(&mut book)?;
         let mut identities: Vec<_> = book.identities.into_values().map(|s| s.identity).collect();
         identities.sort_by_key(|i| std::cmp::Reverse(i.created_at_ms));
         let mut leases = book.leases;
@@ -267,7 +318,8 @@ impl LeaseBroker {
     /// Make an identity. Its secret is given here once and only its hash is kept.
     ///
     /// # Errors
-    /// The name cannot be used, or the identity not stored.
+    /// The name cannot be used or is that of another one that is not revoked, or the identity is
+    /// not stored.
     pub fn register(&self, name: &str) -> Result<(MachineIdentity, Zeroizing<String>), LeaseError> {
         let name = name.trim();
         if name.is_empty()
@@ -286,6 +338,13 @@ impl LeaseBroker {
             revoked_at_ms: None,
         };
         self.state.update(DOCUMENT, |book: &mut Book| {
+            let same = |s: &StoredIdentity| {
+                s.identity.revoked_at_ms.is_none()
+                    && s.identity.name.to_lowercase() == name.to_lowercase()
+            };
+            if book.identities.values().any(same) {
+                return Err(LeaseError::NameInUse(name.to_string()));
+            }
             book.identities.insert(
                 identity.client_id.clone(),
                 StoredIdentity {
@@ -377,7 +436,8 @@ impl LeaseBroker {
     /// (hosts, methods, paths) holds on top.
     ///
     /// # Errors
-    /// There is no such identity or secret, or the time is out of range.
+    /// There is no such identity, the secret is not stored as `vault` holds it, or the time is out
+    /// of range.
     pub fn grant(
         &self,
         vault: &SecretVault,
@@ -389,14 +449,21 @@ impl LeaseBroker {
             return Err(LeaseError::InvalidDuration(seconds));
         }
         let secret_key = canonicalize_lookup_key(secret_key);
-        if vault.get_record(&secret_key).is_none_or(|rec| rec.revoked) {
+        let Some(value_id) = vault
+            .get_record(&secret_key)
+            .and_then(|rec| rec.live_value())
+        else {
             return Err(LeaseError::SecretNotFound(secret_key));
-        }
+        };
         let (lease, ended) = self.state.update(DOCUMENT, |book: &mut Book| {
             if book.identity(client_id)?.revoked_at_ms.is_some() {
                 return Err(LeaseError::IdentityRevoked(client_id.to_string()));
             }
-            let ended = self.settle(book);
+            let ended = self.settle(book)?;
+            // Not a value the person who lends it has not seen.
+            if self.live_value(&secret_key)?.as_deref() != Some(value_id) {
+                return Err(LeaseError::SecretChanged(secret_key.clone()));
+            }
             let now = now_ms();
             let lease = Lease {
                 lease_id: format!("lease_{}", random_id()),
@@ -404,6 +471,7 @@ impl LeaseBroker {
                 secret_key: secret_key.clone(),
                 issued_at_ms: now,
                 expires_at_ms: now.saturating_add(seconds * 1_000),
+                value_id: value_id.to_string(),
                 ended: None,
             };
             book.leases.push(lease.clone());
@@ -448,7 +516,7 @@ impl LeaseBroker {
     fn current(&self) -> Result<(Book, Result<(), LeaseError>), SealedError> {
         let mut book: Book = self.state.read(DOCUMENT)?;
         let (seen_ms, set_back) = (book.seen_ms, book.set_back);
-        let ended = self.settle(&mut book);
+        let ended = self.settle(&mut book)?;
         let changed = !ended.is_empty()
             || book.set_back != set_back
             || book.seen_ms >= seen_ms.saturating_add(TIME_KEPT_EVERY_MS);
@@ -456,7 +524,7 @@ impl LeaseBroker {
             return Ok((book, Ok(())));
         }
         let stored = self.state.update(DOCUMENT, |book: &mut Book| {
-            let ended = self.settle(book);
+            let ended = self.settle(book)?;
             book.drop_old_ended();
             Ok::<_, LeaseError>(ended)
         });
@@ -474,10 +542,13 @@ impl LeaseBroker {
 
     fn record_ended(&self, ended: &[Lease]) {
         for lease in ended {
-            let why = if lease.ended == Some(LeaseState::ClockSetBack) {
-                "was ended: this computer's clock was set back"
-            } else {
-                "ran out"
+            let why = match lease.ended {
+                Some(LeaseState::ClockSetBack) => "was ended: this computer's clock was set back",
+                Some(LeaseState::SecretChanged) => {
+                    "was ended: the secret was revoked, deleted or given another value"
+                }
+                Some(LeaseState::Restored) => "was ended: a backup was restored",
+                _ => "ran out",
             };
             self.record(
                 "lease_expired",
@@ -513,6 +584,8 @@ impl LeaseBroker {
         Err(match last {
             Some(LeaseState::Expired) => LeaseRefusal::Expired(who),
             Some(LeaseState::ClockSetBack) => LeaseRefusal::ClockSetBack(who),
+            Some(LeaseState::SecretChanged) => LeaseRefusal::SecretChanged(who),
+            Some(LeaseState::Restored) => LeaseRefusal::Restored(who),
             Some(_) => LeaseRefusal::Revoked(who),
             None => LeaseRefusal::NoLease(who),
         })
@@ -576,6 +649,7 @@ mod tests {
         let store = domain::WorkspaceStore::open_in_memory()?;
         let mut vault = SecretVault::from_master_key([3_u8; 32]);
         vault.put_secret("prod", "", "token", "value", AccessBundle::deny_all())?;
+        vault.save_to_store(&store)?;
         let open = || {
             LeaseBroker::open(SealedState::open(
                 &vault,
@@ -586,6 +660,11 @@ mod tests {
         let leases = open()?;
         let (ci, secret) = leases.register("CI runner")?;
         let (other, _) = leases.register("other")?;
+        // Two of one name could not be told apart where a secret is lent.
+        assert!(matches!(
+            leases.register(" ci Runner"),
+            Err(LeaseError::NameInUse(_))
+        ));
         assert!(leases.authenticate(&ci.client_id, &secret)?);
         assert!(!leases.authenticate(&other.client_id, &secret)?);
 
@@ -626,6 +705,85 @@ mod tests {
             leases.grant(&vault, &ci.client_id, "prod/token", 60),
             Err(LeaseError::IdentityRevoked(_))
         ));
+        leases.register("CI runner")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_lease_ends_with_the_value_it_was_given_for() -> Result<(), Box<dyn std::error::Error>> {
+        const KEY: &str = "prod/key";
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("workspace.sqlite");
+        let store = domain::WorkspaceStore::open(&db)?;
+        let mut vault = SecretVault::from_master_key([3_u8; 32]);
+        let put = |vault: &mut SecretVault, value: &str| {
+            vault.put_secret_reviving_with_audit(
+                "prod",
+                "",
+                "key",
+                value,
+                AccessBundle::deny_all(),
+                None,
+            )?;
+            vault.save_record(KEY, &store)
+        };
+        let open = |vault: &SecretVault, store: &domain::WorkspaceStore| {
+            LeaseBroker::open(SealedState::open(vault, store, ProtectionAuditLog::new()))
+        };
+        put(&mut vault, "one")?;
+        let leases = open(&vault, &store)?;
+        let (program, _) = leases.register("runner")?;
+        let id = program.client_id;
+        let over = |leases: &LeaseBroker| {
+            matches!(leases.check(&id, KEY), Err(LeaseRefusal::SecretChanged(_)))
+        };
+
+        // What the policy allows may change; the value is still the one that was lent.
+        leases.grant(&vault, &id, KEY, 86_400)?;
+        vault.update_bundle(
+            KEY,
+            AccessBundle::for_http(vec!["a.test".into()], vec!["GET".into()], vec![]),
+        )?;
+        vault.save_record(KEY, &store)?;
+        leases.check(&id, KEY)?;
+
+        put(&mut vault, "two")?;
+        assert!(over(&leases), "another value");
+
+        // Nobody looks at the lease between the two steps.
+        leases.grant(&vault, &id, KEY, 86_400)?;
+        vault.revoke_secret(KEY)?;
+        vault.save_record(KEY, &store)?;
+        put(&mut vault, "two")?;
+        assert!(over(&leases), "revoked and restored");
+
+        leases.grant(&vault, &id, KEY, 86_400)?;
+        vault.remove_secret(KEY, &store)?;
+        put(&mut vault, "two")?;
+        assert!(over(&leases), "deleted and added again");
+
+        let stale = vault.clone();
+        put(&mut vault, "three")?;
+        assert!(matches!(
+            leases.grant(&stale, &id, KEY, 60),
+            Err(LeaseError::SecretChanged(_))
+        ));
+
+        // A backup holds the lease as it was before it was revoked.
+        let lease = leases.grant(&vault, &id, KEY, 86_400)?;
+        let backup = domain::back_up(&db, 5)?;
+        leases.revoke_lease(&lease.lease_id)?;
+        drop(leases);
+        drop(store);
+        domain::restore_backup(&db, &backup.path)?;
+        let store = domain::WorkspaceStore::open(&db)?;
+        let leases = open(&vault, &store)?;
+        assert!(matches!(
+            leases.check(&id, KEY),
+            Err(LeaseRefusal::Restored(_))
+        ));
+        leases.grant(&vault, &id, KEY, 60)?;
+        leases.check(&id, KEY)?;
         Ok(())
     }
 }

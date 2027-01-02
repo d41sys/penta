@@ -393,7 +393,8 @@ pub(crate) fn identity(action: IdentityCommands) -> Result<(), String> {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum LeaseCommands {
-    /// Lend one vault secret to a machine identity for a limited time.
+    /// Lend one vault secret to a machine identity for a limited time. The lease ends at once when
+    /// the secret is revoked, deleted or given another value, or a backup is restored.
     Grant {
         #[command(flatten)]
         at: VaultAt,
@@ -406,7 +407,7 @@ pub(crate) enum LeaseCommands {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=1440))]
         minutes: u64,
     },
-    /// List the leases, and whether each is active, expired, revoked or ended by a clock set back.
+    /// List the leases and how each ended: run out, revoked, or with the value it was for.
     List {
         #[command(flatten)]
         at: VaultAt,
@@ -528,10 +529,13 @@ pub(crate) enum PkiCommands {
         #[arg(long, value_enum, default_value = "unspecified")]
         reason: RevokeWhy,
     },
-    /// Write the signed list of revoked certificates (PEM).
+    /// Write the signed list of revoked certificates of one CA (PEM).
     Crl {
         #[command(flatten)]
         at: VaultAt,
+        /// Name or id of an earlier CA, as `list-cas` prints it; the current one when not given.
+        #[arg(long)]
+        ca: Option<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -539,10 +543,26 @@ pub(crate) enum PkiCommands {
     Ca {
         #[command(flatten)]
         at: VaultAt,
+        /// Name or id of an earlier CA, as `list-cas` prints it; the current one when not given.
+        #[arg(long)]
+        ca: Option<String>,
         #[arg(long)]
         out: PathBuf,
     },
-    /// Check that this CA issued a certificate and that it is neither expired nor revoked.
+    /// List the workspace's private CAs: the one that issues now, then earlier ones.
+    ListCas {
+        #[command(flatten)]
+        at: VaultAt,
+    },
+    /// Make a new CA that issues from now on: when the key of the one you have leaked, or it ends.
+    NewCa {
+        #[command(flatten)]
+        at: VaultAt,
+        /// Make it. Without this only what would happen is said.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Check that a CA of this workspace issued a certificate and that it is neither expired nor revoked.
     Verify {
         #[command(flatten)]
         at: VaultAt,
@@ -559,6 +579,8 @@ impl PkiCommands {
             | Self::Revoke { at, .. }
             | Self::Crl { at, .. }
             | Self::Ca { at, .. }
+            | Self::ListCas { at }
+            | Self::NewCa { at, .. }
             | Self::Verify { at, .. } => at.workspace(),
         }
     }
@@ -568,6 +590,7 @@ fn cert_json(cert: &protect::IssuedCertRecord) -> Value {
     let state: CertState = cert.state(now_ms());
     json!({
         "serial": cert.serial,
+        "ca": cert.authority,
         "common_name": cert.common_name,
         "sans": cert.sans,
         "template": cert.template,
@@ -617,14 +640,32 @@ pub(crate) fn pki(action: PkiCommands) -> Result<(), String> {
                 &open(&at)?.revoke(&serial, reason).map_err(failed)?,
             ))
         }
-        PkiCommands::Crl { at, out } => {
+        PkiCommands::Crl { at, ca, out } => {
             refuse_unwritable(&out)?;
-            let crl = open(&at)?.signed_crl().map_err(failed)?;
+            let crl = open(&at)?.signed_crl(ca.as_deref()).map_err(failed)?;
             write_out(&out, crl.as_bytes())
         }
-        PkiCommands::Ca { at, out } => {
-            let pem = open(&at)?.ca_cert_pem().map_err(failed)?;
+        PkiCommands::Ca { at, ca, out } => {
+            let pem = open(&at)?.ca_cert_pem(ca.as_deref()).map_err(failed)?;
             write_out(&out, pem.as_bytes())
+        }
+        PkiCommands::ListCas { at } => print_json(&open(&at)?.authorities().map_err(failed)?),
+        PkiCommands::NewCa { at, yes: false } => {
+            let cas = open(&at)?.authorities().map_err(failed)?;
+            let Some(ca) = cas.first() else {
+                return Err(failed(protect::PkiError::NoAuthority));
+            };
+            Err(format!(
+                "nothing was done. A new CA would issue every certificate from now on, and whoever \
+                 checks them needs its certificate. Certificates of '{}' stay good wherever it is \
+                 trusted, until they end: if its key leaked, take it out of everything that trusts \
+                 it, because a revocation list cannot stop certificates made with that key. Run \
+                 this again with --yes to make the new CA",
+                ca.name
+            ))
+        }
+        PkiCommands::NewCa { at, yes: true } => {
+            print_json(&open(&at)?.replace_authority().map_err(failed)?)
         }
         PkiCommands::Verify { at, cert } => {
             let pem = read_bounded_utf8_file(&cert, 1024 * 1024)?;

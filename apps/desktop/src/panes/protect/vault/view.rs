@@ -588,6 +588,8 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
         Some(Dialog::Program) => lists::program_dialog(cx, st),
         Some(Dialog::Lend) => lists::lend_dialog(cx, st),
         Some(Dialog::Certificate) => lists::certificate_dialog(cx, st),
+        Some(Dialog::CaFile { crl }) => lists::ca_file_dialog(cx, st, *crl),
+        Some(Dialog::NewCa) => lists::new_ca_dialog(cx, st),
         Some(Dialog::End(ending)) => lists::end_dialog(cx, st, ending),
         Some(Dialog::Add) => {
             let field = |key: &str,
@@ -694,8 +696,9 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .find(|r| &r.key == key)
                 .map_or_else(|| key.clone(), |r| r.name.clone());
+            let lent = lists::lent(st, key);
             let key = key.clone();
-            ui::dialog(
+            let mut dialog = ui::dialog(
                 "protect-vault-delete",
                 cx.text("protect.vault.delete.title"),
             )
@@ -711,14 +714,20 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ),
                 )
                 .w_full(),
-            )
-            .danger(true)
-            .primary_enabled(!st.busy)
-            .primary(cx.text("ui.delete"), move |s: &mut App, _| {
-                super::delete_secret(s, &key)
-            })
-            .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
-            .build(cx)
+            );
+            if lent {
+                dialog = dialog.field(
+                    ui::text::body(cx.theme(), cx.text("protect.vault.delete.lent")).w_full(),
+                );
+            }
+            dialog
+                .danger(true)
+                .primary_enabled(!st.busy)
+                .primary(cx.text("ui.delete"), move |s: &mut App, _| {
+                    super::delete_secret(s, &key)
+                })
+                .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
+                .build(cx)
         }
     }
 }

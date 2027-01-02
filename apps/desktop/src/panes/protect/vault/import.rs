@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::io;
 use super::view::dialog_error;
-use super::{State as Vault, adopt, begin, lists, work};
+use super::{State as Vault, adopt, begin, lists, with_ended, work};
 use crate::App;
 use ui::{self, form, space};
 
@@ -123,17 +123,19 @@ fn store(app: &mut App) {
             let (mut vault, bad) = io::fresh(&target, &master, &audit)?;
             let stored = secrets.store(&mut vault, &AccessBundle::deny_all())?;
             io::save_all(&target, &vault, &audit)?;
-            Ok((vault, bad, stored))
+            let books = io::books(&target, &vault, &audit).ok();
+            Ok((vault, bad, books, stored))
         },
-        |app, (vault, bad, stored)| {
+        |app, (vault, bad, books, stored)| {
             close(app);
             let count = stored.len();
-            adopt(app, vault, bad, stored.into_iter().next());
+            let ended = adopt(app, vault, bad, books, stored.into_iter().next());
             let words = app.plural(
                 "protect.vault.import.done",
                 count as f64,
                 &[("count", &count)],
             );
+            let words = with_ended(app, words, ended);
             app.toast(Tone::Success, words);
         },
     );

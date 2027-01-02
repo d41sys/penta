@@ -602,6 +602,7 @@ async fn a_phone_gets_saved_sessions_and_vault_values_only_when_let() -> TestRes
         ),
     )?;
     let store = WorkspaceStore::open_in_memory()?;
+    vault.save_to_store(&store)?;
     let leases = LeaseBroker::open(SealedState::open(&vault, &store, ProtectionAuditLog::new()))?;
     let (program, secret) = leases.register("runner")?;
     leases.grant(&vault, &program.client_id, "e/api/key", 60)?;

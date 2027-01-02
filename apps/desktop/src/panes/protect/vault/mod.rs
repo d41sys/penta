@@ -178,6 +178,11 @@ pub(super) enum Dialog {
     Program,
     Lend,
     Certificate,
+    /// Which of several CAs a revocation list, or else a CA certificate, is saved of.
+    CaFile {
+        crl: bool,
+    },
+    NewCa,
     End(lists::Ending),
 }
 
@@ -733,19 +738,30 @@ pub(super) fn leave(app: &mut App) {
     app.protect.vault.hide();
 }
 
-/// The step wrote the store and the new vault is what is stored: the screen follows it.
-fn adopt(app: &mut App, vault: SecretVault, bad: Vec<String>, select: Option<String>) {
+/// The step wrote the store and the new vault is what is stored: the screen follows it. `books`
+/// are the lists as the change left them; whether it ended a lease.
+fn adopt(
+    app: &mut App,
+    vault: SecretVault,
+    bad: Vec<String>,
+    books: Option<lists::Books>,
+    select: Option<String>,
+) -> bool {
     let v = &mut app.protect.vault;
     if v.phase != Phase::Unlocked {
         // Locked while the step ran: the vault it made is dropped, not put back.
-        return;
+        return false;
     }
     v.secrets = rows_of(&vault, &bad);
     let key = v.open.as_ref().map(|o| o.key.clone());
     let Some(key) = key else {
-        return;
+        return false;
     };
     v.open = Some(Open { vault, key });
+    let ended = books.is_some_and(|books| {
+        let before = std::mem::replace(&mut v.books, books);
+        v.books.changed_secrets() > before.changed_secrets()
+    });
     if let Some(key) = select {
         v.selected = Some(key);
     }
@@ -754,6 +770,16 @@ fn adopt(app: &mut App, vault: SecretVault, bad: Vec<String>, select: Option<Str
     }
     v.policy_for = None;
     v.follow_selection();
+    ended
+}
+
+/// `words`, with one on the leases that the change `ended`.
+fn with_ended(app: &App, words: String, ended: bool) -> String {
+    if ended {
+        format!("{words} {}", app.text("protect.vault.leases_ended"))
+    } else {
+        words
+    }
 }
 
 /// Seals the secret the Add dialog holds (a new one, or a new version of one that is there).
@@ -811,15 +837,17 @@ pub(super) fn add_secret(app: &mut App) {
                 Some((ACTOR, &audit)),
             )?;
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            Ok(Ok((vault, bad, summary.canonical_key)))
+            let books = io::books(&target, &vault, &audit).ok();
+            Ok(Ok((vault, bad, books, summary.canonical_key)))
         },
         |app, stored| match stored {
-            Ok((vault, bad, key)) => {
+            Ok((vault, bad, books, key)) => {
                 app.protect.vault.add = AddDraft::default();
                 app.protect.vault.dialog = None;
                 app.protect.vault.hide();
-                adopt(app, vault, bad, Some(key));
-                app.toast(Tone::Success, app.text("protect.vault.saved"));
+                let ended = adopt(app, vault, bad, books, Some(key));
+                let words = with_ended(app, app.text("protect.vault.saved"), ended);
+                app.toast(Tone::Success, words);
             }
             Err(key) => app.protect.vault.dialog = Some(Dialog::Restore(key)),
         },
@@ -939,7 +967,7 @@ pub(super) fn save_policy(app: &mut App) {
             Ok((vault, bad, key))
         },
         |app, (vault, bad, key)| {
-            adopt(app, vault, bad, Some(key));
+            adopt(app, vault, bad, None, Some(key));
             app.toast(Tone::Success, app.text("protect.vault.policy_saved"));
         },
     );
@@ -966,10 +994,11 @@ pub(super) fn delete_secret(app: &mut App, key: &str) {
             let (mut vault, mut bad) = io::fresh(&target, &master, &audit)?;
             io::remove(&target, &mut vault, &key, &audit)?;
             bad.retain(|k| *k != key);
-            Ok((vault, bad))
+            let books = io::books(&target, &vault, &audit).ok();
+            Ok((vault, bad, books))
         },
-        |app, (vault, bad)| {
-            adopt(app, vault, bad, None);
+        |app, (vault, bad, books)| {
+            adopt(app, vault, bad, books, None);
             app.toast(Tone::Success, app.text("protect.vault.deleted"));
         },
     );
@@ -1017,12 +1046,13 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
             )?;
             // The key the vault holds it under, not the one the dialog was given.
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
-            Ok((vault, bad, summary.canonical_key))
+            let books = io::books(&target, &vault, &audit).ok();
+            Ok((vault, bad, books, summary.canonical_key))
         },
-        |app, (vault, bad, key)| {
+        |app, (vault, bad, books, key)| {
             app.protect.vault.dialog = None;
             app.protect.vault.add = AddDraft::default();
-            adopt(app, vault, bad, Some(key));
+            adopt(app, vault, bad, books, Some(key));
             app.toast(Tone::Success, app.text("protect.vault.restored"));
         },
     );

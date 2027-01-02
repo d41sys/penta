@@ -897,7 +897,7 @@ enum VaultCommands {
         #[arg(long = "max-uses")]
         max_uses: Option<u64>,
     },
-    /// Rotate an existing secret to a new version while preserving its AccessBundle.
+    /// Rotate an existing secret to a new version while preserving its AccessBundle. Its leases end.
     Rotate {
         #[arg(long)]
         workspace: PathBuf,
@@ -927,7 +927,8 @@ enum VaultCommands {
         #[arg(long)]
         version: u32,
     },
-    /// Immediately revoke an existing secret so future broker injections fail closed.
+    /// Immediately revoke an existing secret so future broker injections fail closed. Its leases
+    /// end, and restoring it does not bring them back.
     Revoke {
         #[arg(long)]
         workspace: PathBuf,

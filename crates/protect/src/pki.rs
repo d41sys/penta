@@ -3,6 +3,9 @@
 //!
 //! The authority is made with its first certificate and kept sealed. A certificate's own private
 //! key is handed out once, at issue, and never kept.
+//!
+//! A new authority takes the place of one whose key leaked or that has run out. The one before
+//! signs no more certificates, but its own stay listed and it still signs its revocation list.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -22,6 +25,8 @@ use crate::audit::AuditDecision;
 use crate::sealed::{SealedError, SealedState};
 
 const DOCUMENT: &str = "private certificate authority";
+/// What the name of an authority begins with; a short id of its own follows, so that two are told
+/// apart. The first ones had none.
 const CA_NAME: &str = "Penta Private CA";
 /// How long the authority is valid: 5 years.
 pub const ROOT_CA_LIFETIME_DAYS: i64 = 365 * 5;
@@ -39,8 +44,10 @@ pub enum PkiError {
     Rcgen(#[from] rcgen::Error),
     #[error("there is no private CA in this workspace yet: issue a certificate first")]
     NoAuthority,
-    #[error("the private CA has expired")]
+    #[error("the private CA has expired: make a new one")]
     AuthorityExpired,
+    #[error("there is no private CA '{0}' in this workspace")]
+    UnknownAuthority(String),
     #[error("there is no certificate '{0}'")]
     CertNotFound(String),
     #[error("a certificate needs a name, without control characters")]
@@ -108,6 +115,9 @@ pub enum CertState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuedCertRecord {
     pub serial: String,
+    /// The name of the authority that issued it.
+    #[serde(default = "first_name")]
+    pub authority: String,
     serial_number: u64,
     pub common_name: String,
     pub sans: Vec<String>,
@@ -164,41 +174,91 @@ impl std::fmt::Debug for IssuedCertBundle {
     }
 }
 
+/// A private CA of the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaInfo {
+    pub name: String,
+    /// Whether new certificates come from it.
+    pub current: bool,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+fn first_name() -> String {
+    CA_NAME.to_string()
+}
+
 /// The private key of the authority, in PEM.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct AuthorityKey(String);
 
 #[derive(Serialize, Deserialize)]
 struct Authority {
+    #[serde(default = "first_name")]
+    name: String,
     key_pem: AuthorityKey,
     cert_pem: String,
     not_before_s: i64,
     not_after_s: i64,
     crl_number: u64,
     issued: BTreeMap<String, IssuedCertRecord>,
+    /// Those it took the place of, newest first. Each holds none itself.
+    #[serde(default)]
+    earlier: Vec<Authority>,
 }
 
 impl Authority {
     fn create() -> Result<Self, PkiError> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let end = now + ROOT_CA_LIFETIME_DAYS * 86_400;
+        let name = format!("{CA_NAME} {:08X}", rand::random::<u32>());
         let key = KeyPair::generate()?;
-        let cert = root_params(now, end)?.self_signed(&key)?;
+        let cert = root_params(&name, now, end)?.self_signed(&key)?;
         Ok(Self {
+            name,
             key_pem: AuthorityKey(key.serialize_pem()),
             cert_pem: cert.pem(),
             not_before_s: now,
             not_after_s: end,
             crl_number: 0,
             issued: BTreeMap::new(),
+            earlier: Vec::new(),
         })
+    }
+
+    /// This authority, then those before it.
+    fn all(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.earlier)
+    }
+
+    /// The one named `name`, in full or by its id alone; this one when none is named.
+    fn named(&mut self, name: Option<&str>) -> Result<&mut Self, PkiError> {
+        let Some(name) = name.map(str::trim) else {
+            return Ok(self);
+        };
+        let is = |ca: &Self| {
+            ca.name.eq_ignore_ascii_case(name)
+                || ca
+                    .name
+                    .strip_prefix(CA_NAME)
+                    .map(str::trim_start)
+                    .is_some_and(|id| !id.is_empty() && id.eq_ignore_ascii_case(name))
+        };
+        if is(self) {
+            return Ok(self);
+        }
+        self.earlier
+            .iter_mut()
+            .find(|ca| is(ca))
+            .ok_or_else(|| PkiError::UnknownAuthority(name.to_string()))
     }
 
     /// What signs: the key, and a certificate with the same name and key as the stored one.
     /// What is handed out as the CA's certificate is always the stored one.
     fn signer(&self) -> Result<(Certificate, KeyPair), PkiError> {
         let key = KeyPair::from_pem(&self.key_pem.0)?;
-        let cert = root_params(self.not_before_s, self.not_after_s)?.self_signed(&key)?;
+        let cert =
+            root_params(&self.name, self.not_before_s, self.not_after_s)?.self_signed(&key)?;
         Ok((cert, key))
     }
 
@@ -235,7 +295,11 @@ impl Authority {
 }
 
 /// A root that signs only end certificates: path length 0 (RFC 5280 §4.2.1.9).
-fn root_params(not_before_s: i64, not_after_s: i64) -> Result<CertificateParams, PkiError> {
+fn root_params(
+    name: &str,
+    not_before_s: i64,
+    not_after_s: i64,
+) -> Result<CertificateParams, PkiError> {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.not_before = at_seconds(not_before_s)?;
@@ -245,7 +309,7 @@ fn root_params(not_before_s: i64, not_after_s: i64) -> Result<CertificateParams,
         KeyUsagePurpose::CrlSign,
         KeyUsagePurpose::DigitalSignature,
     ];
-    params.distinguished_name.push(DnType::CommonName, CA_NAME);
+    params.distinguished_name.push(DnType::CommonName, name);
     params
         .distinguished_name
         .push(DnType::OrganizationName, "Penta");
@@ -272,28 +336,82 @@ impl PrivatePkiCa {
         Self { state }
     }
 
-    /// Every certificate issued, newest first.
+    /// Every certificate issued, by earlier authorities too, newest first.
     ///
     /// # Errors
     /// The stored authority cannot be opened.
     pub fn list(&self) -> Result<Vec<IssuedCertRecord>, PkiError> {
         let authority: Option<Authority> = self.state.read(DOCUMENT)?;
         let mut issued: Vec<_> = authority
-            .map(|a| a.issued.into_values().collect())
-            .unwrap_or_default();
+            .iter()
+            .flat_map(Authority::all)
+            .flat_map(|a| a.issued.values().cloned())
+            .collect();
         issued.sort_by_key(|cert: &IssuedCertRecord| std::cmp::Reverse(cert.issued_at_ms));
         Ok(issued)
     }
 
-    /// The authority's certificate, for what is to trust it.
+    /// The authorities of this workspace: the current one, then those before it.
     ///
     /// # Errors
-    /// There is none yet.
-    pub fn ca_cert_pem(&self) -> Result<String, PkiError> {
-        self.state
+    /// The stored authority cannot be opened.
+    pub fn authorities(&self) -> Result<Vec<CaInfo>, PkiError> {
+        let current: Option<Authority> = self.state.read(DOCUMENT)?;
+        let ms = |seconds: i64| u64::try_from(seconds).unwrap_or(0).saturating_mul(1_000);
+        Ok(current
+            .iter()
+            .flat_map(Authority::all)
+            .enumerate()
+            .map(|(i, ca)| CaInfo {
+                name: ca.name.clone(),
+                current: i == 0,
+                created_at_ms: ms(ca.not_before_s),
+                expires_at_ms: ms(ca.not_after_s),
+            })
+            .collect())
+    }
+
+    /// Make a new authority, which issues from now on. Certificates of the one before stay as
+    /// they are: they are good wherever it is trusted, until they end or are revoked.
+    ///
+    /// # Errors
+    /// There is none to take the place of, or the new one cannot be stored.
+    pub fn replace_authority(&self) -> Result<CaInfo, PkiError> {
+        let (old, new) = self
+            .state
+            .update(DOCUMENT, |stored: &mut Option<Authority>| {
+                let mut old = stored.take().ok_or(PkiError::NoAuthority)?;
+                let mut new = Authority::create()?;
+                let names = (old.name.clone(), new.name.clone());
+                let before = std::mem::take(&mut old.earlier);
+                new.earlier = std::iter::once(old).chain(before).collect();
+                *stored = Some(new);
+                Ok::<_, PkiError>(names)
+            })?;
+        self.state.record(
+            "pki",
+            "replace_ca",
+            &new,
+            AuditDecision::Rotated,
+            format!("Took the place of '{old}'"),
+        );
+        self.authorities()?
+            .into_iter()
+            .find(|ca| ca.name == new)
+            .ok_or(PkiError::UnknownAuthority(new))
+    }
+
+    /// The certificate of the authority `ca`, for what is to trust it; of the current one when
+    /// none is named.
+    ///
+    /// # Errors
+    /// There is no such authority.
+    pub fn ca_cert_pem(&self, ca: Option<&str>) -> Result<String, PkiError> {
+        let mut current = self
+            .state
             .read::<Option<Authority>>(DOCUMENT)?
-            .map(|authority| authority.cert_pem)
-            .ok_or(PkiError::NoAuthority)
+            .ok_or(PkiError::NoAuthority)?;
+        Ok(current.named(ca)?.cert_pem.clone())
     }
 
     /// [`Self::issue`], with the certificate, its key and the authority's certificate written to
@@ -315,7 +433,10 @@ impl PrivatePkiCa {
         match root.read_bytes(authority, MAX_CA_CERT_BYTES) {
             Err(policy::FsConfinementError::Io(why))
                 if why.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(held) if self.ca_cert_pem().is_ok_and(|ours| ours.as_bytes() == held) => {}
+            Ok(held)
+                if self
+                    .ca_cert_pem(None)
+                    .is_ok_and(|ours| ours.as_bytes() == held) => {}
             _ => return Err(PkiError::OtherAuthority(folder.join(authority))),
         }
         let issued = self.issue(common_name, sans, template, ttl_hours)?;
@@ -379,6 +500,8 @@ impl PrivatePkiCa {
                 let mut params = CertificateParams::new(sans.clone())?;
                 params.serial_number = Some(SerialNumber::from(serial_number));
                 params.is_ca = IsCa::ExplicitNoCa;
+                // Names the key that signed it: two authorities differ in that for certain.
+                params.use_authority_key_identifier_extension = true;
                 params.not_before = now;
                 params.not_after = end;
                 params
@@ -401,6 +524,7 @@ impl PrivatePkiCa {
                 let cert = params.signed_by(&key, &ca_cert, &ca_key)?;
                 let record = IssuedCertRecord {
                     serial: format!("PNT-{serial_number:016X}"),
+                    authority: authority.name.clone(),
                     serial_number,
                     common_name: common_name.to_string(),
                     sans: sans.clone(),
@@ -443,8 +567,12 @@ impl PrivatePkiCa {
             .state
             .update(DOCUMENT, |stored: &mut Option<Authority>| {
                 let cert = stored
-                    .as_mut()
-                    .and_then(|authority| authority.issued.get_mut(serial))
+                    .iter_mut()
+                    .flat_map(|ca| {
+                        std::iter::once(&mut ca.issued)
+                            .chain(ca.earlier.iter_mut().map(|ca| &mut ca.issued))
+                    })
+                    .find_map(|issued| issued.get_mut(serial))
                     .ok_or_else(|| PkiError::CertNotFound(serial.to_string()))?;
                 cert.revoked.get_or_insert(Revocation { at_ms, reason });
                 Ok::<_, PkiError>(cert.clone())
@@ -459,21 +587,26 @@ impl PrivatePkiCa {
         Ok(revoked)
     }
 
-    /// A revocation list of now (RFC 5280), signed by the authority, in PEM.
+    /// A revocation list of now (RFC 5280), in PEM, signed by the authority `ca` and holding its
+    /// certificates only; of the current one when none is named.
     ///
     /// # Errors
-    /// There is no authority yet, or its count of lists cannot be stored.
-    pub fn signed_crl(&self) -> Result<String, PkiError> {
+    /// There is no such authority, or its count of lists cannot be stored.
+    pub fn signed_crl(&self, ca: Option<&str>) -> Result<String, PkiError> {
         self.state
             .update(DOCUMENT, |stored: &mut Option<Authority>| {
-                stored.as_mut().ok_or(PkiError::NoAuthority)?.sign_crl()
+                stored
+                    .as_mut()
+                    .ok_or(PkiError::NoAuthority)?
+                    .named(ca)?
+                    .sign_crl()
             })
     }
 
-    /// The record of a certificate this authority issued, if it is good now.
+    /// The record of a certificate this workspace's authorities issued, if it is good now.
     ///
     /// # Errors
-    /// It is another authority's, revoked or expired.
+    /// It is another workspace's, revoked or expired.
     pub fn verify(&self, cert_pem: &str) -> Result<IssuedCertRecord, PkiError> {
         let cert = self
             .list()?
@@ -543,7 +676,7 @@ mod tests {
     fn a_reopened_ca_signs_what_its_first_certificate_verifies_and_lists_the_revoked_serial()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = domain::WorkspaceStore::open_in_memory()?;
-        let none = ca(1, &store).signed_crl();
+        let none = ca(1, &store).signed_crl(None);
         assert!(matches!(none, Err(PkiError::NoAuthority)));
         let first = ca(1, &store).issue("one.lab", &[], CertTemplate::ServerTls, 24)?;
         let second = ca(1, &store).issue(
@@ -567,7 +700,7 @@ mod tests {
         assert_eq!(leaf.issuer(), root.subject());
 
         ca(1, &store).revoke(&second.record.serial, RevocationReason::Superseded)?;
-        let crl = ca(1, &store).signed_crl()?;
+        let crl = ca(1, &store).signed_crl(None)?;
         let (_, crl_pem) = parse_x509_pem(crl.as_bytes())?;
         let (_, list) = CertificateRevocationList::from_der(&crl_pem.contents)?;
         list.verify_signature(root.public_key())?;
@@ -576,6 +709,85 @@ mod tests {
             .map(|entry| entry.raw_serial().to_vec())
             .collect();
         assert_eq!(revoked, [leaf.raw_serial().to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_ca_is_told_apart_from_the_old_one_which_still_lists_what_it_revoked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use x509_parser::extensions::ParsedExtension;
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let issue = || ca(1, &store).issue("one.lab", &[], CertTemplate::ServerTls, 24);
+        assert!(matches!(
+            ca(1, &store).replace_authority(),
+            Err(PkiError::NoAuthority)
+        ));
+        // One that was made before authorities had names of their own.
+        let mut first = Authority::create()?;
+        let key = KeyPair::from_pem(&first.key_pem.0)?;
+        first.cert_pem = root_params(CA_NAME, first.not_before_s, first.not_after_s)?
+            .self_signed(&key)?
+            .pem();
+        let mut first = serde_json::to_value(first)?;
+        let fields = first.as_object_mut().ok_or("no object")?;
+        fields.remove("name").ok_or("no name")?;
+        fields.remove("earlier").ok_or("no earlier ones")?;
+        ca(1, &store)
+            .state
+            .update(DOCUMENT, |stored: &mut Option<serde_json::Value>| {
+                *stored = Some(first.clone());
+                Ok::<_, PkiError>(())
+            })?;
+        let old = issue()?;
+        let new_ca = ca(1, &store).replace_authority()?;
+        let new = issue()?;
+
+        let (_, old_ca_pem) = parse_x509_pem(old.ca_cert_pem.as_bytes())?;
+        let (_, new_ca_pem) = parse_x509_pem(new.ca_cert_pem.as_bytes())?;
+        let (old_root, new_root) = (old_ca_pem.parse_x509()?, new_ca_pem.parse_x509()?);
+        assert_ne!(old_root.subject(), new_root.subject());
+        for (issued, root, other) in [(&old, &old_root, &new_root), (&new, &new_root, &old_root)] {
+            let (_, pem) = parse_x509_pem(issued.record.cert_pem.as_bytes())?;
+            let leaf = pem.parse_x509()?;
+            assert_eq!(leaf.issuer(), root.subject());
+            leaf.verify_signature(Some(root.public_key()))?;
+            assert!(leaf.verify_signature(Some(other.public_key())).is_err());
+            let named = leaf
+                .extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(id) => {
+                        id.key_identifier.as_ref().map(|id| id.0)
+                    }
+                    _ => None,
+                });
+            let own = root
+                .extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
+                    _ => None,
+                });
+            assert!(
+                named.is_some() && named == own,
+                "the key that signed is named"
+            );
+            ca(1, &store).verify(&issued.record.cert_pem)?;
+        }
+
+        // Only the old one lists what it revoked, and it signs that list itself.
+        ca(1, &store).revoke(&old.record.serial, RevocationReason::KeyCompromise)?;
+        let listed = |name: &str, root: &x509_parser::certificate::X509Certificate<'_>| {
+            let pem = ca(1, &store).signed_crl(Some(name))?;
+            let (_, pem) = parse_x509_pem(pem.as_bytes())?;
+            let (_, list) = CertificateRevocationList::from_der(&pem.contents)?;
+            list.verify_signature(root.public_key())?;
+            Ok::<_, Box<dyn std::error::Error>>(list.iter_revoked_certificates().count())
+        };
+        assert_eq!(listed(CA_NAME, &old_root)?, 1);
+        assert_eq!(listed(&new_ca.name, &new_root)?, 0);
+        assert!(ca(1, &store).signed_crl(Some("other")).is_err());
+        assert_eq!(ca(1, &store).list()?.len(), 2);
         Ok(())
     }
 

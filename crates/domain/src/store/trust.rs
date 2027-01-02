@@ -109,6 +109,7 @@ const NOT_GRANTING: &[&str] = &[
     "privacy.v1",
     "protect_vault_idle_lock",
     "repeater_tabs_v2",
+    "restored_copy",
     "reverse_recent_files",
     "secrets_place",
     "session_lifecycle_prefs_v1",

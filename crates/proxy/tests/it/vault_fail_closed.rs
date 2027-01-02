@@ -210,6 +210,7 @@ async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestRe
         SECRET,
         AccessBundle::for_http(vec![addr.to_string()], vec!["GET".into()], vec![]),
     )?;
+    vault.save_to_store(&env.store)?;
     let leases = || {
         LeaseBroker::open(SealedState::open(
             &vault,

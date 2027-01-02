@@ -63,7 +63,7 @@ pub use pam::{
     Lease, LeaseBroker, LeaseError, LeaseRefusal, LeaseState, MachineIdentity, end_leases,
 };
 pub use pki::{
-    CertState, CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa,
+    CaInfo, CertState, CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa,
     RevocationReason,
 };
 pub use privacy_lineage::{
