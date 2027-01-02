@@ -1261,7 +1261,7 @@ mod tests {
         own.timeouts.idle = Some(91);
         own.save(&host.store, proxy::SecretChanges::default())
             .unwrap();
-        rt.update(|app, _| network_changed(app));
+        rt.update(|app, _| super::network_changed(app));
         until(&mut rt, "the limit", &|app| idle(app) == Some(91));
         std::thread::sleep(Duration::from_millis(2500));
         proxy::ListenerSettings::reset(&there).unwrap();
