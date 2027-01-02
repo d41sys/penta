@@ -13,10 +13,10 @@ use clap::{Args, ValueEnum};
 use domain::{WorkspaceLayout, WorkspaceStore};
 use policy::{NoiseProfile, ScopePolicy};
 use workflow::{
-    AcpWhiteboxAgent, BenchRun, BenchmarkBaseline, ImportFormat, Job, PolicyComposeRunner,
-    RunConfig, TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark,
-    load_runs, parse_leaderboard, render_table, resolve_targets, run_job, run_regression_benchmark,
-    run_whitebox, save_runs, score_saved,
+    AcpWhiteboxAgent, BenchRun, BenchmarkBaseline, BenchmarkBudget, ImportFormat, Job,
+    PolicyComposeRunner, RunConfig, TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs,
+    import_benchmark, load_runs, parse_leaderboard, render_table, resolve_targets, run_job,
+    run_regression_benchmark, run_whitebox, save_runs, score_saved,
 };
 
 fn now_ms() -> i64 {
@@ -50,6 +50,13 @@ pub struct RegressionArgs {
     /// Keep this run as the workspace's baseline, in place of the one before.
     #[arg(long = "save-baseline", requires = "workspace")]
     pub save_baseline: bool,
+    /// Fail when the workspace has no baseline to compare with.
+    #[arg(
+        long = "require-baseline",
+        requires = "workspace",
+        conflicts_with = "save_baseline"
+    )]
+    pub require_baseline: bool,
 }
 
 impl RegressionArgs {
@@ -60,39 +67,59 @@ impl RegressionArgs {
 }
 
 /// `bench run` and `workflow bench`: runs the regression suite and prints its report. Fails when
-/// a check fails, or is worse than the workspace's baseline.
+/// a check fails, or is worse than the workspace's baseline or cannot be compared with it.
 pub async fn regression(args: RegressionArgs) -> Result<(), String> {
     let baseline = match &args.workspace {
-        Some(ws) if !args.save_baseline => {
+        Some(ws) => {
             let store = crate::open_reader(&WorkspaceLayout::from_root(ws))?;
-            let baseline = BenchmarkBaseline::load(&store)?;
-            if baseline.is_none() {
-                eprintln!(
-                    "{} has no baseline to compare with; --save-baseline keeps this run as one.",
-                    ws.display()
-                );
+            match BenchmarkBaseline::load(&store) {
+                // One that is being replaced need not be readable.
+                Err(e) if args.save_baseline => {
+                    eprintln!("The baseline before cannot be compared with: {e}.");
+                    None
+                }
+                loaded => loaded?,
             }
-            baseline
         }
-        _ => None,
+        None => None,
     };
+    if let (Some(ws), None) = (&args.workspace, &baseline)
+        && !args.save_baseline
+    {
+        let none = format!(
+            "{} has no baseline to compare with; --save-baseline keeps a run as one",
+            ws.display()
+        );
+        if args.require_baseline {
+            return Err(none);
+        }
+        eprintln!("{none}.");
+    }
     let report = run_regression_benchmark()
         .await
         .map_err(|e| e.to_string())?;
-    let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    let regressions = baseline
+    let budget = BenchmarkBudget::default();
+    let worse = baseline
         .as_ref()
-        .map(|b| b.regressions(&report.checks, true))
-        .unwrap_or_default();
-    if let Some(baseline) = &baseline {
-        out["baseline"] =
-            serde_json::json!({ "run_ms": baseline.run_ms, "regressions": &regressions });
+        .map(|b| b.regressions(&report.checks, &budget, true));
+    let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    if args.workspace.is_some() {
+        out["baseline"] = match (&baseline, &worse) {
+            (Some(baseline), Some(worse)) => serde_json::json!({
+                "run_ms": baseline.run_ms,
+                "comparable": worse.is_some(),
+                "regressions": worse.as_deref().unwrap_or_default(),
+            }),
+            _ => serde_json::Value::Null,
+        };
     }
     println!(
         "{}",
         serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
     );
-    for r in &regressions {
+    let other_suite = matches!(worse, Some(None));
+    let worse = worse.flatten().unwrap_or_default();
+    for r in &worse {
         eprintln!("{}: {}", r.check_id, r.what);
     }
     if !report.all_passed {
@@ -106,17 +133,28 @@ pub async fn regression(args: RegressionArgs) -> Result<(), String> {
             report.failed_checks, report.total_checks
         ));
     }
-    if !regressions.is_empty() {
-        return Err(format!(
-            "worse than the baseline in {} way(s)",
-            regressions.len()
-        ));
-    }
     if let Some(ws) = args.written() {
-        BenchmarkBaseline::from_checks(&report.checks, now_ms())
+        BenchmarkBaseline::from_checks(&report.checks, &budget, now_ms())
             .ok_or("only a full run in which every check passed can be the baseline")?
             .save(&open_store(ws)?)?;
+        if !worse.is_empty() {
+            eprintln!(
+                "This run is worse than the baseline it replaces in {} way(s).",
+                worse.len()
+            );
+        }
         eprintln!("Kept as the baseline of {}.", ws.display());
+        return Ok(());
+    }
+    if other_suite {
+        return Err(
+            "the baseline is of another version of the suite, so the two are not comparable; \
+             --save-baseline keeps a run of this one"
+                .to_string(),
+        );
+    }
+    if !worse.is_empty() {
+        return Err(format!("worse than the baseline in {} way(s)", worse.len()));
     }
     Ok(())
 }
