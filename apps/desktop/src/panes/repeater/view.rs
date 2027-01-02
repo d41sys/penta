@@ -11,7 +11,7 @@ use proxy::replay::{HttpVersion, RedirectStop};
 use weft::kit::{ContextMenuModel, MenuOption};
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
-use super::wire::{origin_of, unedited_bytes};
+use super::wire::{Draft, origin_of, unedited_bytes};
 use super::{
     Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, preview, prove, race, send, set_tags,
     set_text, show_hop, strip,
@@ -22,7 +22,7 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, SideView};
 use crate::panes::editor::{self, tags};
-use crate::panes::message::{self, MenuKind, Message};
+use crate::panes::message::{self, Again, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
 
 fn version_text(v: Option<HttpVersion>) -> &'static str {
@@ -198,9 +198,19 @@ fn recorded(hop: &Hop) -> Message {
     msg
 }
 
+/// `draft` with its tags run, as the message menu takes it.
+fn made(draft: Draft<'_>) -> Result<Message, String> {
+    let prepared = draft.prepare()?;
+    let (head, body) = prepared.sent();
+    let text = format!("{head}\r\n\r\n{}", String::from_utf8_lossy(body));
+    let mut msg = Message::from_raw(&prepared.request.url, text, None, "Repeater");
+    msg.request_body = Some(body.to_vec());
+    Ok(msg)
+}
+
 /// The tab's request as the message menu takes it. It is a History record only while it
 /// reads as the shown send sent it. Every tool gets the request with its tags run, never the
-/// tags: `Err` says why they cannot.
+/// tags: `Err` says why they cannot. Once its record is gone the tags run again.
 pub(super) fn request_message(tab: &Tab) -> Result<Message, String> {
     let sent = tab
         .shown()
@@ -208,14 +218,21 @@ pub(super) fn request_message(tab: &Tab) -> Result<Message, String> {
         .and_then(|s| s.hops.first());
     if tab.tags {
         if let Some(hop) = sent {
-            return Ok(recorded(hop));
+            let mut msg = recorded(hop);
+            let (text, target) = (tab.text.clone(), tab.target.clone());
+            let (auto_length, held) = (tab.auto_length, tab.held.clone());
+            msg.again = Some(Again::new(move || {
+                made(Draft {
+                    text: &text,
+                    target: &target,
+                    auto_length,
+                    tags: true,
+                    held: held.as_ref(),
+                })
+            }));
+            return Ok(msg);
         }
-        let prepared = tab.draft().prepare()?;
-        let (head, body) = prepared.sent();
-        let text = format!("{head}\r\n\r\n{}", String::from_utf8_lossy(body));
-        let mut msg = Message::from_raw(&prepared.request.url, text, None, "Repeater");
-        msg.request_body = Some(body.to_vec());
-        return Ok(msg);
+        return made(tab.draft());
     }
     let url = match sent {
         Some(hop) => hop.url.clone(),
@@ -260,7 +277,7 @@ fn request_menu(app: &App, cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
 }
 
 /// The shown `hop` of a send as the message menu takes it.
-fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
+pub(super) fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
     if sent.tags {
         return recorded(hop);
     }
@@ -306,7 +323,8 @@ fn request_edits(app: &App, cx: &Cx, tab: &Tab, with_tags: bool) -> El<App> {
     const KEY: &str = "repeater-req-edit-menu";
     let items = if app.shell.overflow.as_deref() == Some(KEY) {
         let (apply, current) = request_text(tab);
-        let mut items = editor::edit_menu(cx, &tab.text, FIELD, (&apply, &current), None);
+        let source = (tab.text.as_str(), tab.tags);
+        let mut items = editor::edit_menu(cx, source, FIELD, (&apply, &current), None);
         if with_tags {
             items.push(MenuOption::heading(app.text("tags.menu")));
             items.extend(tag_items(cx, tab));
@@ -356,6 +374,7 @@ fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab, width: f32) -> Half<'a>
                 .unwrap_or_default()
         },
     )
+    .tags(tab.tags)
     .status(Status {
         code: None,
         facts: Vec::new(),
@@ -403,6 +422,7 @@ fn response_half<'a>(
         Shown::Live(hop) => {
             let (view, rev) = views(app, hop, tab.unpack);
             let half = Half::read(&view, Which::Response, rev, words)
+                .foot(hop.cut.as_deref().map(|why| cut_note(cx, why)))
                 .marks(crate::shell::find::marks(app, Pane::Repeater, 1))
                 .on_selection(cx.text("repeater.prove.selection"), prove::from_selection);
             let get: fn(&mut App) -> &mut ContextMenuModel = |s| &mut s.repeater.response_menu;
@@ -488,6 +508,20 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         );
     }
     pane
+}
+
+/// Under an answer of which only the start came: that, and why.
+fn cut_note(cx: &Cx, why: &str) -> El<App> {
+    let t = cx.theme();
+    col()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .child(ui::form::warning(
+            t,
+            "repeater-cut",
+            &cx.format("repeater.response.cut", &[("why", &why)]),
+        ))
 }
 
 /// The redirect chain of the shown send: one button per hop, the shown one selected.
@@ -583,6 +617,7 @@ mod tests {
             duration_ms: 1,
             version: None,
             reused: None,
+            cut: None,
             restored: Restored::Live,
         };
         let exact = Some(vec![0x00, 0xff, 0xfe]);
@@ -620,6 +655,7 @@ mod tests {
             duration_ms: 12,
             version: Some(HttpVersion::Http11),
             reused: Some(false),
+            cut: None,
             restored: Restored::Live,
         };
         let tab = &mut app.repeater.tabs[0];

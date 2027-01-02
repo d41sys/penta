@@ -19,7 +19,9 @@ use url::Url;
 
 use crate::dial;
 use crate::egress::ProxyPipelineControls;
-use crate::replay::{ReplayError, ReplayRequest, replay_request, replay_with_pipeline};
+use crate::replay::{
+    ReplayError, ReplayRequest, ReplayResponse, replay_request, replay_with_pipeline,
+};
 use crate::upstream::Upstream;
 
 /// Default TTL (seconds) before a previously enriched host is eligible for re-enrichment.
@@ -467,7 +469,8 @@ pub async fn enrich_asset_target(
         // Paced, and held to the blocked hosts, like every other send.
         Some(pipeline) => replay_with_pipeline(&req, policy, store, None, bus, pipeline).await,
         None => replay_request(&req, policy, store, None, bus).await,
-    };
+    }
+    .and_then(ReplayResponse::whole);
     let answered = sent.is_ok();
     let (status_code, title, server_header, missing_security_headers) = match sent {
         Ok(resp) => {

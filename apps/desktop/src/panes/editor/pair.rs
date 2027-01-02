@@ -312,6 +312,8 @@ enum Body<'a> {
         on_text: OnText,
         /// The language the Raw view colours its text in; none: a plain text field.
         language: Option<&'static str>,
+        /// Whether its conversion tags run.
+        tags: bool,
     },
 }
 
@@ -336,6 +338,7 @@ pub struct Half<'a> {
     overlays: Vec<El<App>>,
     render: Option<El<App>>,
     held: Option<(&'a str, &'a [u8])>,
+    foot: Option<El<App>>,
 }
 
 /// A half's message menu: its model (the caller's) and the items, built only while it is open.
@@ -361,6 +364,7 @@ impl<'a> Half<'a> {
             overlays: Vec::new(),
             render: None,
             held: None,
+            foot: None,
         }
     }
 
@@ -424,6 +428,7 @@ impl<'a> Half<'a> {
             scope,
             on_text: Arc::new(on_text),
             language: None,
+            tags: false,
         });
         half.copy = Some(Rc::new(copy));
         half
@@ -435,6 +440,15 @@ impl<'a> Half<'a> {
     pub fn highlight(mut self, language: &'static str) -> Self {
         if let Body::Edit { language: l, .. } = &mut self.body {
             *l = Some(language);
+        }
+        self
+    }
+
+    /// Whether the conversion tags of an editable half's text run ([`proxy::tags`]): an edit in
+    /// its Headers view then keeps them as they are typed.
+    pub fn tags(mut self, on: bool) -> Self {
+        if let Body::Edit { tags, .. } = &mut self.body {
+            *tags = on;
         }
         self
     }
@@ -474,6 +488,12 @@ impl<'a> Half<'a> {
     /// Something that floats over the half (a popover its actions open).
     pub fn overlay(mut self, overlay: Option<El<App>>) -> Self {
         self.overlays.extend(overlay);
+        self
+    }
+
+    /// What stays under the half's text while that scrolls: a note on the whole message.
+    pub fn foot(mut self, foot: Option<El<App>>) -> Self {
+        self.foot = foot;
         self
     }
 
@@ -904,6 +924,7 @@ fn side(
         overlays,
         render,
         held,
+        foot,
     } = half;
     let title = title.unwrap_or_else(|| which.title().to_string());
     let mode = state.mode(which);
@@ -989,11 +1010,12 @@ fn side(
                 scope,
                 on_text,
                 language,
+                tags,
             } => edit(
                 cx,
                 (key, state, get),
                 which,
-                (text, scope),
+                (text, scope, tags),
                 (on_text, language),
             ),
         },
@@ -1029,7 +1051,8 @@ fn side(
             lines
                 .then(|| ui::divider(cx.theme()).shrink(0.0))
                 .into_iter()
-                .chain([body.w_full().grow(1.0).min_h(0.0)]),
+                .chain([body.w_full().grow(1.0).min_h(0.0)])
+                .chain(foot),
         )
         .build(cx.theme())
         .children(overlays)
@@ -1079,7 +1102,7 @@ fn edit(
     cx: &Cx,
     (key, state, get): (&str, &State, Get),
     which: Which,
-    (text, scope): (&str, &str),
+    (text, scope, tags): (&str, &str, bool),
     (on_text, language): (OnText, Option<&'static str>),
 ) -> El<App> {
     let base = format!("{key}-{}", which.id());
@@ -1157,7 +1180,7 @@ fn edit(
                 &format!("{base}-inspector"),
                 &msg,
                 selected,
-                Some(edits),
+                Some(edits.tags(tags)),
             )
         }
         Mode::Pretty | Mode::Hex => {

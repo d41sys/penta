@@ -24,7 +24,7 @@ use url::Url;
 use crate::egress;
 use crate::encoding::{EncodingError, decode_http_body, is_likely_binary};
 use crate::login::LoginUse;
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use crate::{extract_js_endpoints, linkfinder, sca};
 
 /// The most of one response or source map that is read, unpacked.
@@ -1498,6 +1498,7 @@ pub async fn fetch_source_maps(
         sent += 1;
         let status = replay_with_options(&request, policy, store, as_sent)
             .await
+            .and_then(ReplayResponse::whole)
             .map(|response| response.status_code)
             .map_err(|e| MapRefusal::Send(shown(&e.to_string())));
         out.push((map.url.clone(), status));

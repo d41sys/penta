@@ -2,7 +2,7 @@
 //! (its help and a few more) and its element, so the search filters the rows of every section
 //! from the same strings the row shows.
 
-use weft::{Act, Cx, El};
+use weft::{Act, Cx, Edges, El, col};
 
 use ui::{self, Kind, Size, Tokens, UiState, form, space, text};
 
@@ -62,6 +62,21 @@ impl<S: 'static> Row<S> {
             words: help.to_string(),
             el: form::stacked(cx, key, label, help, control),
         }
+    }
+
+    /// Why its setting is refused or does nothing, under the row ([`form::error`]).
+    pub fn error(mut self, cx: &Cx, error: Option<El<S>>) -> Row<S> {
+        if let Some(error) = error {
+            self.el = col()
+                .w_full()
+                .child(self.el)
+                .child(error.w_full())
+                .pad_edges(Edges {
+                    bottom: Tokens::of(cx.theme()).block,
+                    ..Edges::default()
+                });
+        }
+        self
     }
 
     /// More words the search finds this row by.

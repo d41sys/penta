@@ -1061,6 +1061,74 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
     Ok(())
 }
 
+/// Answers `echoed`, and breaks the answer off before it for an address that holds `part`.
+async fn breaking_server() -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let asked = String::from_utf8_lossy(&buf[..n]);
+            let cut = asked.lines().next().is_some_and(|l| l.contains("part"));
+            let sent = if cut {
+                "data: start"
+            } else {
+                "data: start echoed"
+            };
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 18\r\n\
+                 Connection: close\r\n\r\n{sent}"
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn a_proof_does_not_hold_on_a_control_that_broke_off() -> TestResult {
+    let addr = breaking_server().await?;
+    let env = Env::new(addr, "cut-control")?;
+    let route = ProxyRoute::History {
+        store: &env.store,
+        blobs: Some(&env.blobs),
+    };
+    let proof = |control: &str| {
+        serde_json::from_value::<agent::PocProof>(json!({
+            "attack": { "method": "GET", "url": format!("http://{addr}/p") },
+            "control": { "method": "GET", "url": format!("http://{addr}/{control}") },
+            "oracle": { "type": "body_regex", "pattern": "echoed" }
+        }))
+    };
+    let broken = agent::run_proof(&env.policy, &proof("part")?, route, None, None).await;
+    let error = broken.err().ok_or("judged by a part")?.to_string();
+    assert!(error.contains("cannot be verified"), "{error}");
+    agent::run_proof(&env.policy, &proof("other")?, route, None, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_agent_is_told_that_an_answer_broke_off() -> TestResult {
+    let addr = breaking_server().await?;
+    let env = Env::new(addr, "cut-told")?;
+    let get = |id, path| {
+        call(
+            id,
+            "http_request",
+            json!({ "url": format!("http://{addr}/{path}") }),
+        )
+    };
+    let backend = Recorder::new(vec![get("cut", "part"), get("all", "other")]);
+    env.run(&backend, "Read both").await?;
+    let cut = backend.result_of("cut")?;
+    assert!(cut.contains("status=200"), "{cut}");
+    assert!(cut.contains("only the start of the body came"), "{cut}");
+    let all = backend.result_of("all")?;
+    assert!(!all.contains("only the start of the body came"), "{all}");
+    Ok(())
+}
+
 /// A page may hold an open quote; the frame around it must end where Penta ended it, so that
 /// nothing after it is read as part of it.
 #[test]

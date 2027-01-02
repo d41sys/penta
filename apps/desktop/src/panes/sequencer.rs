@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use domain::HeaderList;
-use proxy::replay::{ReplayOptions, replay_with_options};
+use proxy::replay::{ReplayOptions, ReplayResponse, replay_with_options};
 use proxy::sequencer::{AnalysisOptions, Padding, analyze_token_samples_with};
 use proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, LoginUse, ReplayError,
@@ -916,7 +916,9 @@ fn start_capture(app: &mut App) {
                     ..ReplayOptions::default()
                 },
             )
-            .await;
+            .await
+            // A token at the end of what came may be only its start.
+            .and_then(ReplayResponse::whole);
 
             sent += 1;
             let mut extracted: Option<String> = None;
