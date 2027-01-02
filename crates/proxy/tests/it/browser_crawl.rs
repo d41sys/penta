@@ -722,14 +722,18 @@ fn source_page(path: &str) -> &'static str {
         "/bounced" => {
             "<script>if (localStorage.getItem('user')) location.href = '/bounce';</script>"
         }
-        // Start over on a value they do not know, slower than the crawl's count of pages catches.
+        // Start over on a value they do not know, slower than the crawl's count of pages catches:
+        // too few times in the usual wait, as on a busy machine. They ask their server meanwhile,
+        // so the network is never quiet.
         "/slow" => {
-            "<script>if (localStorage.getItem('user'))
-               setTimeout(() => location.href = '/slow-again', 350);</script>"
+            "<script>if (localStorage.getItem('user')) {
+               setInterval(() => fetch('/ping'), 100);
+               setTimeout(() => location.href = '/slow-again', 1200); }</script>"
         }
         "/slow-again" => {
-            "<script>if (localStorage.getItem('user'))
-               setTimeout(() => location.href = '/slow', 350);</script>"
+            "<script>if (localStorage.getItem('user')) {
+               setInterval(() => fetch('/ping'), 100);
+               setTimeout(() => location.href = '/slow', 1200); }</script>"
         }
         // What a script sends the page to, and runs.
         "/script-address" => {

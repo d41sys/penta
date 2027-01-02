@@ -60,7 +60,8 @@ const fn reason_of(reason: UntestedReason) -> TryReason {
         | UntestedReason::RequestDestroys
         | UntestedReason::Unreadable
         | UntestedReason::Gone
-        | UntestedReason::NotRead => TryReason::Blocked,
+        | UntestedReason::NotRead
+        | UntestedReason::AnswerNotFound => TryReason::Blocked,
         UntestedReason::Unstable | UntestedReason::Untimed => TryReason::UnstableResponse,
         UntestedReason::OverRequestLimit => TryReason::OverRequestLimit,
         UntestedReason::Repeated => TryReason::Repeated,

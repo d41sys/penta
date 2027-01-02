@@ -561,7 +561,7 @@ impl Host {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&connection_id);
-                session.close().await;
+                session.close_refused(reason.clone()).await;
                 return Err(reason);
             }
             session.send(opcode, bytes).await.map_err(|e| e.to_string())

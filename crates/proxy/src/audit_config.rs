@@ -590,7 +590,7 @@ fn validate_header_value(name: &str, value: &str) -> Result<(), AuditConfigError
         return Err(AuditConfigError::ForbiddenControlChars);
     }
     if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        || HeaderValue::from_str(value).is_err()
+        || HeaderValue::from_bytes(value.as_bytes()).is_err()
     {
         return Err(AuditConfigError::InvalidHeaderValue {
             name: name.to_string(),

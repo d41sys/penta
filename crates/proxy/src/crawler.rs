@@ -1134,7 +1134,7 @@ impl<'a> CrawlState<'a> {
 
         let mut req_builder = client.get(url.as_str());
         for (k, v) in req_headers {
-            req_builder = req_builder.header(k, v);
+            req_builder = req_builder.header(k, v.as_bytes());
         }
 
         let limits = route.timeouts();
@@ -2294,11 +2294,11 @@ impl ActiveForm {
     }
 }
 
-struct ParsedTag {
-    name: String,
+pub(crate) struct ParsedTag {
+    pub(crate) name: String,
     is_closing: bool,
     is_self_closing: bool,
-    attrs: Vec<(String, String)>,
+    pub(crate) attrs: Vec<(String, String)>,
 }
 
 impl ParsedTag {
@@ -2314,13 +2314,13 @@ impl ParsedTag {
     }
 }
 
-enum TagParseOutcome {
+pub(crate) enum TagParseOutcome {
     Parsed(ParsedTag, usize),
     MalformedAdvance(usize),
     Eof,
 }
 
-fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
+pub(crate) fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = tag_start + 1;
