@@ -422,6 +422,54 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
     )
 }
 
+const ONLY_BAR_H: f32 = 40.0;
+
+/// Says that a run is limited to requests chosen in another tool, with the way out of it.
+pub(super) fn only_bar(app: &App, cx: &Cx) -> Option<El<App>> {
+    let s = &app.authz;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let count = s.only.len();
+    if count == 0 {
+        return None;
+    }
+    let mut words = cx.plural("authz.only.count", count as f64, &[("count", &count)]);
+    if !s.saved.config.include_unsafe_methods {
+        words.push(' ');
+        words.push_str(cx.text("authz.only.safe"));
+    }
+    Some(
+        row()
+            .key("authz-only")
+            .w_full()
+            .shrink(0.0)
+            .h(ONLY_BAR_H)
+            .pad_xy(tk.inset, 0.0)
+            .gap(tk.block)
+            .align(Align::Center)
+            .child(
+                ui::text::label(t, words.as_str())
+                    .color(t.colors.text_muted)
+                    .max_lines(1)
+                    .tooltip(words)
+                    .w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(
+                    cx,
+                    "authz-only-clear",
+                    cx.text("authz.only.clear"),
+                    Kind::Quiet,
+                )
+                .disabled(s.active_control.is_some())
+                .on_press(|app: &mut App, _| app.authz.only.clear())
+                .build(cx)
+                .shrink(0.0),
+            ),
+    )
+}
+
 /// The Results tab.
 pub(super) fn tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     let s = &app.authz;
@@ -519,13 +567,19 @@ pub(super) fn tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     out
 }
 
-/// The height the run's progress line takes under the toolbar.
+/// The height the lines over the matrix take under the toolbar.
 fn progress_h(app: &App, cx: &Cx) -> f32 {
-    if app.authz.latest_run.is_some() {
-        Tokens::of(cx.theme()).control_h
-    } else {
+    let run = app
+        .authz
+        .latest_run
+        .as_ref()
+        .map_or(0.0, |_| Tokens::of(cx.theme()).control_h);
+    let only = if app.authz.only.is_empty() {
         0.0
-    }
+    } else {
+        ONLY_BAR_H
+    };
+    run + only
 }
 
 /// The matrix part: the head and a row per request, the chosen cell's words under it.

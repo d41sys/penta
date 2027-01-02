@@ -412,6 +412,12 @@ pub struct SiteExchange {
     pub status_code: u16,
     pub tool: TrafficTool,
     pub mime_type: Option<MimeClass>,
+    /// How long the response's body is.
+    pub response_length: Option<u64>,
+    /// The account whose browser sent it, or empty.
+    pub account: String,
+    /// A rule of Penta's gave the answer, not the server.
+    pub answered_by_penta: bool,
 }
 
 impl WorkspaceStore {
@@ -422,7 +428,8 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, method, scheme, host, path, status_code, tool, mime_type
+            "SELECT id, timestamp_ms, method, scheme, host, path, status_code, tool, mime_type,
+                    response_length, account, state_reason
              FROM traffic_exchanges ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -438,6 +445,9 @@ impl WorkspaceStore {
                 mime_type: row
                     .get::<_, Option<String>>(8)?
                     .and_then(|m| MimeClass::from_db_str(&m)),
+                response_length: row.get(9)?,
+                account: row.get(10)?,
+                answered_by_penta: row.get::<_, String>(11)?.starts_with(ANSWERED_REASON),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

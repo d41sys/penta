@@ -1053,22 +1053,24 @@ fn run_records(
     spec: &AuthzRunSpec,
     config: &AuthzConfig,
 ) -> Result<Vec<TrafficRecord>, String> {
+    let methods = if config.include_unsafe_methods {
+        Vec::new()
+    } else {
+        vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]
+    };
     let filter = if spec.traffic_ids.is_empty() {
         TrafficQueryFilter {
             hosts: (!spec.hosts.is_empty()).then(|| spec.hosts.clone()),
             tools: vec![TrafficTool::Proxy],
             status_classes: vec![2],
             hide_extensions: STATIC_EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
-            methods: if config.include_unsafe_methods {
-                Vec::new()
-            } else {
-                vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]
-            },
+            methods,
             ..TrafficQueryFilter::default()
         }
     } else {
         TrafficQueryFilter {
             ids: Some(spec.traffic_ids.clone()),
+            methods,
             ..TrafficQueryFilter::default()
         }
     };
@@ -1466,6 +1468,8 @@ pub struct State {
     vault_busy: bool,
     // Batch run state
     limit_text: String,
+    /// The recorded requests a run is limited to, chosen in another tool. None: History's.
+    only: Vec<i64>,
     active_control: Option<Arc<AttackControl>>,
     latest_run: Option<AuthzRunSummary>,
     // Results matrix & filters
@@ -1501,6 +1505,10 @@ impl State {
     pub(crate) fn running(&self) -> bool {
         self.active_control.is_some()
     }
+
+    pub(crate) fn only_ids(&self) -> &[i64] {
+        &self.only
+    }
 }
 
 impl Default for State {
@@ -1522,6 +1530,7 @@ impl Default for State {
             vault_secret_value: String::new(),
             vault_busy: false,
             limit_text: "50".to_string(),
+            only: Vec::new(),
             active_control: None,
             latest_run: None,
             results: Vec::new(),
@@ -1803,6 +1812,14 @@ fn store_vault_secret(app: &mut App) {
     );
 }
 
+/// Show this tool with its next run limited to the recorded requests `ids`. Nothing is sent
+/// until the person starts the run.
+pub fn take_requests(app: &mut App, act: &mut Act, ids: Vec<i64>) {
+    app.authz.only = ids;
+    app.authz.tab = SubTab::Matrix;
+    app.open_pane(act, Pane::Authz);
+}
+
 fn start_batch_check(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     if app.authz.active_control.is_some() {
@@ -1817,7 +1834,7 @@ fn start_batch_check(app: &mut App) {
     app.authz.limit_text = limit.to_string();
     let hosts = parse_hosts(&app.authz.saved.host_filter);
     let spec = AuthzRunSpec {
-        traffic_ids: Vec::new(),
+        traffic_ids: app.authz.only.clone(),
         hosts,
         limit,
     };
@@ -2048,7 +2065,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         SubTab::Identities => identities::tab(app, cx, size, width),
         SubTab::Options => options::tab(app, cx, size),
     };
-    col().key("authz-pane").w_full().h_full().child(body)
+    // On every tab: requests are taken before an identity is added, too.
+    col()
+        .key("authz-pane")
+        .w_full()
+        .h_full()
+        .children(matrix::only_bar(app, cx))
+        .child(body)
 }
 
 /// `el` opens the message menu for `msg` on a right press.
