@@ -1206,11 +1206,7 @@ fn detail_from(blobs: &BlobStore, record: TrafficRecord) -> Detail {
         let raw = hash.and_then(|h| blobs.get(h).ok()).unwrap_or_default();
         let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw);
         let binary = text.is_empty() && !raw.is_empty();
-        let shown = if binary {
-            binary_note(raw.len())
-        } else {
-            text
-        };
+        let shown = if binary { binary_note(raw.len()) } else { text };
         (raw, shown, binary)
     };
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();

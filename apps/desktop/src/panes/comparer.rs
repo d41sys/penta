@@ -383,13 +383,7 @@ impl State {
             let rows = Rc::from(build_side_by_side_rows(&diff.lines));
             (Rc::from(diff.lines), rows)
         };
-        let computed = compute_diff(
-            self.mode,
-            &a.text,
-            &b.text,
-            self.ignore_whitespace,
-            &masks,
-        );
+        let computed = compute_diff(self.mode, &a.text, &b.text, self.ignore_whitespace, &masks);
         if self.mode == DiffMode::Bytes {
             self.line_marks = Rc::from([]);
             self.row_marks = Rc::from([]);

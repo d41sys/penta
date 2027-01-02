@@ -349,13 +349,16 @@ fn fields(
         }
         let diff = text_rows(&l.join("\n"), &r.join("\n"), masks);
         masked |= diff.masked;
-        rows.extend(diff.rows.into_iter().filter(is_changed).map(|row| {
-            SideBySideRow {
-                left_line: None,
-                right_line: None,
-                ..row
-            }
-        }));
+        rows.extend(
+            diff.rows
+                .into_iter()
+                .filter(is_changed)
+                .map(|row| SideBySideRow {
+                    left_line: None,
+                    right_line: None,
+                    ..row
+                }),
+        );
     }
     (rows, masked)
 }
@@ -789,12 +792,7 @@ fn unsure(cx: &Cx, sides: [&Side<'_>; 2], out: &Compared) -> Vec<String> {
     why
 }
 
-fn differences(
-    cx: &Cx,
-    sides: [&Side<'_>; 2],
-    out: &Compared,
-    unsure: &[String],
-) -> El<App> {
+fn differences(cx: &Cx, sides: [&Side<'_>; 2], out: &Compared, unsure: &[String]) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let names = sides.map(|side| {
@@ -848,7 +846,13 @@ fn differences(
             let marks = (LineMark::Whole, LineMark::Whole);
             let both = changed_row(words(l), words(r));
             list = list
-                .child(line_row(cx, "repeater-compare-bytes".into(), &both, &marks, false))
+                .child(line_row(
+                    cx,
+                    "repeater-compare-bytes".into(),
+                    &both,
+                    &marks,
+                    false,
+                ))
                 .child(caption(cx, cx.text("repeater.compare.bytes")));
         }
         if line_ends {

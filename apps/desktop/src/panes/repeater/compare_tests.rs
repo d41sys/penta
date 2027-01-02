@@ -95,7 +95,12 @@ fn shown(rt: &mut Runtime<App>) -> String {
             out.push_str(text);
             out.push('\n');
         }
-        for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+        for child in node
+            .get("children")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             words(child, out);
         }
     }
@@ -145,7 +150,11 @@ fn marks(rows: &Rows) -> Vec<(Vec<&str>, Vec<&str>)> {
 fn one_header_and_one_value_are_all_that_shows() {
     let one = |role: &str, owner: &str| {
         let body = format!("{{\n  \"id\": 101,\n  \"owner\": \"{owner}\"\n}}");
-        answer(200, &[("Content-Type", "application/json"), ("X-Role", role)], &body)
+        answer(
+            200,
+            &[("Content-Type", "application/json"), ("X-Role", role)],
+            &body,
+        )
     };
     let (left, right) = (one("user_a", "alice"), one("user_b", "bobby"));
 
@@ -154,9 +163,18 @@ fn one_header_and_one_value_are_all_that_shows() {
     assert_eq!(marks(&out.body), [(vec!["alice"], vec!["bobby"])]);
 
     let text = compared(left, right);
-    assert!(has(&text, "X-Role: user_a") && has(&text, "X-Role: user_b"), "{text}");
-    assert!(has(&text, "  \"owner\": \"alice\"") && has(&text, "  \"owner\": \"bobby\""), "{text}");
-    assert!(!text.contains("Content-Type"), "an equal header is not shown: {text}");
+    assert!(
+        has(&text, "X-Role: user_a") && has(&text, "X-Role: user_b"),
+        "{text}"
+    );
+    assert!(
+        has(&text, "  \"owner\": \"alice\"") && has(&text, "  \"owner\": \"bobby\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Content-Type"),
+        "an equal header is not shown: {text}"
+    );
     assert!(!has(&text, "Status") && !has(&text, "Cookies"), "{text}");
 }
 
@@ -200,7 +218,10 @@ fn a_repeated_header_is_compared_value_by_value() {
     ] {
         assert!(has(&text, line), "{line} in {text}");
     }
-    assert!(!text.contains("theme=dark") && !has(&text, "vary: Cookie"), "{text}");
+    assert!(
+        !text.contains("theme=dark") && !has(&text, "vary: Cookie"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -223,10 +244,16 @@ fn equal_answers_say_so_and_say_when_it_is_the_masks() {
     assert!(!has(&text, "No difference"), "{text}");
 
     // With another difference the masked one is still told of, each side in its own words.
-    land(&mut rt, Ok(answer(200, &[("Date", "43")], "request 43\nno")));
+    land(
+        &mut rt,
+        Ok(answer(200, &[("Date", "43")], "request 43\nno")),
+    );
     let text = shown(&mut rt);
     assert!(text.contains("they hide some differences"), "{text}");
-    assert!(has(&text, "request 42") && has(&text, "request 43"), "{text}");
+    assert!(
+        has(&text, "request 42") && has(&text, "request 43"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -242,11 +269,17 @@ fn a_send_with_nothing_to_compare_with_says_why() {
 
     land(&mut rt, Err("connection refused"));
     let text = shown(&mut rt);
-    assert!(text.contains("Send #2 failed") && text.contains("connection refused"), "{text}");
+    assert!(
+        text.contains("Send #2 failed") && text.contains("connection refused"),
+        "{text}"
+    );
 
     land(&mut rt, Ok(answer(200, &[], "ok")));
     let text = shown(&mut rt);
-    assert!(text.contains("Send #2 failed"), "the failed one is the send before: {text}");
+    assert!(
+        text.contains("Send #2 failed"),
+        "the failed one is the send before: {text}"
+    );
 
     // Another send of the history can be picked instead, and stays picked.
     press(&mut rt, "repeater-compare-with");
@@ -268,12 +301,18 @@ fn a_cut_answer_is_named_and_never_called_equal() {
     ] {
         let text = compared(left, right);
         assert!(text.contains("Cannot tell"), "{text}");
-        assert!(text.contains(&format!("send #{n} arrived: the connection")), "{text}");
+        assert!(
+            text.contains(&format!("send #{n} arrived: the connection")),
+            "{text}"
+        );
         assert!(!text.contains("No difference"), "{text}");
     }
     // A difference in what did arrive is still shown.
     let text = compared(answer(200, &[], "another"), cut());
-    assert!(has(&text, "another") && text.contains("Only the start"), "{text}");
+    assert!(
+        has(&text, "another") && text.contains("Only the start"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -319,7 +358,13 @@ fn five_megabytes_are_compared_off_the_drawing_thread_within_the_limit() {
     let line = "x".repeat(99);
     let body = |changed: usize| {
         let lines: Vec<String> = (0..50_000)
-            .map(|i| if i == changed { "the change".into() } else { line.clone() })
+            .map(|i| {
+                if i == changed {
+                    "the change".into()
+                } else {
+                    line.clone()
+                }
+            })
             .collect();
         raw(&[], lines.join("\n").into_bytes())
     };
@@ -342,8 +387,14 @@ fn five_megabytes_are_compared_off_the_drawing_thread_within_the_limit() {
     land(&mut rt, Ok(one("before")));
     land(&mut rt, Ok(one("after")));
     let text = shown(&mut rt);
-    assert!(text.contains(" before ") && text.contains(" after "), "{text}");
-    assert!(text.contains("1 line is too long to mark its words"), "{text}");
+    assert!(
+        text.contains(" before ") && text.contains(" after "),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 line is too long to mark its words"),
+        "{text}"
+    );
     assert!(text.len() < 20_000, "{} bytes are drawn", text.len());
 }
 
@@ -358,7 +409,10 @@ fn a_long_line_shows_each_change_with_its_surroundings() {
         &answer(200, &[], &one("fox", "blue")),
         &DiffMasks::default(),
     );
-    assert_eq!(marks(&out.body), [(vec!["owl", "red"], vec!["fox", "blue"])]);
+    assert_eq!(
+        marks(&out.body),
+        [(vec!["owl", "red"], vec!["fox", "blue"])]
+    );
     let LineMark::Words { text, .. } = &out.body.lines[0].marks.0 else {
         panic!("the words are marked");
     };
@@ -372,7 +426,10 @@ fn a_change_far_down_shows_with_the_lines_near_it() {
         lines[799] = last.into();
         lines.join("\n")
     };
-    let text = compared(answer(200, &[], &body("old")), answer(200, &[], &body("new")));
+    let text = compared(
+        answer(200, &[], &body("old")),
+        answer(200, &[], &body("new")),
+    );
     assert!(has(&text, "old") && has(&text, "new"), "{text}");
     assert!(has(&text, "796 lines same"), "{text}");
     assert!(has(&text, "line 797") && !has(&text, "line 796"), "{text}");
@@ -410,5 +467,8 @@ fn each_tab_keeps_its_own_choice() {
         let id = app.repeater.tab().unwrap().id.clone();
         duplicate_tab(app, &id);
     });
-    assert!(on(&mut rt), "a copy keeps the choice, like the other settings");
+    assert!(
+        on(&mut rt),
+        "a copy keeps the choice, like the other settings"
+    );
 }
