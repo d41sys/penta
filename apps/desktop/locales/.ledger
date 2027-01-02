@@ -6159,6 +6159,7 @@
   "protect.vault.create_button": "9e6896c85842",
   "protect.vault.delete.body": "7c635051e1a8",
   "protect.vault.delete.lent": "eba11e7fef21",
+  "protect.vault.delete.lent_unknown": "17568f1d5680",
   "protect.vault.delete.title": "111e317c3054",
   "protect.vault.delete_secret": "ae5f2ddd1975",
   "protect.vault.deleted": "e52138489e84",

@@ -696,7 +696,11 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .find(|r| &r.key == key)
                 .map_or_else(|| key.clone(), |r| r.name.clone());
-            let lent = lists::lent(st, key);
+            let lent = if st.books.leases_unread.is_some() {
+                Some("protect.vault.delete.lent_unknown")
+            } else {
+                lists::lent(st, key).then_some("protect.vault.delete.lent")
+            };
             let key = key.clone();
             let mut dialog = ui::dialog(
                 "protect-vault-delete",
@@ -715,10 +719,8 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 )
                 .w_full(),
             );
-            if lent {
-                dialog = dialog.field(
-                    ui::text::body(cx.theme(), cx.text("protect.vault.delete.lent")).w_full(),
-                );
+            if let Some(lent) = lent {
+                dialog = dialog.field(ui::text::body(cx.theme(), cx.text(lent)).w_full());
             }
             dialog
                 .danger(true)

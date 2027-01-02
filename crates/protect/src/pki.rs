@@ -450,7 +450,11 @@ impl PrivatePkiCa {
         ttl_hours: u64,
     ) -> Result<(IssuedCertRecord, CertFiles), PkiError> {
         let root = policy::WorkspaceRoot::open(folder)?;
-        let ours = self.ca_cert_pem(None).ok();
+        let ours = match self.ca_cert_pem(None) {
+            Ok(pem) => Some(pem),
+            Err(PkiError::NoAuthority) => None,
+            Err(why) => return Err(why),
+        };
         refuse_other_authority(&root, folder, ours.as_deref())?;
         let issued = self.issue(common_name, sans, template, ttl_hours)?;
         self.write_to(&root, folder, issued)

@@ -428,6 +428,7 @@
   "protect.vault.unread": "This list cannot be read",
   "protect.vault.err.newer_leases": "The programs and leases cannot be read: a newer Penta may have written them. Nothing was changed. Open this workspace with the newest Penta.",
   "protect.vault.err.newer_certs": "The private CA and its certificates cannot be read: a newer Penta may have written them. Nothing was changed. Open this workspace with the newest Penta.",
+  "protect.vault.delete.lent_unknown": "Penta cannot read the leases, so it cannot tell whether this secret is lent. A program that has it can no longer use it.",
   "settings.assistant.file_count": {"one": "{count} file", "other": "{count} files"},
   "settings.assistant.task_runs": {"one": "{describe} ({count} run).", "other": "{describe} ({count} runs)."},
   "settings.logs.entries_buffered": {"one": "{count} entry buffered. Secrets are always scrubbed before retention or export.", "other": "{count} entries buffered. Secrets are always scrubbed before retention or export."},

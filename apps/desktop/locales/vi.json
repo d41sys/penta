@@ -769,6 +769,7 @@
   "protect.vault.unread": "Không đọc được danh sách này",
   "protect.vault.err.newer_leases": "Không đọc được các chương trình và quyền mượn: có thể một bản Penta mới hơn đã ghi chúng. Chưa có gì bị thay đổi. Hãy mở workspace này bằng bản Penta mới nhất.",
   "protect.vault.err.newer_certs": "Không đọc được CA riêng và các chứng chỉ của nó: có thể một bản Penta mới hơn đã ghi chúng. Chưa có gì bị thay đổi. Hãy mở workspace này bằng bản Penta mới nhất.",
+  "protect.vault.delete.lent_unknown": "Penta không đọc được danh sách cho mượn nên không biết bí mật này có đang được cho mượn hay không. Chương trình nào đang mượn sẽ không dùng được nữa.",
   "settings.assistant.file_count": {"other": "{count} tệp"},
   "settings.assistant.task_runs": {"other": "{describe} (đã chạy {count} lần)."},
   "settings.logs.entries_buffered": {"other": "Đang giữ {count} mục. Bí mật luôn được xoá trước khi lưu hoặc xuất."},
