@@ -1264,12 +1264,17 @@ fn explaining_beside_an_external_agents_chat_names_the_model_and_waits_for_you()
     rt.update(move |app, _| app.agent.side.input = question.clone());
     let named = |rt: &Runtime<App>| super::side::outside_model(rt.state()).unwrap();
     assert_eq!(named(&rt), "model-a (Fake p-a)");
-    rt.update(|app, _| {
-        let mut other = app.agent.linked.providers[0].clone();
-        (other.id, other.model, other.fallback) = ("p-b".into(), "model-b".into(), true);
-        app.agent.linked.providers.push(other);
+    let host = rt.state().host.clone().unwrap();
+    let mut settings = super::settings::load_settings(&host).unwrap();
+    settings.providers.push(LlmProvider {
+        fallback: true,
+        ..provider_entry("p-b", "model-b", addr)
     });
-    assert!(named(&rt).contains("model-b"), "a fallback may get it too");
+    super::settings::save_settings(&host, settings, BTreeMap::new()).unwrap();
+    rt.update(|app, _| super::load_agent_settings(app));
+    until(&mut rt, "the fallback, which may get it too", |a| {
+        super::side::outside_model(a).is_some_and(|who| who.contains("model-b"))
+    });
     assert!(rt.rect_of("agent-side-attached-note").is_some());
     assert!(rt.press_key("agent-side-send"));
     until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
