@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmBackend,
-    LlmPool, LlmPoolEntry, LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute,
-    StopReason, ToolApprover, ToolCall, ToolDecision, call_requests, list_playbook_skills,
-    run_autonomous_loop_with_options, tool_reaches_target,
+    AutonomousContext, AutonomousRunOptions, ContextDocument, LlmBackend, LlmPool, LlmPoolEntry,
+    LlmProviderKind, ModelGate, ModelRole, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
+    ToolCall, ToolDecision, call_requests, list_playbook_skills, run_autonomous_loop_with_options,
+    tool_reaches_target,
 };
 use policy::stop::Reach;
 use policy::{ActionRisk, NoiseProfile, PolicyDecision, ScopePolicy, SignedStop, SignedWatch};
@@ -178,7 +178,7 @@ pub fn load_skills(app: &mut App) {
     );
 }
 
-/// Reads the saved chats of the workspace once.
+/// Reads the saved chats of the workspace once; a read that failed is made again.
 pub fn load_saved(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
@@ -196,7 +196,7 @@ pub fn load_saved(app: &mut App) {
         },
         |app, _, result| {
             app.agent.autonomous.loading = false;
-            app.agent.autonomous.loaded = true;
+            app.agent.autonomous.loaded = result.is_ok();
             if let Err(err) = result {
                 let err = match err.strip_prefix(super::chats::UNREADABLE) {
                     Some(cause) => app.format("agent.chats.unreadable", &[("error", &cause)]),
@@ -361,11 +361,15 @@ pub fn persist(app: &mut App, id: ChatId) {
         },
         |app, _, result| {
             if let Err(err) = result {
-                let words = app.format("agent.chats.not_saved", &[("error", &err)]);
-                app.toast(Tone::Danger, words);
+                tell_not_saved(app, &err);
             }
         },
     );
+}
+
+fn tell_not_saved(app: &mut App, err: &str) {
+    let words = app.format("agent.chats.not_saved", &[("error", &err)]);
+    app.toast(Tone::Danger, words);
 }
 
 /// Starts a new chat: the next message creates it, set up as the open one is.
@@ -692,6 +696,12 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
     app.may_notify();
     let chat_id = match app.agent.autonomous.selected_id {
         Some(id) => id,
+        // Its number could be one of a saved chat, which it would be saved over.
+        None if !app.agent.autonomous.loaded => {
+            load_saved(app);
+            app.toast(Tone::Warning, app.text("agent.chats.not_read"));
+            return false;
+        }
         None => {
             let title: String = plan.objective.chars().take(48).collect();
             let draft = app.agent.autonomous.draft.clone();
@@ -1129,7 +1139,7 @@ async fn run_autonomous_task(req: RunRequest) {
                 chat_id,
                 format!("Agent settings could not be read: {err}"),
             );
-            persist_now(&host, &registry, chat_id).await;
+            persist_now(&host, &registry, &ui, chat_id).await;
             return;
         }
     };
@@ -1139,7 +1149,7 @@ async fn run_autonomous_task(req: RunRequest) {
             proxy.send(|app: &mut App, _| super::load_agent_settings(app));
         }
         finish_with_error(&registry, &ui, chat_id, SETTINGS_CHANGED.to_string());
-        persist_now(&host, &registry, chat_id).await;
+        persist_now(&host, &registry, &ui, chat_id).await;
         return;
     }
     let base_url = entry.base_url.clone();
@@ -1305,25 +1315,30 @@ async fn run_autonomous_task(req: RunRequest) {
         detail.push_str("\n\nThis model does not take a reasoning effort, so the request was repeated without it.");
     }
 
+    let messages = match outcome {
+        Ok(summary) => summary.messages,
+        Err(err) => err.into_messages(),
+    };
     if let Some(task) = registry.lock().get_mut(&chat_id) {
-        task.running = false;
         task.stream_text.clear();
         task.release_pending();
-        if let Ok(AutonomousRunSummary { messages, .. })
-        | Err(AgentLoopError::LoopAborted { messages, .. }) = outcome
-        {
+        if !messages.is_empty() {
             task.history = messages;
         }
-        task.push(finished);
+        // Closing the workspace may have ended the turn already.
+        if std::mem::replace(&mut task.running, false) {
+            super::chats::cancel_open_tools(&mut task.entries);
+            task.push(finished);
+        }
     }
-    persist_now(&host, &registry, chat_id).await;
+    persist_now(&host, &registry, &ui, chat_id).await;
     notify_ui(&ui, chat_id, Refresh::Done);
 }
 
 /// What a failed run says: the provider's failure in words that say what to do, or the budget.
 fn error_words(name: &str, kind: LlmKind, base_url: &str, err: &AgentLoopError) -> String {
     match err {
-        AgentLoopError::TokenBudgetExceeded { used, limit } => format!(
+        AgentLoopError::TokenBudgetExceeded { used, limit, .. } => format!(
             "This turn used {used} of the {limit} tokens a run may spend. Raise the limit in Settings > Agents > Run limits, or start a new chat."
         ),
         AgentLoopError::LoopAborted { reason, .. } => format!(
@@ -1333,9 +1348,20 @@ fn error_words(name: &str, kind: LlmKind, base_url: &str, err: &AgentLoopError) 
     }
 }
 
-async fn persist_now(host: &Arc<Host>, registry: &Arc<TaskRegistry>, id: ChatId) {
+async fn persist_now(
+    host: &Arc<Host>,
+    registry: &Arc<TaskRegistry>,
+    ui: &Option<Proxy<App>>,
+    id: ChatId,
+) {
     let (host, registry) = (Arc::clone(host), Arc::clone(registry));
-    let _ = tokio::task::spawn_blocking(move || registry.save(&host.store, id)).await;
+    let saved = tokio::task::spawn_blocking(move || registry.save(&host.store, id))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|saved| saved);
+    if let (Err(err), Some(proxy)) = (saved, ui) {
+        proxy.send(move |app: &mut App, _| tell_not_saved(app, &err));
+    }
 }
 
 // ---- Retry --------------------------------------------------------------------------------

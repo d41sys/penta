@@ -70,6 +70,8 @@ pub struct Decoder {
     arch: Arch,
     bits: u32,
     pages: [Option<u64>; 32],
+    /// The code can be loaded anywhere, so a number in it is no address.
+    position_independent: bool,
 }
 
 impl Decoder {
@@ -79,7 +81,15 @@ impl Decoder {
             arch,
             bits: if arch == Arch::X86 { 32 } else { 64 },
             pages: [None; 32],
+            position_independent: false,
         }
+    }
+
+    /// Decode code that can be loaded anywhere: its immediates are numbers, never addresses.
+    #[must_use]
+    pub fn position_independent(mut self, yes: bool) -> Self {
+        self.position_independent = yes;
+        self
     }
 
     /// Forget register contents tracked across instructions.
@@ -91,7 +101,13 @@ impl Decoder {
     /// bytes do not decode (or the architecture has no decoder).
     pub fn decode(&mut self, bytes: &[u8], addr: u64) -> Option<Decoded> {
         match self.arch {
-            Arch::X86_64 | Arch::X86 => decode_x86(self.bits, bytes, addr),
+            Arch::X86_64 | Arch::X86 => {
+                let mut d = decode_x86(self.bits, bytes, addr)?;
+                if self.position_independent {
+                    d.imm = None;
+                }
+                Some(d)
+            }
             Arch::Aarch64 => self.decode_arm(bytes, addr),
             Arch::Other => None,
         }

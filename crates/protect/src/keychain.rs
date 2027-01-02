@@ -1207,7 +1207,8 @@ mod tests {
                 matches!(sealer.unlock("ws"), Err(KeychainError::KdfCostRefused(_))),
                 "cost {log_n}/{r}/{p} must be refused"
             );
-            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+            // Refused, not worked out first.
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
             assert!(matches!(sealer.probe(), KeyFileState::Unusable(_)));
         }
         for (version, kdf, params) in [

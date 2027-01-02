@@ -31,7 +31,13 @@ const OVERRIDE_HEADERS: &[&str] = &[
 ];
 
 /// Query and body field names that do the same.
-pub(crate) const OVERRIDE_FIELDS: &[&str] = &["_method", "_httpmethod", "x-http-method-override"];
+pub(crate) const OVERRIDE_FIELDS: &[&str] = &[
+    "_method",
+    "_httpmethod",
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
+];
 
 fn method_effect(method: &str) -> Effect {
     match method.trim().to_ascii_uppercase().as_str() {

@@ -776,12 +776,11 @@ async fn a_stop_ends_the_writing_of_an_answer_and_loses_nothing_of_it() -> TestR
     server.ask_now();
     until("the first", || hits(&store) > 0).await?;
     policy::stop::stop_all(Duration::from_secs(2)).await;
-    // The one it was at may still be written.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let written = hits(&store);
     assert!(written < CALLS, "the stop changed nothing");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(hits(&store), written, "written after the stop");
+    // The one it was at may still be written.
+    assert!(hits(&store) <= written + 1, "written after the stop");
     assert_eq!(standing(&server), Some(ServerStanding::Paused));
 
     server.set_paused(false)?;

@@ -67,24 +67,24 @@ pub(super) fn start_lab_action(app: &mut App) {
             host.update_scope(allow, deny, allow_loopback).await?;
 
             // Seed demo vault roles (user_a, user_b) in AES-256-GCM vault & vault_roles summary.
-            for (role, token) in [
-                (AuthRole::UserA, "Bearer demo-token-alice"),
-                (AuthRole::UserB, "Bearer demo-token-bob"),
+            // A role that has a credential keeps it: it may be the one for a real target.
+            let mut kept = false;
+            for (role, name, token) in [
+                (AuthRole::UserA, "user_a", "Bearer demo-token-alice"),
+                (AuthRole::UserB, "user_b", "Bearer demo-token-bob"),
             ] {
+                if host.vault.role_header(role).is_some() {
+                    kept = true;
+                    continue;
+                }
                 // Fixed, valid values: sealing them cannot fail.
                 let _ = host.vault.set_role_credential(role, "Authorization", token);
-            }
-            {
+                let id = format!("role-{name}");
                 let mut roles = host.vault_roles.lock().await;
-                roles.retain(|r| r.id != "role-user_a" && r.id != "role-user_b");
+                roles.retain(|r| r.id != id);
                 roles.push(VaultRoleSummary {
-                    id: "role-user_a".to_string(),
-                    role: "user_a".to_string(),
-                    header_name: "Authorization".to_string(),
-                });
-                roles.push(VaultRoleSummary {
-                    id: "role-user_b".to_string(),
-                    role: "user_b".to_string(),
+                    id,
+                    role: name.to_string(),
                     header_name: "Authorization".to_string(),
                 });
             }
@@ -95,17 +95,22 @@ pub(super) fn start_lab_action(app: &mut App) {
                 format!("Practice Lab started at {base_url} (127.0.0.1 loopback only)"),
                 json!({ "base_url": base_url, "scope_host": scope_host }),
             );
-            Ok::<(String, String), String>((base_url, scope_host))
+            Ok::<(String, String, bool), String>((base_url, scope_host, kept))
         },
         |app, _, res| {
             app.tools.lab_busy = false;
             match res {
-                Ok((base_url, scope_host)) => {
+                Ok((base_url, scope_host, kept)) => {
                     app.tools.lab_running_url = Some(base_url.clone());
                     app.tools.lab_scope_host = Some(scope_host);
-                    app.tools.lab_vault_seeded = true;
-                    let words = app.format("tools.lab.started", &[("url", &base_url)]);
-                    app.toast(Tone::Success, words);
+                    app.tools.lab_vault_seeded = !kept;
+                    let (tone, key) = if kept {
+                        (Tone::Warning, "tools.lab.started_kept_roles")
+                    } else {
+                        (Tone::Success, "tools.lab.started")
+                    };
+                    let words = app.format(key, &[("url", &base_url)]);
+                    app.toast(tone, words);
                 }
                 Err(err) => {
                     let words = app.format("tools.lab.start_failed", &[("error", &err)]);

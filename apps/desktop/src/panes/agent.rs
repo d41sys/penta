@@ -52,7 +52,9 @@ pub struct State {
 /// Retires any active ACP subprocesses and cancels running tasks before switching workspaces
 /// or closing the host so stale events cannot leak across workspaces.
 pub fn shutdown(state: &mut State, host: &crate::host::Host) {
-    state.autonomous.registry.cancel_all();
+    if let Err(e) = state.autonomous.registry.end_all(&host.store) {
+        eprintln!("a running chat was not saved in full: {e}");
+    }
     let next_gen = host.runtime().block_on(state.acp.runtime.retire_all());
     state.acp.generation = next_gen;
 }

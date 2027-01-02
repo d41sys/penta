@@ -15,7 +15,7 @@ A mistake made twice becomes a type, a lint or a test, not another line in this 
 
 ## `just check`
 
-It is the gate CI runs (macOS), with `just live` beside it. Both cover only the packages changed since `origin/main`; never lint or test the whole workspace, locally or in CI. A change to a crate's public API is checked in the crates that use it by naming them: `just lint -p <crate>`. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest cargo-deny` gives the tools. `just` lists every recipe. Narrower ones while iterating:
+It is the gate CI runs (macOS), with `just live` beside it. Both cover only the packages changed since `origin/main`; never lint or test the whole workspace locally; CI does that before a release (`just full`, `full.yml`). A change to a crate's public API is checked in the crates that use it by naming them: `just lint -p <crate>`. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest cargo-deny` gives the tools. `just` lists every recipe. Narrower ones while iterating:
 
 | Recipe | Covers |
 |---|---|

@@ -137,9 +137,7 @@ impl PinnedResolver {
             reason,
         };
         if policy.denies(&host_port) {
-            return Err(denied(format!(
-                "target '{host_port}' matches workspace denylist"
-            )));
+            return Err(denied(policy.denylisted_reason(&host_port)));
         }
         if is_denied_metadata_hostname(host) {
             return Err(denied(format!("'{host}' is a cloud metadata hostname")));

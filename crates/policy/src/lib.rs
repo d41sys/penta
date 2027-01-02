@@ -67,9 +67,10 @@ pub use sandbox::{
     render_macos_seatbelt_profile, run_sandboxed_command, run_sandboxed_command_streaming,
 };
 pub use scope::{
-    ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
-    SAVED_SCOPE_KEY, SavedHosts, SavedScope, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
-    ScopeRuleKind, ScopeRuleSpec, normalize_url_path,
+    ActionRisk, CanonicalPath, EntryPlace, HostEntryError, MAX_SCOPE_PATH_BYTES,
+    PathNormalizationError, PolicyDecision, SAVED_SCOPE_KEY, SavedHosts, SavedScope, ScopePolicy,
+    ScopeProtocol, ScopeRule, ScopeRuleError, ScopeRuleKind, ScopeRuleSpec, UnreadableEntry,
+    check_host_entries, normalize_url_path,
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,

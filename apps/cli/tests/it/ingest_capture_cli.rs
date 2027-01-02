@@ -131,7 +131,7 @@ fn ingest_capture_dissects_pcap_and_promotes_findings_to_workspace_sqlite()
 -> Result<(), Box<dyn std::error::Error>> {
     let guard = TempDirGuard::new("pcap-promote")?;
     let ws = guard.path().join("workspace");
-    fs::create_dir_all(&ws)?;
+    domain::init_workspace(&ws, "lab", &[])?;
 
     let http_payload =
         b"GET /admin HTTP/1.1\r\nHost: lab-gw.local\r\nAuthorization: Basic YWRtaW46cGFzc3dvcmQ=\r\n\r\n";

@@ -165,6 +165,8 @@ pub struct Image {
     pub selected_slice: Option<usize>,
     /// Things the loader could not read but went on without.
     pub notes: Vec<String>,
+    /// The code can be loaded anywhere (an ELF shared object, PIE or relocatable file).
+    pub position_independent: bool,
     /// Address lookups over the sections and segments, built once by [`load`].
     index: Index,
 }
@@ -1211,6 +1213,7 @@ fn parse_elf(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
         st,
     );
     Ok(Image {
+        position_independent: matches!(elf_type, 1 | 3),
         format: Format::Elf,
         arch,
         machine: machine_name,
@@ -1879,6 +1882,7 @@ fn parse_macho(
     signature_rows(signature.as_ref(), &mut protections);
 
     Ok(Image {
+        position_independent: false,
         format: Format::MachO,
         arch,
         machine,
@@ -2203,6 +2207,7 @@ fn parse_pe(file: &[u8], st: &mut Steps<'_>) -> Result<Image, ReError> {
     ];
 
     Ok(Image {
+        position_independent: false,
         format: Format::Pe,
         arch,
         machine: machine_name,

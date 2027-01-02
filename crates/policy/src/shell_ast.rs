@@ -8,7 +8,7 @@ use std::io::Cursor;
 use brush_parser::ast::{
     AndOr, AssignmentValue, BinaryPredicate, Command, CommandPrefixOrSuffixItem, CompoundCommand,
     CompoundList, CompoundListItem, ExtendedTestExpr, IoFileRedirectKind, IoFileRedirectTarget,
-    IoRedirect, Pipeline, Program, SimpleCommand, UnaryPredicate,
+    IoRedirect, Pipeline, Program, SeparatorOperator, SimpleCommand, UnaryPredicate,
 };
 use brush_parser::{Parser, ParserOptions};
 
@@ -219,6 +219,11 @@ struct ParsedShellAst {
     written_files: std::collections::HashSet<String>,
     /// A `git config` change ran earlier on this command line.
     git_config_written: bool,
+    /// The command being read gets something other than the terminal as its standard input,
+    /// which HTTPie and its kin send as a request body.
+    stdin_fed: bool,
+    /// The same for every command from here on (`exec <file`).
+    shell_stdin_fed: bool,
 }
 
 /// Words in front of a command that run it: `builtin` and `command`, and zsh's precommand
@@ -259,9 +264,9 @@ enum ShellScript<'a> {
 /// refuses, the HTTP clients whose arguments it inspects, and the interpreters and shells whose
 /// code it inspects or refuses.
 const LOCK_WATCHED_PROGRAMS: &[&str] = &[
-    "curl", "wget", "http", "https", "xh", "python", "python2", "python3", "pypy", "pypy3", "perl",
-    "ruby", "node", "nodejs", "deno", "bun", "php", "awk", "gawk", "mawk", "nawk", "sh", "bash",
-    "zsh", "dash", "ksh", "ash", "fish",
+    "curl", "curlie", "wget", "wget2", "http", "https", "xh", "xhs", "python", "python2",
+    "python3", "pypy", "pypy3", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "awk",
+    "gawk", "mawk", "nawk", "sh", "bash", "zsh", "dash", "ksh", "ash", "fish",
 ];
 
 /// The passive-lock backstop, independent of how wrappers are parsed: split every written word
@@ -543,6 +548,8 @@ pub fn evaluate_argv_with_policy(
     words.extend_from_slice(args);
     let mut ast = ParsedShellAst {
         written_words: words.clone(),
+        // A process Penta starts has no terminal to read.
+        stdin_fed: true,
         ..ParsedShellAst::default()
     };
     if let Err(err) = unwrap_and_push(&words, &mut ast, 0) {
@@ -682,7 +689,8 @@ fn evaluate_extracted(commands: &[ExtractedCommand], passive_only_lock: bool) ->
             approval_reasons.push(format!("active/intrusive offensive tool '{base}'"));
         }
 
-        if passive_only_lock && let Some(reason) = detect_mutating_http_cli(&base, &cmd.args) {
+        if passive_only_lock && let Some(reason) = detect_mutating_http_cli(&base, &cmd.args, false)
+        {
             return PolicyDecision::Deny {
                 reason: format!(
                     "passive_only_lock is active (NIST SP 800-82 safety lock): {reason}"
@@ -917,13 +925,336 @@ fn extract_inline_flag_code(
     }
 }
 
-fn detect_mutating_http_cli(base: &str, args: &[String]) -> Option<String> {
+/// Why `base` with these arguments may change something on the target. `stdin_fed`: its standard
+/// input is not the terminal, which HTTPie and its kin send as a body.
+fn detect_mutating_http_cli(base: &str, args: &[String], stdin_fed: bool) -> Option<String> {
     match base {
         "curl" => detect_mutating_curl(args),
-        "wget" => detect_mutating_wget(args),
-        "http" | "https" | "xh" => detect_mutating_httpie(args),
+        "wget" | "wget2" => detect_mutating_wget(args),
+        "http" | "https" | "xh" | "xhs" => detect_mutating_httpie(args, &HTTPIE_OPTIONS, stdin_fed),
+        "curlie" => detect_mutating_curl(args)
+            .or_else(|| detect_mutating_httpie(args, &CURLIE_OPTIONS, stdin_fed)),
         _ => None,
     }
+}
+
+/// The options of an HTTP client the lock can read, without their dashes. A `no-` in front of a
+/// long one is read too. The lock refuses any other option: it may send a body, or take the next
+/// word as its value.
+struct ClientOptions {
+    long_flags: &'static [&'static str],
+    long_values: &'static [&'static str],
+    short_flags: &'static str,
+    short_values: &'static str,
+}
+
+/// HTTPie and xh, but for what sends a body.
+const HTTPIE_OPTIONS: ClientOptions = ClientOptions {
+    long_flags: &[
+        "all",
+        "body",
+        "check-status",
+        "chunked",
+        "compress",
+        "continue",
+        "curl",
+        "curl-long",
+        "debug",
+        "download",
+        "follow",
+        "form",
+        "headers",
+        "help",
+        "https",
+        "ignore-netrc",
+        "ignore-stdin",
+        "ipv4",
+        "ipv6",
+        "json",
+        "manual",
+        "meta",
+        "multipart",
+        "native-tls",
+        "offline",
+        "path-as-is",
+        "quiet",
+        "sorted",
+        "stream",
+        "traceback",
+        "unsorted",
+        "verbose",
+        "version",
+    ],
+    long_values: &[
+        "auth",
+        "auth-type",
+        "boundary",
+        "cert",
+        "cert-key",
+        "cert-key-pass",
+        "ciphers",
+        "default-scheme",
+        "format-options",
+        "history-print",
+        "http-version",
+        "interface",
+        "max-headers",
+        "max-redirects",
+        "output",
+        "pretty",
+        "print",
+        "proxy",
+        "raw",
+        "resolve",
+        "response-charset",
+        "response-mime",
+        "session",
+        "session-read-only",
+        "ssl",
+        "style",
+        "timeout",
+        "verify",
+    ],
+    short_flags: "jfxhmbvSdcqIF46",
+    short_values: "spPoaA",
+};
+
+/// The curl options curlie passes on; those that send a body are refused before.
+const CURLIE_OPTIONS: ClientOptions = ClientOptions {
+    long_flags: &[
+        "compressed",
+        "fail",
+        "head",
+        "http1.1",
+        "http2",
+        "include",
+        "insecure",
+        "location",
+        "show-error",
+        "silent",
+        "verbose",
+    ],
+    long_values: &[
+        "cacert",
+        "cert",
+        "connect-timeout",
+        "cookie",
+        "header",
+        "key",
+        "max-time",
+        "output",
+        "proxy",
+        "request",
+        "resolve",
+        "retry",
+        "user",
+        "user-agent",
+    ],
+    short_flags: "sSvikILf",
+    short_values: "HAbemxouX",
+};
+
+/// GNU Wget, but for what sends a body or reads more options from elsewhere.
+const WGET_OPTIONS: ClientOptions = ClientOptions {
+    long_flags: &[
+        "adjust-extension",
+        "ask-password",
+        "auth-no-challenge",
+        "background",
+        "backup-converted",
+        "backups",
+        "cache",
+        "check-certificate",
+        "clobber",
+        "content-disposition",
+        "content-on-error",
+        "continue",
+        "convert-file-only",
+        "convert-links",
+        "debug",
+        "delete-after",
+        "directories",
+        "dns-cache",
+        "follow-ftp",
+        "force-directories",
+        "force-html",
+        "glob",
+        "help",
+        "host-directories",
+        "hsts",
+        "http-keep-alive",
+        "https-only",
+        "if-modified-since",
+        "ignore-length",
+        "inet4-only",
+        "inet6-only",
+        "iri",
+        "mirror",
+        "netrc",
+        "page-requisites",
+        "parent",
+        "passive-ftp",
+        "preserve-permissions",
+        "protocol-directories",
+        "proxy",
+        "quiet",
+        "random-wait",
+        "recursive",
+        "relative",
+        "remove-listing",
+        "retr-symlinks",
+        "retry-connrefused",
+        "retry-on-host-error",
+        "save-headers",
+        "server-response",
+        "show-progress",
+        "span-hosts",
+        "spider",
+        "strict-comments",
+        "timestamping",
+        "trust-server-names",
+        "unlink",
+        "use-server-timestamps",
+        "verbose",
+        "version",
+        "warc-cdx",
+        "warc-compression",
+        "warc-digests",
+        "warc-keep-log",
+        "xattr",
+    ],
+    long_values: &[
+        "accept",
+        "accept-regex",
+        "append-output",
+        "base",
+        "bind-address",
+        "ca-certificate",
+        "ca-directory",
+        "certificate",
+        "certificate-type",
+        "ciphers",
+        "compression",
+        "connect-timeout",
+        "crl-file",
+        "cut-dirs",
+        "default-page",
+        "directory-prefix",
+        "dns-timeout",
+        "domains",
+        "exclude-directories",
+        "exclude-domains",
+        "execute",
+        "follow-tags",
+        "ftp-password",
+        "ftp-user",
+        "header",
+        "hsts-file",
+        "http-password",
+        "http-user",
+        "ignore-tags",
+        "include-directories",
+        "input-file",
+        "level",
+        "limit-rate",
+        "load-cookies",
+        "local-encoding",
+        "max-redirect",
+        "method",
+        "output-document",
+        "output-file",
+        "password",
+        "pinnedpubkey",
+        "prefer-family",
+        "private-key",
+        "private-key-type",
+        "progress",
+        "proxy-password",
+        "proxy-user",
+        "quota",
+        "read-timeout",
+        "referer",
+        "regex-type",
+        "reject",
+        "reject-regex",
+        "rejected-log",
+        "remote-encoding",
+        "report-speed",
+        "restrict-file-names",
+        "retry-on-http-error",
+        "save-cookies",
+        "secure-protocol",
+        "start-pos",
+        "timeout",
+        "tries",
+        "user",
+        "user-agent",
+        "wait",
+        "waitretry",
+        "warc-dedup",
+        "warc-file",
+        "warc-header",
+        "warc-max-size",
+        "warc-tempdir",
+    ],
+    short_flags: "VhbdqvFcNS46xErkKmpHL",
+    short_values: "oaiBtOTwQePARDIXUln",
+};
+
+/// One argument of an HTTP client: an option by its name with its value, or anything else.
+enum ClientWord<'a> {
+    Option(&'a str, Option<&'a str>),
+    Operand(&'a str),
+}
+
+/// Read `args` as `known` options and operands, or why the lock cannot.
+fn client_words<'a>(
+    args: &'a [String],
+    known: &ClientOptions,
+) -> Result<Vec<ClientWord<'a>>, String> {
+    let refused = |option: &str| {
+        format!("unrecognised option '{option}': Penta cannot tell whether it changes the request")
+    };
+    let mut words = Vec::with_capacity(args.len());
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            words.extend(rest.by_ref().map(ClientWord::Operand));
+        } else if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            let bare = name.strip_prefix("no-").unwrap_or(name);
+            let value = if known.long_values.contains(&name) {
+                inline.or_else(|| rest.next())
+            } else if known.long_flags.contains(&bare) || known.long_values.contains(&bare) {
+                None
+            } else {
+                return Err(refused(arg));
+            };
+            words.push(ClientWord::Option(name, value));
+        } else if let Some(cluster) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            for (at, c) in cluster.char_indices() {
+                let (name, inline) = cluster[at..].split_at(c.len_utf8());
+                if known.short_values.contains(c) {
+                    let value = if inline.is_empty() {
+                        rest.next()
+                    } else {
+                        Some(inline)
+                    };
+                    words.push(ClientWord::Option(name, value));
+                    break;
+                }
+                if !known.short_flags.contains(c) {
+                    return Err(refused(arg));
+                }
+                words.push(ClientWord::Option(name, None));
+            }
+        } else {
+            words.push(ClientWord::Operand(arg));
+        }
+    }
+    Ok(words)
 }
 
 fn detect_mutating_curl(args: &[String]) -> Option<String> {
@@ -947,9 +1278,12 @@ fn detect_mutating_curl(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
-            break;
-        }
+        // `--expand-data` is `--data` with variables, and curl takes the start of a name for it.
+        let long = arg
+            .strip_prefix("--expand-")
+            .or_else(|| arg.strip_prefix("--"))
+            .map(|name| name.split('=').next().unwrap_or(name))
+            .filter(|name| !name.is_empty());
         if let Some(method) = arg.strip_prefix("--request=") {
             if ActionRisk::from_http_method(method) != ActionRisk::Passive {
                 return Some(format!("mutating curl HTTP method '{method}' denied"));
@@ -957,7 +1291,7 @@ fn detect_mutating_curl(args: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        if arg == "--request" {
+        if long.is_some_and(|name| name.len() > 2 && "request".starts_with(name)) {
             let method = args.get(i + 1).map_or("", String::as_str);
             if method.is_empty() || ActionRisk::from_http_method(method) != ActionRisk::Passive {
                 return Some(format!(
@@ -973,7 +1307,7 @@ fn detect_mutating_curl(args: &[String]) -> Option<String> {
             continue;
         }
         for flag in LONG_DATA_FLAGS {
-            if arg == flag || arg.starts_with(&format!("{flag}=")) {
+            if long.is_some_and(|name| flag[2..].starts_with(name)) {
                 return Some(format!("mutating curl flag '{flag}' denied"));
             }
         }
@@ -1028,103 +1362,108 @@ fn detect_mutating_curl(args: &[String]) -> Option<String> {
 fn detect_mutating_wget(args: &[String]) -> Option<String> {
     const MUTATING_WGET_FLAGS: &[&str] =
         &["--post-data", "--post-file", "--body-data", "--body-file"];
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            break;
+    /// The `.wgetrc` commands that say nothing about the method or the body.
+    const HARMLESS_COMMANDS: &[&str] = &["robots", "httpproxy", "httpsproxy", "useproxy"];
+
+    let words = match client_words(args, &WGET_OPTIONS) {
+        Ok(words) => words,
+        Err(why) => {
+            let named = MUTATING_WGET_FLAGS
+                .iter()
+                .find(|flag| args.iter().any(|arg| arg.split('=').next() == Some(**flag)));
+            return Some(named.map_or(why, |flag| format!("mutating wget flag '{flag}' denied")));
         }
-        for flag in MUTATING_WGET_FLAGS {
-            if arg == flag || arg.starts_with(&format!("{flag}=")) {
-                return Some(format!("mutating wget flag '{flag}' denied"));
-            }
+    };
+    words.iter().find_map(|word| match word {
+        ClientWord::Option("method", method) => {
+            let method = method.unwrap_or_default();
+            (ActionRisk::from_http_method(method) != ActionRisk::Passive)
+                .then(|| format!("mutating wget HTTP method '{method}' denied"))
         }
-        if let Some(method) = arg.strip_prefix("--method=") {
-            if ActionRisk::from_http_method(method) != ActionRisk::Passive {
-                return Some(format!("mutating wget HTTP method '{method}' denied"));
-            }
-        } else if arg == "--method" {
-            let method = args.get(i + 1).map_or("", String::as_str);
-            if method.is_empty() || ActionRisk::from_http_method(method) != ActionRisk::Passive {
-                return Some(format!(
-                    "mutating wget `--method {}` denied",
-                    if method.is_empty() {
-                        "<missing>"
-                    } else {
-                        method
-                    }
-                ));
-            }
-            i += 1;
+        ClientWord::Option("e" | "execute", command) => {
+            let command = command.unwrap_or_default();
+            let name = command.split('=').next().unwrap_or(command);
+            let name = name.trim().to_ascii_lowercase().replace(['-', '_'], "");
+            (!HARMLESS_COMMANDS.contains(&name.as_str()))
+                .then(|| format!("wget command '{command}' may change the request; denied"))
         }
-        i += 1;
-    }
-    None
+        _ => None,
+    })
 }
 
-/// HTTPie (`http`, `https`, `xh`): an explicit mutating method, or, with no explicit method, a
-/// request body, which makes it a POST: a data item (`name=x`, `name:=json`, `name@file`,
-/// `name=@file`) or `--raw`. Query items (`name==x`) and headers (`Name:value`) are not data.
-fn detect_mutating_httpie(args: &[String]) -> Option<String> {
-    let positional: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
-    let method = positional
-        .first()
-        .map(|w| w.to_ascii_uppercase())
-        .filter(|w| {
-            matches!(
-                w.as_str(),
-                "GET"
-                    | "HEAD"
-                    | "OPTIONS"
-                    | "POST"
-                    | "PUT"
-                    | "PATCH"
-                    | "DELETE"
-                    | "CONNECT"
-                    | "TRACE"
-            )
-        });
-    if let Some(upper) = &method
-        && matches!(
-            upper.as_str(),
-            "POST" | "PUT" | "PATCH" | "DELETE" | "CONNECT" | "TRACE"
-        )
-    {
-        return Some(format!("mutating HTTPie method '{upper}' denied"));
-    }
-    if method.is_some() {
-        return None;
-    }
-    if args.iter().any(|a| a == "--raw" || a.starts_with("--raw=")) {
-        return Some("HTTPie request body (--raw) implies POST; denied".to_string());
-    }
-    let is_data_item = |item: &str| -> bool {
-        let Some(at) = item.find(['=', ':', '@']) else {
-            return false;
-        };
-        if at == 0 {
-            return false;
-        }
-        let rest = &item[at..];
-        if rest.starts_with("==") {
-            return false;
-        }
-        if rest.starts_with(':') {
-            // `Header:value` is a header; `name:=json` is data.
-            return rest.starts_with(":=");
-        }
-        // `name=value`, `name=@file`, `name@file`. A URL (`https://…`) has `:` first.
-        true
+/// HTTPie and the clients that read their arguments as it does: an explicit mutating method, or,
+/// with no explicit method, a request body, which makes it a POST: a data item (`name=x`,
+/// `name:=json`, `name@file`, `name=@file`, `@file`), `--raw`, or a standard input that is not
+/// the terminal. Query items (`name==x`) and headers (`Name:value`) are not data.
+fn detect_mutating_httpie(
+    args: &[String],
+    known: &ClientOptions,
+    stdin_fed: bool,
+) -> Option<String> {
+    let words = match client_words(args, known) {
+        Ok(words) => words,
+        Err(why) => return Some(why),
     };
-    positional
+    let operands: Vec<&str> = words
         .iter()
-        .skip(1)
-        .find(|item| is_data_item(item))
-        .map(|item| format!("HTTPie data item '{item}' implies POST; denied"))
+        .filter_map(|word| match word {
+            ClientWord::Operand(operand) => Some(*operand),
+            ClientWord::Option(..) => None,
+        })
+        .collect();
+    let letters = |text: &str| text.bytes().all(|b| b.is_ascii_alphabetic());
+    // With one operand that one is the URL.
+    if let [first, _, ..] = operands.as_slice() {
+        if letters(first) {
+            return (ActionRisk::from_http_method(first) != ActionRisk::Passive)
+                .then(|| format!("mutating HTTPie method '{first}' denied"));
+        }
+        if first
+            .find(['$', '`'])
+            .is_some_and(|at| letters(&first[..at]))
+        {
+            return Some(format!(
+                "'{first}' may become the HTTPie method at run time; denied"
+            ));
+        }
+    }
+    let mut ignores_stdin = false;
+    for word in &words {
+        match word {
+            ClientWord::Option("raw", _) => {
+                return Some("HTTPie request body (--raw) implies POST; denied".to_string());
+            }
+            ClientWord::Option("I" | "ignore-stdin", _) => ignores_stdin = true,
+            ClientWord::Option("no-ignore-stdin", _) => ignores_stdin = false,
+            _ => {}
+        }
+    }
+    if let Some(item) = operands.iter().skip(1).find(|item| is_data_item(item)) {
+        return Some(format!("HTTPie data item '{item}' implies POST; denied"));
+    }
+    (stdin_fed && !ignores_stdin).then(|| {
+        "HTTPie sends its standard input as a POST; write the method GET, or --ignore-stdin"
+            .to_string()
+    })
+}
+
+/// Whether HTTPie takes `item` for a part of the body, or might once the shell expanded it. A
+/// backslash keeps the next character from separating a name from its value.
+fn is_data_item(item: &str) -> bool {
+    let mut chars = item.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            // `Header:value` is a header; `name:=json` is data.
+            ':' => return item[at..].starts_with(":="),
+            '=' => return !item[at..].starts_with("=="),
+            '@' | '$' | '`' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Parse a Bash command string into all leaf `ExtractedCommand`s, unwrapping wrappers & de-obfuscating quotes/backslashes.
@@ -1212,12 +1551,17 @@ fn visit_compound_list(
     depth: usize,
 ) -> Result<(), String> {
     for item in &list.0 {
+        let outer = ctx.stdin_fed;
+        // A command in the background of a script has no terminal to read.
+        ctx.stdin_fed |= matches!(item.1, SeparatorOperator::Async);
         visit_pipeline(&item.0.first, ctx, depth)?;
         for extra in &item.0.additional {
             match extra {
                 AndOr::And(p) | AndOr::Or(p) => visit_pipeline(p, ctx, depth)?,
             }
         }
+        // Not put back after an `exec <file`, which feeds every command that follows.
+        ctx.stdin_fed = outer || ctx.shell_stdin_fed;
     }
     Ok(())
 }
@@ -1229,7 +1573,10 @@ fn visit_pipeline(
 ) -> Result<(), String> {
     for (idx, cmd) in pipeline.seq.iter().enumerate() {
         let start_len = ctx.commands.len();
+        let outer = ctx.stdin_fed;
+        ctx.stdin_fed |= idx >= 1;
         visit_command(cmd, ctx, depth)?;
+        ctx.stdin_fed = outer || ctx.shell_stdin_fed;
         if idx >= 1 {
             for stage_cmd in &ctx.commands[start_len..] {
                 let base = basename(&stage_cmd.program).to_ascii_lowercase();
@@ -1248,6 +1595,9 @@ fn visit_command(cmd: &Command, ctx: &mut ParsedShellAst, depth: usize) -> Resul
     match cmd {
         Command::Simple(simple) => visit_simple(simple, ctx, depth),
         Command::Compound(compound, redirects) => {
+            ctx.stdin_fed |= redirects
+                .as_ref()
+                .is_some_and(|list| list.0.iter().any(feeds_stdin));
             visit_compound(compound, ctx, depth)?;
             if let Some(redir_list) = redirects {
                 for redir in &redir_list.0 {
@@ -1257,6 +1607,8 @@ fn visit_command(cmd: &Command, ctx: &mut ParsedShellAst, depth: usize) -> Resul
             Ok(())
         }
         Command::Function(func) => {
+            // Its callers may feed it.
+            ctx.stdin_fed = true;
             visit_compound(&func.body.0, ctx, depth)?;
             if let Some(redir_list) = &func.body.1 {
                 for redir in &redir_list.0 {
@@ -1331,7 +1683,10 @@ fn visit_compound(
             }
             Ok(())
         }
-        CompoundCommand::Coprocess(c) => visit_command(&c.body, ctx, depth),
+        CompoundCommand::Coprocess(c) => {
+            ctx.stdin_fed = true;
+            visit_command(&c.body, ctx, depth)
+        }
         CompoundCommand::Arithmetic(a) => visit_arithmetic(&a.expr.value, ctx, depth),
         CompoundCommand::ExtendedTest(t) => visit_test(&t.expr, ctx, depth),
     }
@@ -1382,6 +1737,15 @@ fn visit_simple(
     depth: usize,
 ) -> Result<(), String> {
     let mut words = Vec::new();
+    let fed = [
+        simple.prefix.as_ref().map(|prefix| &prefix.0),
+        simple.suffix.as_ref().map(|suffix| &suffix.0),
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .any(|item| matches!(item, CommandPrefixOrSuffixItem::IoRedirect(redir) if feeds_stdin(redir)));
+    ctx.stdin_fed |= fed;
     if let Some(prefix) = &simple.prefix {
         for item in &prefix.0 {
             visit_prefix_or_suffix_item(item, &mut words, ctx, depth, false)?;
@@ -1398,6 +1762,9 @@ fn visit_simple(
     }
     if words.is_empty() {
         return Ok(());
+    }
+    if fed && words == ["exec"] {
+        ctx.shell_stdin_fed = true;
     }
     visit_evaluated_arguments(simple, &words, ctx, depth)?;
     if depth == 0 {
@@ -1668,6 +2035,22 @@ fn visit_prefix_or_suffix_item(
         }
     }
     Ok(())
+}
+
+/// Whether `redir` gives its command something other than the terminal to read.
+fn feeds_stdin(redir: &IoRedirect) -> bool {
+    match redir {
+        IoRedirect::File(
+            fd,
+            IoFileRedirectKind::Read
+            | IoFileRedirectKind::ReadAndWrite
+            | IoFileRedirectKind::DuplicateInput,
+            _,
+        )
+        | IoRedirect::HereDocument(fd, _)
+        | IoRedirect::HereString(fd, _) => fd.is_none_or(|fd| fd == 0),
+        IoRedirect::File(..) | IoRedirect::OutputAndError(..) => false,
+    }
 }
 
 fn visit_io_redirect(
@@ -2162,6 +2545,12 @@ fn unwrap_and_push(words: &[String], ctx: &mut ParsedShellAst, depth: usize) -> 
     // Unwrap execution wrappers: skip their own options, check every script value they took
     // (`env -S`, `npx -c`, `script -qc`, attached or as the next word) and the command they run.
     if let Some((sub, spec)) = wrapper_spec(&base, words) {
+        let outer = ctx.stdin_fed;
+        // These do not pass the terminal on.
+        ctx.stdin_fed |= matches!(
+            base.as_str(),
+            "xargs" | "parallel" | "nohup" | "docker" | "podman"
+        );
         let skipped = skip_wrapper(words, sub, &spec);
         if let Some(opt) = skipped.unknown {
             ctx.unknown_wrapper_options
@@ -2212,6 +2601,7 @@ fn unwrap_and_push(words: &[String], ctx: &mut ParsedShellAst, depth: usize) -> 
                 unwrap_and_push(&words[idx..], ctx, depth + 1)?;
             }
         }
+        ctx.stdin_fed = outer;
     }
 
     // `rsync -e`/`--rsh` names the remote shell to run: check it as a command line.
@@ -2271,6 +2661,11 @@ fn unwrap_and_push(words: &[String], ctx: &mut ParsedShellAst, depth: usize) -> 
         }
     }
 
+    if ctx.stdin_fed
+        && let Some(why) = detect_mutating_http_cli(&base, &args, true)
+    {
+        ctx.unreadable.push(why);
+    }
     ctx.commands.push(ExtractedCommand {
         program: prog,
         args,
@@ -3967,6 +4362,29 @@ mod tests {
             // HTTPie's implicit POST, awk's spaced forms.
             &["http", "https://t/api", "name=x"],
             &["http", "https://t/api", "n:=1"],
+            &["http", "-a", "user:pass", "DELETE", "https://t/users/1"],
+            &["http", "--auth=user:pass", "-v", "put", "https://t/users/1"],
+            &["http", "PURGE", "https://t/users/1"],
+            &["http", "https://t/x", "@body.json"],
+            &["http", "https://t/x", "a\\:b=1"],
+            &["http", "--raw", "x", "https://t/x"],
+            &["http", "--new-option", "DELETE", "https://t/x"],
+            &["http", "$M", "https://t/x"],
+            &["xhs", "DELETE", "https://t/x"],
+            &["curlie", "DELETE", "https://t/x"],
+            &["curlie", "-d", "x", "https://t/x"],
+            &["curlie", "https://t/x", "a=1"],
+            &["wget", "--post-data=x", "https://t/"],
+            &["wget", "--post-dat=x", "https://t/"],
+            &["wget", "-e", "post_data=x", "https://t/"],
+            &["wget", "-qepost-data=x", "https://t/"],
+            &["wget", "--method", "DELETE", "https://t/"],
+            &["wget2", "--body-data=x", "https://t/"],
+            &["curl", "--expand-data", "{{x}}", "https://t/"],
+            &["curl", "--upload", "f", "https://t/"],
+            &["curl", "--reques", "DELETE", "https://t/"],
+            &["curl", "--user-agent", "--", "-d", "x", "https://t/"],
+            &["nohup", "http", "https://t/x"],
             &["awk", "BEGIN{print \"nmap t\" | \"sh\"}"],
             &["awk", "BEGIN{system (\"id\")}"],
             // SecExec3: an unknown option, nested wrappers.
@@ -4097,6 +4515,13 @@ mod tests {
             "mkdir -p d; printf x > d//s; sh ./d/s",
             "printf x > cfg; ssh -F cfg x",
             "git config core.pager x; git log",
+            "echo x | http https://t/x",
+            "http https://t/x < body.json",
+            "xh https://t/x <<< x",
+            "{ http https://t/x; } < body.json",
+            "exec < body.json; http https://t/x",
+            "echo https://t/x | xargs http",
+            "while read u; do xh \"$u\"; done < urls.txt",
         ] {
             assert!(
                 matches!(
@@ -4124,6 +4549,16 @@ mod tests {
             "nice python3 script.py",
             "uvx --from a==1 x",
             "http https://t/api q==1 Accept:text/html",
+            "http -a user:pass --timeout 5 https://t/api",
+            "http -v GET https://t/api",
+            "echo x | http GET https://t/api",
+            "echo x | http --ignore-stdin https://t/api",
+            "http https://t/api | jq .",
+            "xhs https://t/api 'X-Trace:a=b'",
+            "curlie -sk https://t/api q==1",
+            "wget -qO- -e robots=off --tries=2 --no-check-certificate https://t/",
+            "curl --url https://t/ --request GET",
+            "curl -s --retry 2 --referer https://t/ https://t/a",
             "docker run --rm -e A=1 -it alpine ls",
             "sh -c 'curl -s https://x'",
             "echo $(curl -s https://x)",
@@ -4158,6 +4593,8 @@ mod tests {
             &["timeout", "5", "curl", "https://x"],
             &["nice", "python3", "script.py"],
             &["uvx", "--from", "a==1", "x"],
+            &["http", "GET", "https://t/api"],
+            &["xh", "--ignore-stdin", "https://t/api"],
         ] {
             assert_eq!(
                 evaluate_argv_with_policy(words[0], &argv(&words[1..]), &locked),

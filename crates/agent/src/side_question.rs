@@ -2,7 +2,7 @@
 //! (`sidequestion/service.go`). Answers operator questions from a bounded, prompt-injection-framed
 //! snapshot of the workspace with zero tool execution and zero mutation of the main agent transcript.
 
-use domain::WorkspaceStore;
+use domain::{StoreError, WorkspaceStore};
 use policy::{ScopePolicy, frame_untrusted_output, generate_run_nonce};
 use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use serde::{Deserialize, Serialize};
@@ -60,15 +60,17 @@ pub struct PooledSideQuestionResponse {
 }
 
 /// Build a bounded, nonce-framed read-only snapshot of the current workspace for `/btw` Q&A.
-#[must_use]
+///
+/// # Errors
+/// The workspace cannot be read: a snapshot without what is missing would say there is none.
 pub fn build_side_question_snapshot(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
     scrubber: &ModelVisibleScrubber<'_>,
-) -> (String, usize, usize, usize) {
-    let findings = store.list_findings().unwrap_or_default();
-    let traffic = store.list_traffic(20).unwrap_or_default();
-    let coverage = store.list_coverage_entries().unwrap_or_default();
+) -> Result<(String, usize, usize, usize), StoreError> {
+    let findings = store.list_findings()?;
+    let traffic = store.list_traffic(20)?;
+    let coverage = store.list_coverage_entries()?;
 
     let mut raw = String::new();
     raw.push_str(&format!(
@@ -123,7 +125,19 @@ pub fn build_side_question_snapshot(
         raw
     };
     let framed = frame_untrusted_output(&nonce, "workspace_snapshot", &bounded_raw);
-    (framed, findings.len(), traffic.len(), coverage.len())
+    Ok((framed, findings.len(), traffic.len(), coverage.len()))
+}
+
+/// The answer when the workspace could not be read: no model was asked.
+fn unreadable(error: &StoreError) -> SideQuestionResponse {
+    SideQuestionResponse {
+        answer: format!("The workspace could not be read, so nothing was asked: {error}"),
+        used_llm: false,
+        findings_count: 0,
+        traffic_count: 0,
+        coverage_count: 0,
+        llm_error: None,
+    }
 }
 
 /// The newest exchanges that fit [`MAX_HISTORY_EXCHANGES`] and [`MAX_HISTORY_BYTES`], oldest first.
@@ -237,7 +251,10 @@ pub async fn answer_side_question(
 ) -> SideQuestionResponse {
     let scrubber = ModelVisibleScrubber::new(vault);
     let (snapshot, findings_count, traffic_count, coverage_count) =
-        build_side_question_snapshot(store, scope, &scrubber);
+        match build_side_question_snapshot(store, scope, &scrubber) {
+            Ok(snapshot) => snapshot,
+            Err(e) => return unreadable(&e),
+        };
 
     let mut llm_error: Option<String> = None;
 
@@ -289,7 +306,15 @@ pub async fn answer_side_question_with_pool(
 ) -> PooledSideQuestionResponse {
     let scrubber = ModelVisibleScrubber::new(vault);
     let (snapshot, findings_count, traffic_count, coverage_count) =
-        build_side_question_snapshot(store, scope, &scrubber);
+        match build_side_question_snapshot(store, scope, &scrubber) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                return PooledSideQuestionResponse {
+                    response: unreadable(&e),
+                    telemetry: None,
+                };
+            }
+        };
     let messages = build_side_question_messages(&snapshot, history, question, documents, &scrubber);
 
     let llm_error = match pool.complete_with_telemetry(&messages, &[]).await {
@@ -353,6 +378,20 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_workspace_that_cannot_be_read_is_not_told_as_one_without_findings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.sqlite");
+        let store = WorkspaceStore::open(&path)?;
+        rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE coverage_entries;")?;
+        let scope = ScopePolicy::default();
+        let resp =
+            answer_side_question("What is left?", &[], &store, &scope, None, None, None).await;
+        assert!(resp.answer.contains("could not be read"), "{}", resp.answer);
+        Ok(())
+    }
+
     #[test]
     fn snapshot_caps_total_size_on_utf8_boundary_while_preserving_framing()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -377,7 +416,7 @@ mod tests {
         }
         let scope = ScopePolicy::new(vec!["example.com".to_string()], vec![], false);
         let (snapshot, findings_count, _, _) =
-            build_side_question_snapshot(&store, &scope, &ModelVisibleScrubber::new(None));
+            build_side_question_snapshot(&store, &scope, &ModelVisibleScrubber::new(None))?;
         assert_eq!(findings_count, 10);
         assert!(
             snapshot.len() <= MAX_SNAPSHOT_BYTES,
@@ -502,7 +541,7 @@ mod tests {
             updated_at_ms: 1,
         })?;
         let scope = ScopePolicy::new(vec![], vec![], true);
-        let (snapshot, ..) = build_side_question_snapshot(&store, &scope, &scrubber);
+        let (snapshot, ..) = build_side_question_snapshot(&store, &scope, &scrubber)?;
         assert!(snapshot.contains("/reset/"), "{snapshot}");
         assert!(!snapshot.contains(SECRET), "{snapshot}");
         let history = [SideQuestionExchange {

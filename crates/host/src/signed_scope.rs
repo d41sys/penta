@@ -33,6 +33,8 @@ pub fn denied_beside(
     store: &WorkspaceStore,
     spec: &EngagementScopeSpec,
 ) -> Result<DeniedBeside, String> {
+    policy::check_host_entries(&spec.allow_hosts, &spec.deny_hosts)
+        .map_err(|e| format!("this signed scope cannot be used: {e}"))?;
     let mut hosts = match load_manifest(layout) {
         Ok(manifest) => manifest.scope.deny,
         // A workspace of the desktop app may have no penta.yaml.

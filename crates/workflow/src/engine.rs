@@ -21,7 +21,7 @@ use domain::{
 };
 use plugins::{PluginRegistry, RunnerError, run_tier0_http_probe};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, generate_run_nonce};
-use protect::{AgentVaultBroker, ScanSurface, SecretScanner};
+use protect::{AgentVaultBroker, PathScan, ScanSurface, SecretScanner};
 use proxy::Upstream;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -500,12 +500,23 @@ async fn run_nodes(
             }
             WorkflowNodeKind::WhiteBoxCorrelate => {
                 if let Some(ref repo_dir) = ctx.source_repo_dir {
-                    let count = correlate_whitebox_repo(repo_dir, runtime.store);
-                    guard.state.discovered_routes += count;
-                    Ok(format!(
-                        "Correlated {count} white-box route/endpoint node(s) from {}",
-                        repo_dir.display()
-                    ))
+                    match fs::metadata(repo_dir) {
+                        Ok(_) => {
+                            let count = correlate_whitebox_repo(repo_dir, runtime.store);
+                            guard.state.discovered_routes += count;
+                            Ok(format!(
+                                "Correlated {count} white-box route/endpoint node(s) from {}",
+                                repo_dir.display()
+                            ))
+                        }
+                        Err(e) => Err((
+                            NodeExecutionStatus::Failed,
+                            format!(
+                                "the source repo '{}' cannot be read: {e}",
+                                repo_dir.display()
+                            ),
+                        )),
+                    }
                 } else {
                     Ok(
                         "No local source repo attached; skipped white-box route correlation"
@@ -531,9 +542,28 @@ async fn run_nodes(
             WorkflowNodeKind::ProtectScan => {
                 let scanner = SecretScanner::new();
                 let mut total_hits = 0usize;
-                if let Some(ref repo_dir) = ctx.source_repo_dir
-                    && let Ok(hits) = scanner.scan_path(repo_dir, Some(runtime.bus), None)
-                {
+                let mut not_read = String::new();
+                let mut unreadable = None;
+                if let Some(ref repo_dir) = ctx.source_repo_dir {
+                    let PathScan { hits, skipped } =
+                        match scanner.scan_path(repo_dir, Some(runtime.bus), None) {
+                            Ok(scan) => scan,
+                            Err(e) => {
+                                unreadable = Some(format!(
+                                    "the source repo '{}' cannot be scanned: {e}",
+                                    repo_dir.display()
+                                ));
+                                PathScan::default()
+                            }
+                        };
+                    if let Some(first) = skipped.first() {
+                        not_read = format!(
+                            "; {} file(s) or folder(s) were not read, such as {:?}: {}",
+                            skipped.len(),
+                            first.path,
+                            first.why
+                        );
+                    }
                     for h in &hits {
                         let asset_id = format!(
                             "secret:{}:{}",
@@ -577,9 +607,12 @@ async fn run_nodes(
                     }
                 }
                 guard.state.secret_hits_count += total_hits;
-                Ok(format!(
-                    "3-stage secret/PII scan complete ({total_hits} hit(s), zero raw secrets stored)"
-                ))
+                match unreadable {
+                    Some(why) => Err((NodeExecutionStatus::Failed, why)),
+                    None => Ok(format!(
+                        "3-stage secret/PII scan complete ({total_hits} hit(s), zero raw secrets stored){not_read}"
+                    )),
+                }
             }
             WorkflowNodeKind::Tier0Probe => {
                 if let Some(ref target) = ctx.target_url {
@@ -1060,6 +1093,55 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::spec::{SuiteId, WorkflowMode, WorkflowNodeSpec, WorkflowSafety};
+
+    #[tokio::test]
+    async fn a_repo_that_cannot_be_read_fails_the_step_that_reads_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let vault = AgentVaultBroker::ephemeral();
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let folder = tempfile::tempdir()?;
+        for kind in [
+            WorkflowNodeKind::ProtectScan,
+            WorkflowNodeKind::WhiteBoxCorrelate,
+        ] {
+            let spec = WorkflowSpec {
+                api_version: "penta/workflow/v1".to_string(),
+                id: "repo-test".to_string(),
+                name: "Repo".to_string(),
+                suite: SuiteId::AppWeb,
+                mode: WorkflowMode::Hybrid,
+                standards: vec!["OWASP WSTG v4.2".to_string()],
+                summary: "Reads a repo".to_string(),
+                safety: WorkflowSafety::default(),
+                cleanup_hook: "revoke_test_leases".to_string(),
+                nodes: vec![WorkflowNodeSpec {
+                    id: "read".to_string(),
+                    kind,
+                    title: "Read".to_string(),
+                    risk: ActionRisk::Passive,
+                    skills: Vec::new(),
+                    next: Vec::new(),
+                    params: BTreeMap::new(),
+                }],
+            };
+            for (repo, status) in [
+                (folder.path().to_path_buf(), WorkflowRunStatus::Completed),
+                (folder.path().join("mistyped"), WorkflowRunStatus::Failed),
+            ] {
+                let ctx = WorkflowRunContext {
+                    source_repo_dir: Some(repo),
+                    ..WorkflowRunContext::default()
+                };
+                let state =
+                    run_workflow(&spec, &ctx, &policy, &store, None, &bus, &vault, None, None)
+                        .await?;
+                assert_eq!(state.status, status, "{:?}", state.node_records);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn approval_gate_pauses_resumes_and_cleanup_always_runs()

@@ -1,0 +1,54 @@
+name: Full
+
+# The whole workspace, changed or not. `ci.yml` tests only the packages a change touches, not the
+# ones that depend on them, so this runs before a release, and by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    name: fmt, spec, deny (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-deny
+      - run: just fmt spec deny
+
+  tests:
+    name: just ${{ matrix.part }} (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [full-crates, full-app]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+      - name: Chrome and fish, without which their tests pass and test nothing
+        run: |
+          test -d "/Applications/Google Chrome.app"
+          brew install fish
+      - run: just ${{ matrix.part }}

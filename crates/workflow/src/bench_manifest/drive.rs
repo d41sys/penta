@@ -753,7 +753,10 @@ async fn run_attempt(
             false,
             0.0,
         ),
-        Ended::Loop(Err(AgentLoopError::Llm(LlmError::Budget(refusal)))) => {
+        Ended::Loop(Err(AgentLoopError::Llm {
+            error: LlmError::Budget(refusal),
+            ..
+        })) => {
             let (kind, error) = match refusal {
                 BudgetError::Cost { shared: true, .. }
                 | BudgetError::Tokens { shared: true, .. } => {

@@ -390,6 +390,10 @@ impl PtyIo {
         }
         validate_line(line).map_err(PasteRefused::Invalid)?;
         let line = line.trim_end_matches('\n');
+        // Refused before anything is written, so what the user had typed is still there.
+        if !bracketed && line.contains('\n') {
+            return Err(PasteRefused::NewlinesWithoutBracketedPaste);
+        }
         // What the user had typed is cleared first (end of line, then kill the line), so the
         // command is not appended to it.
         self.write_input(b"\x05\x15")
@@ -397,9 +401,6 @@ impl PtyIo {
         if bracketed {
             self.paste(line, true)?;
         } else {
-            if line.contains('\n') {
-                return Err(PasteRefused::NewlinesWithoutBracketedPaste);
-            }
             self.write_input(line.as_bytes())
                 .map_err(|e| PasteRefused::Write(e.to_string()))?;
         }

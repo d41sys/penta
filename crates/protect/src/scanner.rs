@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -492,6 +492,22 @@ fn iban_regex() -> Option<&'static Regex> {
         .as_ref()
 }
 
+/// What [`SecretScanner::scan_path`] found, and what it did not read.
+#[derive(Debug, Default)]
+pub struct PathScan {
+    pub hits: Vec<SecretScanHit>,
+    /// Text that may hold secrets and was not read. Links inside the folder, build and
+    /// dependency folders, and binary files are left out on purpose and not listed.
+    pub skipped: Vec<SkippedPath>,
+}
+
+/// A file or folder that was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedPath {
+    pub path: PathBuf,
+    pub why: String,
+}
+
 /// 3-stage scanner for secrets & PII across repos, diffs, proxy traffic, PTY output, and exports.
 #[derive(Debug, Default, Clone)]
 pub struct SecretScanner {
@@ -665,16 +681,26 @@ impl SecretScanner {
     }
 
     /// Recursively scan a local file or repository directory (skipping symlinks, `.git`, `target`, `node_modules`, and binaries).
+    /// No hits mean no secrets only where nothing was skipped.
+    ///
+    /// # Errors
+    /// `root` itself cannot be read.
     pub fn scan_path(
         &self,
         root: &Path,
         bus: Option<&EventBus>,
         audit: Option<&ProtectionAuditLog>,
-    ) -> Result<Vec<SecretScanHit>, std::io::Error> {
-        let mut all = Vec::new();
+    ) -> Result<PathScan, std::io::Error> {
+        let mut scan = PathScan::default();
         let mut files_scanned = 0usize;
-        self.walk_path(root, 0, &mut files_scanned, &mut all, bus, audit)?;
-        Ok(all)
+        self.walk_path(root, 0, &mut files_scanned, &mut scan, bus, audit)?;
+        if files_scanned > MAX_SCAN_FILES {
+            scan.skipped.push(SkippedPath {
+                path: root.to_path_buf(),
+                why: format!("it holds more than {MAX_SCAN_FILES} files; the rest was not read"),
+            });
+        }
+        Ok(scan)
     }
 
     fn walk_path(
@@ -682,43 +708,64 @@ impl SecretScanner {
         path: &Path,
         depth: usize,
         files_scanned: &mut usize,
-        out: &mut Vec<SecretScanHit>,
+        out: &mut PathScan,
         bus: Option<&EventBus>,
         audit: Option<&ProtectionAuditLog>,
     ) -> Result<(), std::io::Error> {
-        if *files_scanned >= MAX_SCAN_FILES {
-            return Ok(());
-        }
+        let mut skip = |why: &str| {
+            out.skipped.push(SkippedPath {
+                path: path.to_path_buf(),
+                why: why.to_string(),
+            });
+        };
         let meta = fs::symlink_metadata(path)?;
         let ft = meta.file_type();
         if ft.is_symlink() {
+            if depth == 0 {
+                skip("it is a link; name the file or folder it leads to");
+            }
             return Ok(());
         }
         if ft.is_file() {
-            if meta.len() > MAX_SCAN_FILE_BYTES as u64 {
+            // One past the limit says that there was more.
+            *files_scanned += 1;
+            if *files_scanned > MAX_SCAN_FILES {
                 return Ok(());
             }
-            *files_scanned += 1;
             let file = fs::File::open(path)?;
             let mut bytes = Vec::new();
             file.take((MAX_SCAN_FILE_BYTES as u64).saturating_add(1))
                 .read_to_end(&mut bytes)?;
-            if bytes.len() > MAX_SCAN_FILE_BYTES || bytes.contains(&0) {
+            if bytes.contains(&0) {
                 return Ok(());
             }
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                let loc = path.to_string_lossy();
-                out.extend(self.scan_text(text, ScanSurface::RepositoryFile, &loc, bus, audit));
+            if bytes.len() > MAX_SCAN_FILE_BYTES {
+                skip("it is larger than 2 MiB");
+                return Ok(());
             }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                skip("it is not UTF-8 text");
+                return Ok(());
+            };
+            let loc = path.to_string_lossy();
+            out.hits
+                .extend(self.scan_text(text, ScanSurface::RepositoryFile, &loc, bus, audit));
             return Ok(());
         }
         if ft.is_dir() {
             if depth >= MAX_SCAN_DEPTH {
+                skip("it is more than 32 folders deep");
                 return Ok(());
             }
             let mut entries = Vec::new();
             for entry in fs::read_dir(path)? {
-                let entry = entry?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        skip(&format!("part of it cannot be listed: {e}"));
+                        continue;
+                    }
+                };
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if matches!(
@@ -731,10 +778,15 @@ impl SecretScanner {
             }
             entries.sort();
             for child in entries {
-                if *files_scanned >= MAX_SCAN_FILES {
+                if *files_scanned > MAX_SCAN_FILES {
                     break;
                 }
-                self.walk_path(&child, depth + 1, files_scanned, out, bus, audit)?;
+                if let Err(e) = self.walk_path(&child, depth + 1, files_scanned, out, bus, audit) {
+                    out.skipped.push(SkippedPath {
+                        path: child,
+                        why: format!("it cannot be read: {e}"),
+                    });
+                }
             }
         }
         Ok(())
@@ -1278,9 +1330,10 @@ mod tests {
         symlink(&outside_file, repo.join("external_link.env"))?;
 
         let scanner = SecretScanner::new();
-        let hits = scanner.scan_path(&repo, None, None)?;
+        let PathScan { hits, skipped } = scanner.scan_path(&repo, None, None)?;
         let _ = fs::remove_dir_all(&base);
 
+        assert!(skipped.is_empty(), "links are left out: {skipped:?}");
         assert!(
             hits.iter().any(|h| h.detector_id == "SEC-AWS-ACCESS-KEY"),
             "expected in-repo secret to be detected: {hits:?}"
@@ -1293,7 +1346,8 @@ mod tests {
     }
 
     #[test]
-    fn scan_path_enforces_depth_and_file_size_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    fn scan_path_bounds_depth_and_file_size_and_says_what_it_did_not_read()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -1311,13 +1365,25 @@ mod tests {
         let mut oversized = "A".repeat(MAX_SCAN_FILE_BYTES + 16);
         oversized.push_str(&format!("\nAWS_KEY={aws_key}\n"));
         fs::write(root.join("oversized.env"), oversized)?;
+        fs::write(root.join("latin1.env"), b"NAME=caf\xe9\n")?;
+        // A picture is not text that was missed.
+        fs::write(
+            root.join("picture.png"),
+            vec![0u8; MAX_SCAN_FILE_BYTES + 16],
+        )?;
+        fs::write(root.join("z.env"), format!("AWS_KEY={aws_key}\n"))?;
 
-        let hits = SecretScanner::new().scan_path(&root, None, None)?;
+        let PathScan { hits, skipped } = SecretScanner::new().scan_path(&root, None, None)?;
         let _ = fs::remove_dir_all(&root);
         assert!(
-            hits.is_empty(),
+            hits.len() == 1 && hits[0].location.ends_with("z.env"),
             "expected deep and oversized files to be skipped, got {hits:?}"
         );
+        let names: Vec<_> = skipped
+            .iter()
+            .filter_map(|s| s.path.file_name()?.to_str())
+            .collect();
+        assert_eq!(names, ["d31", "latin1.env", "oversized.env"], "{skipped:?}");
         Ok(())
     }
 }

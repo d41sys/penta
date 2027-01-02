@@ -29,8 +29,9 @@ const SOFT_TRIP_THRESHOLD: u32 = 3;
 
 /// Hard upper bound on total bytes read from a single streaming LLM response (8 MiB).
 pub const MAX_SSE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-/// Hard upper bound on total HTTP chunks read from a single streaming LLM response.
-pub const MAX_SSE_CHUNKS: usize = 16_384;
+/// Hard upper bound on total HTTP chunks read from a single streaming LLM response. A provider
+/// may send one token in each, so it is above the most tokens a model writes in one reply.
+pub const MAX_SSE_CHUNKS: usize = 262_144;
 /// Hard upper bound on a single buffered SSE line before newline (512 KiB).
 pub const MAX_SSE_LINE_BYTES: usize = 512 * 1024;
 
@@ -602,6 +603,13 @@ impl SseStreamParser {
         let val: Value = serde_json::from_str(payload).map_err(|e| {
             LlmError::InvalidResponse(format!("malformed OpenAI SSE JSON frame: {e}"))
         })?;
+        // A server that fails midway says so in the stream, and may still end it with `[DONE]`.
+        if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
+            let why = error.get("message").unwrap_or(error);
+            return Err(LlmError::InvalidResponse(
+                why.as_str().map_or_else(|| why.to_string(), str::to_string),
+            ));
+        }
 
         if let Some(usage) = val.get("usage") {
             if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
@@ -1608,6 +1616,18 @@ mod tests {
         )?;
         let a_resp = anthropic.finish(None)?;
         assert_eq!(a_resp.content, "Hi there");
+
+        // A failure midway is no answer, whatever follows it.
+        let mut failed = SseStreamParser::new(LlmProviderKind::OpenAiCompatible, "oa", "gpt-4");
+        failed.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            None,
+        )?;
+        let error = failed.feed_bytes(
+            b"data: {\"error\":{\"message\":\"out of memory\"}}\n\ndata: [DONE]\n\n",
+            None,
+        );
+        assert!(error.is_err_and(|e| e.to_string().contains("out of memory")));
 
         // Bounds enforcement
         let mut tiny = SseStreamParser::with_limits(

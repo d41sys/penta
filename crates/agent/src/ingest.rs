@@ -273,6 +273,35 @@ fn unread_rest(
     })
 }
 
+/// One row for the lines of a file that are no result of `tool`. A file that has nothing but such
+/// lines is not its output.
+fn unreadable_lines(
+    raw: &str,
+    tool: &str,
+    unreadable: usize,
+    read: usize,
+    risk_area: &str,
+    ts: i64,
+) -> Result<Option<CoverageEntryRecord>, String> {
+    if unreadable == 0 {
+        return Ok(None);
+    }
+    if read == 0 {
+        return Err(format!(
+            "Invalid {tool} output: no line is a JSON object of a {tool} result"
+        ));
+    }
+    Ok(Some(CoverageEntryRecord {
+        id: format!("cov-unreadable-{}", short_digest(raw)),
+        surface: format!("{unreadable} line(s) of the file"),
+        risk_area: risk_area.to_string(),
+        outcome: CoverageOutcome::NeedsFollowup.as_str().to_string(),
+        evidence: String::new(),
+        reason: format!("not read: no {tool} result"),
+        updated_at_ms: ts,
+    }))
+}
+
 fn ingest_nmap_xml(
     raw: &str,
     store: &WorkspaceStore,
@@ -515,15 +544,29 @@ fn ingest_nmap_xml(
 
         limited |= cut;
         if open_ports_for_host == 0 {
+            let down = extract_child_tag_attr(host_body, "status", "state")
+                .is_some_and(|state| state.eq_ignore_ascii_case("down"));
+            let unscanned = if down {
+                "nmap found the host down"
+            } else if !cut
+                && scanned_ports_for_host == 0
+                && find_xml_tag(host_body, "extraports").is_none()
+            {
+                "nmap scanned no port of the host"
+            } else {
+                ""
+            };
             rows.push(CoverageEntryRecord {
                 id: format!("cov-nmap-{host_addr}"),
                 surface: host_addr.clone(),
                 risk_area: "Network & Service Discovery".to_string(),
-                outcome: imported_outcome(0, cut).as_str().to_string(),
+                outcome: imported_outcome(0, cut || !unscanned.is_empty())
+                    .as_str()
+                    .to_string(),
                 evidence: format!(
                     "nmap scan reported 0 open ports ({scanned_ports_for_host} port entries inspected)"
                 ),
-                reason: String::new(),
+                reason: unscanned.to_string(),
                 updated_at_ms: ts,
             });
         }
@@ -541,6 +584,8 @@ fn ingest_nmap_xml(
     })
 }
 
+const NUCLEI_RISK: &str = "Vulnerability Scanning (nuclei)";
+
 fn ingest_nuclei_jsonl(
     raw: &str,
     store: &WorkspaceStore,
@@ -552,25 +597,25 @@ fn ingest_nuclei_jsonl(
     let mut findings_not_saved = 0;
     let mut not_saved_why = None;
     let mut findings_reopened = 0;
-    let mut processed = 0usize;
+    let mut matches = 0usize;
+    let mut unreadable = 0usize;
 
     for line in raw.lines() {
-        if processed >= MAX_INGEST_RECORDS {
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let val = serde_json::from_str::<Value>(trimmed).unwrap_or_default();
+        let Some(template_id) = val["template-id"].as_str() else {
+            unreadable += 1;
             continue;
         };
-        processed += 1;
+        matches += 1;
+        if matches > MAX_INGEST_RECORDS {
+            continue;
+        }
 
-        let template_id = val["template-id"]
-            .as_str()
-            .unwrap_or("nuclei-template")
-            .to_string();
+        let template_id = template_id.to_string();
         let name = val["info"]["name"]
             .as_str()
             .unwrap_or(&template_id)
@@ -634,6 +679,11 @@ fn ingest_nuclei_jsonl(
         }
     }
 
+    let rows = unreadable_lines(raw, "nuclei", unreadable, matches, NUCLEI_RISK, ts)?
+        .into_iter()
+        .chain(unread_rest(raw, "matches", matches, NUCLEI_RISK, ts))
+        .collect();
+
     Ok(ScanIngestionReport {
         format: ScanFormat::NucleiJsonl.as_str().to_string(),
         assets_added,
@@ -642,9 +692,11 @@ fn ingest_nuclei_jsonl(
         findings_reopened,
         findings_not_saved,
         not_saved_why,
-        coverage_added: 0,
+        coverage_added: store_rows(store, rows, false),
     })
 }
+
+const HTTPX_RISK: &str = "HTTP Fingerprinting";
 
 fn ingest_httpx_json(
     raw: &str,
@@ -654,6 +706,7 @@ fn ingest_httpx_json(
     let mut assets_added = 0;
     let mut rows = Vec::new();
     let mut processed = 0usize;
+    let mut unreadable = 0usize;
     let mut limited = false;
 
     for line in raw.lines() {
@@ -661,10 +714,9 @@ fn ingest_httpx_json(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        let val = serde_json::from_str::<Value>(trimmed).unwrap_or_default();
         let Some(url) = val["url"].as_str() else {
+            unreadable += 1;
             continue;
         };
         if processed >= MAX_INGEST_RECORDS {
@@ -704,7 +756,7 @@ fn ingest_httpx_json(
                 // Not by its host: httpx gives the address it connected to there.
                 id: format!("cov-httpx-{}", short_digest(url)),
                 surface: url.to_string(),
-                risk_area: "HTTP Fingerprinting".to_string(),
+                risk_area: HTTPX_RISK.to_string(),
                 outcome: CoverageOutcome::Reported.as_str().to_string(),
                 evidence: format!("HTTP {status:?} title='{title}'"),
                 reason: String::new(),
@@ -712,6 +764,10 @@ fn ingest_httpx_json(
             });
         }
     }
+
+    rows.extend(unreadable_lines(
+        raw, "httpx", unreadable, processed, HTTPX_RISK, ts,
+    )?);
 
     Ok(ScanIngestionReport {
         format: ScanFormat::HttpxJson.as_str().to_string(),
@@ -731,6 +787,10 @@ fn ingest_ffuf_json(
     ts: i64,
 ) -> Result<ScanIngestionReport, String> {
     let val: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid ffuf JSON: {e}"))?;
+    // A list left null is one with nothing in it.
+    if !matches!(val.get("results"), Some(Value::Array(_) | Value::Null)) {
+        return Err("Invalid ffuf JSON: missing `results` array".to_string());
+    }
     let mut assets_added = 0;
     let mut rows = Vec::new();
     let mut limited = false;
@@ -1563,6 +1623,80 @@ fn ingest_trivy_json(
                 }
             }
 
+            if let Some(secrets) = result.get("Secrets").and_then(Value::as_array) {
+                for secret in secrets {
+                    if processed >= MAX_INGEST_RECORDS {
+                        cut = true;
+                        break;
+                    }
+                    processed += 1;
+
+                    let rule_id = secret["RuleID"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("TRIVY-SECRET");
+                    let severity =
+                        normalize_severity(secret["Severity"].as_str().unwrap_or("info"));
+                    let line = secret["StartLine"].as_u64().unwrap_or(0);
+
+                    target_issue_count += 1;
+                    let fp = compute_finding_fingerprint(
+                        rule_id,
+                        target,
+                        &format!("/trivy/secret/{rule_id}/line-{line}"),
+                    );
+                    let title = secret["Title"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(
+                            || format!("{rule_id} in {target}"),
+                            |t| format!("{} in {target}", sanitize_untrusted_text(t)),
+                        );
+                    // `Match` and `Code` can hold the secret itself: neither is kept.
+                    let rec = FindingRecord {
+                        id: format!("trivy-{}", fingerprint_id(&fp)),
+                        title,
+                        severity: severity.to_string(),
+                        vuln_class: rule_id.to_string(),
+                        status: "candidate".to_string(),
+                        asset_id: Some(target_asset_id.clone()),
+                        traffic_id: None,
+                        summary: format!(
+                            "Trivy secret `{rule_id}` on target `{target}`, line {line}."
+                        ),
+                        poc_script: None,
+                        created_at_ms: ts,
+                    };
+                    match add_finding(
+                        store,
+                        &rec,
+                        fp,
+                        "Ingested deterministically from Trivy JSON.".to_string(),
+                        "Trivy",
+                        ts,
+                    ) {
+                        Ok(Imported::Added) => findings_added += 1,
+                        Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                        Err(why) => {
+                            findings_not_saved += 1;
+                            not_saved_why.get_or_insert(why);
+                        }
+                    }
+                }
+            }
+
+            let licenses = result["Licenses"].as_array().map_or(0, Vec::len);
+            let mut reasons = Vec::new();
+            if cut {
+                reasons.push(limit_reason(match target_issue_count {
+                    0 => "not read",
+                    _ => "partial",
+                }));
+            }
+            if licenses > 0 {
+                reasons.push(format!("not read: {licenses} license result(s)"));
+            }
+
             // A target's name repeats: every image has its "Java", and a file is scanned for
             // packages and for secrets.
             let scanned = json!([artifact_name, target, result_class, result_type]).to_string();
@@ -1574,18 +1708,14 @@ fn ingest_trivy_json(
                 id: format!("cov-trivy-{}", short_digest(&scanned)),
                 surface: target.to_string(),
                 risk_area: TRIVY_RISK.to_string(),
-                outcome: imported_outcome(target_issue_count, cut)
+                outcome: imported_outcome(target_issue_count, !reasons.is_empty())
                     .as_str()
                     .to_string(),
                 evidence: format!(
                     "trivy reported {target_issue_count} issue(s) on {target}{class} of \
                      {artifact_name}"
                 ),
-                reason: match (cut, target_issue_count) {
-                    (false, _) => String::new(),
-                    (true, 0) => limit_reason("not read"),
-                    (true, _) => limit_reason("partial"),
-                },
+                reason: reasons.join("; "),
                 updated_at_ms: ts,
             });
         }
@@ -1777,6 +1907,21 @@ fn without_login(address: String) -> String {
     if cleared { url.into() } else { String::new() }
 }
 
+/// Whether a result is no problem to import: one that passed or does not apply, one the file says
+/// was suppressed, or one of an earlier run that is gone.
+fn sarif_settled(result: &Value) -> bool {
+    let passed = result["kind"]
+        .as_str()
+        .is_some_and(|kind| !matches!(kind, "fail" | "open" | "review"));
+    let suppressed = result["suppressions"].as_array().is_some_and(|all| {
+        !all.is_empty()
+            && all
+                .iter()
+                .all(|one| one["status"].as_str().is_none_or(|s| s == "accepted"))
+    });
+    passed || suppressed || result["baselineState"].as_str() == Some("absent")
+}
+
 fn ingest_sarif_json(
     raw: &str,
     store: &WorkspaceStore,
@@ -1836,7 +1981,7 @@ fn ingest_sarif_json(
         let mut problems: Vec<SarifProblem> = sarif_problem(run, results).into_iter().collect();
 
         if let Some(results) = results {
-            for result in results {
+            for result in results.iter().filter(|result| !sarif_settled(result)) {
                 if processed >= MAX_INGEST_RECORDS {
                     problems.push(SarifProblem::Limit);
                     break;
@@ -2802,6 +2947,151 @@ mod tests {
         assert!(said.starts_with("0 deduplicated, 1 not saved ("), "{said}");
         assert!(said.contains("refused"), "{said}");
         assert_eq!(store.list_findings()?.len(), 2);
+        Ok(())
+    }
+
+    /// Imports `file` into a new workspace.
+    fn import(
+        format: ScanFormat,
+        file: &str,
+    ) -> Result<(WorkspaceStore, ScanIngestionReport), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let report = ingest_scan_output(format, file, &store)?;
+        Ok((store, report))
+    }
+
+    #[test]
+    fn a_trivy_secret_is_a_finding_without_its_text() -> Result<(), Box<dyn std::error::Error>> {
+        let secret = json!({ "RuleID": "aws-access-key-id", "Title": "AWS Access Key ID",
+            "Severity": "CRITICAL", "StartLine": 3, "Match": "key = AKIA-THE-SECRET" });
+        let file = json!({ "Results": [
+            { "Target": ".env", "Class": "secret", "Secrets": [secret] },
+            { "Target": "pkgs", "Class": "license", "Licenses": [{ "Name": "GPL-3.0" }] },
+        ] })
+        .to_string();
+        let (store, _) = import(ScanFormat::TrivyJson, &file)?;
+        let findings = store.list_findings()?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, "critical");
+        assert!(!format!("{findings:?}").contains("AKIA"), "{findings:?}");
+        let mut rows: Vec<_> = store
+            .list_coverage_entries()?
+            .into_iter()
+            .map(|r| (r.surface, r.outcome))
+            .collect();
+        rows.sort();
+        let row = |surface: &str, outcome: &str| (surface.to_string(), outcome.to_string());
+        assert_eq!(
+            rows,
+            [row(".env", "reported"), row("pkgs", "needs_followup")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_nmap_host_is_clean_only_when_its_ports_were_scanned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let closed = r#"<ports><extraports state="closed" count="1000"/></ports>"#;
+        for (state, ports, outcome) in [
+            ("up", "", "needs_followup"),
+            ("down", "", "needs_followup"),
+            ("up", closed, "no_issue_found"),
+        ] {
+            let file = format!(
+                r#"<host><status state="{state}"/><address addr="10.0.0.1" addrtype="ipv4"/>{ports}</host>"#
+            );
+            let (store, _) = import(ScanFormat::NmapXml, &file)?;
+            let rows = store.list_coverage_entries()?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].outcome, outcome,
+                "{state} {ports}: {}",
+                rows[0].reason
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_is_not_ffufs_is_refused_and_an_empty_run_is_clean()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(import(ScanFormat::FfufJson, "{}").is_err());
+        for empty in [r#"{"results":[]}"#, r#"{"results":null}"#] {
+            let (store, _) = import(ScanFormat::FfufJson, empty)?;
+            assert_eq!(store.list_coverage_entries()?[0].outcome, "no_issue_found");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_an_import_of_lines_left_out_is_in_coverage() -> Result<(), Box<dyn std::error::Error>> {
+        let nuclei = |i: usize| {
+            format!(r#"{{"template-id":"t","host":"h.lab","matched-at":"http://h.lab/p{i}x"}}"#)
+        };
+        let many: String = (0..=MAX_INGEST_RECORDS).map(|i| nuclei(i) + "\n").collect();
+        let (store, report) = import(ScanFormat::NucleiJsonl, &many)?;
+        assert_eq!(report.coverage_added, 1);
+        let rows = store.list_coverage_entries()?;
+        assert_eq!(rows[0].surface, "1 more matches of the file");
+        assert_eq!(rows[0].outcome, "needs_followup");
+
+        for (format, good) in [
+            (ScanFormat::NucleiJsonl, nuclei(1)),
+            (
+                ScanFormat::HttpxJson,
+                r#"{"url":"http://h.lab"}"#.to_string(),
+            ),
+        ] {
+            let (store, _) = import(format, &format!("{good}\n{{\"cut"))?;
+            let rows = store.list_coverage_entries()?;
+            assert!(
+                rows.iter()
+                    .any(|r| r.surface == "1 line(s) of the file" && r.outcome == "needs_followup"),
+                "{rows:?}"
+            );
+            // The tool's other export, one array, and any other file.
+            assert!(import(format, &format!("[{good}]")).is_err());
+            // A run that found nothing writes nothing.
+            assert!(import(format, "")?.0.list_coverage_entries()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_open_sarif_results_become_findings() -> Result<(), Box<dyn std::error::Error>> {
+        let result = |line: usize, extra: Value| {
+            let mut result = json!({ "ruleId": "r", "message": { "text": "m" },
+                "locations": [{ "physicalLocation": {
+                    "artifactLocation": { "uri": "a.rs" }, "region": { "startLine": line } } }] });
+            if let (Some(all), Some(extra)) = (result.as_object_mut(), extra.as_object()) {
+                all.extend(extra.clone());
+            }
+            result
+        };
+        let results = [
+            result(1, json!({ "kind": "fail" })),
+            result(2, json!({ "kind": "pass" })),
+            result(3, json!({ "suppressions": [{ "kind": "inSource" }] })),
+            result(
+                4,
+                json!({ "suppressions": [{ "kind": "external", "status": "rejected" }] }),
+            ),
+            result(5, json!({ "baselineState": "absent" })),
+            result(6, json!({ "suppressions": [] })),
+        ];
+        let file =
+            json!({ "runs": [{ "tool": { "driver": { "name": "s" } }, "results": results }] });
+        let (store, _) = import(ScanFormat::Sarif, &file.to_string())?;
+        let mut titles: Vec<_> = store
+            .list_findings()?
+            .into_iter()
+            .map(|f| f.title)
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            ["[s] r at a.rs:1", "[s] r at a.rs:4", "[s] r at a.rs:6"]
+        );
         Ok(())
     }
 

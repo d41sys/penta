@@ -1023,15 +1023,32 @@ fn is_static(path: &str) -> bool {
     })
 }
 
-fn build_original(blobs: &BlobStore, record: TrafficRecord) -> (ReplayRequest, u16, Vec<u8>, i64) {
+/// The recorded request to send as each identity, with the answer it got. One whose body History
+/// does not hold is an error: without its body it is another request.
+fn build_original(
+    blobs: &BlobStore,
+    record: TrafficRecord,
+) -> Result<(ReplayRequest, u16, Vec<u8>, i64), String> {
     let url = record_url(&record);
     let req_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
     let resp_headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
-    let request_body = record
-        .request_blob_hash
-        .as_deref()
-        .and_then(|h| blobs.get(h).ok())
-        .unwrap_or_default();
+    let lost = || "History does not hold its request body".to_string();
+    if record.request_body_missing {
+        return Err(lost());
+    }
+    let request_body = match record.request_blob_hash.as_deref() {
+        Some(hash) => blobs
+            .get(hash)
+            .map_err(|e| format!("its request body could not be read: {e}"))?,
+        // Rows from before a lost body was noted still say how long it was.
+        None if req_headers
+            .get("content-length")
+            .is_some_and(|length| length.trim() != "0") =>
+        {
+            return Err(lost());
+        }
+        None => Vec::new(),
+    };
     let response_raw = record
         .response_blob_hash
         .as_deref()
@@ -1058,7 +1075,7 @@ fn build_original(blobs: &BlobStore, record: TrafficRecord) -> (ReplayRequest, u
         headers,
         body: request_body,
     };
-    (request, record.status_code, response_body, record.id)
+    Ok((request, record.status_code, response_body, record.id))
 }
 
 fn run_records(
@@ -1338,8 +1355,8 @@ impl Host {
                 let rec_url = record_url(&record);
                 let rec_status = record.status_code;
                 let rec_id = record.id;
-                let (request, status, body, id) = build_original(&blobs, record);
-                let orig_len = body.len();
+                let built = build_original(&blobs, record);
+                let orig_len = built.as_ref().map_or(0, |(_, _, body, _)| body.len());
                 let ctx = AttackContext {
                     policy: &policy,
                     pacer: &pacer_snap,
@@ -1348,25 +1365,30 @@ impl Host {
                     bus: Some(&bus),
                     sessions: Some(&logins),
                 };
-                let outcome = check_authorization(
-                    AuthzOriginal {
-                        request: &request,
-                        status,
-                        body: &body,
-                        traffic_id: Some(id),
-                    },
-                    &identities,
-                    Some(&vault.for_operator()),
-                    &authz.sessions,
-                    &settings.config,
-                    ctx,
-                    &control,
-                    AccountUse {
-                        caller: Caller::Operator,
-                        sign_in: SignInMode::May,
-                    },
-                )
-                .await;
+                let outcome = match &built {
+                    Ok((request, status, body, id)) => {
+                        check_authorization(
+                            AuthzOriginal {
+                                request,
+                                status: *status,
+                                body,
+                                traffic_id: Some(*id),
+                            },
+                            &identities,
+                            Some(&vault.for_operator()),
+                            &authz.sessions,
+                            &settings.config,
+                            ctx,
+                            &control,
+                            AccountUse {
+                                caller: Caller::Operator,
+                                sign_in: SignInMode::May,
+                            },
+                        )
+                        .await
+                    }
+                    Err(why) => Err(ReplayError::Store(why.clone())),
+                };
                 summary.done += 1;
                 let failed = match &outcome {
                     Ok(Some(_)) => None,
@@ -2151,6 +2173,22 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn a_request_whose_body_is_lost_is_not_replayed() {
+        let dir = temp_workspace("lost-body");
+        let host = Host::open(&dir).unwrap();
+        let marked = TrafficRecord {
+            request_body_missing: true,
+            ..TrafficRecord::default()
+        };
+        assert!(build_original(&host.blobs, marked).is_err());
+        let unmarked = TrafficRecord {
+            request_headers_json: r#"[["Content-Length","12"]]"#.into(),
+            ..TrafficRecord::default()
+        };
+        assert!(build_original(&host.blobs, unmarked).is_err());
     }
 
     #[test]

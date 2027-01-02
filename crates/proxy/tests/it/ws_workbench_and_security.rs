@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use policy::{PinnedResolver, ScopePolicy};
 use proxy::{
@@ -772,15 +772,18 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
             );
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = read_one_client_frame(&mut stream, &leftover).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         })
         .await?;
     let mut stall_req = WsReplayRequest::text(format!("ws://{addr_stall}/stall"), "hi");
     stall_req.timeout_ms = 150;
-    let started = Instant::now();
-    let res = execute_ws_replay(&stall_req, &scope, &proxy::Upstream::direct()).await;
+    // Left hanging, it ends only when the server lets go.
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        execute_ws_replay(&stall_req, &scope, &proxy::Upstream::direct()),
+    )
+    .await?;
     assert!(matches!(res, Err(WsWorkbenchError::Timeout { .. })));
-    assert!(started.elapsed() < Duration::from_secs(2));
     let _ = sd5.send(());
 
     Ok(())

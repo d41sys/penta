@@ -48,7 +48,7 @@ pub(super) fn load(app: &mut App) {
 }
 
 /// Say, on opening a workspace, that it holds permissions that are off.
-pub(crate) fn announce(app: &mut App) {
+pub(super) fn announce(app: &mut App) {
     let Some(host) = app.host.as_ref() else {
         return;
     };

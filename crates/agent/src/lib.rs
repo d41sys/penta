@@ -140,9 +140,7 @@ pub use verifier::{
     run_retest, send_once,
 };
 pub use workbench_settings::{
-    AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
-    AgentWorkbenchSettings, ChatPresentationPrefs, CustomAgentSpec, MAX_CUSTOM_AGENTS,
-    MAX_MCP_SERVERS, McpServerSpec, McpTransport, THOUGHT_LINES_RANGE,
+    AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentSettingsError, AgentWorkbenchSettings,
 };
 
 #[cfg(test)]

@@ -395,6 +395,96 @@ fn after_a_loop_abort_the_next_message_continues_the_same_conversation() {
 }
 
 #[test]
+fn after_a_failed_turn_the_next_message_continues_the_same_conversation() {
+    let (addr, seen) = provider_answering(|body| {
+        if body.contains("go on") {
+            ("200 OK", REPLY)
+        } else if body.contains(r#""role":"tool""#) {
+            ("500 Internal Server Error", "{}")
+        } else {
+            ("200 OK", CIRCLES)
+        }
+    });
+    let folder = workspace("failed-turn", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "look around");
+    until(&mut rt, "the failure", |a| !endings(a).is_empty());
+    assert_eq!(endings(rt.state())[0].0, FinishReason::Error);
+    let failed = seen.lock().unwrap().len();
+    send(&mut rt, &shots, "go on");
+    until(&mut rt, "the next request", |_| {
+        seen.lock().unwrap().len() > failed
+    });
+    let next = bodies(&seen)[failed]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let said = |m: &Value, words: &str| m["content"].as_str().is_some_and(|c| c.contains(words));
+    assert!(next.iter().any(|m| said(m, "look around")), "{next:?}");
+    assert!(next.iter().any(|m| m["role"] == "tool"), "{next:?}");
+    assert!(said(next.last().unwrap(), "go on"), "{next:?}");
+}
+
+/// The database of the workspace `name`.
+fn database(name: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("penta-weft-agent-live")
+        .join(name)
+        .join(".penta/workspace/workspace.sqlite")
+}
+
+#[test]
+fn a_reply_that_could_not_be_saved_is_told() {
+    let (addr, _seen) = provider_answering(|_| {
+        // From here on no chat can be saved.
+        let db = rusqlite::Connection::open(database("not-saved")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch("DROP TABLE IF EXISTS workspace_kv;")
+            .unwrap();
+        ("200 OK", REPLY)
+    });
+    let folder = workspace("not-saved", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+    send(&mut rt, &shots, "hello");
+    until(&mut rt, "the warning", |a| {
+        let shown = a.toasts.shown();
+        shown
+            .iter()
+            .any(|t| t.text.starts_with("The chat was not saved in full"))
+    });
+}
+
+#[test]
+fn a_new_chat_is_not_saved_over_the_saved_ones_that_could_not_be_read() {
+    const INDEX: &str = "agent_chats_v1";
+    const CHAT: &str = "agent_chat_v1_1";
+    let (addr, seen) = provider();
+    let folder = workspace("unread-chats", two_providers(addr));
+    let store = WorkspaceStore::open(&database("unread-chats")).unwrap();
+    store.set_kv(INDEX, "{cut off", 1).unwrap();
+    store.set_kv(CHAT, "an earlier chat", 1).unwrap();
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "hello");
+    linger(&mut rt);
+    let saved = |key: &str| store.get_kv(key).unwrap().unwrap();
+    assert_eq!(saved(INDEX), "{cut off");
+    assert_eq!(saved(CHAT), "an earlier chat");
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+
+    // Once they can be read, the message goes, in a chat with a number of its own.
+    store
+        .set_kv(INDEX, r#"{"next_id":2,"chats":[]}"#, 1)
+        .unwrap();
+    rt.update(|app, _| super::autonomous::load_saved(app));
+    until(&mut rt, "the saved chats", |a| a.agent.autonomous.loaded);
+    send(&mut rt, &shots, "again");
+    until(&mut rt, "the reply", chat_is_over);
+    assert_eq!(saved(CHAT), "an earlier chat");
+}
+
+#[test]
 fn a_provider_that_rejects_the_effort_field_is_asked_again_without_it() {
     let (addr, seen) = provider_with(true);
     let folder = workspace("effort", two_providers(addr));
@@ -1530,16 +1620,18 @@ const TOOL_STARTS: &str = r#"printf '{"jsonrpc":"2.0","method":"session/update",
 /// Makes the fake agent answer the turn as cancelled before a stop ends it.
 const ANSWERS_A_STOP: &str = r#"bye() { printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"; exit 0; }; trap bye TERM"#;
 
+/// How the first tool call of the open chat stands.
+fn tool(app: &App) -> Option<super::model::ToolStatus> {
+    let open = app.agent.autonomous.open.as_ref()?;
+    open.entries.iter().find_map(|e| match e {
+        AgentEntry::Tool { status, .. } => Some(*status),
+        _ => None,
+    })
+}
+
 /// Starts a turn that a tool keeps busy, stops everything, and checks the chat says so once.
 fn stop_all_ends_the_turn_once(name: &str, on_prompt: &str) {
     let (mut rt, shots) = acp_prompted(name, on_prompt);
-    let tool = |a: &App| {
-        let open = a.agent.autonomous.open.as_ref()?;
-        open.entries.iter().find_map(|e| match e {
-            AgentEntry::Tool { status, .. } => Some(*status),
-            _ => None,
-        })
-    };
     until(&mut rt, "the tool", |a| tool(a).is_some());
     assert!(rt.press_key("shell-footer-stop-all"));
     agent_is_gone(&mut rt);
@@ -1582,11 +1674,113 @@ fn stop_all_takes_back_what_an_acp_agent_was_asking() {
 
 #[test]
 fn an_acp_agent_that_exits_in_a_turn_is_told_once() {
-    let (mut rt, _shots) = acp_prompted("acp-exits", "exit 3");
+    let (mut rt, _shots) = acp_prompted("acp-exits", &format!("{TOOL_STARTS}; exit 3"));
     agent_is_gone(&mut rt);
     let ends = endings(rt.state());
     assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(ends[0].0, FinishReason::Error);
+    // What it was running is not shown as running on.
+    assert_eq!(tool(rt.state()), Some(super::model::ToolStatus::Cancelled));
+}
+
+#[test]
+fn the_last_words_of_an_acp_turn_come_before_its_end() {
+    // Something that takes long to pass on, right before the last words and the end.
+    let slow = std::env::temp_dir().join("penta-acp-last-words.json");
+    let update = serde_json::json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "big", "title": "read", "kind": "read",
+            "status": "completed", "rawOutput": "some words ".repeat(50_000),
+        } },
+    });
+    std::fs::write(&slow, format!("{update}\n")).unwrap();
+    let (mut rt, _shots) = acp_prompted("acp-last-words", &format!("cat '{}'", slow.display()));
+    until(&mut rt, "the end of the turn", |a| !endings(a).is_empty());
+    linger(&mut rt);
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [.., AgentEntry::Assistant { text, .. }, AgentEntry::Finished { .. }]
+                if text.ends_with("acp-agent-answer")
+        ),
+        "{:?}",
+        entries.last()
+    );
+}
+
+/// The app with the fake agent picked, which does not come up before the returned file exists.
+fn acp_slow_to_start(name: &str) -> (Runtime<App>, PathBuf, PathBuf, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let script = log.with_extension("sh");
+    let go = log.with_extension("go");
+    let _ = std::fs::remove_file(&go);
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"initialize\"'*)\n",
+        &format!(
+            "*'\"method\":\"initialize\"'*)\n      while [ ! -f '{}' ]; do sleep 0.05; done\n",
+            go.display()
+        ),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    run_beside(&mut rt);
+    (rt, shots, log, go)
+}
+
+/// Whether the fake agent was sent `what`.
+fn was_sent(log: &Path, what: &str) -> bool {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .contains(what)
+}
+
+#[test]
+fn stopping_an_acp_agent_while_it_starts_ends_the_turn_and_sends_it_nothing() {
+    let (mut rt, shots, log, go) = acp_slow_to_start("acp-stop-start");
+    send(&mut rt, &shots, "work");
+    until(&mut rt, "the start", |_| was_sent(&log, "initialize"));
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    rt.update(|app, _| super::autonomous::cancel_task(app, id));
+    until(&mut rt, "the end of the turn", |a| !endings(a).is_empty());
+    std::fs::write(&go, "").unwrap();
+    linger(&mut rt);
+    let cancelled = (FinishReason::Cancelled, String::new());
+    assert_eq!(endings(rt.state()), [cancelled]);
+    assert!(!was_sent(&log, "session/prompt"));
+
+    send(&mut rt, &shots, "again");
+    until(&mut rt, "the next turn", |a| endings(a).len() == 2);
+    assert_eq!(endings(rt.state())[1].0, FinishReason::Answered);
+}
+
+#[test]
+fn a_start_that_another_chat_replaced_does_not_take_that_chats_message() {
+    let (mut rt, shots, log, go) = acp_slow_to_start("acp-two-starts");
+    send(&mut rt, &shots, "first");
+    until(&mut rt, "the first start", |_| was_sent(&log, "initialize"));
+    let first = rt.state().agent.autonomous.selected_id.unwrap();
+    step(&mut rt, &shots, "press agent-new-chat\ntick 100");
+    send(&mut rt, &shots, "second");
+    until(&mut rt, "the end of the first turn", |a| {
+        let chat = a.agent.autonomous.registry.view(first).unwrap();
+        chat.entries
+            .iter()
+            .any(|e| matches!(e, AgentEntry::Finished { .. }))
+    });
+    std::fs::write(&go, "").unwrap();
+    until(&mut rt, "the end of the second turn", |a| {
+        !endings(a).is_empty()
+    });
+    assert_eq!(endings(rt.state())[0].0, FinishReason::Answered);
+    assert!(was_sent(&log, "second"));
 }
 
 /// Try again writes no new message: how the earlier turn ended is not taken for the end of this one.

@@ -10,8 +10,8 @@ use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::RunLimits;
 use crate::panes::agent::settings::{
-    AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
-    said_error, save_settings,
+    AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, edit_settings,
+    get_settings_view, said_error,
 };
 use ui::{self, Kind, Size, Tokens, space, text};
 
@@ -22,7 +22,8 @@ pub(super) struct AgentPageState {
     pub loaded: bool,
     pub view: Option<AgentSettingsView>,
     pub breakers: Vec<BreakerStatus>,
-    pub saving: bool,
+    /// The saves on their way.
+    pub saving: usize,
     /// The run limits, once read.
     pub limits: Option<RunLimits>,
 
@@ -55,10 +56,25 @@ impl AgentPageState {
         self.edit_provider_id = None;
         self.prov_name.clear();
         self.prov_kind = Some(LlmKind::Openai);
-        self.prov_base_url = "https://api.openai.com/v1/chat/completions".to_string();
-        self.prov_model = "gpt-4o-mini".to_string();
+        let (url, model) = starts_with(LlmKind::Openai);
+        self.prov_base_url = url.to_string();
+        self.prov_model = model.to_string();
         self.prov_api_key.clear();
         self.prov_fallback = false;
+    }
+
+    /// Takes `kind`, and its endpoint and model where the person typed none: a key must not go
+    /// to the service chosen before.
+    fn choose_kind(&mut self, kind: LlmKind) {
+        let (old_url, old_model) = starts_with(self.prov_kind.unwrap_or(LlmKind::Openai));
+        let (url, model) = starts_with(kind);
+        self.prov_kind = Some(kind);
+        if matches!(self.prov_base_url.trim(), now if now.is_empty() || now == old_url) {
+            self.prov_base_url = url.to_string();
+        }
+        if matches!(self.prov_model.trim(), now if now.is_empty() || now == old_model) {
+            self.prov_model = model.to_string();
+        }
     }
 
     fn open_new_provider(&mut self) {
@@ -75,6 +91,15 @@ impl AgentPageState {
         self.prov_model = p.model.clone();
         self.prov_api_key.clear();
         self.prov_fallback = p.fallback;
+    }
+}
+
+/// The endpoint and the model a provider of `kind` starts with.
+fn starts_with(kind: LlmKind) -> (&'static str, &'static str) {
+    match kind {
+        LlmKind::Openai => ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+        LlmKind::Anthropic => ("https://api.anthropic.com/v1/messages", ""),
+        LlmKind::Ollama => ("http://127.0.0.1:11434/v1/chat/completions", "llama3.1"),
     }
 }
 
@@ -116,6 +141,21 @@ fn unique_id(base: &str, existing: &[String]) -> String {
 pub(super) fn load_agent_page(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.agent_page.loaded = true;
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || RunLimits::load(&store))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(limits) => app.scope.agent_page.limits = Some(limits),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.agents.run_limits_not_read", &[("e", &e)]),
+            ),
+        },
+    );
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -127,18 +167,16 @@ pub(super) fn load_agent_page(app: &mut App) {
                     .map(|p| p.id.clone())
                     .collect();
                 let breakers = host.llm_breakers.snapshot(&ids, now_ms());
-                let limits = RunLimits::load(&host.store).unwrap_or_default();
-                Ok::<_, String>((view, breakers, limits))
+                Ok::<_, String>((view, breakers))
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok((view, breakers, limits)) => {
+            Ok((view, breakers)) => {
                 let s = &mut app.scope.agent_page;
                 s.view = Some(view);
                 s.breakers = breakers;
-                s.limits = Some(limits);
             }
             Err(e) => app.toast(
                 Tone::Danger,
@@ -148,21 +186,20 @@ pub(super) fn load_agent_page(app: &mut App) {
     );
 }
 
+/// Makes `edit` on the saved settings; it returns the keys to keep (an empty one is deleted).
+/// `saved` runs when that worked.
 fn persist_agent_settings(
     app: &mut App,
-    settings: AgentSettings,
-    secrets: BTreeMap<String, String>,
+    edit: impl FnOnce(&mut AgentSettings) -> BTreeMap<String, String> + Send + 'static,
     toast_key: &'static str,
+    saved: impl FnOnce(&mut AgentPageState) + Send + 'static,
 ) {
     let Some(host) = app.host.clone() else { return };
-    if app.scope.agent_page.saving {
-        return;
-    }
-    app.scope.agent_page.saving = true;
+    app.scope.agent_page.saving += 1;
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let view = save_settings(&host, settings, secrets)?;
+                let view = edit_settings(&host, edit)?;
                 let ids: Vec<String> = view
                     .settings
                     .providers
@@ -176,11 +213,13 @@ fn persist_agent_settings(
             .map_err(|e| e.to_string())?
         },
         move |app, _, res| {
-            app.scope.agent_page.saving = false;
+            let page = &mut app.scope.agent_page;
+            page.saving = page.saving.saturating_sub(1);
             match res {
                 Ok((view, breakers)) => {
-                    app.scope.agent_page.view = Some(view);
-                    app.scope.agent_page.breakers = breakers;
+                    page.view = Some(view);
+                    page.breakers = breakers;
+                    saved(page);
                     // The composer names the model that answers.
                     crate::panes::agent::load_agent_settings(app);
                     let msg = app.text(toast_key);
@@ -199,16 +238,10 @@ fn persist_agent_settings(
 }
 
 fn save_provider_form(app: &mut App) {
-    let Some(mut settings) = app
-        .scope
-        .agent_page
-        .view
-        .as_ref()
-        .map(|v| v.settings.clone())
-    else {
-        return;
-    };
     let s = &app.scope.agent_page;
+    if s.saving > 0 {
+        return;
+    }
     let name = s.prov_name.trim().to_string();
     let base_url = s.prov_base_url.trim().to_string();
     let model = s.prov_model.trim().to_string();
@@ -216,87 +249,65 @@ fn save_provider_form(app: &mut App) {
     let fallback = s.prov_fallback;
     let api_key = s.prov_api_key.trim().to_string();
 
-    let id = if let Some(existing_id) = s.edit_provider_id.clone() {
-        if let Some(target) = settings.providers.iter_mut().find(|p| p.id == existing_id) {
-            target.name = name;
-            target.kind = kind;
-            target.base_url = base_url;
-            target.model = model;
-            target.fallback = fallback;
-        }
-        existing_id
-    } else {
-        let existing_ids: Vec<String> = settings.providers.iter().map(|p| p.id.clone()).collect();
-        let new_id = unique_id(&slugify(&name, kind.label()), &existing_ids);
-        settings.providers.push(LlmProvider {
-            id: new_id.clone(),
-            name,
-            kind,
-            base_url,
-            model,
-            fallback,
-        });
-        if settings.default_provider.is_empty() {
-            settings.default_provider = new_id.clone();
-        }
-        new_id
-    };
-
-    let mut secrets = BTreeMap::new();
-    if !api_key.is_empty() {
-        secrets.insert(format!("llm:{id}"), api_key);
-    }
-    app.scope.agent_page.reset_provider_editor();
+    let edited = s.edit_provider_id.clone();
     persist_agent_settings(
         app,
-        settings,
-        secrets,
+        move |settings| {
+            let id = edited.unwrap_or_else(|| {
+                let ids: Vec<String> = settings.providers.iter().map(|p| p.id.clone()).collect();
+                unique_id(&slugify(&name, kind.label()), &ids)
+            });
+            let provider = LlmProvider {
+                id: id.clone(),
+                name,
+                kind,
+                base_url,
+                model,
+                fallback,
+            };
+            match settings.providers.iter_mut().find(|p| p.id == id) {
+                Some(saved) => *saved = provider,
+                None => settings.providers.push(provider),
+            }
+            if settings.default_provider.is_empty() {
+                settings.default_provider = id.clone();
+            }
+            let mut secrets = BTreeMap::new();
+            if !api_key.is_empty() {
+                secrets.insert(format!("llm:{id}"), api_key);
+            }
+            secrets
+        },
         "settings.agent_page.llm_provider_saved",
+        AgentPageState::reset_provider_editor,
     );
 }
 
 fn delete_provider(app: &mut App, id: String) {
-    let Some(mut settings) = app
-        .scope
-        .agent_page
-        .view
-        .as_ref()
-        .map(|v| v.settings.clone())
-    else {
-        return;
-    };
-    settings.providers.retain(|p| p.id != id);
-    if settings.default_provider == id {
-        settings.default_provider = settings
-            .providers
-            .first()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
-    }
     persist_agent_settings(
         app,
-        settings,
-        BTreeMap::new(),
+        move |settings| {
+            settings.providers.retain(|p| p.id != id);
+            if settings.default_provider == id {
+                settings.default_provider = settings
+                    .providers
+                    .first()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+            }
+            BTreeMap::new()
+        },
         "settings.agent_page.llm_provider_removed",
+        |_| {},
     );
 }
 
 fn clear_provider_key(app: &mut App, id: String) {
-    let Some(settings) = app
-        .scope
-        .agent_page
-        .view
-        .as_ref()
-        .map(|v| v.settings.clone())
-    else {
-        return;
-    };
-    let secrets = BTreeMap::from([(format!("llm:{id}"), String::new())]);
     persist_agent_settings(
         app,
-        settings,
-        secrets,
+        move |_| BTreeMap::from([(format!("llm:{id}"), String::new())]),
         "settings.agent_page.provider_api_key_cleared",
+        |_| {},
     );
 }
 
@@ -345,63 +356,55 @@ fn reset_breakers(app: &mut App, profile_id: Option<String>) {
     );
 }
 
-fn add_acp_agent(app: &mut App, id_hint: String, name: String, command: String, model: String) {
-    let Some(mut settings) = app
-        .scope
-        .agent_page
-        .view
-        .as_ref()
-        .map(|v| v.settings.clone())
-    else {
+fn add_acp_agent(
+    app: &mut App,
+    id_hint: String,
+    name: String,
+    command: String,
+    model: String,
+    saved: impl FnOnce(&mut AgentPageState) + Send + 'static,
+) {
+    if app.scope.agent_page.saving > 0 {
         return;
-    };
-    let existing_ids: Vec<String> = settings.acp_agents.iter().map(|a| a.id.clone()).collect();
-    let id = unique_id(&slugify(&id_hint, "agent"), &existing_ids);
-    settings.acp_agents.push(AcpAgentConfig {
-        id: id.clone(),
-        name: name.trim().to_string(),
-        command: command.trim().to_string(),
-        env_names: Vec::new(),
-        model: model.trim().to_string(),
-    });
-    if settings.default_acp_agent.is_empty() {
-        settings.default_acp_agent = id;
     }
-    app.scope.agent_page.acp_form_open = false;
-    app.scope.agent_page.acp_name.clear();
-    app.scope.agent_page.acp_command.clear();
-    app.scope.agent_page.acp_model.clear();
     persist_agent_settings(
         app,
-        settings,
-        BTreeMap::new(),
+        move |settings| {
+            let ids: Vec<String> = settings.acp_agents.iter().map(|a| a.id.clone()).collect();
+            let id = unique_id(&slugify(&id_hint, "agent"), &ids);
+            settings.acp_agents.push(AcpAgentConfig {
+                id: id.clone(),
+                name: name.trim().to_string(),
+                command: command.trim().to_string(),
+                env_names: Vec::new(),
+                model: model.trim().to_string(),
+            });
+            if settings.default_acp_agent.is_empty() {
+                settings.default_acp_agent = id;
+            }
+            BTreeMap::new()
+        },
         "settings.agent_page.acp_agent_saved",
+        saved,
     );
 }
 
 fn delete_acp_agent(app: &mut App, id: String) {
-    let Some(mut settings) = app
-        .scope
-        .agent_page
-        .view
-        .as_ref()
-        .map(|v| v.settings.clone())
-    else {
-        return;
-    };
-    settings.acp_agents.retain(|a| a.id != id);
-    if settings.default_acp_agent == id {
-        settings.default_acp_agent = settings
-            .acp_agents
-            .first()
-            .map(|a| a.id.clone())
-            .unwrap_or_default();
-    }
     persist_agent_settings(
         app,
-        settings,
-        BTreeMap::new(),
+        move |settings| {
+            settings.acp_agents.retain(|a| a.id != id);
+            if settings.default_acp_agent == id {
+                settings.default_acp_agent = settings
+                    .acp_agents
+                    .first()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
+            }
+            BTreeMap::new()
+        },
         "settings.agent_page.acp_agent_removed",
+        |_| {},
     );
 }
 
@@ -446,17 +449,15 @@ fn role_row(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView, role: Mode
             app.scope.agent_page.role_open = open.then_some(role);
         })
         .on_choose(move |app: &mut App, i| {
-            let Some(view) = app.scope.agent_page.view.as_ref() else {
-                return;
-            };
-            let mut next = view.settings.clone();
             let id = i.checked_sub(1).and_then(|i| ids.get(i)).cloned();
-            next.roles.set(role, id);
             persist_agent_settings(
                 app,
-                next,
-                BTreeMap::new(),
+                move |settings| {
+                    settings.roles.set(role, id);
+                    BTreeMap::new()
+                },
                 "settings.agent_page.role_updated",
+                |_| {},
             );
         })
         .build(cx);
@@ -497,21 +498,14 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             let Some(chosen) = ids_for_choose.get(i).cloned() else {
                 return;
             };
-            let Some(mut next) = app
-                .scope
-                .agent_page
-                .view
-                .as_ref()
-                .map(|v| v.settings.clone())
-            else {
-                return;
-            };
-            next.default_provider = chosen;
             persist_agent_settings(
                 app,
-                next,
-                BTreeMap::new(),
+                move |settings| {
+                    settings.default_provider = chosen;
+                    BTreeMap::new()
+                },
                 "settings.agent_page.default_provider_updated",
+                |_| {},
             );
         })
         .build(cx)
@@ -682,7 +676,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                         })
                         .on_choose(|app: &mut App, i| {
                             if let Some(&(kind, _)) = LLM_KINDS.get(i) {
-                                app.scope.agent_page.prov_kind = Some(kind);
+                                app.scope.agent_page.choose_kind(kind);
                             }
                         })
                         .build(cx),
@@ -756,7 +750,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                                 cx.text("settings.agent_page.save_provider"),
                                 Kind::Primary,
                                 {
-                                    let saving = s.saving;
+                                    let saving = s.saving > 0;
                                     move |b| {
                                         b.loading(saving)
                                             .on_press(|app: &mut App, _| save_provider_form(app))
@@ -934,21 +928,14 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             let Some(chosen) = ids_for_choose.get(i).cloned() else {
                 return;
             };
-            let Some(mut next) = app
-                .scope
-                .agent_page
-                .view
-                .as_ref()
-                .map(|v| v.settings.clone())
-            else {
-                return;
-            };
-            next.default_acp_agent = chosen;
             persist_agent_settings(
                 app,
-                next,
-                BTreeMap::new(),
+                move |settings| {
+                    settings.default_acp_agent = chosen;
+                    BTreeMap::new()
+                },
                 "settings.agent_page.default_acp_agent_updated",
+                |_| {},
             );
         })
         .build(cx)
@@ -1051,6 +1038,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                         preset_name.clone(),
                         cmd.clone(),
                         String::new(),
+                        |_| {},
                     );
                 })
                 .build(cx),
@@ -1128,13 +1116,28 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                             "settings-acp-save",
                             cx.text("settings.agent_page.add_agent"),
                             Kind::Primary,
-                            |b| {
-                                b.on_press(|app: &mut App, _| {
-                                    let name = app.scope.agent_page.acp_name.clone();
-                                    let cmd = app.scope.agent_page.acp_command.clone();
-                                    let model = app.scope.agent_page.acp_model.clone();
-                                    add_acp_agent(app, name.clone(), name, cmd, model);
-                                })
+                            {
+                                let saving = s.saving > 0;
+                                move |b| {
+                                    b.loading(saving).on_press(|app: &mut App, _| {
+                                        let name = app.scope.agent_page.acp_name.clone();
+                                        let cmd = app.scope.agent_page.acp_command.clone();
+                                        let model = app.scope.agent_page.acp_model.clone();
+                                        add_acp_agent(
+                                            app,
+                                            name.clone(),
+                                            name,
+                                            cmd,
+                                            model,
+                                            |page| {
+                                                page.acp_form_open = false;
+                                                page.acp_name.clear();
+                                                page.acp_command.clear();
+                                                page.acp_model.clear();
+                                            },
+                                        );
+                                    })
+                                }
                             },
                         )
                         .build(cx),

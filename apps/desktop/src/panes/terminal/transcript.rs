@@ -85,10 +85,14 @@ impl Transcript {
         let rows = screen.rows();
         let commands = screen.blocks().list().iter().filter_map(|b| {
             let refused = b.refused.as_ref();
-            let command = b.command.as_deref().or(refused.map(|r| &*r.command))?;
+            // A refused line is kept cut; an allowed one is whole.
+            let command = b
+                .command
+                .clone()
+                .or_else(|| refused.map(|r| whole_words(&r.command)))?;
             Some(Command {
                 folder: b.prompt.as_ref().map(|p| p.cwd.clone()).unwrap_or_default(),
-                command: whole_words(command),
+                command,
                 refused: refused.map(|r| r.reason.clone()),
                 exit_status: b.status,
                 duration_ms: b.duration_ms,

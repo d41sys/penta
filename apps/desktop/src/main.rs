@@ -829,7 +829,7 @@ impl App {
             self.format("shell.main.switched", &[("name", &new_name)]),
         );
         authz::announce_live(self);
-        panes::settings::trust::announce(self);
+        panes::settings::opened(self);
     }
 
     fn reset_pane_states(&mut self) {
@@ -1339,10 +1339,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     shell::system_proxy::watch(&rt.state().mac_proxy, ui.clone());
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
-        ui.send(|app: &mut App, _| {
-            authz::announce_live(app);
-            panes::settings::trust::announce(app);
-        });
+        ui.send(|app: &mut App, _| authz::announce_live(app));
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();
@@ -1416,6 +1413,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
         }
         shell::footer::refresh(app);
         shell::refresh_accounts(app);
+        panes::settings::opened(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
         }

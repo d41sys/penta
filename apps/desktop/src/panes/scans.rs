@@ -13,10 +13,13 @@ mod account_tests;
 mod model;
 mod wizard;
 
+use std::sync::Arc;
+
 use weft::kit::{ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
+use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
@@ -184,14 +187,19 @@ pub fn start_from_wizard(app: &mut App) {
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
             app.toast(Tone::Success, app.format("scans.started", &[("id", &id)]));
-            if app.headless() {
-                // A script's clock is not the scan's: what it reads next is the ended scan.
-                app.spawn(async move { host.scan_ended(id).await }, |app, _, ()| {
-                    refresh_tasks(app);
-                });
-            }
+            await_if_headless(app, host, id);
         }
         Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// In a script, wait for the scan just started: a script's clock is not the scan's, and what it
+/// reads next is the ended scan.
+fn await_if_headless(app: &mut App, host: Arc<Host>, id: u64) {
+    if app.headless() {
+        app.spawn(async move { host.scan_ended(id).await }, |app, _, ()| {
+            refresh_tasks(app);
+        });
     }
 }
 
@@ -269,6 +277,7 @@ pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
                 "scans.started_passive"
             };
             app.toast(Tone::Success, app.format(key, &[("id", &id)]));
+            await_if_headless(app, host, id);
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
@@ -321,6 +330,7 @@ pub fn rerun_task(app: &mut App, task_id: u64) {
                 Tone::Success,
                 app.format("scans.started", &[("id", &new_id)]),
             );
+            await_if_headless(app, host, new_id);
         }
         Err(err) => app.toast(Tone::Danger, err),
     }

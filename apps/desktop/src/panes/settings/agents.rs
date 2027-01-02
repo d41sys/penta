@@ -1,18 +1,17 @@
 //! The Agents section: where the models run, how far a run may go, how wide the chat is, the
 //! credential vault and the rules that keep the agent inside the engagement.
 
-use agent::{AgentPlacement, AgentWorkbenchSettings, McpTransport, THOUGHT_LINES_RANGE};
+use agent::AgentWorkbenchSettings;
 use weft::kit::Tone;
-use weft::{Act, Align, Builtin, Cx, El, row};
+use weft::{Act, Builtin, Cx, El};
 
-use super::add_form::add_form;
 use super::{agent_page, change, workspace_page};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::{HISTORY_RANGE, RunLimits, TOKENS_RANGE, TURNS_RANGE};
 use crate::shell::appearance::ChatWidth;
 use settings_ui::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
-use ui::{self, Kind, Size, space};
+use ui::{self, Kind, Size};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentWorkbenchUiState {
@@ -20,11 +19,6 @@ pub(super) struct AgentWorkbenchUiState {
     pub settings: AgentWorkbenchSettings,
     pub saved: Option<AgentWorkbenchSettings>,
     pub saving: bool,
-    pub draft_agent_name: String,
-    pub draft_agent_cmd: String,
-    pub draft_mcp_name: String,
-    pub draft_mcp_target: String,
-    pub draft_mcp_env: String,
 }
 
 impl AgentWorkbenchUiState {
@@ -38,6 +32,11 @@ pub(super) fn load(app: &mut App) {
         agent_page::load_agent_page(app);
     }
     workspace_page::load(app);
+    load_workbench(app);
+}
+
+/// Reads when an agent's work is told of, once.
+pub(super) fn load_workbench(app: &mut App) {
     if !app.scope.agent_wb.loaded {
         app.scope.agent_wb.loaded = true;
         if let Some(host) = app.host.clone() {
@@ -70,8 +69,7 @@ fn save_workbench(app: &mut App) {
     if app.scope.agent_wb.saving {
         return;
     }
-    let cfg = app.scope.agent_wb.settings.clone().normalized();
-    app.scope.agent_wb.settings = cfg.clone();
+    let cfg = app.scope.agent_wb.settings.clone();
     let Some(host) = app.host.clone() else {
         app.scope.agent_wb.saved = Some(cfg);
         return;
@@ -121,10 +119,13 @@ pub(super) fn tokens_words(cx: &Cx, n: u64) -> String {
     }
 }
 
-/// Saves the run limits `edit` makes of the ones on show, and shows them at once.
+/// Saves the run limits `edit` makes of the ones on show, and shows them at once. Until the
+/// saved ones are read there is nothing to change.
 fn set_limits(app: &mut App, edit: impl FnOnce(&mut RunLimits)) {
     let Some(host) = app.host.clone() else { return };
-    let mut next = app.scope.agent_page.limits.unwrap_or_default();
+    let Some(mut next) = app.scope.agent_page.limits else {
+        return;
+    };
     edit(&mut next);
     app.scope.agent_page.limits = Some(next);
     app.spawn(
@@ -153,12 +154,13 @@ struct Limit<'a> {
     reset: fn(&mut RunLimits),
 }
 
-fn limit_row(cx: &Cx, size: Size, l: Limit<'_>) -> Row<App> {
-    let (can_down, can_up, is_default) = l.at;
+/// The row of `l`; with the limits not `known`, its buttons are off.
+fn limit_row(cx: &Cx, size: Size, known: bool, l: Limit<'_>) -> Row<App> {
+    let (can_down, can_up, is_default) = if known { l.at } else { (false, false, true) };
     let (step, reset) = (l.step, l.reset);
     let control = Stepper {
         base: l.name.base,
-        shown: l.shown,
+        shown: if known { l.shown } else { "–".to_string() },
         can_down,
         can_up,
         is_default,
@@ -180,12 +182,14 @@ fn limit_row(cx: &Cx, size: Size, l: Limit<'_>) -> Row<App> {
 }
 
 fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
+    let known = app.scope.agent_page.limits.is_some();
     let now = app.scope.agent_page.limits.unwrap_or_default();
     let d = RunLimits::default();
     vec![
         limit_row(
             cx,
             size,
+            known,
             Limit {
                 name: Named {
                     base: "limit-turns",
@@ -205,6 +209,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
         limit_row(
             cx,
             size,
+            known,
             Limit {
                 name: Named {
                     base: "limit-tokens",
@@ -224,6 +229,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
         limit_row(
             cx,
             size,
+            known,
             Limit {
                 name: Named {
                     base: "limit-history",
@@ -243,6 +249,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
         limit_row(
             cx,
             size,
+            known,
             Limit {
                 name: Named {
                     base: "limit-goal-turns",
@@ -262,6 +269,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
         limit_row(
             cx,
             size,
+            known,
             Limit {
                 name: Named {
                     base: "limit-goal-tokens",
@@ -282,112 +290,21 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
 }
 
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
-    let wb = &app.scope.agent_wb;
-    let c = &wb.settings.chat;
-    let n = &wb.settings.notifications;
+    let n = &app.scope.agent_wb.settings.notifications;
 
-    let thought_lines = Stepper {
-        base: "agent-thought-lines",
-        shown: cx.format(
-            "settings.agents.lines",
-            &[("thought_lines", &c.thought_lines)],
-        ),
-        can_down: c.thought_lines > THOUGHT_LINES_RANGE.0,
-        can_up: c.thought_lines < THOUGHT_LINES_RANGE.1,
-        is_default: c.thought_lines == AgentWorkbenchSettings::default().chat.thought_lines,
-    }
-    .build(
+    let chat = vec![page::choice(
+        app,
         cx,
-        |s: &mut App, _| {
-            nudge(
-                &mut s.scope.agent_wb.settings.chat.thought_lines,
-                false,
-                1,
-                THOUGHT_LINES_RANGE,
-            )
+        size,
+        Named {
+            base: "chat-width",
+            label: cx.text("settings.agents.chat_width"),
+            help: cx.text("settings.agents.how_wide_message_column_grows"),
         },
-        |s: &mut App, _| {
-            nudge(
-                &mut s.scope.agent_wb.settings.chat.thought_lines,
-                true,
-                1,
-                THOUGHT_LINES_RANGE,
-            )
-        },
-        |s: &mut App, _| {
-            s.scope.agent_wb.settings.chat.thought_lines =
-                AgentWorkbenchSettings::default().chat.thought_lines
-        },
-    );
-
-    let chat = vec![
-        page::choice(
-            app,
-            cx,
-            size,
-            Named {
-                base: "chat-width",
-                label: cx.text("settings.agents.chat_width"),
-                help: cx.text("settings.agents.how_wide_message_column_grows"),
-            },
-            &ChatWidth::ALL.map(|w| (w, cx.text(w.label()))),
-            app.shell.appearance.chat_width,
-            |s: &mut App, act, v| change(s, act, |ap| ap.chat_width = v),
-        ),
-        page::choice(
-            app,
-            cx,
-            size,
-            Named {
-                base: "agent-placement",
-                label: cx.text("settings.agents.new_agent_placement"),
-                help: cx.text("settings.agents.where_newly_opened_agent_pane"),
-            },
-            &AgentPlacement::ALL.map(|p| (p, super::word(cx, p.label()))),
-            c.placement,
-            |s: &mut App, _, v| s.scope.agent_wb.settings.chat.placement = v,
-        ),
-        page::switch(
-            cx,
-            "agent-fold-thinking",
-            cx.text("settings.agents.fold_reasoning_blocks"),
-            cx.text("settings.agents.collapse_model_thinking_blocks_by"),
-            c.fold_thinking,
-            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.fold_thinking = on,
-        ),
-        page::switch(
-            cx,
-            "agent-fold-work",
-            cx.text("settings.agents.fold_tool_call_groups"),
-            cx.text("settings.agents.collapse_consecutive_tool_execution"),
-            c.fold_work,
-            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.fold_work = on,
-        ),
-        Row::auto(
-            cx,
-            size,
-            "settings-row-agent-thought-lines",
-            cx.text("settings.agents.visible_thinking_lines"),
-            cx.text("settings.agents.number_of_preview_lines_shown"),
-            thought_lines,
-        ),
-        page::switch(
-            cx,
-            "agent-keep-composer",
-            cx.text("settings.agents.keep_composer_open"),
-            cx.text("settings.agents.keep_prompt_composer_docked_while"),
-            c.keep_composer_open,
-            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.keep_composer_open = on,
-        ),
-        page::switch(
-            cx,
-            "agent-context-line",
-            cx.text("settings.agents.show_context_meter_line"),
-            cx.text("settings.agents.display_active_token_usage_and"),
-            c.show_context_line,
-            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.show_context_line = on,
-        ),
-    ];
+        &ChatWidth::ALL.map(|w| (w, cx.text(w.label()))),
+        app.shell.appearance.chat_width,
+        |s: &mut App, act, v| change(s, act, |ap| ap.chat_width = v),
+    )];
 
     let notifications = vec![
         page::switch(
@@ -428,249 +345,22 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
     ];
 
-    let mut custom_rows = vec![Row::stacked(
+    let mcp_rows = vec![Row::auto(
         cx,
-        "settings-row-custom-agent-add",
-        cx.text("settings.agents.add_custom_acp_stdio_agent"),
-        cx.text("settings.agents.register_external_cli_agent_speaking"),
-        add_form(
+        size,
+        "settings-row-mcp-pinned-link",
+        cx.text("settings.agents.pinned_mcp_servers_tools_mcp"),
+        cx.text("settings.agents.manage_live_sha_256_tool"),
+        ui::button(
             cx,
-            size,
-            vec![
-                (
-                    ui::field(
-                        cx,
-                        "settings-custom-agent-name",
-                        cx.text("settings.agents.agent_name"),
-                        wb.draft_agent_name.clone(),
-                    )
-                    .placeholder(cx.text("settings.agents.custom_security_agent"))
-                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_name = v)
-                    .build(cx),
-                    1.0,
-                ),
-                (
-                    ui::field(
-                        cx,
-                        "settings-custom-agent-cmd",
-                        cx.text("settings.agents.executable"),
-                        wb.draft_agent_cmd.clone(),
-                    )
-                    .placeholder("my-agent-acp")
-                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_cmd = v)
-                    .build(cx),
-                    1.2,
-                ),
-            ],
-            ui::button(
-                cx,
-                "settings-custom-agent-add-btn",
-                cx.text("settings.agents.add"),
-                Kind::Primary,
-            )
-            .disabled(wb.draft_agent_name.trim().is_empty() || wb.draft_agent_cmd.trim().is_empty())
-            .on_press(|s: &mut App, _| {
-                let name = s.scope.agent_wb.draft_agent_name.clone();
-                let cmd = s.scope.agent_wb.draft_agent_cmd.clone();
-                match s.scope.agent_wb.settings.add_custom_agent(
-                    &name,
-                    &cmd,
-                    Vec::new(),
-                    true,
-                    false,
-                ) {
-                    Ok(_) => {
-                        s.scope.agent_wb.draft_agent_name.clear();
-                        s.scope.agent_wb.draft_agent_cmd.clear();
-                    }
-                    Err(err) => s.toast(Tone::Danger, err.to_string()),
-                }
-            })
-            .build(cx),
-        ),
+            "settings-mcp-open-tools",
+            cx.text("settings.agents.open_tools_mcp"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::ExternalLink)
+        .on_press(|s: &mut App, a| s.open_pane(a, crate::panes::Pane::Tools))
+        .build(cx),
     )];
-    for (idx, agent) in wb.settings.custom_agents.iter().enumerate() {
-        custom_rows.push(Row::inline(
-            cx,
-            &format!("settings-row-custom-agent-{idx}"),
-            &agent.name,
-            cx.format("settings.agents.command", &[("command", &agent.command)]),
-            row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::switch(format!("settings-custom-agent-on-{idx}"), &agent.name)
-                        .hide_label()
-                        .on(agent.enabled)
-                        .on_change(move |s: &mut App, _, on| {
-                            if let Some(a) = s.scope.agent_wb.settings.custom_agents.get_mut(idx) {
-                                a.enabled = on;
-                            }
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("settings-custom-agent-del-{idx}"),
-                        cx.text("settings.agents.remove_agent"),
-                        Builtin::Close,
-                    )
-                    .on_press(move |s: &mut App, _| {
-                        if idx < s.scope.agent_wb.settings.custom_agents.len() {
-                            s.scope.agent_wb.settings.custom_agents.remove(idx);
-                        }
-                    })
-                    .build(cx),
-                ),
-        ));
-    }
-
-    let mut mcp_rows = vec![
-        Row::auto(
-            cx,
-            size,
-            "settings-row-mcp-pinned-link",
-            cx.text("settings.agents.pinned_mcp_servers_tools_mcp"),
-            cx.text("settings.agents.manage_live_sha_256_tool"),
-            ui::button(
-                cx,
-                "settings-mcp-open-tools",
-                cx.text("settings.agents.open_tools_mcp"),
-                Kind::Quiet,
-            )
-            .icon(Builtin::ExternalLink)
-            .on_press(|s: &mut App, a| s.open_pane(a, crate::panes::Pane::Tools))
-            .build(cx),
-        ),
-        Row::stacked(
-            cx,
-            "settings-row-mcp-add",
-            cx.text("settings.agents.add_mcp_tool_server"),
-            cx.text("settings.agents.enter_https_or_localhost_http"),
-            add_form(
-                cx,
-                size,
-                vec![
-                    (
-                        ui::field(
-                            cx,
-                            "settings-mcp-name",
-                            cx.text("settings.agents.server_name"),
-                            wb.draft_mcp_name.clone(),
-                        )
-                        .placeholder(cx.text("settings.agents.server_name"))
-                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
-                        .build(cx),
-                        1.0,
-                    ),
-                    (
-                        ui::field(
-                            cx,
-                            "settings-mcp-target",
-                            cx.text("settings.agents.url_or_command"),
-                            wb.draft_mcp_target.clone(),
-                        )
-                        .placeholder(cx.text("settings.agents.url_or_command"))
-                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
-                        .build(cx),
-                        1.4,
-                    ),
-                    (
-                        ui::field(
-                            cx,
-                            "settings-mcp-env",
-                            cx.text("settings.agents.auth_env_var"),
-                            wb.draft_mcp_env.clone(),
-                        )
-                        .placeholder(cx.text("settings.agents.auth_env_var"))
-                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
-                        .build(cx),
-                        1.0,
-                    ),
-                ],
-                ui::button(
-                    cx,
-                    "settings-mcp-add-btn",
-                    cx.text("settings.agents.add"),
-                    Kind::Primary,
-                )
-                .disabled(
-                    wb.draft_mcp_name.trim().is_empty() || wb.draft_mcp_target.trim().is_empty(),
-                )
-                .on_press(|s: &mut App, _| {
-                    let name = s.scope.agent_wb.draft_mcp_name.clone();
-                    let target = s.scope.agent_wb.draft_mcp_target.trim().to_string();
-                    let env = s.scope.agent_wb.draft_mcp_env.trim().to_string();
-                    let transport =
-                        if target.starts_with("http://") || target.starts_with("https://") {
-                            McpTransport::StreamableHttp {
-                                url: target,
-                                auth_env_var: (!env.is_empty()).then_some(env),
-                            }
-                        } else {
-                            McpTransport::Stdio {
-                                command: target,
-                                args: Vec::new(),
-                            }
-                        };
-                    match s.scope.agent_wb.settings.add_mcp_server(&name, transport) {
-                        Ok(_) => {
-                            s.scope.agent_wb.draft_mcp_name.clear();
-                            s.scope.agent_wb.draft_mcp_target.clear();
-                            s.scope.agent_wb.draft_mcp_env.clear();
-                        }
-                        Err(err) => s.toast(Tone::Danger, err.to_string()),
-                    }
-                })
-                .build(cx),
-            ),
-        ),
-    ];
-    for (idx, srv) in wb.settings.mcp_servers.iter().enumerate() {
-        let desc = match &srv.transport {
-            McpTransport::Stdio { command, .. } => {
-                cx.format("settings.agents.stdio", &[("command", &command)])
-            }
-            McpTransport::StreamableHttp { url, .. } => {
-                cx.format("settings.agents.http", &[("url", &url)])
-            }
-        };
-        mcp_rows.push(Row::inline(
-            cx,
-            &format!("settings-row-mcp-{idx}"),
-            &srv.name,
-            desc,
-            row()
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(
-                    ui::switch(format!("settings-mcp-on-{idx}"), &srv.name)
-                        .hide_label()
-                        .on(srv.enabled)
-                        .on_change(move |s: &mut App, _, on| {
-                            if let Some(m) = s.scope.agent_wb.settings.mcp_servers.get_mut(idx) {
-                                m.enabled = on;
-                            }
-                        })
-                        .build(cx),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("settings-mcp-del-{idx}"),
-                        cx.text("settings.agents.remove_server"),
-                        Builtin::Close,
-                    )
-                    .on_press(move |s: &mut App, _| {
-                        if idx < s.scope.agent_wb.settings.mcp_servers.len() {
-                            s.scope.agent_wb.settings.mcp_servers.remove(idx);
-                        }
-                    })
-                    .build(cx),
-                ),
-        ));
-    }
 
     vec![
         Group::new(
@@ -685,7 +375,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Group::new(cx.text("settings.agents.chat_and_presentation"), chat),
         Group::new(cx.text("settings.agents.notifications"), notifications)
             .notes(app.shell.job_ended.refusal(cx)),
-        Group::new(cx.text("settings.agents.custom_agents"), custom_rows),
         Group::new(cx.text("settings.agents.mcp_servers"), mcp_rows),
         Group::new(
             cx.text("settings.local.title"),

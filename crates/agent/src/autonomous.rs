@@ -130,22 +130,58 @@ impl CoverageOutcome {
 
 #[derive(Debug, Error)]
 pub enum AgentLoopError {
-    #[error("LLM backend error: {0}")]
-    Llm(#[from] LlmError),
+    #[error("LLM backend error: {error}")]
+    Llm {
+        #[source]
+        error: LlmError,
+        /// See [`AgentLoopError::into_messages`].
+        messages: Vec<AgentMessage>,
+    },
     #[error("token budget exhausted ({used} / {limit})")]
-    TokenBudgetExceeded { used: u64, limit: u64 },
+    TokenBudgetExceeded {
+        used: u64,
+        limit: u64,
+        /// See [`AgentLoopError::into_messages`].
+        messages: Vec<AgentMessage>,
+    },
     #[error("replay session exhausted (no more recorded turns)")]
     ReplayExhausted,
     /// The agent kept doing the same thing, or nothing that moved the work on.
     #[error("run stopped by the loop guardrail: {reason}")]
     LoopAborted {
         reason: String,
-        /// The conversation up to the stop, without the system prompt and with a result for
-        /// every call: pass it as `history` to continue.
+        /// See [`AgentLoopError::into_messages`].
         messages: Vec<AgentMessage>,
     },
-    #[error("workspace store error: {0}")]
-    Store(String),
+    #[error("workspace store error: {message}")]
+    Store {
+        message: String,
+        /// See [`AgentLoopError::into_messages`].
+        messages: Vec<AgentMessage>,
+    },
+}
+
+impl AgentLoopError {
+    /// A store failure before there was a conversation.
+    fn store(message: impl fmt::Display) -> Self {
+        Self::Store {
+            message: message.to_string(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// The conversation up to the failure, without the system prompt and with a result for
+    /// every call: pass it as `history` to continue. Empty when there is none to continue.
+    #[must_use]
+    pub fn into_messages(self) -> Vec<AgentMessage> {
+        match self {
+            Self::Llm { messages, .. }
+            | Self::TokenBudgetExceeded { messages, .. }
+            | Self::LoopAborted { messages, .. }
+            | Self::Store { messages, .. } => messages,
+            Self::ReplayExhausted => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +229,7 @@ pub enum FinishReason {
     ToolUse,
     /// The reply hit the output-token cap and may be cut mid-sentence or mid-call.
     Length,
+    /// Any other end, such as a refusal, a content filter or a failure: not an answer.
     Other,
 }
 
@@ -201,7 +238,9 @@ impl FinishReason {
     #[must_use]
     pub fn from_provider(raw: Option<&str>) -> Self {
         match raw {
-            None | Some("stop" | "end_turn" | "stop_sequence") => Self::Stop,
+            None | Some("" | "stop" | "end_turn" | "stop_sequence" | "eos" | "eos_token") => {
+                Self::Stop
+            }
             Some("tool_use" | "tool_calls" | "function_call") => Self::ToolUse,
             Some("length" | "max_tokens") => Self::Length,
             Some(_) => Self::Other,
@@ -479,7 +518,7 @@ impl ReplayLlmBackend {
     pub fn from_store(store: &WorkspaceStore, session_id: &str) -> Result<Self, AgentLoopError> {
         let rows = store
             .list_llm_turns(session_id)
-            .map_err(|e| AgentLoopError::Store(e.to_string()))?;
+            .map_err(AgentLoopError::store)?;
         let provider = rows
             .first()
             .map_or_else(|| "replay".to_string(), |r| r.provider.clone());
@@ -488,8 +527,8 @@ impl ReplayLlmBackend {
             .map_or_else(|| "recorded".to_string(), |r| r.model.clone());
         let mut queue = VecDeque::with_capacity(rows.len());
         for row in rows {
-            let turn: LlmTurnResponse = serde_json::from_str(&row.response_json)
-                .map_err(|e| AgentLoopError::Store(e.to_string()))?;
+            let turn: LlmTurnResponse =
+                serde_json::from_str(&row.response_json).map_err(AgentLoopError::store)?;
             queue.push_back(turn);
         }
         Ok(Self {
@@ -688,6 +727,8 @@ const RUN_PLUGIN_ACTION_TOOL: &str = "run_plugin_action";
 const MAX_PLUGIN_TEXT_BYTES: usize = 16 * 1024;
 /// Most bytes of a `re_*` tool's answer a tool result carries.
 const MAX_RE_RESULT_BYTES: usize = 24 * 1024;
+/// Most characters of a response body an `http_request` result carries.
+const MAX_BODY_CHARS: usize = 4096;
 const RE_LOAD_TOOL: &str = "re_load";
 /// Records a weakness in a binary, which `verify_poc` cannot prove.
 const RECORD_FINDING_TOOL: &str = "record_finding";
@@ -742,7 +783,7 @@ pub enum AgentRunEvent {
     ToolResult {
         call_id: String,
         result: String,
-        /// Rejected by the operator or cancelled; the tool did not run.
+        /// Rejected by the operator or cancelled; the tool did not run to its end.
         rejected: bool,
     },
     /// Earlier turns were replaced by a checkpoint (or dropped, when the summary failed).
@@ -1564,7 +1605,7 @@ pub async fn run_autonomous_loop_with_options(
     let view = Arc::new(ModelView::new(ctx.vault.clone()));
     let mut scrubber = view
         .masker(ctx.store, ctx.blobs)
-        .map_err(AgentLoopError::Store)?;
+        .map_err(AgentLoopError::store)?;
     let pacer = options
         .pacer
         .clone()
@@ -1639,6 +1680,7 @@ pub async fn run_autonomous_loop_with_options(
                 },
                 options.small_backend.as_deref(),
                 &mut messages,
+                &mut objective_idx,
                 cancel,
                 &emit,
             )
@@ -1684,6 +1726,7 @@ pub async fn run_autonomous_loop_with_options(
                             },
                             options.small_backend.as_deref(),
                             &mut messages,
+                            &mut objective_idx,
                             cancel,
                             &emit,
                         )
@@ -1700,7 +1743,18 @@ pub async fn run_autonomous_loop_with_options(
             stop_reason = StopReason::Cancelled;
             break;
         };
-        let response = response?;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                // A conversation that outgrew the window even when shortened would fail every
+                // later message too.
+                let messages = match error {
+                    LlmError::ContextOverflow(_) => Vec::new(),
+                    _ => unfinished(messages),
+                };
+                return Err(AgentLoopError::Llm { error, messages });
+            }
+        };
         let telemetry = backend.last_turn_telemetry();
         let turn_provider = telemetry
             .as_ref()
@@ -1714,8 +1768,8 @@ pub async fn run_autonomous_loop_with_options(
         total_prompt = total_prompt.saturating_add(used.prompt_tokens);
         total_completion = total_completion.saturating_add(used.completion_tokens);
 
-        if config.record_turns {
-            let recorded = ctx.store.record_llm_turn(&LlmTurnRecord {
+        let recorded = config.record_turns.then(|| {
+            ctx.store.record_llm_turn(&LlmTurnRecord {
                 id: 0,
                 session_id: config.session_id.clone(),
                 turn_index: i64::try_from(turn_idx).unwrap_or(0),
@@ -1727,15 +1781,25 @@ pub async fn run_autonomous_loop_with_options(
                     .unwrap_or_else(|_| "{}".to_string()),
                 prompt_tokens: used.prompt_tokens,
                 completion_tokens: used.completion_tokens,
+            })
+        });
+        messages.push(AgentMessage::Assistant {
+            content: response.content.clone(),
+            tool_calls: response.tool_calls.clone(),
+        });
+        if !response.content.trim().is_empty() {
+            emit(AgentRunEvent::Assistant {
+                content: response.content.clone(),
             });
-            if let Err(e) = recorded {
-                return Err(store_failure(
-                    ctx.bus,
-                    &config.session_id,
-                    turn_idx + 1,
-                    &format!("failed to record LLM turn: {e}"),
-                ));
-            }
+        }
+        if let Some(Err(e)) = recorded {
+            return Err(store_failure(
+                ctx.bus,
+                &config.session_id,
+                turn_idx + 1,
+                &format!("failed to record LLM turn: {e}"),
+                messages,
+            ));
         }
 
         ctx.bus.publish_with_payload(
@@ -1766,20 +1830,20 @@ pub async fn run_autonomous_loop_with_options(
             return Err(AgentLoopError::TokenBudgetExceeded {
                 used: used_tokens,
                 limit: config.max_total_tokens,
-            });
-        }
-
-        messages.push(AgentMessage::Assistant {
-            content: response.content.clone(),
-            tool_calls: response.tool_calls.clone(),
-        });
-        if !response.content.trim().is_empty() {
-            emit(AgentRunEvent::Assistant {
-                content: response.content.clone(),
+                messages: unfinished(messages),
             });
         }
 
         if response.tool_calls.is_empty() {
+            if response.finish == FinishReason::Other {
+                return Err(AgentLoopError::Llm {
+                    error: LlmError::InvalidResponse(
+                        "the model ended its reply without finishing it: it was refused, filtered or failed"
+                            .to_string(),
+                    ),
+                    messages: unfinished(messages),
+                });
+            }
             final_answer = response.content;
             if response.finish == FinishReason::Length {
                 stop_reason = StopReason::CutOff;
@@ -1973,20 +2037,27 @@ pub async fn run_autonomous_loop_with_options(
                     &config.session_id,
                     turn_idx + 1,
                     &fault,
+                    messages,
                 ));
             }
             let Some((output, maybe_finding)) = outcome else {
-                skip(&mut messages, &scrubber, CANCELLED_NOT_RUN.into());
+                skip(&mut messages, &scrubber, CANCELLED_WHILE_RUNNING.into());
                 continue;
             };
 
             // What the call recorded is learned before its answer is read.
-            view.learn(ctx.store, ctx.blobs)
+            let learned = view
+                .learn(ctx.store, ctx.blobs)
                 .and_then(|()| match &output.framed {
                     Some((_, text)) => view.learn_quoted(ctx.store, ctx.blobs, text),
                     None => Ok(()),
-                })
-                .map_err(AgentLoopError::Store)?;
+                });
+            if let Err(message) = learned {
+                return Err(AgentLoopError::Store {
+                    message,
+                    messages: unfinished(messages),
+                });
+            }
             view.refresh(&mut scrubber);
             backend.put_in(SentRefs {
                 history_ids: output.shown.iter().copied().collect(),
@@ -2085,6 +2156,36 @@ pub async fn run_autonomous_loop_with_options(
 fn without_system(mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
     messages.retain(|m| !matches!(m, AgentMessage::System { .. }));
     messages
+}
+
+/// The conversation of a run that failed, as it hands it back: each call of the last reply that
+/// has no result gets one, and the turn is ended, so the next message does not follow a result.
+fn unfinished(mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    let mut open = Vec::new();
+    for (after, message) in messages.iter().rev().enumerate() {
+        if let AgentMessage::Assistant { tool_calls, .. } = message {
+            // The results follow the reply in the order of its calls.
+            open.extend(
+                tool_calls
+                    .iter()
+                    .skip(after)
+                    .map(|call| AgentMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: NO_RESULT.to_string(),
+                    }),
+            );
+            break;
+        }
+    }
+    messages.extend(open);
+    if !matches!(messages.last(), Some(AgentMessage::Assistant { .. })) {
+        messages.push(AgentMessage::Assistant {
+            content: "The run was ended by an error before it was finished.".to_string(),
+            tool_calls: Vec::new(),
+        });
+    }
+    without_system(messages)
 }
 
 /// What a tool returned, before it is made safe for a prompt.
@@ -2428,11 +2529,25 @@ async fn execute_agent_tool(
                 Ok(controls) => controls,
                 Err(e) => return (ToolOutput::plain(e), None),
             };
-            let mut headers = call
-                .arguments
-                .get("headers")
-                .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
-                .unwrap_or_default();
+            // Headers that cannot be read are refused: a request without them answers another
+            // question.
+            let mut headers = match call.arguments.get("headers").filter(|h| !h.is_null()) {
+                None => HeaderList::default(),
+                Some(given) => match serde_json::from_value::<HeaderList>(given.clone()) {
+                    Ok(headers) => headers,
+                    Err(e) => {
+                        return (
+                            ToolOutput::framed(
+                                "tool_error",
+                                format!(
+                                    "http_request error: 'headers' has to be an object of header name to text: {e}; nothing was sent"
+                                ),
+                            ),
+                            None,
+                        );
+                    }
+                },
+            };
             // A role that is not a name is refused: without it the request would be sent
             // with no login, which answers another question.
             let role = match call.arguments.get("role") {
@@ -2521,8 +2636,16 @@ async fn execute_agent_tool(
                     }
                     run.view.refresh(scrubber);
                     // Scrub before cutting, so the cut cannot leave half of a secret behind.
-                    let snippet: String =
-                        scrubber.scrub(&resp.body_utf8).chars().take(4096).collect();
+                    let body = scrubber.scrub(&resp.body_utf8);
+                    let snippet: String = body.chars().take(MAX_BODY_CHARS).collect();
+                    let shown = if snippet.len() < body.len() {
+                        format!(
+                            " body_shown=the first {MAX_BODY_CHARS} of {} characters",
+                            body.chars().count()
+                        )
+                    } else {
+                        String::new()
+                    };
                     if role.as_ref().is_some_and(|r| r.name == roles::ANONYMOUS) {
                         vault.note_anonymous(resp.traffic_id);
                     }
@@ -2545,7 +2668,7 @@ async fn execute_agent_tool(
                     (
                         ToolOutput {
                             head: format!(
-                                "traffic_id={} status={} duration_ms={}{sent_as}{cut}",
+                                "traffic_id={} status={} duration_ms={}{sent_as}{cut}{shown}",
                                 resp.traffic_id, resp.status_code, resp.duration_ms
                             ),
                             framed: Some(("http_response", snippet)),
@@ -3199,6 +3322,13 @@ async fn run_plugin_action(
 
 /// Result text of a call that never ran because the operator cancelled the run.
 const CANCELLED_NOT_RUN: &str = "Not run: cancelled by the operator.";
+/// Result text of a call the operator cancelled while it ran.
+const CANCELLED_WHILE_RUNNING: &str =
+    "Interrupted: cancelled by the operator while it ran. It may have taken effect.";
+
+/// Result text of a call whose result was lost when the run ended on an error.
+const NO_RESULT: &str =
+    "No result: the run ended on an error. If this call had begun, it may have taken effect.";
 
 /// Records that a store write failed: the run ends with `fault`. Returns the tool result text.
 fn store_failed(slot: &mut Option<String>, what: &str, err: &dyn fmt::Display) -> String {
@@ -3207,7 +3337,13 @@ fn store_failed(slot: &mut Option<String>, what: &str, err: &dyn fmt::Display) -
 }
 
 /// Ends the run because a store write failed, leaving the failure in the run log.
-fn store_failure(bus: &EventBus, session_id: &str, turn: usize, message: &str) -> AgentLoopError {
+fn store_failure(
+    bus: &EventBus,
+    session_id: &str,
+    turn: usize,
+    message: &str,
+    messages: Vec<AgentMessage>,
+) -> AgentLoopError {
     bus.publish_with_payload(
         Actor::Agent,
         EventKind::AgentTurnCompleted,
@@ -3219,7 +3355,10 @@ fn store_failure(bus: &EventBus, session_id: &str, turn: usize, message: &str) -
             "error": message,
         }),
     );
-    AgentLoopError::Store(message.to_string())
+    AgentLoopError::Store {
+        message: message.to_string(),
+        messages: unfinished(messages),
+    }
 }
 
 fn loop_aborted(
@@ -3271,10 +3410,12 @@ async fn complete_turn(
 /// Shrinks the history: a checkpoint written by the model (`small` when there is one, and the
 /// run's own if that fails), or, when that fails too, dropping the oldest turns. Reports it to
 /// the caller of the run. Returns what the summary call cost and whether the model wrote a checkpoint.
+/// `objective_idx` follows the objective when the turns before it go.
 async fn shrink_history(
     job: &CompactionJob<'_>,
     small: Option<&dyn LlmBackend>,
     messages: &mut Vec<AgentMessage>,
+    objective_idx: &mut usize,
     cancel: Option<&AtomicBool>,
     emit: &(dyn Fn(AgentRunEvent) + Sync),
 ) -> (TokenUsage, bool) {
@@ -3304,6 +3445,7 @@ async fn shrink_history(
         }
         Err(CompactionError::Cancelled) => (TokenUsage::default(), false),
         Err(reason) => {
+            drop_prior_turns(messages, objective_idx, job.keep_tail);
             compact_history(messages, job.keep_tail);
             emit(AgentRunEvent::Compacted(CompactionReport {
                 summarized: false,
@@ -3526,8 +3668,11 @@ fn compact_history(messages: &mut Vec<AgentMessage>, max_messages: usize) {
     if keep_prefix > 0
         && let Some(AgentMessage::User { content }) = messages.get_mut(keep_prefix - 1)
     {
-        if let Some(marker_pos) = content.find(COMPACTION_MARKER) {
-            content.truncate(marker_pos);
+        // Only the note goes: a checkpoint may have been written after it.
+        if let Some(at) = content.find(COMPACTION_MARKER)
+            && let Some(len) = content[at..].find(']')
+        {
+            content.replace_range(at..=at + len, "");
         }
         content.push_str("\n\n");
         content.push_str(&note);
@@ -3718,18 +3863,27 @@ fn build_anthropic_payload(
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                if !content.is_empty() {
+                if !content.trim().is_empty() {
                     blocks.push(json!({ "type": "text", "text": content }));
                 }
                 for tc in tool_calls {
+                    // The arguments of a call that was cut off are text, which is refused here.
+                    let input = if tc.arguments.is_object() {
+                        tc.arguments.clone()
+                    } else {
+                        json!({})
+                    };
                     blocks.push(json!({
                         "type": "tool_use",
                         "id": tc.id,
                         "name": tc.name,
-                        "input": tc.arguments,
+                        "input": input,
                     }));
                 }
-                msgs.push(json!({ "role": "assistant", "content": blocks }));
+                // So is a turn that says nothing: the user's turns around it become one.
+                if !blocks.is_empty() {
+                    msgs.push(json!({ "role": "assistant", "content": blocks }));
+                }
             }
             AgentMessage::ToolResult {
                 tool_call_id,
@@ -4866,6 +5020,62 @@ mod tests {
                 _ => active_call_ids.clear(),
             }
         }
+    }
+
+    #[test]
+    fn dropping_old_turns_again_keeps_the_checkpoint_written_since() {
+        let mut messages = vec![AgentMessage::User {
+            content: format!(
+                "Assess{COMPACTION_MARKER} 3 earlier message(s) dropped.]\n\n[Checkpoint of earlier work]\ntraffic_id=7"
+            ),
+        }];
+        messages.extend((0..10).map(|n| AgentMessage::Assistant {
+            content: format!("turn {n}"),
+            tool_calls: Vec::new(),
+        }));
+        compact_history(&mut messages, 6);
+        assert!(messages.len() < 11);
+        let AgentMessage::User { content } = &messages[0] else {
+            panic!("the objective is gone: {messages:?}");
+        };
+        assert!(content.starts_with("Assess") && content.contains("traffic_id=7"));
+        assert_eq!(content.matches(COMPACTION_MARKER).count(), 1, "{content}");
+    }
+
+    #[test]
+    fn an_anthropic_request_has_no_empty_turn_and_no_arguments_that_are_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let user = |content: &str| AgentMessage::User {
+            content: content.to_string(),
+        };
+        let messages = [
+            user("look"),
+            AgentMessage::Assistant {
+                content: String::new(),
+                tool_calls: Vec::new(),
+            },
+            user("go on"),
+            AgentMessage::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "http_request".to_string(),
+                    arguments: json!("{\"url\": \"http"),
+                }],
+            },
+            AgentMessage::ToolResult {
+                tool_call_id: "c1".to_string(),
+                name: "http_request".to_string(),
+                content: "Not run".to_string(),
+            },
+        ];
+        let payload = build_anthropic_payload("claude-sonnet", 1024, &messages, &[], false);
+        let sent = payload["messages"].as_array().ok_or("no messages")?;
+        let roles: Vec<&str> = sent.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(sent[0]["content"], "look\n\ngo on");
+        assert_eq!(sent[1]["content"][0]["input"], json!({}));
+        Ok(())
     }
 
     #[test]

@@ -332,6 +332,9 @@ fn show(workspace: &Path) -> Result<(), String> {
     denied.sort();
     denied.dedup();
     println!("Denied:  {}", printable(&denied.join(", ")));
+    for fault in crate::scope_faults(&policy) {
+        println!("Not working: {fault}");
+    }
     let Some(held) = policy.signed_scope() else {
         println!("Signed scope: none");
         if let Some(problem) = policy::held_file_problem() {

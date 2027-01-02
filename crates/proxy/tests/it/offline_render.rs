@@ -187,8 +187,9 @@ async fn answers_a_browser_does_not_render_are_false_at_once() -> TestResult {
     assert!(!answer(&mut renderer, 200, &download, payload).await?);
     let json = [header("content-type", "application/json")];
     assert!(!answer(&mut renderer, 200, &json, payload).await?);
+    // A page that is loaded and calls nothing is given a second each.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );

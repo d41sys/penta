@@ -631,14 +631,14 @@ fn a_changed_noise_profile_is_used_by_the_next_request_of_each_mcp_server() -> T
     )?;
     one_quiet_rate(&target, "/r-", AFTER, "/r-one", "/r-two");
 
-    // And looser again: twelve requests take quiet more than six seconds.
+    // And looser again: forty requests take quiet more than twenty-four seconds.
     noise(&bench, "off")?;
     let started = Instant::now();
-    for n in 0..12 {
+    for n in 0..40 {
         sends(&mut one, &target.url(&format!("/loose-{n}")))?;
     }
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(6), "still held: {took:?}");
+    assert!(took < Duration::from_secs(24), "still held: {took:?}");
     Ok(())
 }
 

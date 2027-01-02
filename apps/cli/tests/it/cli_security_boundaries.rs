@@ -224,6 +224,23 @@ fn export_and_protect_redact_mask_an_opaque_credential_header()
 }
 
 #[test]
+fn a_secret_scan_that_did_not_read_everything_does_not_pass_the_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = path_str(dir.path());
+    fs::write(dir.path().join("clean.txt"), "nothing here\n")?;
+    let clean = run_penta(&["protect", "scan", &path, "--fail-on-hit"])?;
+    assert!(clean.status.success(), "{}", stderr_str(&clean));
+
+    fs::write(dir.path().join("big.log"), "a".repeat(2 * 1024 * 1024 + 1))?;
+    let out = run_penta(&["protect", "scan", &path, "--json", "--fail-on-hit"])?;
+    assert!(!out.status.success());
+    assert!(stderr_str(&out).contains("big.log"), "{}", stderr_str(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    Ok(())
+}
+
+#[test]
 fn bounded_cli_reads_reject_oversized_audit_and_workflow_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let ws_dir = unique_temp_dir("bounded-reads");

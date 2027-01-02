@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::sandbox::is_invisible_format_char;
-use crate::scope::{SavedScope, ScopePolicy};
+use crate::scope::{SavedScope, ScopePolicy, check_host_entries};
 use crate::signing::{
     SignatureError, SigningKeyPair, public_key_from_hex, push_len_prefixed_bytes,
     sign_domain_payload, verify_domain_payload_strict,
@@ -201,6 +201,9 @@ pub fn sign_engagement_scope(
     key: &SigningKeyPair,
 ) -> Result<SignedEngagementScope, SignedScopeError> {
     spec.validate()?;
+    // Only what is newly signed: one signed before this was checked still loads.
+    check_host_entries(&spec.allow_hosts, &spec.deny_hosts)
+        .map_err(|e| SignedScopeError::Invalid(e.to_string()))?;
     let public_key = key.public_key_hex();
     let signature_hex = sign_domain_payload(
         key.signing_key(),
@@ -1233,6 +1236,8 @@ mod tests {
         };
         refused(|s| s.allow_hosts.clear());
         refused(|s| s.allow_hosts.push("a.example, b.example".to_string()));
+        refused(|s| s.allow_hosts.push("https://a.example/".to_string()));
+        refused(|s| s.deny_hosts.push("a.example:https".to_string()));
         refused(|s| s.not_after_ms = s.not_before_ms);
         refused(|s| s.not_after_ms = i64::MAX);
         refused(|s| s.issuer = "Acme\u{202e}".to_string());

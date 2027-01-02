@@ -22,6 +22,7 @@ use crate::host::Host;
 const SETTINGS_FILE: &str = "agent-settings.json";
 /// The `.penta-vault` prefix keeps secrets out of workspace file listings and archives.
 const SECRETS_FILE: &str = ".penta-vault-agent-secrets.json";
+const LOCK_FILE: &str = "agent-settings.lock";
 const LEGACY_POOL_KEY: &str = "llm_pool_profiles_json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +347,14 @@ fn lock_settings_files() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Keeps another Penta from writing the files in `dir` between a read of them and a save.
+fn lock_other_processes(dir: &Path) -> Result<policy::WorkspaceLock, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    policy::WorkspaceRoot::open(dir)
+        .and_then(|root| root.lock_exclusive(LOCK_FILE, std::time::Duration::from_secs(10)))
+        .map_err(|e| e.to_string())
+}
+
 /// The saved settings; without a folder of Penta's own, the ones a first launch starts with.
 fn load_settings_locked(
     dir: Option<&Path>,
@@ -520,19 +529,21 @@ fn merge_secrets(
     secrets
 }
 
-pub(super) fn save_settings_in(
+fn edit_settings_in(
     dir: &Path,
     store: &WorkspaceStore,
-    mut settings: AgentSettings,
-    secret_updates: BTreeMap<String, String>,
+    edit: impl FnOnce(&mut AgentSettings) -> BTreeMap<String, String>,
 ) -> Result<AgentSettingsView, String> {
+    let _files = lock_settings_files();
+    let _others = lock_other_processes(dir)?;
+    let previous = load_settings_locked(Some(dir), store)?;
+    let mut settings = previous.clone();
+    let secret_updates = edit(&mut settings);
     validate(&settings)?;
     let providers = &settings.providers;
     settings
         .roles
         .keep(|id| providers.iter().any(|p| p.id == id));
-    let _files = lock_settings_files();
-    let previous = load_settings_locked(Some(dir), store)?;
     let stored = load_secrets_in(Some(dir))?;
     let secrets = merge_secrets(&previous, &settings, stored.clone(), secret_updates);
     write_json(&dir.join(SECRETS_FILE), &secrets)?;
@@ -547,7 +558,30 @@ pub(super) fn save_settings_in(
     })
 }
 
-/// Validate and persist `settings` + `secret_updates` atomically.
+/// Changes the settings as they are saved now, so that what another window saved stays. `edit`
+/// returns the secrets to keep; an empty one is deleted.
+pub(crate) fn edit_settings(
+    host: &Host,
+    edit: impl FnOnce(&mut AgentSettings) -> BTreeMap<String, String>,
+) -> Result<AgentSettingsView, String> {
+    let dir = config_dir(host).ok_or(NO_HOME)?;
+    edit_settings_in(&dir, &host.store, edit)
+}
+
+#[cfg(test)]
+pub(super) fn save_settings_in(
+    dir: &Path,
+    store: &WorkspaceStore,
+    settings: AgentSettings,
+    secret_updates: BTreeMap<String, String>,
+) -> Result<AgentSettingsView, String> {
+    edit_settings_in(dir, store, |saved| {
+        *saved = settings;
+        secret_updates
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn save_settings(
     host: &Host,
     settings: AgentSettings,
@@ -592,9 +626,9 @@ pub(crate) fn role_provider(host: &Host, role: ModelRole) -> Result<Option<Strin
     Ok(id.filter(|id| settings.providers.iter().any(|p| p.id == *id)))
 }
 
-/// Build the ordered LLM failover pool: `primary` (matched by endpoint+model to its saved id),
-/// followed by all providers marked `fallback` with their stored API keys.
-pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<LlmPoolEntry> {
+/// Build the ordered LLM failover pool: `primary`, followed by all other providers marked
+/// `fallback` with their stored API keys.
+pub(crate) fn llm_pool_entries(host: &Host, primary: LlmPoolEntry) -> Vec<LlmPoolEntry> {
     let dir = config_dir(host);
     let _files = lock_settings_files();
     let (Ok(settings), Ok(secrets)) = (
@@ -603,15 +637,10 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
     ) else {
         return vec![primary];
     };
-    let is_primary = |p: &LlmProvider| p.base_url == primary.base_url && p.model == primary.model;
-    if let Some(saved) = settings.providers.iter().find(|p| is_primary(p)) {
-        primary.id.clone_from(&saved.id);
-        primary.name.clone_from(&saved.name);
-    }
     let fallbacks: Vec<LlmPoolEntry> = settings
         .providers
         .iter()
-        .filter(|p| p.fallback && !is_primary(p))
+        .filter(|p| p.fallback && p.id != primary.id)
         .zip(1_u32..)
         .map(|(p, priority)| LlmPoolEntry {
             id: p.id.clone(),
@@ -647,12 +676,13 @@ pub(crate) fn agent_env(
 
 /// Remember the model the operator chose for `agent_id` in the ACP Bridge.
 pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> Result<(), String> {
-    let dir = config_dir(host);
+    let dir = config_dir(host).ok_or(NO_HOME)?;
     let _files = lock_settings_files();
-    let mut settings = load_settings_locked(dir.as_deref(), &host.store)?;
+    let _others = lock_other_processes(&dir)?;
+    let mut settings = load_settings_locked(Some(&dir), &host.store)?;
     if let Some(agent) = settings.acp_agents.iter_mut().find(|a| a.id == agent_id) {
         agent.model = model.to_string();
-        write_json(&dir.ok_or(NO_HOME)?.join(SETTINGS_FILE), &settings)?;
+        write_json(&dir.join(SETTINGS_FILE), &settings)?;
     }
     Ok(())
 }
@@ -732,6 +762,62 @@ mod tests {
         // Reloading returns persisted settings.
         let reloaded = load_settings_locked(Some(dir.path()), &store).expect("reload");
         assert_eq!(reloaded.providers[0].base_url, "https://other.example/v1");
+    }
+
+    fn second_provider() -> LlmProvider {
+        LlmProvider {
+            id: "p2".into(),
+            name: "Second".into(),
+            fallback: true,
+            ..sample_settings().providers.remove(0)
+        }
+    }
+
+    #[test]
+    fn a_change_keeps_what_another_window_saved_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        save_settings_in(dir.path(), &store, sample_settings(), BTreeMap::new()).unwrap();
+        edit_settings_in(dir.path(), &store, |settings| {
+            settings.providers.push(second_provider());
+            BTreeMap::from([("llm:p2".to_string(), "sk-second".to_string())])
+        })
+        .unwrap();
+        let view = edit_settings_in(dir.path(), &store, |settings| {
+            settings.default_acp_agent.clear();
+            BTreeMap::new()
+        })
+        .unwrap();
+        assert_eq!(view.settings.providers.len(), 2);
+        assert_eq!(view.secrets_set, ["llm:p2"]);
+    }
+
+    #[test]
+    fn a_second_account_of_one_endpoint_is_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let mut settings = sample_settings();
+        settings.providers.push(second_provider());
+        let keys = BTreeMap::from([("llm:p2".to_string(), "sk-second".to_string())]);
+        save_settings(&host, settings, keys).unwrap();
+        let first = sample_settings().providers.remove(0);
+        let pool = llm_pool_entries(
+            &host,
+            LlmPoolEntry {
+                id: first.id,
+                name: first.name,
+                provider: first.kind.into(),
+                base_url: first.base_url,
+                model: first.model,
+                api_key: None,
+                enabled: true,
+                priority: 0,
+                limits_override: None,
+            },
+        );
+        let ids: Vec<&str> = pool.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["p1", "p2"]);
+        assert_eq!(pool[1].api_key.as_deref(), Some("sk-second"));
     }
 
     #[test]

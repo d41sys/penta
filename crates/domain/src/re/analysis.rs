@@ -362,7 +362,7 @@ fn trace(
     source: FunctionSource,
     known: &BTreeSet<u64>,
 ) -> Function {
-    let mut dec = Decoder::new(image.arch);
+    let mut dec = Decoder::new(image.arch).position_independent(image.position_independent);
     let mut insns: BTreeMap<u64, Decoded> = BTreeMap::new();
     let mut leaders: BTreeSet<u64> = BTreeSet::from([start]);
     let mut work = vec![start];

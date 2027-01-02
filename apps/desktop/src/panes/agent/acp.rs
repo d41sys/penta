@@ -21,7 +21,7 @@ use domain::WorkspaceStore;
 use policy::{ApprovalScope, PolicyDecision};
 use protect::{AgentVaultBroker, SecretScanner};
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use weft::kit::Tone;
 use weft::{Cx, Proxy};
 
@@ -31,8 +31,8 @@ use super::chats::{AcpResume, TaskRecord, TaskRegistry};
 use super::grants;
 use super::model::{AgentEntry, Backend, ChatId, ChatMode, FinishReason, PlanStep, ToolStatus};
 use super::settings::{
-    AcpAgentConfig, agent_env, load_settings, remember_agent_model, resolve_agent_command,
-    save_settings,
+    AcpAgentConfig, agent_env, edit_settings, load_settings, remember_agent_model,
+    resolve_agent_command,
 };
 use crate::App;
 use crate::backend::approval_gate::{audit, gate_agent_command, gate_tool_call, tool_call_subject};
@@ -48,6 +48,8 @@ struct ActiveAgent {
     client: Arc<AcpClient>,
     session: AcpSessionInfo,
     permissions: PendingPermissions,
+    /// Answers once everything the agent has said so far was passed on.
+    caught_up: mpsc::UnboundedSender<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -134,6 +136,18 @@ impl AcpBridgeRuntime {
             previous.client.shutdown().await;
         }
         true
+    }
+
+    /// Waits until everything the agent of `generation` said so far was passed on.
+    async fn catch_up(&self, generation: u64) {
+        let (done, caught_up) = oneshot::channel();
+        let asked = self.active.lock().await.as_ref().is_some_and(|a| {
+            // One that has ended has said its last already.
+            a.generation == generation && a.caught_up.send(done).is_ok()
+        });
+        if asked {
+            let _ = caught_up.await;
+        }
     }
 
     /// The live session: its client, id, waiting requests and generation.
@@ -257,6 +271,8 @@ pub struct AcpState {
     pub probing: bool,
     /// Taken as the session was started: a Stop all since then ended its agent.
     started: policy::stop::Ticket,
+    /// How many sessions were started, to tell a start from a later one.
+    starts: u64,
 }
 
 impl Default for AcpState {
@@ -271,6 +287,7 @@ impl Default for AcpState {
             queued: None,
             probing: false,
             started: policy::stop::Ticket::now(),
+            starts: 0,
         }
     }
 }
@@ -307,9 +324,10 @@ fn note(app: &mut App, id: ChatId, text: String, error: bool) {
     sync(app);
 }
 
-/// Ends the running turn of chat `id`, with how it ended.
+/// Ends the running turn of chat `id`, with how it ended: no tool of it runs any more.
 fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
     let tell = with_chat(app, id, |t| {
+        super::chats::cancel_open_tools(&mut t.entries);
         t.push(AgentEntry::Finished {
             at_ms: now_ms(),
             reason,
@@ -325,11 +343,10 @@ fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
     persist(app, id);
 }
 
-/// Ends the running turn of chat `id` as cancelled: Stop all ended its agent, so no tool of it
-/// runs or waits for an answer any more.
+/// Ends the running turn of chat `id` as cancelled: its agent was stopped, so it waits for no
+/// answer any more.
 fn end_stopped_turn(app: &mut App, id: ChatId) {
     app.agent.acp.permissions.clear();
-    with_chat(app, id, |t| super::chats::cancel_open_tools(&mut t.entries));
     end_turn(app, id, FinishReason::Cancelled, String::new());
 }
 
@@ -962,7 +979,11 @@ struct Route {
     agent_id: String,
 }
 
-async fn forward_events(route: Route, mut events: mpsc::UnboundedReceiver<AcpEvent>) {
+async fn forward_events(
+    route: Route,
+    mut events: mpsc::UnboundedReceiver<AcpEvent>,
+    mut catch_up: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+) {
     let Route {
         host,
         runtime,
@@ -980,7 +1001,8 @@ async fn forward_events(route: Route, mut events: mpsc::UnboundedReceiver<AcpEve
     let mut switch = tokio::time::interval(SWITCH_POLL);
     loop {
         let event = tokio::select! {
-            event = events.recv() => event,
+            // In this order: caught up is when no event waits.
+            biased;
             _ = switch.tick() => {
                 if ::agent::ModelGate::outside_agent_refused(&host.store).is_none() {
                     continue;
@@ -989,6 +1011,11 @@ async fn forward_events(route: Route, mut events: mpsc::UnboundedReceiver<AcpEve
                 emit_acp(&ui, AcpUiEvent::KeptLocal { generation });
                 runtime.retire(generation).await;
                 break;
+            }
+            event = events.recv() => event,
+            Some(done) = catch_up.recv() => {
+                let _ = done.send(());
+                continue;
             }
         };
         let Some(event) = event else { break };
@@ -1111,20 +1138,21 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut current = load_settings(&host)?;
-                if !current.acp_agents.iter().any(|a| a.id == found.preset) {
-                    current.acp_agents.push(AcpAgentConfig {
-                        id: found.preset.to_string(),
-                        name: found.name.to_string(),
-                        command,
-                        env_names: Vec::new(),
-                        model: String::new(),
-                    });
-                }
-                if current.default_acp_agent.is_empty() {
-                    current.default_acp_agent = found.preset.to_string();
-                }
-                save_settings(&host, current, BTreeMap::new())
+                edit_settings(&host, |current| {
+                    if !current.acp_agents.iter().any(|a| a.id == found.preset) {
+                        current.acp_agents.push(AcpAgentConfig {
+                            id: found.preset.to_string(),
+                            name: found.name.to_string(),
+                            command,
+                            env_names: Vec::new(),
+                            model: String::new(),
+                        });
+                    }
+                    if current.default_acp_agent.is_empty() {
+                        current.default_acp_agent = found.preset.to_string();
+                    }
+                    BTreeMap::new()
+                })
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1160,6 +1188,8 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
     acp.chat_id = Some(chat_id);
     let started = policy::stop::Ticket::now();
     acp.started = started;
+    acp.starts += 1;
+    let start = acp.starts;
     let registry = Arc::clone(&app.agent.autonomous.registry);
     let resume = registry.lock().get(&chat_id).and_then(|t| {
         t.acp_session
@@ -1193,6 +1223,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
             }
 
             let permissions: PendingPermissions = Arc::default();
+            let (caught_up, catch_up) = mpsc::unbounded_channel();
             host.runtime().spawn(forward_events(
                 Route {
                     host: Arc::clone(&host),
@@ -1206,6 +1237,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     agent_id: agent.id.clone(),
                 },
                 rx,
+                catch_up,
             ));
 
             let opened = async {
@@ -1267,6 +1299,7 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     client,
                     session,
                     permissions,
+                    caught_up,
                 })
                 .await;
             if !installed {
@@ -1276,7 +1309,17 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
         },
         move |app, _, result| match result {
             Ok((view, resumed)) => {
-                if app.agent.acp.chat_id != Some(chat_id) {
+                let acp = &app.agent.acp;
+                if acp.starts != start || acp.chat_id != Some(chat_id) {
+                    // Stopped, or another has its place: nobody would use or end this one.
+                    let runtime = Arc::clone(&acp.runtime);
+                    let generation = view.generation;
+                    app.spawn(
+                        async move { runtime.retire(generation).await },
+                        |_, _, ()| {},
+                    );
+                    let why = format!("{}: stopped before it finished starting.", view.agent_name);
+                    start_failed(app, start, chat_id, started, why);
                     return;
                 }
                 app.agent.acp.generation = view.generation;
@@ -1328,21 +1371,37 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     send_text(app, chat_id, words);
                 }
             }
-            Err(err) => {
-                let acp = &mut app.agent.acp;
-                if acp.chat_id == Some(chat_id) {
-                    acp.status = BridgeStatus::Idle;
-                    acp.chat_id = None;
-                }
-                acp.queued = None;
-                if started.is_stopped() {
-                    end_stopped_turn(app, chat_id);
-                } else {
-                    end_turn(app, chat_id, FinishReason::Error, err);
-                }
-            }
+            Err(err) => start_failed(app, start, chat_id, started, err),
         },
     );
+}
+
+/// The session `start` was for chat `chat_id` did not come up. What belongs to a later start,
+/// its waiting message and its turn, is left alone.
+fn start_failed(
+    app: &mut App,
+    start: u64,
+    chat_id: ChatId,
+    started: policy::stop::Ticket,
+    why: String,
+) {
+    let acp = &mut app.agent.acp;
+    if acp.starts == start {
+        acp.status = BridgeStatus::Idle;
+        acp.chat_id = None;
+        acp.queued = None;
+    } else if acp.chat_id == Some(chat_id) {
+        return;
+    }
+    // A stop, or the agent's end, may have ended the turn already.
+    if with_chat(app, chat_id, |t| t.running) != Some(true) {
+        return;
+    }
+    if started.is_stopped() {
+        end_stopped_turn(app, chat_id);
+    } else {
+        end_turn(app, chat_id, FinishReason::Error, why);
+    }
 }
 
 /// The session of `generation` went silent: it is stopped, unless another has taken its place.
@@ -1486,10 +1545,13 @@ fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
             }
             let (client, session_id, _, generation) =
                 runtime.active_client().await.map_err(|e| (e, None))?;
-            client.prompt(&session_id, &prompt).await.map_err(|e| {
+            let ended = client.prompt(&session_id, &prompt).await.map_err(|e| {
                 let stalled = matches!(e, agent::AcpError::Timeout { .. }).then_some(generation);
                 (e.to_string(), stalled)
-            })
+            });
+            // What it said before the end belongs to this turn.
+            runtime.catch_up(generation).await;
+            ended
         },
         move |app, _, result| prompt_ended(app, chat_id, started, result),
     );
@@ -1551,6 +1613,15 @@ fn prompt_ended(
 
 /// Cancels the turn the agent is working on, and answers what it was waiting on with nothing.
 pub fn cancel_turn(app: &mut App) {
+    // An agent still starting has no turn to cancel: the start itself ends, and with it the
+    // message that waits for it.
+    if app.agent.acp.status == BridgeStatus::Starting
+        && let Some(id) = app.agent.acp.chat_id
+    {
+        end_stopped_turn(app, id);
+        stop_session(app);
+        return;
+    }
     let runtime = Arc::clone(&app.agent.acp.runtime);
     app.agent.acp.permissions.clear();
     app.spawn(
@@ -1826,7 +1897,8 @@ mod tests {
                 chat_id: ChatId::default(),
                 agent_id: "a".into(),
             };
-            let forwarding = tokio::spawn(forward_events(route, rx));
+            let (_caught_up, catch_up) = mpsc::unbounded_channel();
+            let forwarding = tokio::spawn(forward_events(route, rx, catch_up));
             tokio::time::sleep(SWITCH_POLL * 2).await;
             assert!(!forwarding.is_finished(), "nothing changed yet");
             host.store.set_local_only(true).expect("switch on");
@@ -2526,6 +2598,48 @@ mod tests {
             options: Vec::new(),
             offer: None,
         }))
+    }
+
+    #[test]
+    fn a_turn_running_when_the_app_closes_is_saved_as_cancelled() {
+        for outside in [true, false] {
+            let (_dir, mut rt, id) = at_work();
+            let store = rt.state().host.as_ref().unwrap().store.clone();
+            rt.update(|app, _| {
+                with_chat(app, id, |t| {
+                    t.setup.backend = outside.then(|| Backend::Acp("a".into()));
+                    t.push(AgentEntry::User {
+                        at_ms: 1,
+                        text: "look around".into(),
+                        attached: Vec::new(),
+                        goal: None,
+                    });
+                    t.push(AgentEntry::Assistant {
+                        at_ms: 2,
+                        text: "found a login".into(),
+                    });
+                    t.push(AgentEntry::Tool {
+                        at_ms: 3,
+                        call_id: "c".into(),
+                        name: "list_assets".into(),
+                        target: String::new(),
+                        arguments: json!({}),
+                        status: ToolStatus::Running,
+                        result: None,
+                    });
+                });
+                app.shutdown_for_exit();
+            });
+            let saved = TaskRegistry::default();
+            saved.load(&store).unwrap();
+            let tasks = saved.lock();
+            let chat = &tasks[&id];
+            assert!(matches!(chat.entries[1], AgentEntry::Assistant { .. }));
+            assert_eq!(ending(&chat.entries), Some(FinishReason::Cancelled));
+            // The model is told of it too; an outside agent keeps its own record.
+            let told = format!("{:?}", chat.history).contains("found a login");
+            assert_eq!(told, !outside);
+        }
     }
 
     #[test]
