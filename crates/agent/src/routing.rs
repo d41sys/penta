@@ -1,226 +1,61 @@
-//! Pi/Hermes-inspired agent upgrades: `/fork` tree-branching sessions, `smol` vs `reasoning`
-//! model role routing, and human-approved playbook/memory refinement proposals.
-
-use std::collections::BTreeMap;
+//! Which model does which kind of work.
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-/// Semantic workload role used to route agent subtasks to the right LLM tier.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+use crate::autonomous::RunMode;
+
+/// A kind of work that can have a model of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelRole {
-    /// Fast, low-cost model for log triage, summarization, and command lens enrichment.
-    Smol,
-    /// Primary general-purpose agent model.
-    #[default]
-    Default,
-    /// High-capability reasoning model for planning, exploit verification, and code review.
+    /// Short work beside the conversation: the checkpoints that shorten a long history, and
+    /// side questions.
+    Small,
+    /// Work that is thinking first: plans and code review.
     Reasoning,
 }
 
-impl ModelRole {
-    pub const ALL: [ModelRole; 3] = [ModelRole::Smol, ModelRole::Default, ModelRole::Reasoning];
-
-    pub fn label(self) -> &'static str {
+impl RunMode {
+    /// The role that answers a run of this mode, when it is not the chat's own model.
+    #[must_use]
+    pub fn model_role(self) -> Option<ModelRole> {
         match self {
-            ModelRole::Smol => "Smol (fast)",
-            ModelRole::Default => "Default",
-            ModelRole::Reasoning => "Reasoning",
+            Self::Plan => Some(ModelRole::Reasoning),
+            Self::Act | Self::Ask | Self::Mentor => None,
         }
     }
 }
 
-/// Per-role model routing preferences (falls back to `default_model` if a role override is blank).
+/// The model of each role, by the id its settings know it by. A role without one is done by the
+/// chat's own model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelRoleRouting {
-    pub default_model: String,
-    pub smol_model: Option<String>,
-    pub reasoning_model: Option<String>,
+    small: Option<String>,
+    reasoning: Option<String>,
 }
 
 impl ModelRoleRouting {
     #[must_use]
-    pub fn resolve(&self, role: ModelRole) -> &str {
+    pub fn get(&self, role: ModelRole) -> Option<&str> {
         match role {
-            ModelRole::Smol => self
-                .smol_model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&self.default_model),
-            ModelRole::Reasoning => self
-                .reasoning_model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&self.default_model),
-            ModelRole::Default => &self.default_model,
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum BranchError {
-    #[error("branch `{0}` does not exist")]
-    UnknownBranch(String),
-    #[error("branch turn index {turn} out of bounds (len {len})")]
-    InvalidTurn { turn: usize, len: usize },
-}
-
-/// One message recorded in a branching `/fork` session tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchTurn {
-    pub role: String,
-    pub content: String,
-    pub timestamp_ms: i64,
-}
-
-/// One named branch in a `/fork`-enabled agent session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionBranch {
-    pub id: String,
-    pub label: String,
-    pub parent_branch_id: Option<String>,
-    pub forked_at_turn: usize,
-    pub turns: Vec<BranchTurn>,
-}
-
-/// Tree-structured agent session supporting `/fork` at any historical turn without losing context.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionBranchTree {
-    pub active_branch_id: String,
-    pub branches: BTreeMap<String, SessionBranch>,
-    next_seq: u64,
-}
-
-impl Default for SessionBranchTree {
-    fn default() -> Self {
-        let mut branches = BTreeMap::new();
-        branches.insert(
-            "main".to_string(),
-            SessionBranch {
-                id: "main".to_string(),
-                label: "main".to_string(),
-                parent_branch_id: None,
-                forked_at_turn: 0,
-                turns: Vec::new(),
-            },
-        );
-        Self {
-            active_branch_id: "main".to_string(),
-            branches,
-            next_seq: 1,
-        }
-    }
-}
-
-impl SessionBranchTree {
-    /// Append a turn to the currently active branch.
-    pub fn push_turn(&mut self, turn: BranchTurn) {
-        if let Some(branch) = self.branches.get_mut(&self.active_branch_id) {
-            branch.turns.push(turn);
+            ModelRole::Small => self.small.as_deref(),
+            ModelRole::Reasoning => self.reasoning.as_deref(),
         }
     }
 
-    /// Fork the current branch (or `from_branch_id`) at `at_turn` (exclusive count of turns kept).
-    pub fn fork(
-        &mut self,
-        from_branch_id: Option<&str>,
-        at_turn: Option<usize>,
-        label: impl Into<String>,
-    ) -> Result<String, BranchError> {
-        let source_id = from_branch_id.unwrap_or(&self.active_branch_id).to_string();
-        let source = self
-            .branches
-            .get(&source_id)
-            .ok_or_else(|| BranchError::UnknownBranch(source_id.clone()))?;
-        let keep = at_turn.unwrap_or(source.turns.len());
-        if keep > source.turns.len() {
-            return Err(BranchError::InvalidTurn {
-                turn: keep,
-                len: source.turns.len(),
-            });
-        }
-        let cloned_turns = source.turns[..keep].to_vec();
-        let id = format!("fork-{}", self.next_seq);
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.branches.insert(
-            id.clone(),
-            SessionBranch {
-                id: id.clone(),
-                label: label.into(),
-                parent_branch_id: Some(source_id),
-                forked_at_turn: keep,
-                turns: cloned_turns,
-            },
-        );
-        self.active_branch_id = id.clone();
-        Ok(id)
-    }
-
-    /// Switch active branch to `branch_id`.
-    pub fn switch(&mut self, branch_id: &str) -> Result<(), BranchError> {
-        if !self.branches.contains_key(branch_id) {
-            return Err(BranchError::UnknownBranch(branch_id.to_string()));
-        }
-        self.active_branch_id = branch_id.to_string();
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn active_turns(&self) -> &[BranchTurn] {
-        self.branches
-            .get(&self.active_branch_id)
-            .map_or(&[], |b| b.turns.as_slice())
-    }
-}
-
-/// Human-approved refinement proposal for workspace `SKILL.md` playbooks or `MEMORY.md` notes.
-/// Never auto-applied: an operator must explicitly transition `Pending -> Approved`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalState {
-    Pending,
-    Approved,
-    Rejected,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybookRefinementProposal {
-    pub id: String,
-    pub target_file: String,
-    pub rationale: String,
-    pub proposed_patch: String,
-    pub state: ProposalState,
-}
-
-impl PlaybookRefinementProposal {
-    #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        target_file: impl Into<String>,
-        rationale: impl Into<String>,
-        proposed_patch: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            target_file: target_file.into(),
-            rationale: rationale.into(),
-            proposed_patch: proposed_patch.into(),
-            state: ProposalState::Pending,
+    pub fn set(&mut self, role: ModelRole, model: Option<String>) {
+        match role {
+            ModelRole::Small => self.small = model,
+            ModelRole::Reasoning => self.reasoning = model,
         }
     }
 
-    pub fn approve(&mut self) {
-        self.state = ProposalState::Approved;
-    }
-
-    pub fn reject(&mut self) {
-        self.state = ProposalState::Rejected;
-    }
-
-    #[must_use]
-    pub fn can_apply(&self) -> bool {
-        self.state == ProposalState::Approved
+    /// Gives the roles whose model `linked` does not know back to the chat's own.
+    pub fn keep(&mut self, linked: impl Fn(&str) -> bool) {
+        for model in [&mut self.small, &mut self.reasoning] {
+            if model.as_deref().is_some_and(|id| !linked(id)) {
+                *model = None;
+            }
+        }
     }
 }
