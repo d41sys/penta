@@ -1864,7 +1864,9 @@ pub struct HtmlExtraction {
 /// Extract links, forms, hidden links (bounded by `config.max_hidden_links`), SPA fragment routes,
 /// and inline `<script>` JS endpoints from an HTML document in linear time.
 #[must_use]
-pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) -> HtmlExtraction {
+pub fn extract_html_surface(html: &str, page_url: &Url, config: &CrawlConfig) -> HtmlExtraction {
+    // What relative addresses on the page are relative to.
+    let base_url = &base_of(html, page_url);
     let cfg = config.clamped();
     let mut out = HtmlExtraction::default();
     let mut seen_links = HashSet::new();
@@ -2029,8 +2031,9 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                     forms.push(prev);
                 }
                 let action_raw = tag.attr("action").unwrap_or("").trim();
+                // A form with no action goes to the page itself, whatever the base says.
                 let mut resolved_action = if action_raw.is_empty() {
-                    base_url.clone()
+                    page_url.clone()
                 } else {
                     base_url
                         .join(&decode_basic_entities(action_raw))
@@ -2481,6 +2484,27 @@ pub(crate) fn parse_html_tag(html: &str, tag_start: usize) -> TagParseOutcome {
     } else {
         TagParseOutcome::MalformedAdvance(i)
     }
+}
+
+/// The address of the page's first `<base href>`, else of the page.
+fn base_of(html: &str, page_url: &Url) -> Url {
+    let bytes = html.as_bytes();
+    let mut from = 0;
+    while let Some(at) = html[from..].find('<').map(|at| from + at) {
+        from = at + 1;
+        let is_base = bytes
+            .get(from..from + 4)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"base"));
+        if is_base
+            && let TagParseOutcome::Parsed(tag, _) = parse_html_tag(html, at)
+            && tag.name == "base"
+            && let Some(href) = tag.attr("href")
+            && let Ok(base) = page_url.join(decode_basic_entities(href).trim())
+        {
+            return base;
+        }
+    }
+    page_url.clone()
 }
 
 const MAX_BUTTON_WORDS_BYTES: usize = 8 * 1024;
@@ -3336,5 +3360,20 @@ mod button_tests {
             "<img alt=x>go"
         );
         assert!(button_words(&"é".repeat(10_000), 0).len() <= super::MAX_BUTTON_WORDS_BYTES);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod base_tests {
+    use super::base_of;
+    use url::Url;
+
+    #[test]
+    fn a_base_element_moves_what_relative_addresses_are_relative_to() {
+        let page = Url::parse("http://t.test/a/page").unwrap();
+        let base = base_of(r#"<head><base href="/">"#, &page);
+        assert_eq!(base.as_str(), "http://t.test/");
+        assert_eq!(base_of("<p>no base</p>", &page), page);
     }
 }

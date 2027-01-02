@@ -2562,7 +2562,7 @@ fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
 
 /// Links, forms and title of the current page.
 const EXTRACT_JS: &str = r#"(() => {
-  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return null; } };
+  const abs = (u) => { try { return new URL(u, document.baseURI).href; } catch (_) { return null; } };
   const links = new Set();
   for (const el of document.querySelectorAll("a[href], area[href], iframe[src], frame[src]")) {
     const u = abs(el.getAttribute("href") || el.getAttribute("src"));
