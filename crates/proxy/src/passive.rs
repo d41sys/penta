@@ -603,45 +603,65 @@ pub fn parse_sse_events(
     body: &str,
     timestamp_ms: i64,
 ) -> Vec<SseEventRecord> {
+    sse_frames(body)
+        .into_iter()
+        .map(|frame| SseEventRecord {
+            id: 0,
+            traffic_id,
+            timestamp_ms,
+            event_type: frame.event_type.to_string(),
+            event_id: frame.event_id.to_string(),
+            data_preview: frame
+                .data
+                .split('\n')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .chars()
+                .take(280)
+                .collect(),
+        })
+        .collect()
+}
+
+/// One event of a `text/event-stream` body, its data whole.
+pub(crate) struct SseFrame<'a> {
+    event_type: &'a str,
+    event_id: &'a str,
+    pub(crate) data: String,
+}
+
+pub(crate) fn sse_frames(body: &str) -> Vec<SseFrame<'_>> {
     let mut out = Vec::new();
-    let mut cur_type = "message".to_string();
-    let mut cur_id = String::new();
-    let mut cur_data = Vec::new();
-
-    let flush = |out: &mut Vec<SseEventRecord>,
-                 cur_type: &mut String,
-                 cur_id: &mut String,
-                 cur_data: &mut Vec<String>| {
-        if !cur_data.is_empty() {
-            let joined = cur_data.join("\n");
-            let preview: String = joined.chars().take(280).collect();
-            out.push(SseEventRecord {
-                id: 0,
-                traffic_id,
-                timestamp_ms,
-                event_type: std::mem::replace(cur_type, "message".to_string()),
-                event_id: std::mem::take(cur_id),
-                data_preview: preview,
-            });
-            cur_data.clear();
-        }
-    };
-
-    for line in body.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            flush(&mut out, &mut cur_type, &mut cur_id, &mut cur_data);
-            continue;
-        }
-        if let Some(v) = trimmed.strip_prefix("event:") {
-            cur_type = v.trim().to_string();
-        } else if let Some(v) = trimmed.strip_prefix("id:") {
-            cur_id = v.trim().to_string();
-        } else if let Some(v) = trimmed.strip_prefix("data:") {
-            cur_data.push(v.trim().to_string());
+    let mut event_type = "message";
+    let mut event_id = "";
+    let mut data: Option<String> = None;
+    // A blank line ends an event, and so does the end of the body.
+    for line in body.lines().chain([""]) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(data) = data.take() {
+                out.push(SseFrame {
+                    event_type: std::mem::replace(&mut event_type, "message"),
+                    event_id: std::mem::take(&mut event_id),
+                    data,
+                });
+            }
+        } else if let Some(v) = line.strip_prefix("event:") {
+            event_type = v.trim();
+        } else if let Some(v) = line.strip_prefix("id:") {
+            event_id = v.trim();
+        } else if let Some(v) = line.strip_prefix("data:") {
+            let v = v.strip_prefix(' ').unwrap_or(v);
+            match &mut data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(v);
+                }
+                None => data = Some(v.to_string()),
+            }
         }
     }
-    flush(&mut out, &mut cur_type, &mut cur_id, &mut cur_data);
     out
 }
 
