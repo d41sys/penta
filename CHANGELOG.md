@@ -10,7 +10,7 @@ A security fix for 0.1.1, for macOS 13 or later on Apple silicon. Update if you 
 
 ### Fixed
 
-- **On macOS a sandboxed tool had ways round the block on reading credentials and Penta's own folder.** What an agent or a tool ran in the sandbox could read stores such as `~/.ssh` and `~/.aws`. The ways known are closed, also where a link leads to such a folder or the folder is made later. Scripts and files a custom tool needs must lie outside `~/.penta`: it can no longer read them there.
+- **On macOS a sandboxed tool had ways round the block on reading credentials and Penta's own folder.** What an agent or a tool ran in the sandbox could read stores such as `~/.ssh` and `~/.aws`. The ways found that work in a usual setup are closed, also where a link leads to such a folder or the folder is made later; a few rare setups are not covered yet and follow in the next release. Scripts and files a custom tool needs must lie outside `~/.penta`: it can no longer read them there.
 - A sandboxed command that cannot start because Penta's folder for running commands cannot be made says so and names the folder.
 
 ## 0.1.1 - 2027-01-01
