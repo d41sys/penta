@@ -6,7 +6,7 @@ use domain::HeaderList;
 use proxy::ReplayRequest;
 use proxy::tags::{self, Piece, Place, TagError};
 
-use crate::http_text::{RawRequest, crlf_body, head_and_body, parse_request, request_text};
+use crate::http_text::{RawRequest, crlf_body, head_and_body, parse_request, typed_request_text};
 
 /// Exact body bytes of a request loaded from another tool, sent while the editor's body still
 /// reads `text` (a compressed or binary body shows as decoded text or a note).
@@ -319,7 +319,7 @@ fn build(
         parsed.headers.set("Content-Length", length);
         changed = true;
     }
-    let text = changed.then(|| request_text(&parsed));
+    let text = changed.then(|| typed_request_text(&parsed));
     Ok(Prepared {
         request: ReplayRequest {
             method: parsed.method,

@@ -32,7 +32,7 @@ use weft::kit::{ContextMenuModel, Tone};
 
 use crate::App;
 use crate::host::{Detail, SendSettings};
-use crate::http_text::{parse_request, parse_tagged_request, request_text};
+use crate::http_text::{parse_request, parse_tagged_request, typed_request_text};
 use crate::panes::Pane;
 use crate::panes::editor::view::{DetailView, Mode};
 use crate::panes::editor::{pair, tags};
@@ -621,7 +621,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
                         let saved = saved::deserialize(&json);
                         if !saved.tabs.is_empty() {
                             r.tabs = saved.tabs.into_iter().map(tab_of_saved).collect();
-                            r.issued = r.highest_n();
+                            r.issued = r.issued.max(r.highest_n());
                             r.groups = saved.groups;
                             groups::normalize(r);
                             r.active = saved
@@ -1461,7 +1461,7 @@ fn with_header(
         }
         parsed.headers = headers;
     }
-    Ok(request_text(&parsed))
+    Ok(typed_request_text(&parsed))
 }
 
 /// The active tab's raw request, for find and replace.

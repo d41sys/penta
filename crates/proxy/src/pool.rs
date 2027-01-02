@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
 use domain::HeaderList;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
@@ -609,6 +608,7 @@ where
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use policy::{ActionRisk, PinnedResolver};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};

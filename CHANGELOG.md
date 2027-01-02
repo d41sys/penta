@@ -55,7 +55,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A closed Repeater tab's number is not given to a new tab, so a late answer does not land there.
 - With Update Content-Length off, an unchanged body keeps its line ends.
 - A binary body that was not kept is no longer replaced by the words shown for it when you send.
-- Repeater and Intercept keep the characters of a request as typed, such as zero-width spaces.
+- Repeater keeps the characters of a request as typed, such as zero-width spaces.
 - A request with a very deep path no longer makes Site map use gigabytes of memory.
 - Comparer no longer says there are no changes between two different binary bodies from History, or when the differences are past line 500.
 - Unencrypted WebSockets and HTTP that a client sends through a tunnel work, and History says so when Penta cannot read what is in a tunnel. Unencrypted WebSockets to sites outside the scope work too when that traffic passes through.

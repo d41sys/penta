@@ -1346,11 +1346,11 @@ async fn forward_http_exchange(
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
         AskedHosts::of(headers, &host, port)
-            .map_err(|reason| error_response(StatusCode::BAD_REQUEST, &reason))
+            .map_err(|reason| Box::new(error_response(StatusCode::BAD_REQUEST, &reason)))
     };
     let asked = match asked_hosts(&req_headers) {
         Ok(asked) => asked,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     if let Err(reason) = asked.check(
         &initial_policy,
@@ -1652,7 +1652,7 @@ async fn forward_http_exchange(
     // and identity, is not for another one.
     let asked = match asked_hosts(&req_headers) {
         Ok(asked) => asked,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     let pipeline = if asked.is_empty() {
         pipeline
@@ -1692,7 +1692,7 @@ async fn forward_http_exchange(
     // Hooks may have changed it again.
     let asked = match asked_hosts(&req_headers) {
         Ok(asked) => asked,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     let never_held = state.from_crawler || passes_through(&asked, &initial_policy);
     let rewrite_in_scope = rewrite_in_scope
@@ -1847,7 +1847,7 @@ async fn forward_http_exchange(
     }
     let asked = match asked_hosts(&req_headers) {
         Ok(asked) => asked,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     if let Err(reason) = asked.check(
         &policy,
@@ -2157,7 +2157,7 @@ async fn forward_http_exchange(
         };
         let head = match hooked_response(&pipeline, &host, head, ts_ms).await {
             Ok(head) => head,
-            Err(refusal) => return refusal,
+            Err(refusal) => return *refusal,
         };
         status_code = head.status_code;
         let mut resp_headers = head.headers;
@@ -2394,7 +2394,7 @@ async fn forward_http_exchange(
             };
             let head = match hooked_response(&pipeline, &host, head, ts_ms).await {
                 Ok(head) => head,
-                Err(refusal) => return refusal,
+                Err(refusal) => return *refusal,
             };
             status_code = head.status_code;
             resp_headers = head.headers;
@@ -2529,7 +2529,7 @@ async fn forward_http_exchange(
     };
     let hook_resp = match hooked_response(&pipeline, &host, hook_resp, ts_ms).await {
         Ok(response) => response,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     status_code = hook_resp.status_code;
     resp_headers = hook_resp.headers;
@@ -2721,9 +2721,9 @@ async fn hooked_response(
     origin: &str,
     response: HookHttpResponse,
     now_ms: i64,
-) -> Result<HookHttpResponse, Response<ProxyBody>> {
+) -> Result<HookHttpResponse, Box<Response<ProxyBody>>> {
     let running = pipeline.process_response(origin, response, now_ms);
-    let refusal = |why: String| error_response(StatusCode::BAD_GATEWAY, &why);
+    let refusal = |why: String| Box::new(error_response(StatusCode::BAD_GATEWAY, &why));
     policy::stop::run(policy::stop::WorkKind::Request, running)
         .await
         .map_err(|stop| refusal(stop.to_string()))?

@@ -1570,7 +1570,11 @@ async fn trap_app(away: String) -> Result<SocketAddr, Box<dyn std::error::Error>
                         if path == "/away" {
                             response = response.status(302).header("location", away);
                         }
-                        let body = if path == "/" { TRAPS } else { "<p>here</p>" };
+                        let body = match path {
+                            "/" => TRAPS,
+                            "/sub/base" => r#"<base href="/"><a href="based">on</a>"#,
+                            _ => "<p>here</p>",
+                        };
                         Ok::<_, Infallible>(
                             response
                                 .body(Full::new(Bytes::from(body)))
@@ -1604,7 +1608,7 @@ async fn the_crawl_refuses_questions_and_leaves_what_signs_out_or_deletes() -> T
         dom_hooks: false,
         ..BrowserCrawlConfig::default()
     };
-    let report = crawl_seeds(&browser, addr, &["/", "/away"], config).await?;
+    let report = crawl_seeds(&browser, addr, &["/", "/away", "/sub/base"], config).await?;
     browser.close().await;
 
     let asked: Vec<&str> = report
@@ -1628,6 +1632,10 @@ async fn the_crawl_refuses_questions_and_leaves_what_signs_out_or_deletes() -> T
         "{opened:?}"
     );
     assert!(!opened.iter().any(|u| u.ends_with("/logout")), "{opened:?}");
+    assert!(
+        opened.contains(&format!("http://{addr}/based").as_str()),
+        "{opened:?}"
+    );
     let left: Vec<&str> = report.left_out.iter().map(|l| l.url.as_str()).collect();
     assert!(
         left.contains(&format!("http://{addr}/logout").as_str()),
