@@ -1076,6 +1076,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule) -> ui::RailRow
     }
     ui::rail_row(format!("intercept-rewrite-{n}"), rule.name.clone())
         .detail(detail.join("; "))
+        .wrap_name()
         .lead(on)
         .selected(chosen)
         .dim(!rule.enabled)

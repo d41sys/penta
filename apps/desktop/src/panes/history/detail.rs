@@ -50,7 +50,7 @@ pub(crate) fn status_of(
         }
         Which::Response => {
             // First and short, so it shows in a narrow strip: no server said this.
-            if r.state_reason.starts_with(domain::ANSWERED_REASON) {
+            if r.answered_by_penta() {
                 facts.push(cx.text("history.note.answered").to_string());
             }
             facts.push(format_duration(timing.duration_ms));

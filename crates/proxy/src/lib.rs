@@ -1365,7 +1365,10 @@ async fn forward_http_exchange(
             initial_policy.url_in_declared_scope(url)
         });
     // A rule may answer in the server's place: before its name is looked up or anything is sent.
-    if let Some(answer) = rewrite.answer(&method_str, &host_port, &path_and_query, rewrite_in_scope)
+    // Not the crawler: what it finds is said of the site.
+    if !state.from_crawler
+        && let Some(answer) =
+            rewrite.answer(&method_str, &host_port, &path_and_query, rewrite_in_scope)
     {
         let in_scope = |url: &str| initial_policy.url_in_scope(url);
         let record = !state.passthrough_out_of_scope

@@ -148,13 +148,12 @@ impl Form {
 /// An answer in one line.
 pub(super) fn describe(code: u16, body: &AnswerBody) -> String {
     match body {
-        AnswerBody::File { path } => {
-            let name = path.file_name().unwrap_or(path.as_os_str());
-            i18n::format(
-                "match_replace.answer.with_file",
-                &[("code", &code), ("file", &name.to_string_lossy())],
-            )
-        }
+        // The whole path: a rule in a workspace from someone else may name any file, and this is
+        // what is read before it is switched on.
+        AnswerBody::File { path } => i18n::format(
+            "match_replace.answer.with_file",
+            &[("code", &code), ("file", &path.to_string_lossy())],
+        ),
         AnswerBody::Text { .. } | AnswerBody::Bytes { .. } => {
             i18n::format("match_replace.answer.with", &[("code", &code)])
         }

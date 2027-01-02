@@ -1367,6 +1367,12 @@ impl TrafficRecord {
             .any(|reason| self.state_reason.contains(reason))
     }
 
+    /// A rule of Penta's gave this answer: no server was asked, so it says nothing of the site.
+    #[must_use]
+    pub fn answered_by_penta(&self) -> bool {
+        self.state_reason.starts_with(ANSWERED_REASON)
+    }
+
     /// Take from a login step's row what an agent is not shown: its headers and bodies. The
     /// method, the address and the status stay.
     pub fn hide_login_step(&mut self) {

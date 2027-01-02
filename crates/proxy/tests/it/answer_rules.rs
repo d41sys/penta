@@ -131,6 +131,7 @@ async fn a_file_is_read_for_each_answer_and_a_missing_one_names_the_rule() -> Te
     let said = String::from_utf8_lossy(&said).into_owned();
     assert_eq!(status, 502);
     assert!(said.contains("'My script'"), "{said}");
+    assert!(said.contains("nothing was sent"), "{said}");
     assert!(!said.contains(&*file.to_string_lossy()), "{said}");
     let row = store.list_traffic(1)?.pop().ok_or("no row")?;
     assert_eq!(row.state, TrafficState::Failed);
@@ -139,6 +140,78 @@ async fn a_file_is_read_for_each_answer_and_a_missing_one_names_the_rule() -> Te
         "{}",
         row.state_reason
     );
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_records_an_answer_only_when_the_client_gets_it() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) = listener("heads", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let mut named = rule("Named", "/", text("hi"));
+    if let RewriteAction::AnswerWith { headers, .. } = &mut named.actions[0] {
+        headers.push(("X-Name".into(), "Nguyễn".into()));
+    }
+    proxy.rewrite.upsert_rule(named)?;
+    let mut client = H1::open(&proxy, 9).await?;
+    let resp = client.request("GET", "/", &[]).await?;
+    assert_eq!(resp.status().as_u16(), 418);
+    assert_eq!(resp.headers()["x-name"].as_bytes(), "Nguyễn".as_bytes());
+    resp.into_body().collect().await?;
+    let row = store.list_traffic(1)?.pop().ok_or("no row")?;
+    assert_eq!((row.state, row.status_code), (TrafficState::Complete, 418));
+
+    // A variable can hold what no header can.
+    proxy
+        .rewrite
+        .set_variables([("role".to_string(), "a\r\nX-More: b".to_string())].into());
+    let (status, said) = client.get("/").await?;
+    let said = String::from_utf8_lossy(&said).into_owned();
+    assert_eq!(status, 502);
+    assert!(said.contains("'X-Role'"), "{said}");
+    let row = store.list_traffic(1)?.pop().ok_or("no row")?;
+    assert_eq!(row.state, TrafficState::Failed);
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_browser_crawl_is_not_answered_by_a_rule() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) = listener("crawl", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    proxy.rewrite.upsert_rule(rule("All", ".*", text("mine")))?;
+    let crawler = proxy.crawler_listener().await?;
+    for (through, answered) in [(proxy.addr, true), (crawler.addr, false)] {
+        let mut client = tokio::net::TcpStream::connect(through).await?;
+        client
+            .write_all(
+                b"GET http://localhost:9/ HTTP/1.1\r\nHost: localhost:9\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut said = String::new();
+        client.read_to_string(&mut said).await?;
+        assert_eq!(said.starts_with("HTTP/1.1 418"), answered, "{said}");
+    }
+    drop(crawler);
+    proxy.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_put_in_place_of_the_file_is_not_followed() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (secret, file) = (dir.path().join("secret"), dir.path().join("app.js"));
+    std::fs::write(&secret, "secret")?;
+    std::os::unix::fs::symlink(&secret, &file)?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _blobs) = listener("link", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    proxy
+        .rewrite
+        .upsert_rule(rule("Script", "/", AnswerBody::File { path: file }))?;
+    let mut client = H1::open(&proxy, 9).await?;
+    let (status, said) = client.get("/").await?;
+    assert_eq!(status, 502, "{said:?}");
     proxy.shutdown().await;
     Ok(())
 }
@@ -176,6 +249,18 @@ fn an_answer_that_cannot_be_given_is_refused_when_it_is_saved() {
     assert!(with(101, text("")).is_err());
     assert!(with(200, text(&"a".repeat(proxy::MAX_RULE_BODY_BYTES + 1))).is_err());
     assert!(with(200, AnswerBody::Bytes { base64: "!".into() }).is_err());
+    let quoted = |name: &str, value: &str| {
+        let mut rule = rule("r", "/", text(""));
+        rule.actions = vec![RewriteAction::AnswerWith {
+            code: 200,
+            headers: vec![(name.into(), value.into())],
+            body: text(""),
+        }];
+        validate_rewrite_rule(&rule)
+    };
+    assert!(quoted("X-Name", "Nguyễn").is_ok());
+    assert!(quoted("\"Content-Type\"", "text/html").is_err());
+    assert!(quoted("X-Name", "a\u{1}b").is_err());
     let relative = "app.js".into();
     assert!(with(200, AnswerBody::File { path: relative }).is_err());
 }

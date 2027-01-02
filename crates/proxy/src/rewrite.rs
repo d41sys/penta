@@ -14,7 +14,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::answer::{Answer, AnswerBody};
+use crate::answer::{Answer, AnswerBody, header_fault};
 
 #[derive(Debug, Error)]
 pub enum RewriteError {
@@ -320,12 +320,11 @@ impl CompiledRule {
                     headers,
                     body,
                 } => {
-                    for (name, value) in headers {
-                        validate_header_name(&rule.id, name)?;
-                        validate_header_value(&rule.id, value)?;
-                    }
                     let fault = if (200..=599).contains(code) {
-                        body.fault()
+                        headers
+                            .iter()
+                            .find_map(|(name, value)| header_fault(name, value))
+                            .or_else(|| body.fault())
                     } else {
                         Some("the status code must be from 200 to 599".to_string())
                     };
@@ -639,10 +638,7 @@ impl RewriteEngine {
         let vars = self.variables();
         let mut filled = HeaderList::new();
         for (name, value) in headers {
-            let value = expand(&value, &vars, false);
-            if is_valid_header_value(&value) {
-                filled.push(name, value);
-            }
+            filled.push(name, expand(&value, &vars, false));
         }
         Some(Answer {
             rule,

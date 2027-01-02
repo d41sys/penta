@@ -1,7 +1,6 @@
 //! An answer Penta gives by itself: a rule with [`crate::RewriteAction::AnswerWith`] matched, so the
 //! server is not asked and no connection is made.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,8 +10,9 @@ use bytes::Bytes;
 use domain::blobs::MAX_BODY_BYTES;
 use domain::{ANSWERED_REASON, HeaderList};
 use hyper::body::Incoming;
+use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use policy::ScopePolicy;
+use policy::{PickedFileError, ScopePolicy, read_picked_file};
 use serde::{Deserialize, Serialize};
 
 use crate::in_flight::{ExchangeStart, InFlightSlot, version_label};
@@ -135,18 +135,19 @@ pub(crate) async fn give(
             .await
             .unwrap_or_else(|err| Err(err.to_string())),
     };
+    // The client is a page of the site: it is not told where the file is.
+    let unable = |why: String| {
+        error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "nothing was sent: the match and replace rule '{}' could not answer: {why}",
+                answer.rule
+            ),
+        )
+    };
     let mut bytes = match bytes {
         Ok(bytes) => bytes,
-        // The client is a page of the site: it is not told where the file is.
-        Err(why) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!(
-                    "the match and replace rule '{}' could not answer: {why}",
-                    answer.rule
-                ),
-            );
-        }
+        Err(why) => return unable(why),
     };
     let mut headers = answer.headers;
     let length = bytes.len();
@@ -165,6 +166,10 @@ pub(crate) async fn give(
         bytes.len(),
         parts.version,
     );
+    let head = match head_of(answer.code, &headers) {
+        Ok(head) => head,
+        Err(why) => return unable(why),
+    };
     let bytes = Bytes::from(bytes);
     let exchange = relay::Exchange {
         state: Arc::clone(&state),
@@ -197,33 +202,50 @@ pub(crate) async fn give(
         response_cut: false,
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-    let (_, headers) = exchange.record(&bytes, None, false, duration_ms);
-    let mut response = Response::builder().status(answer.code);
-    for (name, value) in headers.iter() {
-        response = response.header(name, value);
-    }
-    response.body(full(bytes)).unwrap_or_else(|_| {
-        error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
-    })
+    exchange.record(&bytes, None, false, duration_ms);
+    head.map(|()| full(bytes))
 }
 
-/// The bytes of the plain file at `path`, or why not. What is no plain file is not opened: a
-/// pipe would never end.
+/// `name` and `value` as HTTP carries them, or why it cannot.
+fn header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
+    let sent = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| format!("'{name}' cannot be the name of a header"))?;
+    let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+        format!("the value of the header '{name}' has a line break or a control character")
+    })?;
+    Ok((sent, value))
+}
+
+pub(crate) fn header_fault(name: &str, value: &str) -> Option<String> {
+    header(name, value).err()
+}
+
+/// The head of an answer. Made before History is told of it: what it records is what is given.
+fn head_of(code: u16, headers: &HeaderList) -> Result<Response<()>, String> {
+    let mut head = Response::new(());
+    *head.status_mut() = StatusCode::from_u16(code).map_err(|err| err.to_string())?;
+    for (name, value) in headers.iter() {
+        let (name, value) = header(name, value)?;
+        head.headers_mut().append(name, value);
+    }
+    Ok(head)
+}
+
+/// The bytes of the file at `path`, or why not, without the path.
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let said = |err: std::io::Error| match err.kind() {
-        std::io::ErrorKind::NotFound => "its file is not there any more".to_string(),
-        kind => format!("its file could not be read: {kind}"),
-    };
-    if !std::fs::metadata(path).map_err(said)?.is_file() {
-        return Err("it names something that is not a file".to_string());
-    }
-    let limit = MAX_BODY_BYTES as u64;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(said)?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("its file is over {limit} bytes"));
-    }
-    Ok(bytes)
+    read_picked_file(path, MAX_BODY_BYTES as u64).map_err(|err| match err {
+        PickedFileError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+            "its file is not there any more".to_string()
+        }
+        PickedFileError::Io { source, .. } => {
+            format!("its file could not be read: {}", source.kind())
+        }
+        PickedFileError::TooLarge { limit, .. } => format!("its file is over {limit} bytes"),
+        PickedFileError::Symlink(_) => {
+            "it names a symbolic link: choose the file itself".to_string()
+        }
+        PickedFileError::NotAbsolute(_)
+        | PickedFileError::Directory(_)
+        | PickedFileError::NotRegular(_) => "it names something that is not a file".to_string(),
+    })
 }
