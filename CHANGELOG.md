@@ -46,7 +46,6 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - A page whose response has a header with letters such as é or ễ, a file name for example, loads through the proxy; the browser got an error. Requests with such a header are sent too, from the proxy, Repeater and the scans.
-- The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front. Outside agents, such as Claude Code and Codex, now notify too, when a turn ends and when they wait for your permission. The mark on the Dock icon goes away when you come back. If macOS blocks the notifications, Settings says so beside the switches.
@@ -60,6 +59,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A later scan that proves a finding with more certainty updates its text and adds the new evidence.
 - A rescan no longer makes the text of a finding name other requests than its evidence.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
+- A browser crawl also says on a slow computer that a page kept starting over on its second visit; it counts the loads now instead of giving them four seconds.
 - After a second visit a browser crawl leaves a page with an open dialog at once, a very large request no longer ends the crawl, and a late load of the page before is no longer mistaken for the next page's.
 - Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.
 - A SARIF run without results shows the error it logged.
