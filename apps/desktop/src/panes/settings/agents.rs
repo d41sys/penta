@@ -683,7 +683,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         )
         .notes([cx.text("settings.agents.change_applies_to_next_request")]),
         Group::new(cx.text("settings.agents.chat_and_presentation"), chat),
-        Group::new(cx.text("settings.agents.notifications"), notifications),
+        Group::new(cx.text("settings.agents.notifications"), notifications)
+            .notes(app.shell.job_ended.refusal(cx)),
         Group::new(cx.text("settings.agents.custom_agents"), custom_rows),
         Group::new(cx.text("settings.agents.mcp_servers"), mcp_rows),
         Group::new(

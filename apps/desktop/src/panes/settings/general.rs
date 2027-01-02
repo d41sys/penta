@@ -152,7 +152,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 app.shell.appearance.notify_jobs,
                 |s: &mut App, act, on| change(s, act, |ap| ap.notify_jobs = on),
             )],
-        ),
+        )
+        .notes(app.shell.job_ended.refusal(cx)),
     ]
 }
 

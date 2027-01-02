@@ -192,12 +192,40 @@ fn is_public(ip: IpAddr) -> bool {
     ScopePolicy::new(Vec::new(), Vec::new(), false).is_dial_ip_allowed(ip)
 }
 
+fn override_refusal(ip: IpAddr, why: impl std::fmt::Display) -> String {
+    format!("the host override to {ip} is refused: {why}")
+}
+
 /// The override [`Upstream`] has for `host:port`, as the refusal of its address says it.
 fn override_refused(host_port: &str, ip: IpAddr, why: impl std::fmt::Display) -> DnsPinError {
     DnsPinError::ScopeDenied {
         host: host_port.to_string(),
-        reason: format!("the host override to {ip} is refused: {why}"),
+        reason: override_refusal(ip, why),
     }
+}
+
+/// Why `policy` does not let `ip:port` be connected to, for a name it allows. The denylist and
+/// the address classes hold for every address. A private, loopback or otherwise special one that
+/// a host override names (`overridden`) also needs what a request to that address itself needs.
+fn address_refusal(
+    policy: &ScopePolicy,
+    ip: IpAddr,
+    port: u16,
+    overridden: bool,
+    risk: ActionRisk,
+) -> Option<String> {
+    let address = host_port(&ip.to_string(), port);
+    if policy.denies(&address) {
+        return Some("it matches the workspace denylist".to_string());
+    }
+    if overridden
+        && !is_public(ip)
+        && let PolicyDecision::Deny { reason } = policy.evaluate_host(&address, risk)
+    {
+        return Some(reason);
+    }
+    (!policy.is_dial_ip_allowed(ip))
+        .then(|| "private, loopback and special addresses are not allowed here".to_string())
 }
 
 /// The address the workspace sends `bare:port` to instead of resolving the name.
@@ -241,17 +269,8 @@ pub(crate) async fn pin_target(
         return Err(DnsPinError::ScopeDenied { host: name, reason });
     }
     refuse_metadata(&name, ip)?;
-    if !is_public(ip) {
-        resolver
-            .resolve_and_pin(policy, &ip.to_string(), port, risk)
-            .await
-            .map_err(|why| override_refused(&name, ip, why))?;
-    } else if policy.denies(&host_port(&ip.to_string(), port)) {
-        return Err(override_refused(
-            &name,
-            ip,
-            "it matches the workspace denylist",
-        ));
+    if let Some(why) = address_refusal(policy, ip, port, true, risk) {
+        return Err(override_refused(&name, ip, why));
     }
     Ok(vec![SocketAddr::new(ip, port)])
 }
@@ -336,22 +355,67 @@ pub async fn route(
     finish(policy, resolver, pipeline, way, bare, port, addrs).await
 }
 
-/// Why a connection to `target` (`host:port`) that was let through when it was opened may not
-/// stay open under `policy`, the scope in force now. `browsing`: hosts outside the scope are
-/// relayed, and a signed scope's dates are not about them.
-pub(crate) fn no_longer_allowed(
-    policy: &ScopePolicy,
-    target: &str,
-    browsing: bool,
-) -> Option<String> {
-    if policy.denies(target) {
-        return Some(format!("target '{target}' matches workspace denylist"));
+/// What a connection was opened to ([`Route::opened`]), to judge it again while it stays open.
+///
+/// It keeps the address it was opened with: an override that is changed or removed is for new
+/// connections, as every other setting of how targets are reached, and closes nothing.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenTo {
+    /// `host:port`.
+    target: String,
+    /// Empty when only the upstream proxy knows them.
+    addrs: Vec<SocketAddr>,
+    /// A host override gave the address, not DNS.
+    overridden: bool,
+}
+
+impl OpenTo {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
     }
-    let bare = target.rsplit_once(':').map_or(target, |(host, _)| host);
-    if policy.in_scope(target) || policy.in_scope(bare) {
-        return policy.signed_refusal();
+
+    /// Why this connection, let through when it was opened, may not stay open under `policy`,
+    /// the scope in force now. `browsing`: hosts outside the scope are relayed, and a signed
+    /// scope's dates are not about them.
+    pub(crate) fn no_longer_allowed(&self, policy: &ScopePolicy, browsing: bool) -> Option<String> {
+        let target = self.target();
+        if policy.denies(target) {
+            return Some(format!("target '{target}' matches workspace denylist"));
+        }
+        let bare = target.rsplit_once(':').map_or(target, |(host, _)| host);
+        if policy.in_scope(target) || policy.in_scope(bare) {
+            return policy
+                .signed_refusal()
+                .or_else(|| self.address_refusal(policy));
+        }
+        if !browsing {
+            return Some(format!("target '{target}' is outside workspace scope"));
+        }
+        // The address rules of `browse`, which hold for a person too.
+        if self.addrs.iter().all(|addr| is_public(addr.ip())) {
+            return self.refused_under(policy, false);
+        }
+        self.refused_under(&policy.for_automatic(), false)
     }
-    (!browsing).then(|| format!("target '{target}' is outside workspace scope"))
+
+    /// Why `policy`, which allows the name, no longer allows an address the connection was
+    /// opened with. Nothing is looked up.
+    pub(crate) fn address_refusal(&self, policy: &ScopePolicy) -> Option<String> {
+        self.refused_under(policy, self.overridden)
+    }
+
+    /// `in_scope_too`: see `overridden` of [`address_refusal`].
+    fn refused_under(&self, policy: &ScopePolicy, in_scope_too: bool) -> Option<String> {
+        self.addrs.iter().find_map(|addr| {
+            let (ip, port) = (addr.ip(), addr.port());
+            let why = address_refusal(policy, ip, port, in_scope_too, ActionRisk::Passive)?;
+            Some(if self.overridden {
+                override_refusal(ip, why)
+            } else {
+                format!("its address {ip} is refused: {why}")
+            })
+        })
+    }
 }
 
 /// Where the traffic of a host outside the scope goes when it is only relayed, never recorded:
@@ -588,6 +652,15 @@ impl Route {
         self.override_to
     }
 
+    /// What a connection on this route is to, for who keeps it open.
+    pub(crate) fn opened(&self) -> OpenTo {
+        OpenTo {
+            target: host_port(&self.host, self.port),
+            addrs: self.addrs.clone(),
+            overridden: self.override_to.is_some(),
+        }
+    }
+
     pub(crate) const fn tls_versions(&self) -> TlsVersions {
         self.tls_versions
     }
@@ -796,5 +869,49 @@ impl Route {
             client = client.identity(identity);
         }
         Ok(client)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_connection_is_judged_by_the_address_it_went_to()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = |allow: &[&str], deny: &[&str]| {
+            let owned = |hosts: &[&str]| hosts.iter().map(|h| (*h).to_string()).collect();
+            ScopePolicy::new(owned(allow), owned(deny), false).for_operator()
+        };
+        let (public, private) = ("203.0.114.9", "10.0.0.5");
+        let (name, other) = ("app.test", "other.test");
+        for (to, overridden, policy, browsing, stays) in [
+            (public, false, scope(&[name], &[]), false, true),
+            (public, false, scope(&[name], &[public]), false, false),
+            (public, true, scope(&[name], &[public]), false, false),
+            // DNS may send a person to a private address, an override only to one in scope.
+            (private, false, scope(&[name], &[]), false, true),
+            (private, true, scope(&[name], &[]), false, false),
+            (private, true, scope(&[name, private], &[]), false, true),
+            (private, true, scope(&[], &[]), false, true),
+            // Out of scope and only relayed.
+            (public, true, scope(&[other], &[]), true, true),
+            (public, false, scope(&[other], &[public]), true, false),
+            (private, false, scope(&[other], &[]), true, false),
+            (private, true, scope(&[other, private], &[]), true, false),
+        ] {
+            let opened = OpenTo {
+                target: format!("{name}:443"),
+                addrs: vec![SocketAddr::new(to.parse()?, 443)],
+                overridden,
+            };
+            let refused = opened.no_longer_allowed(&policy, browsing);
+            let as_expected = match &refused {
+                None => stays,
+                Some(why) => !stays && why.contains(to),
+            };
+            assert!(as_expected, "{to}, overridden {overridden}: {refused:?}");
+        }
+        Ok(())
     }
 }
