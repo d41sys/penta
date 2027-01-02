@@ -66,6 +66,11 @@ const MAX_QUEUED_EVENT_BYTES: usize = 2 * MAX_CDP_MESSAGE_BYTES;
 /// Quiet period after which a page counts as settled.
 const NETWORK_IDLE: Duration = Duration::from_millis(500);
 const MAX_SETTLE: Duration = Duration::from_secs(4);
+/// The same for a page that seems to be starting over, whose loads are still being counted: on
+/// a busy machine each one takes long.
+const MAX_COUNTED_SETTLE: Duration = Duration::from_secs(12);
+/// A page that asked for no other page for this long has stayed: it is not starting over.
+const STAYED: Duration = Duration::from_secs(3);
 /// Quiet period after which a page that was left sends nothing more.
 const LEFT_PAGE_IDLE: Duration = Duration::from_millis(100);
 /// Pages a second visit may go through, server redirects included.
@@ -1736,12 +1741,7 @@ impl Crawl<'_> {
             self.pump_one(deadline, on_event).await;
         }
         let busy = self.settle(on_event).await;
-        // A page that only polls asks for no new page; one that starts over just has.
-        let restarting = busy
-            && self.tainted
-            && self.tainted_loads > MAX_SLOW_TAINTED_LOADS
-            && self.last_page_request.elapsed() < 2 * NETWORK_IDLE;
-        if restarting || self.loads_without_end() {
+        if (busy && self.starts_over()) || self.loads_without_end() {
             return Err(
                 "the page kept loading pages when its storage or cookies held a value it \
                         does not know; that visit was ended"
@@ -1753,9 +1753,15 @@ impl Crawl<'_> {
 
     /// Wait for the network to go quiet; `true` when it was still busy at the hard stop.
     async fn settle(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) -> bool {
-        let hard_stop = Instant::now() + MAX_SETTLE;
-        self.last_network = Instant::now();
+        let start = Instant::now();
+        self.last_network = start;
         loop {
+            let hard_stop = start
+                + if self.may_start_over() {
+                    MAX_COUNTED_SETTLE
+                } else {
+                    MAX_SETTLE
+                };
             let owed = if self.body_reads.is_empty() {
                 Duration::ZERO
             } else {
@@ -1768,6 +1774,23 @@ impl Crawl<'_> {
             }
             self.pump_one(quiet_at.min(hard_stop), on_event).await;
         }
+    }
+
+    /// Whether a tainted visit has just gone on to another page once more than an app does. A
+    /// page that only polls asks for no new page; one that starts over just has.
+    fn starts_over(&self) -> bool {
+        self.tainted
+            && self.tainted_loads > MAX_SLOW_TAINTED_LOADS
+            && self.last_page_request.elapsed() < 2 * NETWORK_IDLE
+    }
+
+    /// Whether the next page a tainted visit asks for, or that it asks for none, has still to
+    /// tell a page that starts over from one that forwards a few times.
+    fn may_start_over(&self) -> bool {
+        self.tainted
+            && self.tainted_loads > 1
+            && self.last_page_request.elapsed() < STAYED
+            && !self.starts_over()
     }
 
     /// Whether a tainted visit went from page to page more often than an app does to open one.

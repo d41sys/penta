@@ -24,7 +24,9 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use domain::{BlobStore, EventBus, HeaderList, NewWsConnection, TrafficTool, WorkspaceStore};
+use domain::{
+    Actor, BlobStore, EventBus, EventKind, HeaderList, NewWsConnection, TrafficTool, WorkspaceStore,
+};
 use hyper::header::{HeaderName, HeaderValue};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
@@ -1566,7 +1568,8 @@ enum RepeaterCommand {
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<i64, WsWorkbenchError>>,
     },
-    Close,
+    /// With why, when it was not the person who closed it.
+    Close(Option<String>),
 }
 
 /// A live Repeater connection. Frames in both directions are recorded under
@@ -1587,7 +1590,7 @@ impl fmt::Debug for RepeaterCommand {
             Self::Send {
                 opcode, payload, ..
             } => write!(f, "Send({opcode:?}, {} bytes)", payload.len()),
-            Self::Close => f.write_str("Close"),
+            Self::Close(why) => f.debug_tuple("Close").field(why).finish(),
         }
     }
 }
@@ -1655,7 +1658,14 @@ impl WsRepeaterSession {
 
     /// Send a normal close frame and end the session.
     pub async fn close(&self) {
-        let _ = self.commands.send(RepeaterCommand::Close).await;
+        let _ = self.commands.send(RepeaterCommand::Close(None)).await;
+    }
+
+    /// [`Self::close`] for the `reason` [`Self::refusal`] gave; the message list and the log
+    /// say it.
+    pub async fn close_refused(&self, reason: String) {
+        let close = RepeaterCommand::Close(Some(reason));
+        let _ = self.commands.send(close).await;
     }
 }
 
@@ -1771,6 +1781,20 @@ async fn run_repeater(
             false,
         )
     };
+    // Listed before it is told, so that who reads the list on the event finds it.
+    let notice = |direction: WsDirection, text: &str| {
+        record_ws_notice(
+            &recorder.store,
+            &recorder.blobs,
+            &recorder.bus,
+            owner,
+            direction.as_str(),
+            text,
+        );
+        recorder
+            .bus
+            .publish(Actor::System, EventKind::WebSocketFrameCaptured, text);
+    };
     let mut inflater = MessageInflater::negotiated(&upgraded.handshake_headers);
     let (mut reader, mut writer) = tokio::io::split(upgraded.stream);
     let mut decoder =
@@ -1826,7 +1850,13 @@ async fn run_repeater(
                         break;
                     }
                 }
-                Some(RepeaterCommand::Close) | None => {
+                closing @ (Some(RepeaterCommand::Close(_)) | None) => {
+                    if let Some(RepeaterCommand::Close(Some(reason))) = closing {
+                        notice(
+                            WsDirection::ClientToServer,
+                            &format!("Penta closed this connection: {reason}"),
+                        );
+                    }
                     let normal = 1000_u16.to_be_bytes();
                     if write_client_frame(&mut writer, WsOpcode::Close, &normal).await.is_ok() {
                         record(
@@ -1843,14 +1873,7 @@ async fn run_repeater(
                 Ok(0) => break,
                 Err(err) => {
                     if let Some(late) = WaitedTooLong::behind(&err) {
-                        record_ws_notice(
-                            &recorder.store,
-                            &recorder.blobs,
-                            &recorder.bus,
-                            owner,
-                            WsDirection::ServerToClient.as_str(),
-                            &closed_by_limit(late),
-                        );
+                        notice(WsDirection::ServerToClient, &closed_by_limit(late));
                     }
                     break;
                 }

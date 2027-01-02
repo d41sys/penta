@@ -242,8 +242,10 @@ async fn a_callback_is_seen_to_without_reading_the_ones_before() -> TestResult {
     )
     .await?;
     lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
-    rusqlite::Connection::open(&path)?
-        .execute("UPDATE oast_callbacks SET body_preview = x'ff'", [])?;
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE oast_callbacks SET timestamp_ms = timestamp_ms + 0.5",
+        [],
+    )?;
     assert!(store.list_oast_hits(0, 1).is_err(), "it can be read");
     lookup(dns.listen_addr, &format!("{id}.{ZONE}")).await;
     let late: Vec<bool> = bus

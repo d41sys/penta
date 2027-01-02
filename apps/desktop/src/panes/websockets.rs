@@ -6,7 +6,7 @@
 
 mod history;
 pub(crate) mod host;
-mod repeater;
+pub(crate) mod repeater;
 mod sse;
 
 use std::fmt::Write as _;

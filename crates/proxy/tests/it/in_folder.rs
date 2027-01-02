@@ -22,7 +22,13 @@ impl ProxyInFolder {
     }
 
     pub async fn shutdown(self) {
+        self.stop().await;
+    }
+
+    /// [`Self::shutdown`] that leaves the folder, for a request that is still being answered.
+    pub async fn stop(self) -> TempDir {
         self.proxy.shutdown().await;
+        self.folder
     }
 }
 

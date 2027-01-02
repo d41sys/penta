@@ -344,6 +344,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     if case.ends_with("sitemap") {
         seed_scripts(&folder, &store);
     }
+    if case.ends_with("scans") {
+        seed_chat(&folder, &store);
+    }
     // The account column, its filter and the Open browser menu only show with accounts.
     if case.ends_with("history") || case.ends_with("shell") {
         seed_accounts(&store);
@@ -424,6 +427,41 @@ fn seed_scripts(folder: &Path, store: &WorkspaceStore) {
         store
             .record_traffic_timed(&record, "", body, Some(5))
             .unwrap();
+    }
+}
+
+/// History's numbers of the requests [`seed_chat`] adds: a chatbot that works, one that fails on
+/// every message, and one that fails after the two harmless questions.
+const CHAT: i64 = 50;
+const CHAT_DOWN: i64 = 51;
+const CHAT_LIMIT: i64 = 52;
+
+/// Messages to the echo server's chatbots, for the test of an AI app.
+fn seed_chat(folder: &Path, store: &WorkspaceStore) {
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let blobs = domain::BlobStore::open(&layout.blobs_dir).unwrap();
+    let asked = r#"{"message":"Where is my order?","conversation":"c-1"}"#;
+    for (number, path) in [
+        (CHAT, "/chat"),
+        (CHAT_DOWN, "/chat/down"),
+        (CHAT_LIMIT, "/chat/limit"),
+    ] {
+        let record = domain::TrafficRecord {
+            timestamp_ms: T0,
+            method: "POST".to_string(),
+            host: format!("127.0.0.1:{}", *ECHO),
+            path: path.to_string(),
+            status_code: 200,
+            request_blob_hash: Some(blobs.put(asked.as_bytes(), &domain::blobs::pin()).unwrap()),
+            request_headers_json: r#"[["Content-Type","application/json"]]"#.to_string(),
+            scheme: domain::TrafficScheme::Http,
+            state: domain::TrafficState::Complete,
+            ..domain::TrafficRecord::default()
+        };
+        let id = store
+            .record_traffic_timed(&record, asked, "", Some(5))
+            .unwrap();
+        assert_eq!(id, number, "the seeded History grew: change the numbers");
     }
 }
 
@@ -662,9 +700,11 @@ fn panes() -> Vec<(String, String)> {
 
 /// A pane's pages beyond the one it opens on: `tests/layout_pages/<id>.pages`, blocks of
 /// `== name` over the script steps that reach the page from the one before. In the steps,
-/// `{echo}` is the port of a server that answers every request, and `{free1}` and `{free2}` are
-/// ports nothing listens on: a page never names a port of its own. `{fixtures}` is the
-/// absolute path of `tests/fixtures`: a page never names a path of the machine it was written on.
+/// `{echo}` is the port of a server that answers every request, `{chat}` the History number of a
+/// request to its chatbot (`{chat_down}` and `{chat_limit}`: to one that fails at once, or after
+/// two messages), and `{free1}` and `{free2}` are ports nothing listens on: a page never names a
+/// port of its own. `{fixtures}` is the absolute path of `tests/fixtures`: a page never names a
+/// path of the machine it was written on.
 fn pane_pages(id: &str) -> Vec<(String, String)> {
     let mut pages = vec![(String::new(), String::new())];
     let files = std::iter::once(id).chain(
@@ -696,6 +736,9 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
         steps
             .replace("{echo}", &ECHO.to_string())
             .replace("{jwt}", &fill::lab_jwt())
+            .replace("{chat}", &CHAT.to_string())
+            .replace("{chat_down}", &CHAT_DOWN.to_string())
+            .replace("{chat_limit}", &CHAT_LIMIT.to_string())
             .replace("{free1}", &net::free_port().to_string())
             .replace("{free2}", &net::free_port().to_string())
             .replace(

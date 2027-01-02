@@ -602,6 +602,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             false,
         ),
         cmd(
+            "ai-test",
+            "Attack the chatbot behind a recorded request, each attack beside a harmless control.",
+            true,
+            true,
+            true,
+        ),
+        cmd(
             "review",
             "Review source, CI workflows and agent settings in a folder or git range (text, JSON, SARIF).",
             true,
