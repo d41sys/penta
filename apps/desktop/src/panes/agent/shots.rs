@@ -351,3 +351,237 @@ fn a_model_set_for_plans_in_settings_is_the_one_a_plan_chat_names() {
     );
     pictures_at(&mut rt, "chat-menu", sizes);
 }
+
+fn save_beside(rt: &Runtime<App>, s: super::settings::AgentSettings) {
+    let host = rt.state().host.as_ref().unwrap();
+    super::settings::save_settings(host, s, Default::default()).unwrap();
+}
+
+#[test]
+fn pics_settings() {
+    use crate::pics::{go, shot, view};
+    let mut s = two_providers(([127, 0, 0, 1], 9).into());
+    s.providers[1].fallback = true;
+    let folder = live::workspace("pics-settings", s);
+    let (mut rt, _) = live::open(&folder);
+    go(
+        &mut rt,
+        "key , cmd\ntick 300\nsettle\npress settings-nav-agents\ntick 300\nsettle",
+    );
+    view(&mut rt, 1280, 800, false, false);
+    shot(&mut rt, "set-closed-1280-light-en");
+    go(&mut rt, "press settings-agent-role-small\ntick 300");
+    shot(&mut rt, "set-open-1280-light-en");
+    go(&mut rt, "press settings-agent-role-small:list:2\ntick 300");
+    live::until(&mut rt, "chosen", |a| {
+        a.agent.linked.role_provider(ModelRole::Small).is_some()
+    });
+    view(&mut rt, 1280, 800, true, true);
+    go(&mut rt, "tick 6000");
+    shot(&mut rt, "set-chosen-1280-dark-vi");
+    view(&mut rt, 480, 820, false, true);
+    shot(&mut rt, "set-chosen-480-light-vi");
+    go(&mut rt, "press settings-agent-role-reasoning\ntick 300");
+    shot(&mut rt, "set-open-480-light-vi");
+}
+
+#[test]
+fn pics_chat() {
+    use crate::pics::{go, shot, view};
+    let mut s = two_providers(([127, 0, 0, 1], 9).into());
+    s.providers[1].fallback = true;
+    let folder = live::workspace("pics-chat", s.clone());
+    let (mut rt, _) = live::open(&folder);
+    rt.update(|app, _| {
+        let mut entries = conversation();
+        entries.truncate(3);
+        seed_chat(
+            app,
+            "Invoice IDOR between alice and bob",
+            entries,
+            false,
+            "",
+        );
+    });
+    view(&mut rt, 1280, 800, false, false);
+    go(&mut rt, "hover agent-reply-2-4-fork\ntick 1200");
+    shot(&mut rt, "fork-hover-1280-light-en");
+    rt.update(|app, _| app.agent.autonomous.chats_open = false);
+    view(&mut rt, 480, 820, true, true);
+    go(&mut rt, "hover agent-reply-2-4-fork\ntick 1200");
+    shot(&mut rt, "fork-hover-480-dark-vi");
+    rt.update(|app, _| app.agent.autonomous.chats_open = true);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    view(&mut rt, 1280, 800, true, true);
+    go(&mut rt, &format!("press agent-chat-menu-{id}\ntick 400"));
+    shot(&mut rt, "chat-menu-1280-dark-vi");
+    go(&mut rt, "key Escape\ntick 200");
+    view(&mut rt, 480, 820, false, false);
+    go(&mut rt, &format!("press agent-chat-menu-{id}\ntick 400"));
+    shot(&mut rt, "chat-menu-480-light-en");
+    go(
+        &mut rt,
+        "key Escape\ntick 200\npress agent-reply-2-4-fork\ntick 600",
+    );
+    view(&mut rt, 1280, 800, false, true);
+    shot(&mut rt, "forked-1280-light-vi");
+    rt.update(|app, _| app.agent.autonomous.chats_open = false);
+    view(&mut rt, 480, 820, true, false);
+    shot(&mut rt, "forked-480-dark-en");
+
+    view(&mut rt, 1280, 800, true, false);
+    go(&mut rt, "tick 6000\nhover agent-model\ntick 1200");
+    shot(&mut rt, "model-tip-1280-dark-en");
+    s.roles.set(ModelRole::Small, Some("p-b".into()));
+    s.providers[0].fallback = true;
+    save_beside(&rt, s);
+    rt.update(|app, _| super::load_agent_settings(app));
+    live::until(&mut rt, "small", |a| {
+        a.agent.linked.role_provider(ModelRole::Small).is_some()
+    });
+    view(&mut rt, 480, 820, false, true);
+    go(&mut rt, "hover agent-model\ntick 1200");
+    shot(&mut rt, "model-tip-480-light-vi");
+}
+
+#[test]
+fn pics_side() {
+    use crate::panes::message::{Agent, ask_agent};
+    use crate::pics::{go, shot, view};
+    let (addr, _seen) = live::provider();
+    let mut s = two_providers(addr);
+    s.providers[0].fallback = true;
+    s.roles.set(ModelRole::Small, Some("p-b".into()));
+    let folder = live::workspace("pics-side", s.clone());
+    let (mut rt, _) = live::open(&folder);
+    let id = live::recorded(&rt);
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    live::until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    view(&mut rt, 1280, 800, false, false);
+    shot(&mut rt, "side-note-1280-light-en");
+    view(&mut rt, 480, 820, true, true);
+    shot(&mut rt, "side-note-480-dark-vi");
+    for (i, (w, h, dark, vi, name)) in [
+        (480, 820, false, true, "side-toast-480-light-vi"),
+        (1280, 800, true, true, "side-toast-1280-dark-vi"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        view(&mut rt, w, h, dark, vi);
+        s.providers[0].model = format!("model-new-{i}");
+        save_beside(&rt, s.clone());
+        go(&mut rt, "press agent-side-send\ntick 16");
+        live::until(&mut rt, "the refusal", |a| !a.agent.side.busy);
+        shot(&mut rt, name);
+    }
+}
+
+fn long_names() -> super::settings::AgentSettings {
+    let mut s = two_providers(([127, 0, 0, 1], 9).into());
+    s.providers[0].model = "claude-sonnet-4-5-20250929-thinking".into();
+    s.providers[1].name = "Company gateway, Frankfurt region".into();
+    s.providers[1].fallback = true;
+    s
+}
+
+const SHUT: &str = "key Escape\ntick 300";
+
+#[test]
+fn pics_m_settings() {
+    use crate::pics::{go, matrix};
+    let folder = live::workspace("pics-m-settings", long_names());
+    let (mut rt, _) = live::open(&folder);
+    go(
+        &mut rt,
+        "key , cmd\ntick 300\nsettle\npress settings-nav-agents\ntick 300\nsettle",
+    );
+    matrix(
+        &mut rt,
+        "settings",
+        &[
+            ("0rest", "", ""),
+            (
+                "1hover-small",
+                "hover settings-agent-role-small\ntick 900",
+                "",
+            ),
+            (
+                "2open-small",
+                "press settings-agent-role-small\ntick 400",
+                SHUT,
+            ),
+            (
+                "3hover-plan",
+                "hover settings-agent-role-reasoning\ntick 900",
+                "",
+            ),
+            (
+                "4open-plan",
+                "press settings-agent-role-reasoning\ntick 400\nhover settings-agent-role-reasoning:list:2\ntick 300",
+                SHUT,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn pics_m_chat() {
+    use crate::pics::matrix;
+    let folder = live::workspace("pics-m-chat", long_names());
+    let (mut rt, _) = live::open(&folder);
+    rt.update(|app, _| {
+        let mut entries = conversation();
+        entries.truncate(3);
+        seed_chat(
+            app,
+            "Invoice IDOR between alice and bob",
+            entries,
+            false,
+            "",
+        );
+    });
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    let hover = format!("hover agent-chat-menu-{id}\ntick 900");
+    let open = format!("press agent-chat-menu-{id}\ntick 400");
+    let item = format!("{open}\nhover agent-chat-menu-{id}:menu:2\ntick 300");
+    let states = [
+        ("1hover", hover.as_str(), ""),
+        ("2open", open.as_str(), SHUT),
+        ("3item", item.as_str(), SHUT),
+    ];
+    matrix(&mut rt, "chatmenu", &states);
+    rt.update(|app, _| app.agent.autonomous.chats_open = false);
+    matrix(
+        &mut rt,
+        "chat",
+        &[
+            ("0rest", "", ""),
+            ("1fork-hover", "hover agent-reply-2-4-fork\ntick 1200", ""),
+            ("2model-hover", "hover agent-model\ntick 1200", ""),
+            ("3model-open", "press agent-model\ntick 400", SHUT),
+        ],
+    );
+}
+
+#[test]
+fn pics_m_side() {
+    use crate::panes::message::{Agent, ask_agent};
+    let mut s = long_names();
+    s.providers[0].fallback = true;
+    s.roles.set(ModelRole::Small, Some("p-b".into()));
+    let folder = live::workspace("pics-m-side", s);
+    let (mut rt, _) = live::open(&folder);
+    let id = live::recorded(&rt);
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    live::until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+    crate::pics::matrix(
+        &mut rt,
+        "side",
+        &[
+            ("0rest", "", ""),
+            ("1chip-hover", "hover agent-side-chip\ntick 900", ""),
+            ("2ask-hover", "hover agent-side-send\ntick 900", ""),
+        ],
+    );
+}

@@ -1150,3 +1150,166 @@ fn a_record_that_cannot_be_read_leaves_the_other_list_in_use() {
     let program = &rt.state().protect.vault.books.programs[0];
     assert!(program.revoked_at_ms.is_some());
 }
+
+fn temp_pictures(rt: &mut Runtime<App>, lang: &str, name: &str, keys: &[&str]) {
+    let dir = std::path::PathBuf::from(std::env::var_os("XP_SHOTS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut opts = weft::script::Options::new("xp", &dir);
+    opts.pictures = true;
+    for (w, h, dark) in [(1280, 800, lang == "en"), (480, 820, lang == "vi")] {
+        let (on, theme) = if dark { ("on", "dark") } else { ("off", "light") };
+        let s = format!(
+            "locale {lang}\nsize {w} {h}\ndark {on}\ntick 300\nsettle\nshot {}\n",
+            dir.join(format!("{lang}-{name}-{w}-{theme}.png")).display()
+        );
+        if let Err(e) = weft::script::run(rt, &s, &opts) {
+            panic!("{e}");
+        }
+        for key in keys {
+            if let Some(r) = rt.rect_of(key) {
+                println!("RECT {lang} {name} {w} {key} x={} y={} w={} h={}", r.x, r.y, r.w, r.h);
+            } else {
+                println!("RECT {lang} {name} {w} {key} none");
+            }
+        }
+    }
+}
+
+#[test]
+fn temp_new_screens() {
+    let lang = std::env::var("XP_LANG").unwrap();
+    let (temp, mut rt) = window();
+    create_vault(&mut rt);
+    add(&mut rt, "token", VALUE);
+    add(&mut rt, "payments-service-webhook-signing-key", VALUE);
+    for (i, name) in ["runner", "nightly-regression-runner-of-the-release-team"]
+        .iter()
+        .enumerate()
+    {
+        rt.update(|app, _| {
+            app.protect.vault.section = lists::Section::Programs;
+            app.protect.vault.dialog = Some(Dialog::Program);
+            app.protect.vault.draft.name = (*name).into();
+        });
+        pick(&mut rt, lists::PROGRAM_FILE, &temp.path().join(format!("p{i}.txt")));
+    }
+    let lend = |rt: &mut Runtime<App>| {
+        rt.update(|app, _| {
+            app.protect.vault.section = lists::Section::Leases;
+            app.protect.vault.dialog = Some(Dialog::Lend);
+        });
+        scene(rt);
+        assert!(rt.press_key("protect-vault-lend-dialog-primary"));
+        settle(rt);
+        assert_eq!(rt.state().protect.vault.error, None);
+    };
+    // Ended by another value, twice, then one that runs; which secret is first is the list's.
+    lend(&mut rt);
+    lend(&mut rt);
+    let key = rt.state().protect.vault.books.leases[0].secret_key.clone();
+    let name = key.rsplit('/').next().unwrap().to_string();
+    add(&mut rt, &name, "another-value-5521");
+    lend(&mut rt);
+    let issue = |rt: &mut Runtime<App>, name: &str, folder: &str| {
+        let dir = temp.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.update(|app, _| {
+            app.protect.vault.section = lists::Section::Certificates;
+            app.protect.vault.dialog = Some(Dialog::Certificate);
+            app.protect.vault.draft.name = name.into();
+        });
+        pick(rt, lists::CERT_FOLDER, &dir);
+    };
+    issue(&mut rt, "old.test", "a");
+    issue(&mut rt, "a-long-service-name.internal.example.com", "a");
+    let quiet = |rt: &mut Runtime<App>, section, dialog| {
+        rt.update(|app, _| {
+            app.protect.vault.section = section;
+            app.protect.vault.dialog = dialog;
+            app.toasts = Default::default();
+        });
+    };
+    use lists::Section::{Certificates, Leases, Secrets};
+    quiet(&mut rt, Certificates, Some(Dialog::NewCa));
+    let d = "protect-vault-ca-new-dialog";
+    temp_pictures(&mut rt, &lang, "1-new-ca", &[
+        d, &format!("{d}-list"), &format!("{d}-actions"), &format!("{d}-dismiss"), &format!("{d}-primary"),
+    ]);
+    std::fs::write(
+        std::path::PathBuf::from(std::env::var_os("XP_SHOTS").unwrap()).join(format!("tree-{lang}.txt")),
+        rt.tree().to_string(),
+    )
+    .unwrap();
+    quiet(&mut rt, Certificates, Some(Dialog::NewCa));
+    scene(&mut rt);
+    assert!(rt.press_key(&format!("{d}-primary")));
+    settle(&mut rt);
+    issue(&mut rt, "api.test", "b");
+    quiet(&mut rt, Certificates, None);
+    temp_pictures(&mut rt, &lang, "2-certs", &["protect-vault-certs-list", "protect-vault-certs-strip"]);
+    quiet(&mut rt, Certificates, Some(Dialog::CaFile { crl: true }));
+    let c = "protect-vault-ca-file";
+    let keys = [
+        c.to_string(), format!("{c}-actions"), format!("{c}-dismiss"), format!("{c}-primary"),
+        "protect-vault-ca-of-field".into(), "protect-vault-ca-of".into(),
+    ];
+    temp_pictures(&mut rt, &lang, "3-crl", &keys.each_ref().map(String::as_str));
+    scene(&mut rt);
+    rt.press_key("protect-vault-ca-of");
+    temp_pictures(&mut rt, &lang, "3-crl-open", &["protect-vault-ca-of", "protect-vault-ca-of-list"]);
+    quiet(&mut rt, Leases, None);
+    temp_pictures(&mut rt, &lang, "4-leases", &["protect-vault-leases-list"]);
+    rt.update(|app, _| app.protect.vault.draft = lists::Draft::default());
+    quiet(&mut rt, Leases, Some(Dialog::Lend));
+    let l = "protect-vault-lend-dialog";
+    let keys = [
+        l.to_string(), format!("{l}-actions"), format!("{l}-dismiss"), format!("{l}-primary"),
+        "protect-vault-lend-to-field".into(), "protect-vault-lend-to".into(),
+        "protect-vault-lend-secret-field".into(), "protect-vault-lend-secret".into(),
+        "protect-vault-lend-time-field".into(), "protect-vault-lend-time".into(),
+    ];
+    temp_pictures(&mut rt, &lang, "5-lend", &keys.each_ref().map(String::as_str));
+    rt.update(|app, _| app.protect.vault.error = Some(app.text("protect.vault.err.newer_leases").to_string()));
+    temp_pictures(&mut rt, &lang, "5-lend-error", &keys.each_ref().map(String::as_str));
+    rt.update(|app, _| app.protect.vault.error = None);
+    quiet(&mut rt, Certificates, Some(Dialog::Certificate));
+    temp_pictures(&mut rt, &lang, "5-cert", &[
+        "protect-vault-cert", "protect-vault-cert-actions", "protect-vault-cert-for", "protect-vault-cert-name",
+    ]);
+    quiet(&mut rt, Leases, Some(Dialog::Program));
+    temp_pictures(&mut rt, &lang, "5-program", &["protect-vault-program", "protect-vault-program-name", "protect-vault-program-actions"]);
+    let x = "protect-vault-delete";
+    let keys = [x.to_string(), format!("{x}-actions"), format!("{x}-dismiss"), format!("{x}-primary")];
+    quiet(&mut rt, Secrets, Some(Dialog::Delete(key.clone())));
+    temp_pictures(&mut rt, &lang, "6-delete-lent", &keys.each_ref().map(String::as_str));
+
+    let store = rt.state().host.as_ref().unwrap().store.clone();
+    let doc = "machine identities and leases";
+    let old = store.sealed_document(doc).unwrap().unwrap();
+    assert!(store.swap_sealed_document(doc, Some(&old), r#"{"later":1}"#, 1).unwrap());
+    quiet(&mut rt, Secrets, None);
+    let wide = |rt: &mut Runtime<App>| {
+        let opts = weft::script::Options::new("xp", &temp.path().join("none"));
+        if let Err(e) = weft::script::run(rt, "size 1280 800\nsettle\n", &opts) {
+            panic!("{e}");
+        }
+        scene(rt);
+    };
+    wide(&mut rt);
+    assert!(rt.press_key("protect-vault-section:2"));
+    settle(&mut rt);
+    temp_pictures(&mut rt, &lang, "7-unread-leases", &["protect-vault-unread"]);
+    wide(&mut rt);
+    assert!(rt.press_key("protect-vault-section:3"));
+    settle(&mut rt);
+    temp_pictures(&mut rt, &lang, "7-read-certs", &["protect-vault-certs-list"]);
+    quiet(&mut rt, Secrets, Some(Dialog::Delete(key)));
+    temp_pictures(&mut rt, &lang, "8-delete-unknown", &keys.each_ref().map(String::as_str));
+    // As after unlocking: the secrets say that a list beside them does not read.
+    rt.update(|app, _| {
+        let why = app.protect.vault.books.unread().map(|e| e.say(app));
+        app.protect.vault.dialog = None;
+        app.protect.vault.error = why;
+    });
+    temp_pictures(&mut rt, &lang, "9-secrets-banner", &[]);
+}

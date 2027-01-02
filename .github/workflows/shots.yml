@@ -1,0 +1,40 @@
+name: Shots
+on:
+  push:
+    branches: ["shots/**"]
+permissions:
+  contents: read
+concurrency:
+  group: shots
+  cancel-in-progress: true
+jobs:
+  shots:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          workspaces: |
+            . -> target
+      - name: Vault, chat, models and terminal
+        run: |
+          export XP_SHOTS="$PWD/target/shots/states"
+          for l in en vi; do
+            XP_LANG=$l cargo nextest run --locked --profile ci -p penta --bin penta --no-capture --no-fail-fast -E 'test(temp_new_screens) or test(pics_)' || true
+          done
+      - name: Pages of the changed panes
+        if: always()
+        run: |
+          for p in protect blue-crypto workflows graph; do just shots $p || true; done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: shots
+          path: target/shots
+          retention-days: 1

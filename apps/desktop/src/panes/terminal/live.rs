@@ -2102,3 +2102,63 @@ fn a_saved_transcript_holds_what_was_shown_without_escapes_or_secrets() {
     assert_eq!(command["exit_status"], 3);
     assert!(command["output"].as_str().unwrap().starts_with("new "));
 }
+
+#[test]
+fn pics_terminal() {
+    use crate::pics::{go, shot, view};
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    rt.update(|app, act| app.open_pane(act, crate::panes::Pane::Terminal));
+    until(&mut rt, "a shell", |app| !app.terminal.tabs.is_empty());
+    for _ in 0..50 {
+        rt.run_proxied();
+        thread::sleep(Duration::from_millis(20));
+    }
+    for (w, h, dark, vi, name) in [
+        (1280, 800, true, false, "1280-dark-en"),
+        (480, 820, false, true, "480-light-vi"),
+    ] {
+        view(&mut rt, w, h, dark, vi);
+        go(&mut rt, "press terminal-toolbar-more\ntick 400");
+        shot(&mut rt, &format!("term-more-{name}"));
+        let at = if w == 480 { "find" } else { "0" };
+        if at == "0" {
+            go(&mut rt, "press terminal-toolbar-more:menu:0");
+        } else {
+            go(&mut rt, "key Escape\ntick 100");
+            rt.update(|app, _| {
+                super::transcript::save(app, super::transcript::Format::Json);
+            });
+        }
+        let before = rt.state().shell.notes.len();
+        until(&mut rt, "the toast", |app| {
+            app.shell.notes.len() > before || !app.toasts.shown().is_empty()
+        });
+        shot(&mut rt, &format!("term-toast-{name}"));
+    }
+}
+
+#[test]
+fn pics_m_terminal() {
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    rt.update(|app, act| app.open_pane(act, crate::panes::Pane::Terminal));
+    until(&mut rt, "a shell", |app| !app.terminal.tabs.is_empty());
+    for _ in 0..50 {
+        rt.run_proxied();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let open = "press terminal-toolbar-more\ntick 400";
+    let item = format!("{open}\nhover terminal-toolbar-more:menu:1\ntick 300");
+    let shut = "key Escape\ntick 300";
+    crate::pics::matrix(
+        &mut rt,
+        "term",
+        &[
+            ("0rest", "", ""),
+            ("1hover", "hover terminal-toolbar-more\ntick 900", ""),
+            ("2open", open, shut),
+            ("3item", &item, shut),
+        ],
+    );
+}

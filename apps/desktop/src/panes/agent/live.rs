@@ -20,12 +20,12 @@ use super::model::{AgentEntry, AgentTaskState, FinishReason};
 use super::settings::{AcpAgentConfig, AgentSettings, LlmKind, LlmProvider, save_settings_in};
 use crate::App;
 
-type Bodies = Arc<Mutex<Vec<String>>>;
+pub(super) type Bodies = Arc<Mutex<Vec<String>>>;
 
 const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
 
 /// A server that answers every POST with one assistant message and keeps each request's body.
-fn provider() -> (SocketAddr, Bodies) {
+pub(super) fn provider() -> (SocketAddr, Bodies) {
     provider_with(false)
 }
 
@@ -1012,7 +1012,7 @@ fn the_words_sent_to_an_external_agent_carry_no_credential() {
 }
 
 /// History holding one request that carries a login, and its id.
-fn recorded(rt: &Runtime<App>) -> i64 {
+pub(super) fn recorded(rt: &Runtime<App>) -> i64 {
     let store = rt.state().host.as_ref().unwrap().store.clone();
     let mut headers = domain::HeaderList::new();
     headers.push("Host", "shop.test");

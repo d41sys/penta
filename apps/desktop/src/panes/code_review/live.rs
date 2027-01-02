@@ -573,3 +573,52 @@ fn a_hostile_report_cannot_dismiss_or_overwrite_a_built_in_finding() {
         "the report's result is its own finding"
     );
 }
+
+#[test]
+fn pics_review() {
+    use crate::panes::agent::settings::{AgentSettings, LlmKind, LlmProvider, save_settings};
+    use crate::pics::{shot, view};
+    let mut w = window(|repo| {
+        write_repo(repo);
+    });
+    let set = |w: &Window, model: &str, when_it_fails: &str| {
+        let provider = |id: &str, model: &str, fallback| LlmProvider {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: LlmKind::Openai,
+            base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            model: model.into(),
+            fallback,
+        };
+        let settings = AgentSettings {
+            providers: vec![
+                provider("p", model, false),
+                provider("q", when_it_fails, true),
+            ],
+            default_provider: "p".into(),
+            ..AgentSettings::default()
+        };
+        let host = w.rt.state().host.as_ref().unwrap();
+        save_settings(host, settings, Default::default()).unwrap();
+    };
+    set(&w, "model-a", "model-x");
+    w.open_and_scan();
+    w.rt.update(|app, act| scan::open_file(app, act, "util.py".to_string(), None));
+    w.until("read", |r| r.viewer.load == state::Load::Ready);
+    w.rt.update(|app, _| {
+        app.code_review.review.viewer.selection = Some((7, 9));
+        agent::open(app);
+    });
+    w.until("prepared", |r| r.agent.preview.is_some());
+    for (w_, h, dark, vi, name) in [
+        (1280, 800, false, true, "review-1280-light-vi"),
+        (480, 820, true, true, "review-480-dark-vi"),
+    ] {
+        view(&mut w.rt, w_, h, dark, vi);
+        shot(&mut w.rt, name);
+    }
+    set(&w, "model-b", "model-y");
+    w.rt.update(|app, _| agent::send(app));
+    w.until("an answer", |r| !r.agent.running && !r.agent.preparing);
+    shot(&mut w.rt, "review-changed-480-dark-vi");
+}

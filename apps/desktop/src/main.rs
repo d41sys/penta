@@ -4,6 +4,8 @@
 #[cfg(test)]
 #[path = "../../../crates/policy/tests/it/alone.rs"]
 mod alone;
+#[cfg(test)]
+mod pics;
 mod backend;
 mod crash_notice;
 mod host;
