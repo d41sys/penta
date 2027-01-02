@@ -49,6 +49,10 @@ pub(crate) fn status_of(
             }
         }
         Which::Response => {
+            // First, so it shows in the narrowest strip: no server said this.
+            if r.state_reason.starts_with(domain::ANSWERED_REASON) {
+                facts.push(cx.text("history.note.answered").to_string());
+            }
             facts.push(format_duration(timing.duration_ms));
             facts.push(r.http_version.clone());
             facts.push(format_bytes(timing.response_length));
