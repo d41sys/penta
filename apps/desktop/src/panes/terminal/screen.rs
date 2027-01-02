@@ -131,11 +131,17 @@ impl Parted {
 }
 
 /// Which of the `parted` rows still go on in the next one, and the rows to leave out because of
-/// the others: those at their place when they may still be one line, and every row that has the
-/// text of one half, wherever it is now. `first` is the number of `rows[0]`.
-fn settle(parted: &[Parted], rows: &[Arc<HRow>], first: u64) -> (Vec<u64>, Vec<Range<u64>>) {
+/// the others: those at their place when they may still be one line, and the rows that have the
+/// text of one half, at most `height` rows away: a program moves rows only within the screen.
+/// `first` is the number of `rows[0]`.
+fn settle(
+    parted: &[Parted],
+    rows: &[Arc<HRow>],
+    first: u64,
+    height: u16,
+) -> (Vec<u64>, Vec<Range<u64>>) {
     let (mut joined, mut out) = (Vec::new(), Vec::new());
-    let mut changed = Vec::new();
+    let height = u64::from(height);
     for p in parted {
         let at = p.row.checked_sub(first).map(|i| i as usize);
         let row = |after: usize| at.and_then(|i| rows.get(i + after));
@@ -146,16 +152,13 @@ fn settle(parted: &[Parted], rows: &[Arc<HRow>], first: u64) -> (Vec<u64>, Vec<R
         if row(1).is_some_and(|next| next.wide.first() == Some(&0)) {
             out.push(p.row..p.row + 2);
         }
-        changed.push(p);
-    }
-    if !changed.is_empty() {
-        for (row, abs) in rows.iter().zip(first..) {
+        let from = p.row.saturating_sub(height).max(first);
+        let near = rows.iter().zip(first..).skip((from - first) as usize);
+        for (row, abs) in near.take_while(|(_, abs)| *abs <= p.row + 1 + height) {
             let text = line_text(&row.line);
-            let half = |p: &&Parted| {
-                !p.before.is_empty() && text == p.before
-                    || !p.after.is_empty() && text.starts_with(&p.after)
-            };
-            if changed.iter().any(half) {
+            if !p.before.is_empty() && text == p.before
+                || !p.after.is_empty() && text.starts_with(&p.after)
+            {
                 out.push(abs..abs + 1);
             }
         }
@@ -352,7 +355,8 @@ pub(super) struct Screen {
     /// a line whose start is gone.
     cut: bool,
     /// Rows the emulator may have cut, or whose wrap mark it may have dropped, as it resized
-    /// them under a full-screen program: where a line ends is not known there.
+    /// them under a full-screen program: where a line ends is not known there. They are known by
+    /// their numbers only: a program that inserts or deletes rows later moves them out of these.
     torn: Vec<Range<u64>>,
     /// The halves of lines that only their text tells, in the order of their rows.
     parted: Vec<Parted>,
@@ -582,6 +586,7 @@ impl Screen {
             if cols != old_cols
                 || self.uneven
                 || !self.torn.is_empty()
+                || !self.parted.is_empty()
                 || drops_text
                 || shifts(taller)
             {
@@ -620,7 +625,7 @@ impl Screen {
             },
         );
         parser.process(modes.as_bytes());
-        let (joined, moved) = settle(&self.parted, &phys, first);
+        let (joined, moved) = settle(&self.parted, &phys, first, old_rows);
         self.torn.extend(moved);
         let mut starts: Vec<Start> = Vec::new();
         let mut parted = Vec::new();
@@ -796,10 +801,9 @@ impl Screen {
             self.torn.push(from..to);
         }
         self.torn.retain(|t| t.start < t.end && t.end > self.gone);
-        // One that was moved can outlive its place. Not for ever: no row outlives the
-        // scrollback by much.
-        let kept = (self.cap + usize::from(self.size().1)) as u64;
-        self.parted.retain(|p| p.row + kept >= self.gone);
+        // A half that was moved down can outlive its place, by no more than `settle` looks for.
+        let height = u64::from(self.size().1);
+        self.parted.retain(|p| p.row + 1 + height >= self.gone);
     }
 
     /// The emulator's scrollback rows `from..len` (`len` is its length), read by scrolling its
@@ -896,7 +900,7 @@ impl Screen {
     /// The rows of the scrollback and the screen, as they are now.
     pub fn rows(&self) -> Rows {
         let held = self.held_rows();
-        let (parted, moved) = settle(&self.parted, &held, self.gone);
+        let (parted, moved) = settle(&self.parted, &held, self.gone, self.size().1);
         let mut torn = self.torn.clone();
         torn.extend(moved);
         let mut rows = Rows {
@@ -1261,6 +1265,12 @@ mod tests {
                 assert!(held.resized());
             }
         }
+        // A later line that starts like a half is not one.
+        let mut s = Screen::new(20, 6, 100);
+        s.feed(line.as_bytes());
+        s.resize(30, 6);
+        s.feed("\x1b[H\x1b[L\x1b[6;1H\r\n\r\n\r\n\r\n\r\n\r\n秘密の鍵xyz again".as_bytes());
+        assert!(s.rows().text(0..u64::MAX).ends_with("秘密の鍵xyz again\n"));
         // Typing on does not move it.
         let mut s = Screen::new(20, 6, 100);
         s.feed(line.as_bytes());

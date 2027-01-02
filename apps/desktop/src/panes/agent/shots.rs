@@ -340,7 +340,7 @@ fn a_model_set_for_plans_in_settings_is_the_one_a_plan_chat_names() {
         "key k cmd\ntick 100\nsettle\ntype Agent\ntick 100\nkey Enter\ntick 300\nsettle\n\
          press agent-reply-2-4-fork\ntick 100\npress agent-mode\ntick 100\npress agent-mode:menu:1\n\
          a11y on\ntick 300\nsettle\nexpect agent-model disabled = true\n\
-         expect agent-model tooltip = model-b answers in Plan mode. Change it in Settings › Agents, under “Plans and code review”.\n",
+         expect agent-model tooltip = model-b (Fake p-b) answers in Plan mode. Change it in Settings › Agents, under “Plans and code review”.\n",
     );
     pictures_at(&mut rt, "forked-plan", sizes);
     let fork = rt.state().agent.autonomous.selected_id.unwrap();
