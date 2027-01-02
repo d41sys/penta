@@ -1,11 +1,19 @@
 //! The request template of Intruder: the raw HTTP request with its `§markers§`.
 
-use proxy::IntruderMode;
+use std::ops::Range;
+use std::sync::Arc;
+
+use proxy::{IntruderMode, Refused, ReplayRequest, first_request};
 use weft::kit::Tone;
 use weft::{Cx, El};
 
-use super::{auto_markers, clear_markers, insert_marker_in_template, recompute_preview};
+use super::{
+    State, attack_and_bases, auto_markers, check_tags, clear_markers, insert_marker_in_template,
+    recompute_preview,
+};
 use crate::App;
+use crate::panes::editor::{self, tags};
+use crate::panes::repeater::wire::wire_head;
 use ui::{self, Kind};
 
 pub(super) fn set_mode(app: &mut App, mode: IntruderMode) {
@@ -14,8 +22,23 @@ pub(super) fn set_mode(app: &mut App, mode: IntruderMode) {
     recompute_preview(app);
 }
 
-fn add_marker(app: &mut App) {
-    app.intruder.raw = insert_marker_in_template(&app.intruder.raw);
+/// Whether the positions of `marked` cut through a tag of the template, which then could not
+/// run. Said in a toast.
+fn cuts_tag(app: &mut App, marked: &str) -> bool {
+    let s = &app.intruder;
+    let cuts = s.tags && check_tags(marked).is_err() && check_tags(&s.raw).is_ok();
+    if cuts {
+        app.toast(Tone::Warning, app.text("intruder.toast.cuts_tag"));
+    }
+    cuts
+}
+
+pub(super) fn add_marker(app: &mut App) {
+    let marked = insert_marker_in_template(&app.intruder.raw);
+    if cuts_tag(app, &marked) {
+        return;
+    }
+    app.intruder.raw = marked;
     app.intruder.marker_note = None;
     recompute_preview(app);
 }
@@ -44,6 +67,9 @@ pub(super) fn auto_mark(app: &mut App) {
         }
         return;
     }
+    if cuts_tag(app, &marked) {
+        return;
+    }
     app.intruder.raw = marked;
     app.intruder.marker_note = Some(app.plural("intruder.marked", found as f64, &[("n", &found)]));
     recompute_preview(app);
@@ -53,6 +79,82 @@ fn clear(app: &mut App) {
     app.intruder.raw = clear_markers(&app.intruder.raw);
     app.intruder.marker_note = None;
     recompute_preview(app);
+}
+
+fn set_tags(app: &mut App, on: bool) {
+    app.intruder.tags = on;
+    recompute_preview(app);
+}
+
+/// Show the attack's first request as it is sent, before any is.
+fn preview(app: &mut App) {
+    app.tag_preview = Some(tags::Preview {
+        title: "tags.preview.attack",
+        shown: first_shown(app),
+    });
+}
+
+fn first_shown(app: &App) -> Result<tags::Shown, String> {
+    let (attack, _) =
+        attack_and_bases(&app.intruder).map_err(|e| e.say(|key, args| app.format(key, args)))?;
+    let request = first_request(&attack).map_err(|e| match e {
+        Refused::Tag(error) => tags::say_in_part(&error),
+        Refused::Other(why) => why,
+    })?;
+    let mut sent = ReplayRequest {
+        method: request.method,
+        url: request.url,
+        headers: request.headers,
+        body: request.body,
+    };
+    let framed =
+        sent.headers.contains("content-length") || sent.headers.contains("transfer-encoding");
+    if !framed && !sent.body.is_empty() {
+        let length = sent.body.len().to_string();
+        sent.headers.push("Content-Length", length);
+    }
+    let head = wire_head(&sent);
+    let varies = app.intruder.tags && check_tags(&app.intruder.raw).is_ok_and(|varies| varies);
+    Ok(tags::Shown::of(&head, &sent.body, varies))
+}
+
+const FIELD: &str = "intruder-template-code:area";
+
+/// What a tag goes round: a position that is selected without its `§`s is taken with them, so
+/// that its payload ends up inside the tag and not the tag inside the position.
+fn whole_position(text: &str, range: Range<usize>) -> Range<usize> {
+    let (before, after) = (&text[..range.start], &text[range.end..]);
+    let inside =
+        before.ends_with('§') && after.starts_with('§') && before.matches('§').count() % 2 == 1;
+    match inside {
+        true => range.start - '§'.len_utf8()..range.end + '§'.len_utf8(),
+        false => range,
+    }
+}
+
+fn template_tags(app: &App, cx: &Cx, s: &State) -> El<App> {
+    tags::dropdown(app, cx, "intruder-tags", || {
+        let apply: editor::OnText = Arc::new(|app: &mut App, _, next: String| {
+            app.intruder.raw = next;
+            app.intruder.marker_note = None;
+            recompute_preview(app);
+        });
+        let current: editor::decoded::Current =
+            Arc::new(|app: &App| Some(app.intruder.raw.as_str()));
+        tags::menu(
+            cx,
+            tags::Tool {
+                field: FIELD,
+                text: s.raw.as_str().into(),
+                on: s.tags,
+                exact_from: None,
+                round: whole_position,
+                switch: set_tags,
+                preview,
+            },
+            (&apply, &current),
+        )
+    })
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -65,17 +167,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .tooltip(tip)
     };
     let marker_hint = cx.text("intruder.marker.hint");
-    // What the template needs to say sits in its strip, so the editor never moves.
-    let status = s
-        .marker_note
-        .as_deref()
-        .map(|note| (note.to_string(), Tone::Neutral));
     let strip = ui::part::title_strip(
         t,
         "intruder-template-strip",
         Some("Request"),
         None,
-        status,
+        None,
         [
             marker_button(
                 "intruder-add-marker",
@@ -95,6 +192,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 cx.text("intruder.marker.clear_tip"),
                 clear,
             ),
+            template_tags(app, cx, s),
         ],
     );
     // The request panel every tool shows: one strip over plain monospace text (`editor::pair`).
@@ -118,4 +216,23 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .build(t)
         .w_full()
         .h_full()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_is_wrapped_with_its_marks() {
+        let text = "a=§1§&b=§2§";
+        let wrap = |what: &str| {
+            let at = text.find(what).unwrap();
+            text[whole_position(text, at..at + what.len())].to_string()
+        };
+        assert_eq!(wrap("2"), "§2§");
+        assert_eq!(wrap("a"), "a");
+        // Between two positions is not a position.
+        assert_eq!(wrap("&b="), "&b=");
+    }
 }

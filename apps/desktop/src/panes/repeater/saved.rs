@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::groups::TabGroup;
 use super::wire::{HeldBody, body_text_unedited, draft_from_request};
 use super::{Hop, MAX_SENDS, Restored, Sent, Tab};
-use crate::http_text::parse_request;
+use crate::http_text::head_and_body;
 
 /// The format [`serialize`] writes.
 const VERSION: u64 = 3;
@@ -28,6 +28,7 @@ pub struct SavedTab {
     pub name: String,
     pub target: String,
     pub raw: String,
+    pub tags: bool,
     pub held: Option<HeldBody>,
     pub redirect: RedirectMode,
     pub redirect_cookies: bool,
@@ -55,8 +56,7 @@ fn saved_held(raw: &str, held: Option<&HeldBody>) -> Option<Value> {
     if held.bytes.len().div_ceil(3) * 4 > HELD_BODY_SAVE_CAP {
         return None;
     }
-    let body = parse_request(raw).ok()?.body;
-    body_text_unedited(&body, &held.text)
+    body_text_unedited(head_and_body(raw).1, &held.text)
         .then(|| json!({ "text": held.text, "b64": encode_body_b64(&held.bytes) }))
 }
 
@@ -132,6 +132,9 @@ fn tab_json(tab: &Tab) -> Value {
             e.insert("sentAt".into(), json!(sent.sent_at_ms));
             e.insert("target".into(), json!(sent.target));
             e.insert("raw".into(), json!(sent.raw));
+            if sent.tags {
+                e.insert("tags".into(), json!(true));
+            }
             e.insert("stop".into(), json!(stop_name(sent.stop)));
             e.insert("error".into(), json!(sent.error));
             e.insert("hops".into(), Value::Array(hops));
@@ -144,6 +147,9 @@ fn tab_json(tab: &Tab) -> Value {
     t.insert("name".into(), json!(tab.name));
     t.insert("target".into(), json!(tab.target));
     t.insert("raw".into(), json!(tab.text));
+    if tab.tags {
+        t.insert("tags".into(), json!(true));
+    }
     if let Some(held) = saved_held(&tab.text, tab.held.as_ref()) {
         t.insert("heldBody".into(), held);
     }
@@ -214,6 +220,7 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
         name,
         target,
         raw,
+        tags: row.get("tags") == Some(&Value::Bool(true)),
         held,
         redirect,
         redirect_cookies: row.get("processCookies") != Some(&Value::Bool(false)),
@@ -267,6 +274,7 @@ fn read_send(value: &Value) -> Option<Sent> {
         sent_at_ms: row.get("sentAt").and_then(Value::as_f64)? as i64,
         target: str_of(row, "target")?.to_string(),
         raw: str_of(row, "raw")?.to_string(),
+        tags: row.get("tags") == Some(&Value::Bool(true)),
         hops: row
             .get("hops")?
             .as_array()?
@@ -354,6 +362,7 @@ mod tests {
         let mut tab = Tab::new(saved.id, saved.name);
         tab.target = saved.target;
         tab.text = saved.raw;
+        tab.tags = saved.tags;
         tab.held = saved.held;
         tab.redirect = saved.redirect;
         tab.redirect_cookies = saved.redirect_cookies;
@@ -423,6 +432,8 @@ mod tests {
         tabs[1].unpack = false;
         tabs[1].reuse_connection = false;
         tabs[1].race_http1 = true;
+        tabs[1].tags = true;
+        tabs[1].sends[0].tags = true;
         Arc::make_mut(&mut tabs[1].sends[1].hops[0]).reused = Some(true);
         let groups = vec![TabGroup {
             id: "grp-1".into(),
@@ -438,6 +449,8 @@ mod tests {
         assert!(!login.redirect_cookies && !login.unpack);
         assert!(!login.reuse_connection && again.tabs[0].reuse_connection);
         assert!(login.race_http1 && !again.tabs[0].race_http1);
+        assert!(login.tags && !again.tabs[0].tags);
+        assert!(login.sends[0].tags && !login.sends[1].tags);
         let hops = &login.sends[1].hops;
         assert_eq!((hops[0].reused, hops[1].reused), (Some(true), None));
         let junk = deserialize(
