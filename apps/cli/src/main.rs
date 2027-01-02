@@ -4,6 +4,7 @@
 #[macro_use]
 mod out;
 
+mod ai_test_cmd;
 mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
@@ -223,6 +224,9 @@ enum Commands {
         #[command(subcommand)]
         action: script_cmd::ScriptAction,
     },
+    /// Attack the chatbot behind a recorded request: how often each attack works, beside a
+    /// control. Exits with 1 when a check could not be tested.
+    AiTest(ai_test_cmd::AiTestArgs),
     /// Rules that refuse hosts and addresses inside the scope.
     HostRule {
         #[command(subcommand)]
@@ -545,6 +549,9 @@ struct AgentArgs {
     base_url: String,
     #[arg(long, default_value = "llama3.1")]
     model: String,
+    /// Model of the same provider that shortens a long run's history (default: `--model`).
+    #[arg(long, conflicts_with = "replay_session")]
+    small_model: Option<String>,
     #[arg(long)]
     api_key_env: Option<String>,
     /// Session the run's turns are recorded under; each run gets a new one by default.
@@ -3457,6 +3464,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         Commands::Hook { action } => action.writes().map(Existing),
         Commands::Script { action } => Some(Existing(action.workspace())),
         Commands::Scope { action } => action.writes().map(Existing),
+        Commands::AiTest(args) => Some(Existing(&args.workspace)),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3763,6 +3771,7 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Retest { .. }
         | Commands::Agent(_)
         | Commands::Script { .. }
+        | Commands::AiTest(_)
         | Commands::Ingest { .. }
         | Commands::ImportApi { .. }
         // A lease or a secret is revoked while the proxy that fills it in runs. What is changed
@@ -4036,6 +4045,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Hook { action } => traffic_cmd::hook(action),
         Commands::Script { action } => script_cmd::run(action).await,
+        Commands::AiTest(args) => ai_test_cmd::run(args).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
         Commands::Scope { action } => scope_cmd::run(action),
@@ -4515,6 +4525,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             provider,
             base_url,
             model,
+            small_model,
             api_key_env,
             session_id,
             replay_session,
@@ -4537,7 +4548,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             });
             eprintln!("Session: {sid}");
             let mut cfg = AutonomousConfig::new(sid);
-            let options = AutonomousRunOptions {
+            let mut options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
                 pacer: Some(traffic_cmd::controls(&store, &bus, &layout.root)?.1),
                 controls: Some(traffic_cmd::unpaced(&store, &bus, &layout.root)),
@@ -4570,17 +4581,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     _ => LlmProviderKind::OpenAiCompatible,
                 };
                 let api_key = api_key_env.and_then(|env_name| std::env::var(env_name).ok());
-                let backend = HttpLlmBackend::new(
-                    ModelProfile {
-                        id: "cli".to_string(),
-                        provider: kind,
-                        base_url,
-                        model,
-                        limits_override: None,
-                    },
-                    api_key,
-                    agent::ModelGate::for_workspace(&store, "agent", cfg.session_id.clone()),
-                );
+                let gate = agent::ModelGate::for_workspace(&store, "agent", cfg.session_id.clone());
+                let backend = |model| {
+                    HttpLlmBackend::new(
+                        ModelProfile {
+                            id: "cli".to_string(),
+                            provider: kind,
+                            base_url: base_url.clone(),
+                            model,
+                            limits_override: None,
+                        },
+                        api_key.clone(),
+                        gate.clone(),
+                    )
+                };
+                options.small_backend =
+                    small_model.map(|model| Arc::new(backend(model)) as Arc<dyn agent::LlmBackend>);
+                let backend = backend(model);
                 run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
                     .await
                     .map_err(|e| e.to_string())?
@@ -5515,6 +5532,7 @@ fn stoppable(command: &Commands) -> Stoppable {
         | Commands::Proxy { .. }
         // Its run is work of its own, which ends at a stop and says what it had done.
         | Commands::Script { .. }
+        | Commands::AiTest(_)
         | Commands::Lab {
             action: LabCommands::Start { .. },
         } => Stoppable::Itself,

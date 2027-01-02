@@ -4,6 +4,7 @@
 //! it. Every request written to History is searched for the ids handed out: who sent a payload,
 //! and when, is known however late the callback comes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -77,8 +78,8 @@ pub(super) fn tie_callbacks(tx: &Connection) -> Result<(), StoreError> {
             tx.prepare("SELECT id, token, path, headers_json, body_preview FROM oast_callbacks")?;
         let mut rows = callbacks.query([])?;
         while let Some(row) = rows.next()? {
-            let (token, path): (String, String) = (row.get(1)?, row.get(2)?);
-            let (headers, body): (String, String) = (row.get(3)?, row.get(4)?);
+            let (token, path) = (lossy(row, 1)?, lossy(row, 2)?);
+            let (headers, body) = (lossy(row, 3)?, lossy(row, 4)?);
             let texts = [&*token, &*path, &*headers, &*body];
             if let Some(id) = payload_in(&known, texts, &mut handed_out)? {
                 let caused = is_caused(&id, &token, &path);
@@ -334,16 +335,22 @@ pub struct OastHit {
 const CALLBACK_COLUMNS: &str = "id, token, label, method, path, headers_json, body_preview, \
                                 remote_addr, timestamp_ms";
 
+/// The text of a callback's column. What the caller sent need not be UTF-8, and one such row must
+/// not keep the others from being read.
+fn lossy<'r>(row: &'r rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Cow<'r, str>> {
+    Ok(String::from_utf8_lossy(row.get_ref(at)?.as_bytes()?))
+}
+
 fn callback_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<OastCallbackRecord> {
     Ok(OastCallbackRecord {
         id: row.get(0)?,
-        token: row.get(1)?,
-        label: row.get(2)?,
-        method: row.get(3)?,
-        path: row.get(4)?,
-        headers_json: row.get(5)?,
-        body_preview: row.get(6)?,
-        remote_addr: row.get(7)?,
+        token: lossy(row, 1)?.into_owned(),
+        label: lossy(row, 2)?.into_owned(),
+        method: lossy(row, 3)?.into_owned(),
+        path: lossy(row, 4)?.into_owned(),
+        headers_json: lossy(row, 5)?.into_owned(),
+        body_preview: lossy(row, 6)?.into_owned(),
+        remote_addr: lossy(row, 7)?.into_owned(),
         timestamp_ms: row.get(8)?,
     })
 }
@@ -964,6 +971,31 @@ mod tests {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         assert_eq!(tied, rows.map(|(_, id, caused)| (id.to_string(), caused)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_callback_that_is_not_utf8_does_not_stop_the_migration() -> TestResult {
+        let named = format!("/cb/{FIRST}");
+        let mut conn = old(&[FIRST.to_string()], &[["x", &named, "[]", ""]; 2])?;
+        conn.execute(
+            "UPDATE oast_callbacks SET token = CAST(x'FF41' AS TEXT), body_preview = x'80' WHERE id = 1",
+            [],
+        )?;
+        migrate(&mut conn, |name| name == MIGRATION_0046_NAME)?;
+        let tied: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM oast_callbacks WHERE payload_id = ?1 AND caused = 1",
+            [FIRST],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tied, 2);
+        let columns = CALLBACK_COLUMNS;
+        let read = conn.query_row(
+            &format!("SELECT {columns} FROM oast_callbacks WHERE id = 1"),
+            [],
+            callback_of,
+        )?;
+        assert_eq!((&*read.token, &*read.path), ("\u{fffd}A", &*named));
         Ok(())
     }
 

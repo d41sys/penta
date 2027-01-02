@@ -1,10 +1,11 @@
 //! The providers a chat can use, as the picker shows them, and what a provider's failure
 //! means in words that say what to do.
 
-use agent::LlmProviderKind;
+use agent::{LlmProviderKind, ModelRole, ModelRoleRouting};
 use weft::Strings;
 
-use super::model::Backend;
+use super::autonomous::{FALLBACK_MODEL, FALLBACK_URL};
+use super::model::{Backend, Setup};
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
 
 /// A linked provider: what the picker lists and what a request needs to be counted.
@@ -27,20 +28,29 @@ impl ProviderView {
     }
 }
 
+/// Where a model is asked: the endpoint and the model's name. What a person was told about the
+/// model that answers is compared with it before anything is sent, because another Penta can
+/// change the settings meanwhile.
+pub(crate) type Endpoint = (String, String);
+
 /// The agent settings as the chat reads them: loaded once, refreshed by Reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Linked {
     pub loaded: bool,
+    /// The last read failed.
+    pub failed: bool,
     pub providers: Vec<ProviderView>,
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub detected: Vec<DetectedAgent>,
+    pub roles: ModelRoleRouting,
 }
 
 impl Linked {
     pub fn from_view(view: &AgentSettingsView) -> Self {
         Self {
             loaded: true,
+            failed: false,
             providers: view
                 .settings
                 .providers
@@ -58,7 +68,17 @@ impl Linked {
             default_provider: view.settings.default_provider.clone(),
             acp_agents: view.settings.acp_agents.clone(),
             detected: view.detected.clone(),
+            roles: view.settings.roles.clone(),
         }
+    }
+
+    /// Where a send to `first` goes as the window knows it, or to the model used when none is
+    /// linked; `None` while the settings are not read.
+    pub fn endpoint(&self, first: Option<&ProviderView>) -> Option<Endpoint> {
+        let (url, model) = first.map_or((FALLBACK_URL, FALLBACK_MODEL), |p| {
+            (p.base_url.as_str(), p.model.as_str())
+        });
+        self.loaded.then(|| (url.to_string(), model.to_string()))
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderView> {
@@ -74,6 +94,24 @@ impl Linked {
                 .provider(&self.default_provider)
                 .or_else(|| self.providers.first()),
         }
+    }
+
+    /// The provider set for `role`, when it is not the chat's own.
+    pub fn role_provider(&self, role: ModelRole) -> Option<&ProviderView> {
+        self.roles.get(role).and_then(|id| self.provider(id))
+    }
+
+    /// The provider that answers in a chat set up as `setup` because of its mode, whatever model
+    /// the chat has.
+    pub fn mode_provider(&self, setup: &Setup) -> Option<&ProviderView> {
+        let role = setup.mode.run_mode().model_role()?;
+        self.role_provider(role)
+    }
+
+    /// The provider that answers in a chat set up as `setup`; `None` for an external agent's.
+    pub fn answering(&self, setup: &Setup) -> Option<&ProviderView> {
+        self.mode_provider(setup)
+            .or_else(|| self.provider_for(setup.backend.as_ref()))
     }
 
     pub fn acp_agent(&self, id: &str) -> Option<&AcpAgentConfig> {

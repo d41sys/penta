@@ -154,7 +154,7 @@ pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
 
 fn validate_header(name: &str, value: &str) -> Result<(), String> {
     validate_custom_header_name(name).map_err(|e| e.to_string())?;
-    HeaderValue::from_str(value)
+    HeaderValue::from_bytes(value.as_bytes())
         .map(|_| ())
         .map_err(|_| format!("header '{name}' has a value that is not allowed in HTTP"))
 }

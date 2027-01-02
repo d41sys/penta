@@ -113,7 +113,8 @@ fn outlet() -> (Outlet, Streamed) {
 fn answer(status: StatusCode, headers: &HeaderList, body: ProxyBody) -> Response<ProxyBody> {
     let mut answer = Response::builder().status(status);
     for (name, value) in headers.iter() {
-        answer = answer.header(name, value);
+        // As bytes: of text, `http` takes ASCII only.
+        answer = answer.header(name, value.as_bytes());
     }
     answer.body(body).unwrap_or_else(|_| {
         let mut failed = Response::new(full("response build failed"));
