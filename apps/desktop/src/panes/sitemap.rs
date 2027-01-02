@@ -407,9 +407,24 @@ pub fn node_url(scheme: &str, host_port: &str, path: &str) -> String {
     format!("{}{path}", origin_label(scheme, host_port))
 }
 
+/// The tree's depth: a path with more segments keeps the rest in its last node. A page can ask
+/// for a path of tens of thousands, and every node holds its whole path.
+const MAX_PATH_DEPTH: usize = 32;
+
 fn path_segments(path: &str) -> Vec<&str> {
-    let base = path.split(['?', '#']).next().unwrap_or(path);
-    base.split('/').filter(|s| !s.is_empty()).collect()
+    let mut rest = path.split(['?', '#']).next().unwrap_or(path);
+    rest = rest.trim_start_matches('/');
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        if segments.len() + 1 == MAX_PATH_DEPTH {
+            segments.push(rest.trim_end_matches('/'));
+            break;
+        }
+        let (segment, after) = rest.split_once('/').unwrap_or((rest, ""));
+        segments.push(segment);
+        rest = after.trim_start_matches('/');
+    }
+    segments
 }
 
 fn row_matches(row: &SiteMapRow, needle: &str) -> bool {
@@ -2257,6 +2272,27 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 mod tests {
     use super::*;
     use domain::TrafficRecord;
+
+    #[test]
+    fn a_very_deep_path_makes_a_shallow_tree() {
+        let deep = row(
+            1,
+            1,
+            ("https", "t.test:443", &"/a".repeat(30_000)),
+            200,
+            true,
+            0,
+        );
+        let tree = build_site_map(&[deep], &MapFilter::default());
+        let mut node = &tree[0];
+        let mut depth = 0;
+        while let Some(child) = node.children.first() {
+            node = child;
+            depth += 1;
+        }
+        assert_eq!(depth, MAX_PATH_DEPTH);
+        assert_eq!(node.request_count, 1);
+    }
 
     #[test]
     fn a_folder_of_a_hundred_thousand_paths_builds_at_once() {
