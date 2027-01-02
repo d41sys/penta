@@ -661,7 +661,7 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
     }
     let cols = [
         Col::fill(cx.text("protect.vault.secret"), 120.0),
-        Col::text(cx.text("protect.vault.program"), 140.0).drops(2),
+        Col::fill(cx.text("protect.vault.program"), 140.0).drops(2),
         Col::text(cx.text("protect.vault.ends"), 136.0).drops(1),
         Col::text(cx.text("ui.state"), 112.0),
         Col::text("", action_w(cx)),
@@ -797,8 +797,8 @@ fn text_field(
 /// `mi_` and 8 of a client id's 16 digits.
 const SHORT_ID_CHARS: usize = 11;
 
-/// As wide as a dialog's fields, so that a long name is read whole.
-const CHOICE_W: f32 = 320.0;
+/// More than a dialog's fields have, so that a choice is as wide as they are.
+const CHOICE_W: f32 = 420.0;
 
 fn choice(
     cx: &Cx,
@@ -863,7 +863,7 @@ pub(super) fn program_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
         cx.text("protect.vault.eg_program"),
         |d, v| d.name = v,
     ))
-    .field(dialog_error(cx, st))
+    .notice(dialog_error(cx, st))
     .focus("protect-vault-program-name:input")
     .primary_enabled(!st.busy && !d.name.trim().is_empty())
     .primary(
@@ -906,7 +906,7 @@ pub(super) fn lend_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
             (words_of(cx, TIMES), d.time),
             |d, i| d.time = i,
         ))
-        .field(dialog_error(cx, st))
+        .notice(dialog_error(cx, st))
         .primary_enabled(!st.busy)
         .primary(cx.text("protect.vault.lend_ok"), |s: &mut App, _| lend(s))
         .on_dismiss(|s: &mut App, _| close(s))
@@ -958,7 +958,7 @@ pub(super) fn certificate_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
                 .wrap(true)
                 .max_lines(3),
         )
-        .field(dialog_error(cx, st))
+        .notice(dialog_error(cx, st))
         .focus("protect-vault-cert-name:input")
         .primary_enabled(!st.busy && !d.name.trim().is_empty())
         .primary(
@@ -993,7 +993,7 @@ pub(super) fn ca_file_dialog(cx: &Cx, st: &State, crl: bool) -> Vec<El<App>> {
             (names, st.draft.authority),
             |d, i| d.authority = i,
         ))
-        .field(dialog_error(cx, st))
+        .notice(dialog_error(cx, st))
         .primary_enabled(!st.busy)
         .primary(cx.text("ui.save"), move |s: &mut App, act| {
             pick_ca_file(s, act, crl);
@@ -1011,7 +1011,7 @@ pub(super) fn new_ca_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
     )
     .field(words("protect.vault.ca.new.body"))
     .field(words("protect.vault.ca.new.leaked"))
-    .field(dialog_error(cx, st))
+    .notice(dialog_error(cx, st))
     .primary_enabled(!st.busy)
     .primary(cx.text("protect.vault.ca.new.ok"), |s: &mut App, _| {
         new_ca(s)
@@ -1041,7 +1041,7 @@ pub(super) fn end_dialog(cx: &Cx, st: &State, ending: &Ending) -> Vec<El<App>> {
     let ending = ending.clone();
     ui::dialog("protect-vault-end", cx.text(title))
         .field(ui::text::body(cx.theme(), cx.format(body, &[("name", name)])).w_full())
-        .field(dialog_error(cx, st))
+        .notice(dialog_error(cx, st))
         .danger(true)
         .primary_enabled(!st.busy)
         .primary(cx.text("protect.vault.revoke"), move |s: &mut App, _| {

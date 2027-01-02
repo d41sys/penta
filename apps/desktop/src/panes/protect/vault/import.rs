@@ -193,7 +193,7 @@ pub(super) fn dialog(cx: &Cx, st: &Vault) -> Vec<El<App>> {
             .scroll_fields()
             .field(ui::text::body(t, words).color(t.colors.text_muted).w_full())
             .field(col().w_full().gap(space::MD).children(lines))
-            .field(dialog_error(cx, st))
+            .notice(dialog_error(cx, st))
             .primary_enabled(!st.busy && count > 0)
             .primary(
                 cx.plural(
@@ -276,7 +276,7 @@ pub(super) fn dialog(cx: &Cx, st: &Vault) -> Vec<El<App>> {
             true,
             |f, v| f.client_secret = Zeroizing::new(v),
         ))
-        .field(dialog_error(cx, st))
+        .notice(dialog_error(cx, st))
         .focus("protect-vault-import-project:input")
         .primary_enabled(
             !st.busy

@@ -568,15 +568,12 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 /// What the last failed step said, inside the dialog it came from.
-pub(super) fn dialog_error(cx: &Cx, st: &State) -> El<App> {
-    st.error
-        .as_ref()
-        .map(|e| {
-            ui::text::body(cx.theme(), e.as_str())
-                .color(cx.theme().colors.danger)
-                .w_full()
-        })
-        .unwrap_or_else(|| el().h(0.0))
+pub(super) fn dialog_error(cx: &Cx, st: &State) -> Option<El<App>> {
+    st.error.as_ref().map(|e| {
+        ui::text::body(cx.theme(), e.as_str())
+            .color(cx.theme().colors.danger)
+            .w_full()
+    })
 }
 
 /// The dialogs the section has open: Add secret, and the confirmation of a delete.
@@ -645,7 +642,7 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                     |s, v| s.protect.vault.add.value = Zeroizing::new(v),
                     true,
                 ))
-                .field(dialog_error(cx, st))
+                .notice(dialog_error(cx, st))
                 .focus("protect-vault-add-name:input")
                 .primary_enabled(
                     !st.busy && !st.add.name.trim().is_empty() && !st.add.value.is_empty(),
@@ -678,7 +675,7 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 )
                 .w_full(),
             )
-            .field(dialog_error(cx, st))
+            .notice(dialog_error(cx, st))
             .primary_enabled(!st.busy)
             .primary(
                 cx.text("protect.vault.restore.ok"),
