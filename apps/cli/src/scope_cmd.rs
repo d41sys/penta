@@ -286,6 +286,19 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
              this scope does not name."
         }
     );
+    let beside = host::denied_beside(&layout, &store, &signed.spec)?;
+    if !beside.hosts.is_empty() {
+        println!(
+            "Denied here before, and kept denied also where this scope allows them: {}.",
+            printable(&beside.hosts.join(", "))
+        );
+    }
+    if !beside.rules.is_empty() {
+        println!(
+            "The exclude rules of this workspace stay: {}.",
+            beside.rules.len()
+        );
+    }
     let mut question = String::new();
     if known.is_none() {
         question.push_str("Trust this key to sign scopes on this computer? ");
@@ -362,7 +375,10 @@ pub fn run(command: ScopeCommands) -> Result<(), String> {
         ScopeCommands::Remove { workspace } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = crate::open_store(&layout.db_file)?;
-            ask("Keep the hosts of this workspace's signed scope without its dates?")?;
+            ask(
+                "Keep the hosts of this workspace's signed scope without its dates, and without \
+                 its passive-only lock if it has one?",
+            )?;
             println!(
                 "{}",
                 if host::drop_signed_scope(&layout, &store)? {

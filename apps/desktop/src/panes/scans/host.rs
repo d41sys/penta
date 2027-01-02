@@ -241,6 +241,7 @@ impl ScanRegistry {
             current_url: None,
             issue_counts: BTreeMap::new(),
             untested: 0,
+            stopped_by_scope: false,
             error: None,
         };
         let mut guard = self.lock();
@@ -1574,6 +1575,7 @@ pub(crate) async fn run_task_in_registry(
         e.summary.current_url = None;
         e.summary.finished_at_ms = Some(now_ms());
         e.summary.state = e.final_state();
+        e.summary.stopped_by_scope = e.control.stopped_by_scope();
         let final_state = e.summary.state;
         e.log(
             "info",

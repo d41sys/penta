@@ -4,9 +4,10 @@ settle
 expect scope-signed-trust w > 0
 == signed-confirm
 press scope-signed-trust
-tick 100
+tick 500
 settle
 expect scope-signed-take-key w > 0
+expect scope-signed-take-kept w > 0
 == signed-in-force
 press scope-signed-take-primary
 tick 1500

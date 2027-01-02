@@ -40,6 +40,7 @@ use domain::{
     CoverageEntryRecord, EventKind, FindingLane, FindingRetestRecord, MachineEffect,
     PassiveAlertRecord, RetestVerdict, SlaPolicy, TrafficRecord, WorkspaceEvent,
 };
+use policy::stop::Reach;
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Cx, El, Strings, col};
 
@@ -965,12 +966,11 @@ fn retest(app: &mut App, finding_id: String) {
     let ticket = policy::stop::Ticket::now();
     app.spawn(host.findings_retest(finding_id), move |app, _, result| {
         app.findings.retest_busy = false;
-        if !ticket.is_stopped() {
+        let verdict = result.as_ref().ok().map(|(rt, _)| rt.verdict.as_str());
+        if let Some(end) = retest_end(ticket.stopped_by(), verdict) {
             let ended = Ended {
                 job: Job::Retest,
-                end: result
-                    .as_ref()
-                    .map_or(End::Failed, |(rt, _)| retest_end(&rt.verdict)),
+                end,
                 count: None,
             };
             app.job_ended(ended, began.elapsed());
@@ -989,13 +989,20 @@ fn retest(app: &mut App, finding_id: String) {
     });
 }
 
-/// How a retest with this verdict ended.
-fn retest_end(verdict: &str) -> End {
-    match RetestVerdict::parse(verdict) {
-        Ok(RetestVerdict::StillVulnerable | RetestVerdict::Fixed) => End::Finished,
-        Ok(RetestVerdict::AuthFailed | RetestVerdict::ExecutionFailed) => End::Failed,
-        Ok(RetestVerdict::Inconclusive) | Err(_) => End::Incomplete,
-    }
+/// How a retest with this verdict, `None` for none, ended when `stop` was made since it began;
+/// `None` when the person stopped it.
+fn retest_end(stop: Option<Reach>, verdict: Option<&str>) -> Option<End> {
+    let end = match (stop, verdict) {
+        (Some(Reach::Everything), _) => return None,
+        (Some(Reach::Sending), None) => End::Stopped,
+        (None, None) => End::Failed,
+        (_, Some(verdict)) => match RetestVerdict::parse(verdict) {
+            Ok(RetestVerdict::StillVulnerable | RetestVerdict::Fixed) => End::Finished,
+            Ok(RetestVerdict::AuthFailed | RetestVerdict::ExecutionFailed) => End::Failed,
+            Ok(RetestVerdict::Inconclusive) | Err(_) => End::Incomplete,
+        },
+    };
+    Some(end)
 }
 
 /// What a retest is told as: its verdict and what it saw, and, when a person's verdict stayed,
