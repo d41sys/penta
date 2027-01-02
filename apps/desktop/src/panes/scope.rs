@@ -497,6 +497,9 @@ pub fn save(app: &mut App) {
                     // What was sent is now saved; edits typed meanwhile stay in the draft and
                     // keep the Save bar dirty.
                     app.target_scope.saved_as(sent);
+                    // The save's own event finds the draft still dirty when it comes first, and
+                    // the save can change what the page says of the signed scope.
+                    on_lag(app);
                 }
                 Err(e) => app.toast(
                     Tone::Danger,
@@ -1897,6 +1900,7 @@ mod tests {
         let found = |record| Loaded {
             policy: ScopePolicy::new(Vec::new(), Vec::new(), false),
             record_out_of_scope: record,
+            held_problem: None,
         };
 
         let before = reading(rt.state());

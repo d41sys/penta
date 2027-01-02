@@ -92,7 +92,10 @@ pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
     let sessions = Arc::clone(&host.ws_sessions);
     let ui = ui.clone();
     host.runtime().spawn(async move {
-        let mut watch = policy::SignedWatch::new(&scope.lock().await);
+        let mut watch = {
+            let policy = scope.lock().await;
+            policy::SignedWatch::new(&policy)
+        };
         let mut shown = None;
         loop {
             tokio::time::sleep(policy::SENDING_CHECK).await;
