@@ -6,11 +6,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## 0.1.2 - 2027-01-02
 
-A security fix for 0.1.1, for macOS 13 or later on Apple silicon. Update if you run agents, custom tools or plugins.
+A security fix for 0.1.1, for macOS 13 or later on Apple silicon. Update if you run plugins (also those an agent starts), custom tools or Opengrep.
 
 ### Fixed
 
-- **On macOS a sandboxed tool had ways round the block on reading credentials and Penta's own folder.** What an agent or a tool ran in the sandbox could read stores such as `~/.ssh` and `~/.aws`. The ways found that work in a usual setup are closed, also where a link leads to such a folder or the folder is made later; a few rare setups are not covered yet and follow in the next release. Scripts and files a custom tool needs must lie outside `~/.penta`: it can no longer read them there.
+- **On macOS a sandboxed tool had ways round the block on reading credentials and Penta's own folder.** A plugin, a custom tool or Opengrep could read stores such as `~/.ssh` and `~/.aws`. An outside agent such as Claude Code does not run in this sandbox. The ways found that work in a usual setup are closed, also where a link leads to such a folder or the folder is made later; a few rare setups are not covered yet and follow in the next release. Scripts and files a custom tool needs must lie outside `~/.penta`: it can no longer read them there.
 - A sandboxed command that cannot start because Penta's folder for running commands cannot be made says so and names the folder.
 
 ## 0.1.1 - 2027-01-01
