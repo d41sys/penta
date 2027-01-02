@@ -1413,6 +1413,10 @@ mod tests {
                 .and_then(|r| r["content"][0]["text"].as_str())
                 .unwrap_or_default()
                 .to_string();
+            // A write tool refuses in a result, its reason as plain words.
+            if resp.result.is_some_and(|r| r["isError"] == true) {
+                return Err(text);
+            }
             serde_json::from_str(&text).map_err(|e| e.to_string())
         }
 
