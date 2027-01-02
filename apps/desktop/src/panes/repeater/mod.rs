@@ -5,6 +5,7 @@
 //! [`Host::replay`](crate::host::Host::replay), which applies the operator scope policy. Tabs
 //! are saved to the workspace in React's format, so both apps open the same ones.
 
+mod compare;
 mod curl;
 mod dialog;
 mod groups;
@@ -175,6 +176,8 @@ pub struct Tab {
     /// The shown hop of the shown send; `None` shows the last.
     pub hop: Option<usize>,
     pub race: Option<Arc<LastByteRaceReport>>,
+    /// Whether the response shows what differs from another send, and from which.
+    compare: compare::Compare,
     /// See [`Tab::read`].
     read: RefCell<Option<Arc<TextRead>>>,
 }
@@ -235,6 +238,7 @@ impl Tab {
             cursor: None,
             hop: None,
             race: None,
+            compare: compare::Compare::default(),
             read: RefCell::default(),
         }
     }
@@ -384,6 +388,10 @@ pub enum Open {
     /// The request settings popover (redirects, HTTP version, Content-Length, race, probe,
     /// and the session cookie jar and auth macros).
     Settings,
+    /// The send the shown answer is compared with.
+    CompareWith,
+    /// The masks of that comparison.
+    CompareMasks,
 }
 
 pub const SNIPPETS: [(SnippetLang, &str); 5] = [
@@ -446,6 +454,8 @@ pub struct State {
     revealed: Option<String>,
     /// The shown response laid out for the pair's views, with what it was laid out from.
     shown: std::cell::RefCell<Option<(u64, Arc<DetailView>)>>,
+    /// The shown tab's comparison.
+    compared: compare::Latest,
     /// What the request's menu acts on, while it is open.
     request_message: RefCell<Option<view::OpenMessage>>,
     race_count: String,
@@ -499,6 +509,7 @@ impl Default for State {
             strip: strip::Scroll::default(),
             revealed: None,
             shown: std::cell::RefCell::new(None),
+            compared: compare::Latest::default(),
             request_message: RefCell::default(),
             race_count: RACE_DEFAULT.to_string(),
             snippet: 0,
@@ -655,6 +666,7 @@ fn tab_of_saved(s: saved::SavedTab) -> Tab {
         target: s.target,
         text: s.raw,
         tags: s.tags,
+        compare: s.compare,
         ..Tab::new(s.id, s.name)
     }
 }
@@ -714,12 +726,14 @@ pub fn load_request(app: &mut App, act: &mut Act, url: &str, request_text: Strin
     );
 }
 
-/// The tabs changed: read the text that is now shown, read back the shown send if needed, and
-/// save [`SAVE_DELAY`] after the last change (the timer is in the view).
+/// The tabs changed: read the text that is now shown, read back the shown send if needed, bring
+/// its comparison up to date, and save [`SAVE_DELAY`] after the last change (the timer is in the
+/// view).
 fn changed(app: &mut App) {
     if let Some(tab) = app.repeater.tab() {
         tab.read();
     }
+    compare::refresh(app);
     if app.repeater.load != Load::Loaded {
         return;
     }
@@ -793,7 +807,8 @@ fn saved(app: &mut App, result: Result<(), String>) {
     }
 }
 
-/// Read the shown send's saved responses back from History.
+/// Read the saved responses of the shown send, and of the one it is compared with, back from
+/// History.
 fn restore_shown(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
@@ -803,10 +818,11 @@ fn restore_shown(app: &mut App) {
         return;
     }
     let Some(tab) = r.tab() else { return };
-    let Some(sent) = tab.shown() else { return };
-    if !sent.hops.iter().any(|h| h.restored == Restored::Pending) {
+    let pending = |sent: &&Sent| sent.hops.iter().any(|h| h.restored == Restored::Pending);
+    let needed = [tab.shown(), compare::base(tab)];
+    let Some(sent) = needed.into_iter().flatten().find(pending) else {
         return;
-    }
+    };
     let key = (tab.id.clone(), sent.sent_at_ms);
     let reads: Vec<_> = sent
         .hops
@@ -848,6 +864,7 @@ fn restore_shown(app: &mut App) {
                 }
             }
             restore_shown(app);
+            compare::refresh(app);
         },
     );
 }
@@ -897,6 +914,11 @@ fn duplicate_tab(app: &mut App, id: &str) {
         reuse_connection: src.reuse_connection,
         race_http1: src.race_http1,
         group: src.group.clone(),
+        // The copy starts with no sends: the chosen one is not among them.
+        compare: compare::Compare {
+            with: compare::With::Previous,
+            ..src.compare.clone()
+        },
         ..Tab::new(format!("rep-{n}"), format!("{} copy", src.name))
     };
     r.tabs.insert(at + 1, copy);
@@ -1170,6 +1192,7 @@ fn show_hop(app: &mut App, at: usize) {
     if let Some(tab) = app.repeater.tab_mut() {
         tab.hop = Some(at);
     }
+    compare::refresh(app);
 }
 
 /// The race size field as a count (`clampRaceCount`).

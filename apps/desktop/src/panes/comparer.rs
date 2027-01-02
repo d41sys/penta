@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use proxy::{
@@ -26,7 +27,7 @@ const DEFAULT_RIGHT: &str = "HTTP/1.1 200 OK\nX-Role: user_b\n{\"invoice_id\": 1
 const MAX_RECENT_TRAFFIC: usize = 40;
 const MAX_HEX_VIEW_BYTES: usize = 8 * 1024;
 const MAX_LISTED_BYTE_RANGES: usize = 200;
-const MAX_RENDERED_DIFF_LINES: usize = 500;
+pub(crate) const MAX_RENDERED_DIFF_LINES: usize = 500;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// The item list beside the diff (wide) or over it (compact), px.
 const LIST_W: f32 = 420.0;
@@ -88,6 +89,60 @@ enum Open {
 
 const MASKS_KEY: &str = "comparer-masks";
 const MASKS_W: f32 = 360.0;
+
+/// What a text diff ignores: regular expressions as they are typed, one per line, and the ones
+/// in force.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MaskSet {
+    text: String,
+    rules: Arc<DiffMasks>,
+    error: Option<String>,
+}
+
+impl PartialEq for MaskSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl MaskSet {
+    pub(crate) fn new(text: String) -> Self {
+        let mut set = Self::default();
+        set.set(text);
+        set
+    }
+
+    /// Read the masks field; a bad pattern keeps the masks in force and says why. True when the
+    /// masks in force are new.
+    pub(crate) fn set(&mut self, text: String) -> bool {
+        let lines: Vec<&str> = text.lines().collect();
+        let compiled = DiffMasks::compile(&lines);
+        self.text = text;
+        match compiled {
+            Ok(rules) => {
+                self.rules = Arc::new(rules);
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn rules(&self) -> &Arc<DiffMasks> {
+        &self.rules
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.text.lines().filter(|l| !l.trim().is_empty()).count()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecentTraffic {
@@ -192,10 +247,7 @@ pub struct State {
     row_marks: Rc<[(LineMark, LineMark)]>,
     /// The item list's share of the body, beside the diff (over it when the pane is narrow).
     split: ui::SplitState,
-    /// Regular expressions, one per line, whose matches the text diffs ignore.
-    masks_text: String,
-    masks: DiffMasks,
-    masks_error: Option<String>,
+    masks: MaskSet,
     /// The first row of each run of differences, in the shown layout, and the one last moved to.
     hunks: Rc<[usize]>,
     hunk: Option<usize>,
@@ -228,9 +280,7 @@ impl Default for State {
             line_marks: Rc::from([]),
             row_marks: Rc::from([]),
             split: ui::SplitState::default(),
-            masks_text: String::new(),
-            masks: DiffMasks::default(),
-            masks_error: None,
+            masks: MaskSet::default(),
             hunks: Rc::from([]),
             hunk: None,
             file_path: String::new(),
@@ -325,11 +375,11 @@ impl State {
             self.hunks = Rc::from([]);
             return;
         };
+        let masks = Arc::clone(self.masks.rules());
         let (lines, rows): (Rc<[DiffLine]>, Rc<[SideBySideRow]>) = if self.mode == DiffMode::Bytes {
             (Rc::from([]), Rc::from([]))
         } else {
-            let diff =
-                compute_text_diff_masked(&a.text, &b.text, self.ignore_whitespace, &self.masks);
+            let diff = compute_text_diff_masked(&a.text, &b.text, self.ignore_whitespace, &masks);
             let rows = Rc::from(build_side_by_side_rows(&diff.lines));
             (Rc::from(diff.lines), rows)
         };
@@ -338,15 +388,15 @@ impl State {
             &a.text,
             &b.text,
             self.ignore_whitespace,
-            &self.masks,
+            &masks,
         );
         if self.mode == DiffMode::Bytes {
             self.line_marks = Rc::from([]);
             self.row_marks = Rc::from([]);
         } else {
             let (mode, ws) = (self.mode, self.ignore_whitespace);
-            self.line_marks = line_marks(mode, &lines, ws, &self.masks).into();
-            self.row_marks = row_marks(mode, &rows, ws, &self.masks).into();
+            self.line_marks = line_marks(mode, &lines, ws, &masks).into();
+            self.row_marks = row_marks(mode, &rows, ws, &masks).into();
         }
         self.lines = lines;
         self.rows = rows;
@@ -368,25 +418,10 @@ impl State {
         self.hunk = None;
     }
 
-    /// Read the masks field; a bad pattern keeps the masks in force and says why.
     fn set_masks(&mut self, text: String) {
-        let lines: Vec<&str> = text.lines().collect();
-        match DiffMasks::compile(&lines) {
-            Ok(masks) => {
-                self.masks = masks;
-                self.masks_error = None;
-                self.recompute();
-            }
-            Err(e) => self.masks_error = Some(e),
+        if self.masks.set(text) {
+            self.recompute();
         }
-        self.masks_text = text;
-    }
-
-    fn masks_count(&self) -> usize {
-        self.masks_text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count()
     }
 }
 
@@ -399,7 +434,7 @@ impl LineMark {
 
 /// The words of `left` and `right` that differ, as byte ranges of each side's text in the word
 /// diff (the left's equal words stand for the right's), and those texts.
-fn word_marks(
+pub(crate) fn word_marks(
     left: &str,
     right: &str,
     ignore_whitespace: bool,
@@ -1033,12 +1068,21 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if c.mode != DiffMode::Bytes && !c.items.is_empty() {
         let open = c.open == Some(Open::Masks);
         let masks = ui::chrome_button(MASKS_KEY, cx.text("comparer.masks"), Builtin::Sliders)
-            .selected(open || c.masks_count() > 0)
+            .selected(open || c.masks.count() > 0)
             .expanded(open)
             .on_press(move |s: &mut App, _| s.comparer.open = (!open).then_some(Open::Masks))
             .build(cx)
             .tooltip(cx.text("comparer.masks.tip"))
-            .children(open.then(|| masks_panel(app, cx)));
+            .children(open.then(|| {
+                masks_panel(
+                    cx,
+                    MASKS_KEY,
+                    cx.text("comparer.masks.help"),
+                    &c.masks,
+                    |s, v| s.comparer.set_masks(v),
+                    |s| s.comparer.open = None,
+                )
+            }));
         bar = bar.control(masks, tk.control_h);
     }
     if c.items.is_empty() {
@@ -1140,36 +1184,43 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(body)
 }
 
-/// The masks: one regular expression per line; what they match is the same on both sides.
-fn masks_panel(app: &App, cx: &Cx) -> El<App> {
+/// The masks popover of the button `key`: one regular expression per line; what they match is
+/// the same on both sides.
+pub(crate) fn masks_panel(
+    cx: &Cx,
+    key: &str,
+    help: &str,
+    masks: &MaskSet,
+    set: fn(&mut App, String),
+    close: fn(&mut App),
+) -> El<App> {
     let t = cx.theme();
-    let c = &app.comparer;
-    let mut panel = ui::popover_panel("comparer-masks-panel", MASKS_KEY, cx.text("comparer.masks"))
+    let mut panel = ui::popover_panel(&format!("{key}-panel"), key, cx.text("comparer.masks"))
         .width(MASKS_W)
         .child(form::stacked(
             cx,
-            "comparer-masks-field",
+            &format!("{key}-field"),
             cx.text("comparer.masks.label"),
-            cx.text("comparer.masks.help"),
+            help,
             ui::text_area(
-                "comparer-masks-input",
+                &format!("{key}-input"),
                 cx.text("comparer.masks"),
-                &c.masks_text,
+                masks.text(),
             )
             .placeholder("^Date: .*$\ncsrf_token=\\w+")
             .mono()
             .height(120.0)
-            .on_change(|s: &mut App, _, v: String| s.comparer.set_masks(v))
+            .on_change(move |s: &mut App, _, v: String| set(s, v))
             .build(cx),
         ));
-    if let Some(e) = &c.masks_error {
-        panel = panel.child(form::error(t, "comparer-masks-error", e).w_full());
+    if let Some(e) = &masks.error {
+        panel = panel.child(form::error(t, &format!("{key}-error"), e).w_full());
     }
     panel
-        .on_reset(!c.masks_text.is_empty(), |s: &mut App, _| {
-            s.comparer.set_masks(String::new());
+        .on_reset(!masks.text().is_empty(), move |s: &mut App, _| {
+            set(s, String::new());
         })
-        .on_close(|s: &mut App, _| s.comparer.open = None)
+        .on_close(move |s: &mut App, _| close(s))
         .build(cx)
 }
 
@@ -1794,12 +1845,13 @@ fn unified_rows(lines: &[DiffLine], marks: &[LineMark], cx: &Cx) -> El<App> {
     list
 }
 
-/// One side of a text row: its +/- gutter, line number and words.
+/// One side of a text row: its +/- gutter, line number (`numbered`: the column is there) and
+/// words.
 fn side_cell(
     cx: &Cx,
     sign: &str,
     sign_color: weft::Color,
-    line: Option<usize>,
+    (numbered, line): (bool, Option<usize>),
     words: El<App>,
     fill: Option<weft::Color>,
 ) -> El<App> {
@@ -1818,17 +1870,62 @@ fn side_cell(
                 .w(space::MD)
                 .shrink(0.0),
         )
-        .child(
+        .children(numbered.then(|| {
             ui::text::figure(t, line.map_or_else(String::new, |n| n.to_string()))
                 .color(t.colors.text_muted)
                 .w(36.0)
-                .shrink(0.0),
-        )
+                .shrink(0.0)
+        }))
         .child(words.w(0.0).grow(1.0));
     if let Some(fill) = fill {
         cell = cell.fill(fill);
     }
     cell
+}
+
+/// One row of a side-by-side diff, keyed `key`: each side with what marks it. `numbered` keeps
+/// a column for the line numbers.
+pub(crate) fn line_row(
+    cx: &Cx,
+    key: String,
+    r: &SideBySideRow,
+    (left, right): &(LineMark, LineMark),
+    numbered: bool,
+) -> El<App> {
+    let t = cx.theme();
+    let (rem_tint, rem_word) = tints(t, true);
+    let (add_tint, add_word) = tints(t, false);
+    let l_sign = if r.left_kind == SideCellKind::Removed {
+        "-"
+    } else {
+        " "
+    };
+    let r_sign = if r.right_kind == SideCellKind::Added {
+        "+"
+    } else {
+        " "
+    };
+    row()
+        .key(key)
+        .w_full()
+        .shrink(0.0)
+        .child(side_cell(
+            cx,
+            l_sign,
+            t.colors.danger,
+            (numbered, r.left_line),
+            marked_line(cx, &r.left_text, left, rem_word),
+            left.is_whole().then_some(rem_tint),
+        ))
+        .child(ui::vdivider(t))
+        .child(side_cell(
+            cx,
+            r_sign,
+            t.colors.success,
+            (numbered, r.right_line),
+            marked_line(cx, &r.right_text, right, add_word),
+            right.is_whole().then_some(add_tint),
+        ))
 }
 
 fn mono_words(cx: &Cx, words: String) -> El<App> {
@@ -1869,8 +1966,6 @@ pub(crate) fn line_rows(
 ) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (rem_tint, rem_word) = tints(t, true);
-    let (add_tint, add_word) = tints(t, false);
 
     let mut list = col()
         .key(format!("{key}-diff"))
@@ -1883,40 +1978,8 @@ pub(crate) fn line_rows(
     let shown = rows.len().min(MAX_RENDERED_DIFF_LINES);
     let none = (LineMark::None, LineMark::None);
     for (idx, r) in rows.iter().take(shown).enumerate() {
-        let (left, right) = marks.get(idx).unwrap_or(&none);
-        let l_sign = if r.left_kind == SideCellKind::Removed {
-            "-"
-        } else {
-            " "
-        };
-        let r_sign = if r.right_kind == SideCellKind::Added {
-            "+"
-        } else {
-            " "
-        };
-        list = list.child(
-            row()
-                .key(format!("{key}-row-{idx}"))
-                .w_full()
-                .shrink(0.0)
-                .child(side_cell(
-                    cx,
-                    l_sign,
-                    t.colors.danger,
-                    r.left_line,
-                    marked_line(cx, &r.left_text, left, rem_word),
-                    left.is_whole().then_some(rem_tint),
-                ))
-                .child(ui::vdivider(t))
-                .child(side_cell(
-                    cx,
-                    r_sign,
-                    t.colors.success,
-                    r.right_line,
-                    marked_line(cx, &r.right_text, right, add_word),
-                    right.is_whole().then_some(add_tint),
-                )),
-        );
+        let marks = marks.get(idx).unwrap_or(&none);
+        list = list.child(line_row(cx, format!("{key}-row-{idx}"), r, marks, true));
     }
 
     if rows.len() > shown {
@@ -2132,14 +2195,14 @@ mod tests {
         c.add("B", "Date: Tue\nid=2".into());
         assert_eq!(c.hunks.len(), 1, "the two changed lines are one run");
         c.set_masks("^Date: .*$".into());
-        assert!(c.masks_error.is_none());
+        assert!(c.masks.error.is_none());
         let ComputedDiff::Lines(d) = c.computed.clone().unwrap() else {
             panic!("expected a line diff");
         };
         assert_eq!((d.equal_lines, d.removed_lines, d.added_lines), (1, 1, 1));
         c.set_masks("^Date: .*$\n(".into());
-        assert!(c.masks_error.is_some());
-        assert_eq!(c.masks_count(), 2);
+        assert!(c.masks.error.is_some());
+        assert_eq!(c.masks.count(), 2);
         let ComputedDiff::Lines(d) = c.computed.clone().unwrap() else {
             panic!("expected a line diff");
         };

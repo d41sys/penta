@@ -13,8 +13,8 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::{Draft, origin_of, unedited_bytes};
 use super::{
-    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, preview, prove, race, send, set_tags,
-    set_text, show_hop, strip,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, compare, dialog, flush, preview, prove, race, send,
+    set_tags, set_text, show_hop, strip,
 };
 use crate::App;
 use crate::http_text::{head_and_body, response_text};
@@ -48,7 +48,7 @@ fn chain_note(sent: &Sent) -> Option<String> {
 }
 
 /// The send's error as it was stored.
-fn error_words(sent: &Sent) -> String {
+pub(super) fn error_words(sent: &Sent) -> String {
     sent.error
         .clone()
         .unwrap_or_else(|| crate::i18n::text("repeater.unknown_error"))
@@ -412,19 +412,26 @@ fn words(shown: &Shown) -> String {
 
 fn response_half<'a>(
     app: &'a App,
-    cx: &Cx,
-    tab: &Tab,
+    cx: &'a Cx<'_>,
+    tab: &'a Tab,
     (shown, words): (&Shown, &'a str),
+    width: f32,
 ) -> Half<'a> {
     let r = &app.repeater;
     let status = response_status(tab, shown);
+    let comparing = tab.compare.on;
     let half = match shown {
         Shown::Live(hop) => {
             let (view, rev) = views(app, hop, tab.unpack);
-            let half = Half::read(&view, Which::Response, rev, words)
-                .foot(hop.cut.as_deref().map(|why| cut_note(cx, why)))
-                .marks(crate::shell::find::marks(app, Pane::Repeater, 1))
-                .on_selection(cx.text("repeater.prove.selection"), prove::from_selection);
+            let mut half = Half::read(&view, Which::Response, rev, words);
+            // The comparison names a cut answer itself, and text selected in it may be the
+            // other answer's.
+            if !comparing {
+                half = half
+                    .foot(hop.cut.as_deref().map(|why| cut_note(cx, why)))
+                    .marks(crate::shell::find::marks(app, Pane::Repeater, 1))
+                    .on_selection(cx.text("repeater.prove.selection"), prove::from_selection);
+            }
             let get: fn(&mut App) -> &mut ContextMenuModel = |s| &mut s.repeater.response_menu;
             // The message's menu is built only while it is open.
             match tab.shown().filter(|_| r.response_menu.is_open()) {
@@ -445,6 +452,8 @@ fn response_half<'a>(
     };
     half.failed(matches!(shown, Shown::Failed(_)))
         .status(status)
+        .button(Some(compare::switch(cx, tab, width)))
+        .instead(comparing.then_some(move |half_w| compare::view(app, cx, tab, half_w)))
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -475,7 +484,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         let pair = Pair::new("repeater", &r.pair, |s| &mut s.repeater.pair)
             .width(width)
             .request(request_half(app, cx, tab, width))
-            .response(response_half(app, cx, tab, (&shown, &words)))
+            .response(response_half(app, cx, tab, (&shown, &words), width))
             .build(app, cx);
         let body = match &tab.race {
             Some(report) => ui::split(
@@ -558,9 +567,10 @@ fn hop_row(tab: &Tab, sent: &Sent, cx: &Cx) -> El<App> {
 }
 
 /// The shown response as find reads it, built when called: the lines the response's view
-/// shows, one per line, so line `n` is the view's line `n`. `None` while no response is shown.
+/// shows, one per line, so line `n` is the view's line `n`. `None` while no response is shown,
+/// or two are compared.
 pub(crate) fn find_response(app: &App) -> Option<impl Fn() -> String + '_> {
-    let tab = app.repeater.tab()?;
+    let tab = app.repeater.tab().filter(|tab| !tab.compare.on)?;
     let Shown::Live(hop) = shown_response(tab) else {
         return None;
     };

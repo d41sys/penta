@@ -11,10 +11,12 @@ use proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
 use proxy::{decode_body_b64, encode_body_b64};
 use serde_json::{Map, Value, json};
 
+use super::compare::{Compare, With};
 use super::groups::TabGroup;
 use super::wire::{HeldBody, body_text_unedited, draft_from_request};
 use super::{Hop, MAX_SENDS, Restored, Sent, Tab};
 use crate::http_text::head_and_body;
+use crate::panes::comparer::MaskSet;
 
 /// The format [`serialize`] writes.
 const VERSION: u64 = 3;
@@ -40,6 +42,7 @@ pub struct SavedTab {
     pub race_http1: bool,
     pub sends: Vec<Sent>,
     pub cursor: Option<usize>,
+    pub(super) compare: Compare,
 }
 
 /// What [`deserialize`] reads.
@@ -166,6 +169,17 @@ fn tab_json(tab: &Tab) -> Value {
     if tab.race_http1 {
         t.insert("raceHttp1".into(), json!(true));
     }
+    if tab.compare != Compare::default() {
+        let Compare { on, with, masks } = &tab.compare;
+        let sent_at = match with {
+            With::Previous => None,
+            With::Send(at) => Some(at),
+        };
+        t.insert(
+            "compare".into(),
+            json!({ "on": on, "sentAt": sent_at, "masks": masks.text() }),
+        );
+    }
     t.insert("group".into(), json!(tab.group));
     Value::Object(t)
 }
@@ -182,6 +196,17 @@ fn held_of(value: Option<&Value>) -> Option<HeldBody> {
         text: text.to_string(),
         bytes,
     })
+}
+
+fn read_compare(value: Option<&Value>) -> Compare {
+    let Some(row) = value.and_then(Value::as_object) else {
+        return Compare::default();
+    };
+    Compare {
+        on: row.get("on") == Some(&Value::Bool(true)),
+        with: (row.get("sentAt").and_then(Value::as_i64)).map_or(With::Previous, With::Send),
+        masks: MaskSet::new(str_of(row, "masks").unwrap_or_default().to_string()),
+    }
 }
 
 /// A saved draft; also reads the older `url`/`method` rows of the first Repeater.
@@ -232,6 +257,7 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
         auto_length: row.get("autoContentLength") != Some(&Value::Bool(false)),
         sends,
         cursor,
+        compare: read_compare(row.get("compare")),
     })
 }
 
@@ -375,6 +401,7 @@ mod tests {
         tab.race_http1 = saved.race_http1;
         tab.sends = saved.sends;
         tab.cursor = saved.cursor;
+        tab.compare = saved.compare;
         tab
     }
 
@@ -435,6 +462,11 @@ mod tests {
         tabs[1].race_http1 = true;
         tabs[1].tags = true;
         tabs[1].sends[0].tags = true;
+        tabs[1].compare = Compare {
+            on: true,
+            with: With::Send(tabs[1].sends[0].sent_at_ms),
+            masks: MaskSet::new("^Date: .*$".into()),
+        };
         Arc::make_mut(&mut tabs[1].sends[1].hops[0]).reused = Some(true);
         let groups = vec![TabGroup {
             id: "grp-1".into(),
@@ -452,6 +484,8 @@ mod tests {
         assert!(login.race_http1 && !again.tabs[0].race_http1);
         assert!(login.tags && !again.tabs[0].tags);
         assert!(login.sends[0].tags && !login.sends[1].tags);
+        assert_eq!(login.compare, tabs[1].compare);
+        assert!(!again.tabs[0].compare.on);
         let hops = &login.sends[1].hops;
         assert_eq!((hops[0].reused, hops[1].reused), (Some(true), None));
         let junk = deserialize(

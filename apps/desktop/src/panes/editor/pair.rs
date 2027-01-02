@@ -322,6 +322,9 @@ type Copy = Rc<dyn Fn(&App) -> String>;
 /// What is done with text selected in a half's body.
 type OnSelection = fn(&mut App, &str);
 
+/// What a half shows instead of its message, built for the half's width.
+type Instead<'a> = Box<dyn FnOnce(f32) -> El<App> + 'a>;
+
 /// One half of a pair.
 pub struct Half<'a> {
     body: Body<'a>,
@@ -339,6 +342,7 @@ pub struct Half<'a> {
     render: Option<El<App>>,
     held: Option<(&'a str, &'a [u8])>,
     foot: Option<El<App>>,
+    instead: Option<Instead<'a>>,
 }
 
 /// A half's message menu: its model (the caller's) and the items, built only while it is open.
@@ -365,6 +369,7 @@ impl<'a> Half<'a> {
             render: None,
             held: None,
             foot: None,
+            instead: None,
         }
     }
 
@@ -494,6 +499,14 @@ impl<'a> Half<'a> {
     /// What stays under the half's text while that scrolls: a note on the whole message.
     pub fn foot(mut self, foot: Option<El<App>>) -> Self {
         self.foot = foot;
+        self
+    }
+
+    /// Something else in the message's place, given the half's width: the strip keeps the
+    /// status, Copy and the tool's controls, and leaves out the views and the wrap toggle, which
+    /// are the message's.
+    pub fn instead(mut self, body: Option<impl FnOnce(f32) -> El<App> + 'a>) -> Self {
+        self.instead = body.map(|b| Box::new(b) as Instead<'a>);
         self
     }
 
@@ -736,6 +749,8 @@ struct Head {
     render: bool,
     /// Whether the half has a Wrap choice in the view it shows.
     wraps: bool,
+    /// Whether the half shows its message, so that its views can be chosen.
+    views: bool,
 }
 
 /// A half's strip actions: the status line (it takes the room left), the views, the tool's own
@@ -754,6 +769,7 @@ fn header(
         chosen,
         render,
         wraps,
+        views,
     }: Head,
     width: f32,
     hide: Option<super::headers::Submit>,
@@ -766,22 +782,27 @@ fn header(
     // the tool's own controls, wrap, Copy and Hide, the gaps and the insets; a little over.
     let labels = labels(&extras, render);
     let strong = |words: &str| ui::text_w(tk.text.body.size, words) * 1.1;
-    let segments: f32 = labels.iter().map(|l| strong(l) + 24.0).sum();
+    let segments: f32 = if views {
+        labels.iter().map(|l| strong(l) + 24.0).sum()
+    } else {
+        0.0
+    };
     // The least the strip holds with the views folded and the title cut away: the menu
     // button (its longest label and chevron), the icon buttons and the gaps. Copy is the
     // first to go when the strip is narrower.
-    let menu_w = labels.iter().map(|l| strong(l)).fold(0.0, f32::max)
-        + 2.0 * space::MD
-        + tk.icon
-        + space::SM;
+    let menu_w = if views {
+        labels.iter().map(|l| strong(l)).fold(0.0, f32::max) + 2.0 * space::MD + tk.icon + space::SM
+    } else {
+        0.0
+    };
     let icons = 1.0 + f32::from(hide.is_some()) + f32::from(wraps);
     let least = 2.0 * tk.inset + menu_w + (32.0 + tk.gap) * icons + 3.0 * tk.gap + own;
     let copy = copy.filter(|_| width >= least);
     let items = 4.0 + f32::from(copy.is_some()) + f32::from(hide.is_some());
-    let fixed = |views: f32| {
+    let fixed = |views_w: f32| {
         2.0 * tk.inset
             + strong(&title)
-            + views
+            + views_w
             + own
             + 64.0
             + 32.0 * (f32::from(copy.is_some()) + f32::from(hide.is_some()))
@@ -792,9 +813,9 @@ fn header(
     let code_w = code.map_or(0.0, |c| {
         ui::data_w(tk.text.label.size, &format!("HTTP {c}")) + tk.gap
     });
-    let mut folded = width < FOLD_BELOW + own;
+    let mut folded = views && width < FOLD_BELOW + own;
     // The code is whole or it is not there: the views fold to their menu to make room for it.
-    if !folded && width - fixed(segments) < code_w {
+    if views && !folded && width - fixed(segments) < code_w {
         folded = true;
     }
     let room = width - fixed(if folded { 100.0 } else { segments });
@@ -824,7 +845,7 @@ fn header(
     let ids: Vec<String> = extras.iter().map(|e| e.id.clone()).collect();
     let size = if folded { Size::Compact } else { Size::Wide };
     let open = Some(which) == state.open;
-    head.push(
+    head.extend(views.then(|| {
         ui::segmented(
             &format!("{base}-mode"),
             cx.text(match which {
@@ -855,8 +876,8 @@ fn header(
             get(s).open = on.then_some(which);
         })
         .build(cx)
-        .shrink(0.0),
-    );
+        .shrink(0.0)
+    }));
     head.extend(actions);
     if wraps {
         head.push(
@@ -925,6 +946,7 @@ fn side(
         render,
         held,
         foot,
+        instead,
     } = half;
     let title = title.unwrap_or_else(|| which.title().to_string());
     let mode = state.mode(which);
@@ -945,7 +967,8 @@ fn side(
     let extras = Arc::new(extras);
     // An edited Raw text and the Inspector are fields the engine always wraps; only the
     // read-only views have a Wrap choice.
-    let wraps = !matches!(body, Body::Edit { .. }) || matches!(mode, Mode::Pretty | Mode::Hex);
+    let wraps = instead.is_none()
+        && (!matches!(body, Body::Edit { .. }) || matches!(mode, Mode::Pretty | Mode::Hex));
     let head = Head {
         title,
         status,
@@ -956,18 +979,21 @@ fn side(
         chosen,
         render: render.is_some(),
         wraps,
+        views: instead.is_none(),
     };
     let mut head = header(cx, (key, state, get), which, head, width, hide);
     let fields = matches!(body, Body::Edit { .. }) && matches!(mode, Mode::Raw | Mode::Headers);
     let base = format!("{key}-{}", which.id());
-    let body = match (render, state.render, chosen.and_then(|i| extras.get(i))) {
-        (Some(rendered), true, _) => rendered,
-        (_, _, Some(_)) if !ready => view::empty(
+    let shown = (render, state.render, chosen.and_then(|i| extras.get(i)));
+    let body = match (instead, shown) {
+        (Some(instead), _) => instead(width),
+        (None, (Some(rendered), true, _)) => rendered,
+        (None, (_, _, Some(_))) if !ready => view::empty(
             cx.theme(),
             &format!("{base}-view"),
             cx.text("editor.view.reading"),
         ),
-        (_, _, Some(shown)) => {
+        (None, (_, _, Some(shown))) => {
             let rev = shown.serial;
             let view = Arc::clone(&shown.view);
             lines(

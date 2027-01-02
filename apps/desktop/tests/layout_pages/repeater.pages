@@ -492,6 +492,93 @@ key Enter
 press repeater-send
 tick 1500
 settle
+== compare-nothing-yet
+press repeater-compare
+tick 200
+settle
+== compare-cut
+press repeater-send
+tick 1500
+settle
+== compare-differs
+press repeater-new
+tick 100
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+focus repeater-request-edit:area
+key a cmd
+type GET /json?role=user_a HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+focus repeater-request-edit:area
+key a cmd
+type GET /json?role=user_b HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+press repeater-compare
+tick 500
+settle
+== compare-with-select
+press repeater-compare-with
+tick 100
+settle
+== compare-masks
+key Escape
+tick 100
+press repeater-compare-masks
+tick 200
+settle
+== compare-bad-mask
+focus repeater-compare-masks-input:area
+type (
+tick 200
+settle
+== compare-equal-masked
+key a cmd
+type user_[ab]
+tick 500
+key Escape
+tick 100
+settle
+== compare-all-parts
+press repeater-compare-masks
+tick 200
+focus repeater-compare-masks-input:area
+key a cmd
+key Backspace
+tick 200
+key Escape
+tick 100
+focus repeater-request-edit:area
+key a cmd
+type GET /session/new HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+settle
+== compare-failed
+focus repeater-target:input
+key a cmd
+type http://blocked.example
+press repeater-send
+tick 1500
+settle
+== compare-off
+press repeater-compare
+tick 200
+settle
 == many-tabs
 press repeater-new
 press repeater-new

@@ -1196,13 +1196,18 @@ pub fn record_url(record: &TrafficRecord) -> String {
     format!("{scheme}://{}{}", record.host, record.path)
 }
 
+/// What stands for a body of `len` bytes that is not text.
+pub(crate) fn binary_note(len: usize) -> String {
+    format!("[Binary body, {len} bytes]")
+}
+
 fn detail_from(blobs: &BlobStore, record: TrafficRecord) -> Detail {
     let body = |hash: Option<&str>, headers: &HeaderList| {
         let raw = hash.and_then(|h| blobs.get(h).ok()).unwrap_or_default();
         let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw);
         let binary = text.is_empty() && !raw.is_empty();
         let shown = if binary {
-            format!("[Binary body, {} bytes]", raw.len())
+            binary_note(raw.len())
         } else {
             text
         };

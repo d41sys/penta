@@ -20,7 +20,7 @@ const TARGET_MIN_W: f32 = 180.0;
 const TARGET_MAX_W: f32 = 320.0;
 
 /// A send in the history select (`formatRepeaterHistoryEntry`).
-fn history_label(cx: &Cx, n: usize, sent: &Sent) -> String {
+pub(super) fn history_label(cx: &Cx, n: usize, sent: &Sent) -> String {
     let outcome = match sent.hops.last() {
         Some(hop) => format!("HTTP {}", hop.status),
         None => cx.text("repeater.history.failed").to_string(),
