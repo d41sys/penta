@@ -41,7 +41,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
-- The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front.
+- A browser crawl also says on a slow computer that a page kept starting over on its second visit; it counts the loads now instead of giving them four seconds.
 - Turning WebSocket interception off sends the messages it held, as it says; they were dropped.
 - Find comments and Find scripts say when an exchange is no longer in History; the dialog stayed on loading.
 - The agent's notifications now ask macOS for permission; without it none was shown. They say when a turn failed or stopped early, and stay away when you stopped it. "Background notifications only" now works: no notification comes while Penta's window is in front. Outside agents, such as Claude Code and Codex, now notify too, when a turn ends and when they wait for your permission. The mark on the Dock icon goes away when you come back. If macOS blocks the notifications, Settings says so beside the switches.
