@@ -184,6 +184,12 @@ pub fn start_from_wizard(app: &mut App) {
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
             app.toast(Tone::Success, app.format("scans.started", &[("id", &id)]));
+            if app.headless() {
+                // A script's clock is not the scan's: what it reads next is the ended scan.
+                app.spawn(async move { host.scan_ended(id).await }, |app, _, ()| {
+                    refresh_tasks(app);
+                });
+            }
         }
         Err(err) => app.toast(Tone::Danger, err),
     }

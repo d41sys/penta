@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, WorkspaceStore};
@@ -54,6 +55,9 @@ use crate::host::Host;
 
 pub const MAX_TASKS: usize = 64;
 pub const MAX_LOG_LINES: usize = 500;
+/// The longest a headless run waits for a scan it started.
+const HEADLESS_SCAN_WAIT: Duration = Duration::from_secs(30);
+
 const POC_HOST: &str = "penta-poc.localhost";
 
 #[derive(Debug, Default, Deserialize)]
@@ -1702,6 +1706,16 @@ impl Host {
 
     pub fn get_scan_task(&self, task_id: u64) -> Option<ScanTaskDetail> {
         self.scan_tasks.get(task_id)
+    }
+
+    /// Waits until a scan has ended, or for [`HEADLESS_SCAN_WAIT`].
+    pub(super) async fn scan_ended(&self, task_id: u64) {
+        let ended = async {
+            while (self.get_scan_task(task_id)).is_some_and(|t| t.summary.state.is_running()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(HEADLESS_SCAN_WAIT, ended).await;
     }
 
     pub fn start_scan_task(
