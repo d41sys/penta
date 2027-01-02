@@ -259,6 +259,8 @@ pub enum FinishReason {
     GoalImpossible,
     TurnLimit,
     Cancelled,
+    /// Stopped because its signed scope no longer holds.
+    ScopeEnded,
     /// The last reply hit the output-token cap before it finished.
     CutOff,
     Error,
@@ -272,6 +274,7 @@ impl FinishReason {
             Self::GoalImpossible => "agent.finish.goal_impossible",
             Self::TurnLimit => "agent.finish.turn_limit",
             Self::Cancelled => "agent.finish.cancelled",
+            Self::ScopeEnded => "agent.finish.scope_ended",
             Self::CutOff => "agent.finish.cut_off",
             Self::Error => "agent.finish.error",
         }

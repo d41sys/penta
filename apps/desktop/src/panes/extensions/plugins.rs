@@ -123,6 +123,7 @@ enum Start {
 struct Pending {
     manifest: PluginManifest,
     action: String,
+    values: BTreeMap<String, ParamValue>,
     dirs: RunDirs,
     command: String,
     sandbox: String,
@@ -1453,6 +1454,7 @@ async fn plan_in(
     Ok(Pending {
         manifest: manifest.clone(),
         action: action.to_string(),
+        values: values.clone(),
         dirs: dirs.clone(),
         command,
         sandbox,
@@ -1494,8 +1496,33 @@ fn approve_and_start(app: &mut App) {
     start_job(app, *p);
 }
 
-/// Start an approved action as a job. It keeps running when the pane changes; its output
-/// streams into the job's tail and its files are routed when it ends.
+/// Whether `scope` still lets an approved action run: it may have ended or been replaced while
+/// the question waited.
+fn still_allowed(
+    manifest: &PluginManifest,
+    action: &str,
+    values: &BTreeMap<String, ParamValue>,
+    dirs: &RunDirs,
+    start: &Start,
+    scope: &ScopePolicy,
+) -> Result<(), RunnerError> {
+    match start {
+        Start::Host { .. } => {
+            plan_host_action(manifest, action, values, dirs, scope, true).map(drop)
+        }
+        Start::Container { .. } => {
+            render_and_gate_action_args(manifest, action, &text_values(values), scope, true)
+                .map(drop)
+        }
+        Start::Binary { proxy, .. } => {
+            render_tier1_argv(manifest, action, values, proxy.as_deref(), scope, true).map(drop)
+        }
+    }
+}
+
+/// Start an approved action as a job, if the scope as it is now still lets it. It keeps running
+/// when the pane changes; its output streams into the job's tail and its files are routed when
+/// it ends.
 fn start_job(app: &mut App, p: Pending) {
     let Some(host) = app.host.clone() else {
         return;
@@ -1582,9 +1609,11 @@ fn start_job(app: &mut App, p: Pending) {
     let store = host.store.clone();
     let words = crate::i18n::words();
     let started = std::time::SystemTime::now();
+    let scope = host.scope_snapshot();
     let Pending {
         manifest,
         action,
+        values,
         dirs,
         start,
         ..
@@ -1596,15 +1625,18 @@ fn start_job(app: &mut App, p: Pending) {
                 let bytes = read_output_file(&dirs.plugin_dir, rel)?;
                 String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))
             });
-            let (outcome, search_dir) = match start {
-                Start::Host { plan, proxy } => {
+            let refused =
+                still_allowed(&manifest, &action, &values, &dirs, &start, &scope.await).err();
+            let (outcome, search_dir) = match (refused, start) {
+                (Some(why), _) => (Err(why), dirs.run_dir.clone()),
+                (None, Start::Host { plan, proxy }) => {
                     let cwd = plan.cwd.clone();
                     let out =
                         run_host_plan(&plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
                             .await;
                     (out, cwd)
                 }
-                Start::Container { argv, name } => {
+                (None, Start::Container { argv, name }) => {
                     // Literal values are in the argv; the client gets only the vault ones.
                     let vault: BTreeMap<String, String> = env
                         .into_iter()
@@ -1640,7 +1672,7 @@ fn start_job(app: &mut App, p: Pending) {
                     };
                     (out, dirs.run_dir.clone())
                 }
-                Start::Binary { exe, args, proxy } => {
+                (None, Start::Binary { exe, args, proxy }) => {
                     let profile = tier1_profile(&manifest, &action, &dirs, proxy, env, limits);
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
@@ -1706,10 +1738,13 @@ fn start_job(app: &mut App, p: Pending) {
                 }
                 Err(e) => job.ingest.errors.push(e),
             }
-            let words = crate::i18n::format(
-                "extensions.run.finished",
-                &[("plugin", &job.plugin_name), ("action", &job.action)],
-            );
+            let words = match &job.status {
+                JobStatus::Failed(why) => why.clone(),
+                _ => crate::i18n::format(
+                    "extensions.run.finished",
+                    &[("plugin", &job.plugin_name), ("action", &job.action)],
+                ),
+            };
             let tone = if job.status == JobStatus::Exited(0) {
                 Tone::Success
             } else {

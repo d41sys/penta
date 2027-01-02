@@ -1196,6 +1196,13 @@ mod tests {
             false,
         );
         assert!(same.is_as_signed(), "order and case are not a change");
+        let allowed = || vec!["app.example".to_string(), "10.0.0.5".to_string()];
+        let denies = |hosts: &[&str]| {
+            let hosts = hosts.iter().map(ToString::to_string).collect();
+            over.with_hosts(allowed(), hosts, false)
+        };
+        assert!(denies(&["db.app.example", "pay.app.example"]).is_as_signed());
+        assert!(!denies(&["pay.app.example"]).is_as_signed());
         let changed = over.with_hosts(vec!["app.example".to_string()], Vec::new(), false);
         assert!(!changed.is_as_signed());
         assert!(

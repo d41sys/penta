@@ -492,6 +492,37 @@ fn a_request_gone_from_history_is_made_again_and_its_response_said_to_be_gone() 
     assert_eq!(split(&wire[0]).1, split(&wire[1]).1);
 }
 
+/// The record of what was sent is gone: an issue on it says so only when the tags made other
+/// values than were sent.
+#[test]
+fn an_issue_on_a_request_made_again_says_when_it_holds_a_value_never_sent() {
+    let (port, _wire) = target();
+    let note = crate::i18n::text("findings.edit.remade");
+    let (varies, same) = ("/<@uuid/>", "/<@hex_encode>a</@hex_encode>");
+    for (path, gone, says) in [
+        (varies, true, true),
+        (varies, false, false),
+        (same, true, false),
+    ] {
+        let (_temp, mut rt) = window(port, &format!("GET {path} HTTP/1.1\nHost: a\n\n"), true);
+        let unsent = view::request_message(tab(&rt)).unwrap();
+        assert!(!unsent.remade, "it was never in History");
+        send_it(&mut rt);
+        let request = view::request_message(tab(&rt)).unwrap();
+        if gone {
+            let host = rt.state().host.clone().unwrap();
+            let id = request.record.unwrap();
+            host.store.delete_traffic(&[id], &host.blobs).unwrap();
+        }
+        rt.update(|app, act| crate::panes::message::record_issue(app, act, &request));
+        let drafted = crate::panes::findings::drafted;
+        until(&mut rt, "the draft", |app| drafted(app).is_some());
+        let summary = drafted(rt.state()).unwrap();
+        assert!(summary.starts_with("GET http"), "{summary}");
+        assert_eq!(summary.contains(&note), says, "{path}, {gone}: {summary}");
+    }
+}
+
 #[test]
 fn a_row_of_the_headers_view_is_parted_outside_the_tags_while_they_run() {
     let text = "GET /?v=<@hmac_sha1('a&b')>x</@hmac_sha1>&k=1 HTTP/1.1\nHost: a\n\n";

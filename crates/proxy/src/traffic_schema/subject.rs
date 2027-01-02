@@ -2,6 +2,7 @@
 //! asks for.
 
 use domain::{EndpointKey, Operation, TryReason};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -11,7 +12,7 @@ use crate::authz::is_login_redirect;
 use crate::graphql_doc::graphql_operations;
 
 /// One thing a request asks an endpoint for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestSubject {
     pub key: EndpointKey,
     /// The client's own name for the operation: shown, never compared.
