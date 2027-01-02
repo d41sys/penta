@@ -18,6 +18,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **Use Penta for this Mac.** A switch in the proxy menu and under Settings › Proxy and TLS sends every app that follows the macOS proxy settings through Penta. Your old settings come back when you turn it off, stop the proxy, press Stop all or quit, and at the next start after a crash.
 - A browser crawl now reports a page script that sends the visitor to a `javascript:` address taken from the page's input, as script that runs, and names the frame it happened in.
 - When a browser crawl opens a page a second time, the scan now lists the requests that sent its test value to the server, or may have, so you can check what was saved. The listed addresses show the names of their parameters and leave out the values. What a page sends over a WebSocket, from a worker, from another window or another site's frame, or while it is left is not seen, and the scan log says so.
+- **Code review reads CI workflows and agent settings.** It finds GitHub Actions that run a stranger's code with your secrets, put a title or comment into a script, or start an AI agent anyone can steer; and folders whose Claude, Cursor, Gemini or VS Code settings run commands by themselves, send your model key elsewhere or hide orders in `CLAUDE.md` and the like.
+- **`penta-cli review`** runs Code review on a folder without a workspace, in text, JSON or SARIF. `--base main` looks only at what you changed, uncommitted work included, and `--fail-on warning` makes CI fail on it. What could not be read makes it exit with 3, never as a pass; `--exclude` leaves a file or folder out.
 
 ### Changed
 
@@ -26,9 +28,12 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The active audit and Intruder's Auto § also test a JSON `null`.
 - A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
 - **The same flaw on two ports of one host is two findings.** `:3000` and `:8080` are two applications; before, the second was merged into the first. A finding you already have keeps its verdict, notes and evidence on the port it was found on. A code host that reads Penta's SARIF may reopen the alert of such a finding once, and an alert you dismissed there for an old finding on another port may cover the new finding on the default port. An older Penta cannot open a workspace this version has opened.
+- **A range in Code review is what the head changed since it left the base.** Commits the base got meanwhile no longer show up backwards, as checks your branch removed. Leave Head empty to review the files as they are now, new ones included.
 
 ### Fixed
 
+- Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.
+- Stop all has a shortcut, Option-Command-S on macOS, and works from the menu, the palette and the shortcut while a dialog is open.
 - **A Retest of a proof made with a saved role works after a restart.** The check names the role and signs in with what is saved for it at that time, for agents' findings too. A check whose sign-in cannot be had again says so and asks for a new proof.
 - **Ctrl-C no longer hangs a bash terminal.** In macOS's bash 3.2, a Ctrl-C that came while bash drew its prompt or what was typed could leave the tab dead, with no way out but to close it. One that came while Penta checked a line or made the prompt could switch the check off. Penta now holds the key until bash is ready for it, a second at most. This does not cover a bash started inside another shell.
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
