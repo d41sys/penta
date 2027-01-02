@@ -849,6 +849,17 @@ impl<'a> Scan<'a, '_> {
         }
     }
 
+    /// The scope refused a request with `reason`. A signed scope that no longer holds refuses
+    /// every other too: the scan stops where it is, as it does when that stops all that sends.
+    fn denied(&mut self, reason: String) -> UntestedReason {
+        self.refused = Some(reason);
+        if self.ctx.policy.signed_refusal().is_none() {
+            return UntestedReason::NotSent;
+        }
+        self.halted = Some(ScanEnding::Stopped);
+        UntestedReason::Stopped
+    }
+
     async fn answer(&mut self, req: &AuditRequest) -> Result<Probe, UntestedReason> {
         if let Some(reason) = self.over() {
             return Err(reason);
@@ -871,8 +882,7 @@ impl<'a> Scan<'a, '_> {
         if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
             self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active)
         {
-            self.refused = Some(reason);
-            return Err(UntestedReason::NotSent);
+            return Err(self.denied(reason));
         }
         let host = Url::parse(&req.url)
             .ok()
@@ -991,10 +1001,7 @@ impl<'a> Scan<'a, '_> {
                 }
                 return Err(UntestedReason::SignInFailed);
             }
-            Err(ReplayError::PolicyDenied(reason)) => {
-                self.refused = Some(reason);
-                return Err(UntestedReason::NotSent);
-            }
+            Err(ReplayError::PolicyDenied(reason)) => return Err(self.denied(reason)),
             Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
                 return Err(UntestedReason::NotSent);
             }

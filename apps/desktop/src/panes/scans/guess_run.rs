@@ -185,7 +185,7 @@ pub(super) async fn search(
         let Some(base) = spec.seeds.get(seed) else {
             continue;
         };
-        if control.is_stopped() {
+        if control.is_stopped() || ending == ScanEnding::Stopped {
             ending = ScanEnding::Stopped;
             unfinished.push((seed, from));
             continue;

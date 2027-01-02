@@ -963,7 +963,11 @@ pub async fn resume_param_miner(
     let tried = state.tally.tried + state.tally.unanswered;
     let no_names = ending == ScanEnding::Completed && state.items_done > 0 && !named && tried == 0;
     let begun = resumed || scan.sent > 0 || !matches!(ending, ScanEnding::Refused { .. });
+    let because = (ending == ScanEnding::Stopped)
+        .then(|| control.stopped_because(ctx.policy))
+        .flatten();
     let warnings: Vec<String> = [
+        because,
         scan.signed_out.take(),
         unheard.then(|| {
             "Answers failed the login's check, so hidden parameters may be missed".to_string()

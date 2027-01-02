@@ -1867,6 +1867,103 @@ async fn what_tells_of_a_block_is_not_lost_when_the_budget_ends_just_then() -> T
     Ok(())
 }
 
+fn clock_ms() -> Result<i64, Box<dyn Error>> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(i64::try_from(since.as_millis())?)
+}
+
+/// Waits until `end`, when a signed scope ends, and a little more.
+fn outlast(end: i64) {
+    let left = end + 20 - clock_ms().unwrap_or(end);
+    std::thread::sleep(std::time::Duration::from_millis(
+        u64::try_from(left).unwrap_or(0),
+    ));
+}
+
+/// The scope of `lab`, signed until `end`.
+fn signed_until(lab: &Lab, dir: &std::path::Path, end: i64) -> Result<ScopePolicy, Box<dyn Error>> {
+    let signed = policy::sign_engagement_scope(
+        policy::EngagementScopeSpec {
+            engagement_id: "ENG-3".to_string(),
+            issuer: "Shop".to_string(),
+            not_before_ms: clock_ms()? - 3_600_000,
+            not_after_ms: end,
+            allow_hosts: vec![lab.addr.to_string()],
+            deny_hosts: Vec::new(),
+            allow_loopback_lab: true,
+            passive_only_lock: false,
+        },
+        &policy::SigningKeyPair::generate(),
+    )?;
+    policy::trust_scope_signer(&signed)?;
+    Ok(
+        ScopePolicy::new(vec![lab.addr.to_string()], vec![], true).with_signed_scope(
+            &dir.join(end.to_string()),
+            Ok::<_, String>(Some(signed.to_json()?)),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn a_signed_scope_that_ends_stops_the_run_at_its_place() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let end = clock_ms()? + 2_000;
+    let mut lab = Lab::start(move |asked| match asked.target.as_str() {
+        "/last-one" => {
+            outlast(end);
+            page(404, "not found")
+        }
+        "/late" => page(200, "the late page"),
+        target if target.starts_with("/api?") => {
+            let names = query(asked);
+            if names.contains_key("last") {
+                outlast(end);
+            }
+            if names.contains_key("role") {
+                page(500, "broken")
+            } else {
+                page(200, "items")
+            }
+        }
+        _ => page(404, "not found"),
+    })
+    .await?;
+    let cfg = DiscoveryConfig {
+        base_url: lab.url("/"),
+        wordlist: list(&["first", "last-one", "other", "late", "more"]),
+        concurrency: 1,
+        ..DiscoveryConfig::default()
+    };
+    let params = ParamMinerConfig {
+        batch_size: 1,
+        ..query_of(&["first", "last", "other", "role"])
+    };
+    let requests = [get(lab.url("/api?a=1"))];
+    lab.policy = signed_until(&lab, dir.path(), end)?;
+    let (one, two) = (AttackControl::default(), AttackControl::default());
+    let (paths, mined) = tokio::join!(
+        resume_content_discovery(&cfg, None, lab.ctx(), &one, |_| {}),
+        resume_param_miner(&requests, &params, None, lab.ctx(), &two, |_| {}),
+    );
+    let says = |warning: Option<String>| warning.is_some_and(|w| w.contains("ENG-3"));
+    assert!(paths.stopped && paths.error.is_none());
+    assert_eq!(paths.tally.refused, 0);
+    assert!(says(paths.warning));
+    assert_eq!(mined.ending, ScanEnding::Stopped);
+    assert!(says(mined.warning));
+
+    lab.policy = signed_until(&lab, dir.path(), clock_ms()? + 3_600_000)?;
+    let from = paths.checkpoint.ok_or("the paths cannot go on")?;
+    let rest = resume_content_discovery(&cfg, Some(*from), lab.ctx(), &one, |_| {}).await;
+    assert_eq!(rest.found.len(), 1);
+    assert_eq!(rest.tally.refused, 0);
+    let from = mined.checkpoint.ok_or("the parameters cannot go on")?;
+    let rest = resume_param_miner(&requests, &params, Some(*from), lab.ctx(), &two, |_| {}).await;
+    assert_eq!(rest.ending, ScanEnding::Completed);
+    assert_eq!(named(&rest), [("role", "status")]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn another_page_between_two_places_of_a_request_is_said() -> TestResult {
     for from in [0, 5] {

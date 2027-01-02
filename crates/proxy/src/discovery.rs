@@ -602,6 +602,8 @@ struct Run<'a> {
     silent: AtomicUsize,
     last_failure: Mutex<Option<String>>,
     refused: Refusals,
+    /// The signed scope it runs under no longer holds, so every request would be refused.
+    unsigned: AtomicBool,
     halt: Mutex<Option<Halt>>,
     /// The folder whose names that cannot exist got no answer.
     unlearned: Mutex<Option<String>>,
@@ -745,10 +747,24 @@ fn looks_like_directory(url: &str, reply: &Reply) -> bool {
 
 impl<'a> Run<'a> {
     fn over(&self) -> bool {
-        self.control.is_stopped()
+        self.is_stopped()
             || self.spent.load(Ordering::Relaxed)
             || lock(&self.halt).is_some()
             || lock(&self.error).is_some()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.control.is_stopped() || self.unsigned.load(Ordering::Relaxed)
+    }
+
+    /// The scope refused a request with `reason`.
+    fn denied(&self, reason: String) -> Asked {
+        if self.ctx.policy.signed_refusal().is_some() {
+            self.unsigned.store(true, Ordering::Relaxed);
+            return Asked::Over;
+        }
+        self.refused.note(reason);
+        Asked::Refused
     }
 
     fn end(&self, halt: Halt) {
@@ -829,20 +845,13 @@ impl<'a> Run<'a> {
 
     /// Sends `target`, again while the server says there are too many requests.
     async fn ask(&self, target: &Target) -> Asked {
-        let allowed = |url: &str| match self.ctx.policy.evaluate_url(url, ActionRisk::Active) {
-            PolicyDecision::Allow => true,
-            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-                self.refused.note(reason);
-                false
+        let named = target.host.as_deref().map(|name| self.url_as(name));
+        for url in [Some(&target.url), named.as_ref()].into_iter().flatten() {
+            if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+                self.ctx.policy.evaluate_url(url, ActionRisk::Active)
+            {
+                return self.denied(reason);
             }
-        };
-        if !allowed(&target.url)
-            || target
-                .host
-                .as_deref()
-                .is_some_and(|name| !allowed(&self.url_as(name)))
-        {
-            return Asked::Refused;
         }
         let Some(host) = self.base.host_str().map(str::to_string) else {
             return Asked::Refused;
@@ -887,10 +896,7 @@ impl<'a> Run<'a> {
                     self.fail(err.to_string(), true);
                     return Asked::Over;
                 }
-                Err(ReplayError::PolicyDenied(reason)) => {
-                    self.refused.note(reason);
-                    return Asked::Refused;
-                }
+                Err(ReplayError::PolicyDenied(reason)) => return self.denied(reason),
                 Err(_) if self.control.is_stopped() => return Asked::Over,
                 Err(err) => {
                     *lock(&self.last_failure) = Some(err.to_string());
@@ -1472,6 +1478,7 @@ where
         silent: AtomicUsize::new(0),
         last_failure: Mutex::default(),
         refused: Refusals::default(),
+        unsigned: AtomicBool::new(false),
         halt: Mutex::default(),
         unlearned: Mutex::default(),
         error: Mutex::default(),
@@ -1533,7 +1540,7 @@ where
         run.doubt(&state.tally).await
     };
     report.requests_sent = run.sent.load(Ordering::Relaxed);
-    report.stopped = control.is_stopped();
+    report.stopped = run.is_stopped();
     report.spent = run.spent.load(Ordering::Relaxed);
     report.halt = *lock(&run.halt);
     if let Some((error, history)) = lock(&run.error).take() {
@@ -1544,6 +1551,14 @@ where
         (Some(refused), Some(doubt)) => Some(format!("{refused}. {doubt}")),
         (refused, doubt) => refused.or(doubt),
     };
+    if report.stopped
+        && let Some(because) = control.stopped_because(ctx.policy)
+    {
+        report.warning = Some(match report.warning {
+            Some(warning) => format!("{because}. {warning}"),
+            None => because,
+        });
+    }
     if report.halt == Some(Halt::NoAnswer) {
         let why = lock(&run.last_failure).take();
         report.warning = report.warning.or(why);
