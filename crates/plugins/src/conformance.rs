@@ -528,6 +528,14 @@ fn walk_bundle_confined(bundle_dir: &Path, issues: &mut Vec<ConformanceIssue>) -
     walk
 }
 
+/// The digest `bundle_sha256` of a registry entry holds for the folder `bundle_dir`; `None`
+/// when a file of it cannot be read or is a link.
+#[must_use]
+pub fn bundle_sha256(bundle_dir: &Path) -> Option<String> {
+    let walk = walk_bundle_confined(bundle_dir, &mut Vec::new());
+    (walk.clean && !walk.files.is_empty()).then(|| compute_bundle_sha256(&walk.files))
+}
+
 fn compute_bundle_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hasher = Sha256::new();
     for (rel_path, bytes) in files {

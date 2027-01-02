@@ -92,8 +92,8 @@
       "capabilities": ["http-probe", "tech-detect"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/httpx/plugin.yaml",
-      "manifest_sha256": "9c3dba4f7ec55112956d0a430045d9cb640ccfdeab92cbdc32d123b3a0af06bc",
-      "bundle_sha256": "70a4c14d7d8e2621d41c993a4f87fdd499e92de32f08038be486d3d5983b76dc",
+      "manifest_sha256": "83e69afb5d2e36a148abd6556fbe651e72cdf49c000273b0d374a51037b86a1c",
+      "bundle_sha256": "9fc8674c2e4fc585df2d873ef95d606b7107df59d2d454813292e51a5db1d0fd",
       "ephemeral_supported": true
     },
     {
@@ -228,7 +228,7 @@
       "suggest_tech": ["openai", "anthropic", "mcp", "langchain"],
       "manifest_path": "examples/plugins/promptfoo/plugin.yaml",
       "manifest_sha256": "d4cec5e2776533c54b5c224eeb05240cec1b4d81bae4687a1ed04e3c2dd73d76",
-      "bundle_sha256": "02b2b90227d5f39bf9c1ae0d25738db5472169a30f64185a78bec759efb732e7",
+      "bundle_sha256": "85a92b665a6b842da36cabcc229c011f83f4baff88c0eaf7766e0a12d98b05e5",
       "ephemeral_supported": true
     },
     {

@@ -1,6 +1,7 @@
 //! Stop all: the desktop's Global Stop, pressed here or asked for by `penta-cli stop`.
 
 use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
 
 use policy::stop::WorkKind;
 use protocol::StoppedProcess;
@@ -9,6 +10,7 @@ use weft::kit::Tone;
 
 use super::system_proxy;
 use crate::App;
+use crate::host::Host;
 
 const PROGRAM: &str = "Penta desktop";
 
@@ -80,15 +82,89 @@ pub(crate) fn stop_everything(app: &mut App) {
     }
 }
 
-/// Bring the window in line after a stop and say what happened.
+/// Keep what is already running in `host`'s workspace to the scope in force, once a second:
+/// WebSocket connections it no longer allows are closed, and when its signed scope begins to
+/// let nothing be sent, or another one takes its place, what this window is sending is stopped
+/// (that work holds the scope it was started with). The Scope page hears when the signed scope
+/// begins or ends to refuse. Ends with the host's runtime.
+pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    let scope = Arc::clone(&host.scope);
+    let sessions = Arc::clone(&host.ws_sessions);
+    let ui = ui.clone();
+    host.runtime().spawn(async move {
+        let mut watch = {
+            let policy = scope.lock().await;
+            policy::SignedWatch::new(&policy)
+        };
+        let mut shown = None;
+        loop {
+            tokio::time::sleep(policy::SENDING_CHECK).await;
+            let (refusal, stop, over) = {
+                let policy = scope.lock().await;
+                let mut open = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                let over: Vec<_> = if open.is_empty() {
+                    Vec::new()
+                } else {
+                    let asked = policy.for_operator();
+                    let ids: Vec<i64> = open
+                        .iter()
+                        .filter(|(_, session)| session.refusal(&asked).is_some())
+                        .map(|(id, _)| *id)
+                        .collect();
+                    ids.iter().filter_map(|id| open.remove(id)).collect()
+                };
+                (policy.signed_refusal_why(), watch.look(&policy), over)
+            };
+            for session in over {
+                session.close().await;
+            }
+            // Its kind only: a clock that is behind says another time at each look.
+            let kind = refusal.as_ref().map(std::mem::discriminant);
+            if shown != Some(kind) {
+                shown = Some(kind);
+                ui.send(move |app: &mut App, _| {
+                    if app.workspace_epoch == epoch {
+                        crate::panes::scope::set_refusal(app, refusal);
+                    }
+                });
+            }
+            let Some(stop) = stop else { continue };
+            let did = host::stop::stop_sending_here(PROGRAM).await;
+            ui.send(move |app: &mut App, _| {
+                if app.workspace_epoch != epoch {
+                    return;
+                }
+                let (_, did) = settle(app, &[did]);
+                let reason = match stop {
+                    policy::SignedStop::Refused(why) => {
+                        crate::panes::scope::refusal_words(&crate::i18n::words(), &why).2
+                    }
+                    policy::SignedStop::Replaced => app.text("scope.signed.replaced"),
+                };
+                let words = app.format(
+                    "scope.signed.stopped",
+                    &[("reason", &reason), ("did", &did)],
+                );
+                app.toast(Tone::Warning, words);
+            });
+        }
+    });
+}
+
+/// Say what a stop did.
 fn stopped(app: &mut App, processes: &[StoppedProcess]) {
+    let (tone, words) = settle(app, processes);
+    app.toast(tone, words);
+}
+
+/// Bring the window in line after a stop; returns what happened, in words.
+fn settle(app: &mut App, processes: &[StoppedProcess]) -> (Tone, String) {
     // What waited for a session to start is not sent after a stop.
     app.agent.acp.queued = None;
     crate::panes::authz::after_stop(app);
     let ok = processes.iter().all(|p| p.answered && p.running.is_empty());
     let tone = if ok { Tone::Success } else { Tone::Warning };
-    let words = summary(app, processes);
-    app.toast(tone, words);
+    (tone, summary(app, processes))
 }
 
 /// `what` as a process reports it, such as `2 scan`, in the app's language. What this version
@@ -118,6 +194,7 @@ fn kind_key(kind: WorkKind) -> &'static str {
         WorkKind::AgentProcess => "toast.stop.kind.agent_process",
         WorkKind::McpServer => "toast.stop.kind.mcp_server",
         WorkKind::Command => "toast.stop.kind.command",
+        WorkKind::OfflineCommand => "toast.stop.kind.offline_command",
         WorkKind::Browser => "toast.stop.kind.browser",
         WorkKind::Remote => "toast.stop.kind.remote",
         WorkKind::Terminal => "toast.stop.kind.terminal",

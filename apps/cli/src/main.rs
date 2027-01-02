@@ -15,6 +15,7 @@ pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
 mod review_cmd;
+mod scope_cmd;
 mod script_cmd;
 mod search_cmd;
 mod traffic_cmd;
@@ -56,13 +57,13 @@ use domain::{
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpTraffic, McpWriteContext,
-    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
-    handle_mcp_server_request_with_ctx, installer,
+    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, RegistrySignature, TrustRoots,
+    Unsigned, handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
-    parse_burp_scope,
+    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SavedScope,
+    ScopePolicy, ScopeRuleKind, SignedScope, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold,
+    WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -127,6 +128,11 @@ enum Commands {
         workspace: PathBuf,
         #[command(subcommand)]
         action: Option<local_cmd::LocalOnlyAction>,
+    },
+    /// Scopes somebody signed, good between two dates: make a key, sign, check, import.
+    Scope {
+        #[command(subcommand)]
+        action: scope_cmd::ScopeCommands,
     },
     /// List every send of a workspace's data to a model that was attempted, and what was refused.
     ModelLog {
@@ -734,6 +740,10 @@ enum PluginCommands {
         #[arg(long)]
         key_file: PathBuf,
     },
+    /// Sign a registry file, writing `<file>.sig` beside it. For Penta's release: the 32-byte
+    /// Ed25519 seed (hex) is read from the environment variable PENTA_REGISTRY_SIGNING_KEY, and
+    /// its public key must be built into this program.
+    SignRegistry { file: PathBuf },
 }
 
 /// What a person lets an agent change for one run. Without it an agent only reads.
@@ -2671,7 +2681,7 @@ fn execute_import_api_cmd(
     let layout = WorkspaceLayout::from_root(workspace);
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     let store = open_store(&layout.db_file)?;
-    let policy = scope_policy(&manifest, &store)?;
+    let policy = scope_policy(&layout, &manifest, &store)?;
     let found = proxy::import_api_schema(&text, base_url.unwrap_or_default(), Some(&store))
         .map_err(cannot)?;
     let outside = proxy::out_of_scope(
@@ -2817,7 +2827,7 @@ fn live_scope(
     let (layout, store) = (layout.clone(), store.clone());
     move || {
         let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        scope_policy(&manifest, &store)
+        sending_scope(&layout, &manifest, &store)
     }
 }
 
@@ -2849,14 +2859,14 @@ pub(crate) fn printable(text: &str) -> String {
 }
 
 /// The scope a command runs under: `penta.yaml`, narrowed by the denied hosts and exclude rules
-/// saved in the workspace (from the desktop app or `import-burp`). Nothing saved widens it.
+/// saved in the workspace (from the desktop app or `import-burp`), and held to its signed scope.
+/// Nothing saved widens it.
 fn scope_policy(
+    layout: &WorkspaceLayout,
     manifest: &WorkspaceManifest,
     store: &WorkspaceStore,
 ) -> Result<ScopePolicy, String> {
-    let Some(saved) = saved_scope(store)? else {
-        return Ok(scope_policy_from_manifest(manifest));
-    };
+    let saved = saved_scope(store)?.unwrap_or_default();
     let mut narrowed = manifest.clone();
     narrowed
         .scope
@@ -2867,7 +2877,71 @@ fn scope_policy(
         .into_iter()
         .filter(|r| r.spec().kind == ScopeRuleKind::Exclude)
         .collect();
-    Ok(scope_policy_from_manifest(&narrowed).with_rules(excludes))
+    Ok(scope_policy_from_manifest(&narrowed)
+        .with_rules(excludes)
+        .with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY)))
+}
+
+/// [`scope_policy`] for a command that sends: says once when the scope is no longer the signed
+/// one, and stops the command when the signed scope begins to let nothing be sent.
+fn sending_scope(
+    layout: &WorkspaceLayout,
+    manifest: &WorkspaceManifest,
+    store: &WorkspaceStore,
+) -> Result<ScopePolicy, String> {
+    static WATCHED: std::sync::Once = std::sync::Once::new();
+    let policy = scope_policy(layout, manifest, store)?;
+    WATCHED.call_once(|| {
+        if matches!(policy.signed_scope(), Some(SignedScope::Trusted(_))) && !policy.is_as_signed()
+        {
+            eprintln!(
+                "warning: the scope was changed by hand, so it is no longer the signed one. The \
+                 dates still hold."
+            );
+        }
+        if policy.signed_scope().is_none()
+            && let Some(problem) = policy::held_file_problem()
+        {
+            eprintln!(
+                "warning: Penta cannot tell whether this workspace is held to a signed scope: {}",
+                printable(&problem)
+            );
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(stop_with_signed_scope(
+                layout.root.clone(),
+                store.clone(),
+                policy::SignedWatch::new(&policy),
+            ));
+        }
+    });
+    Ok(policy)
+}
+
+/// Stop what this process is sending when the workspace's signed scope begins to let nothing be
+/// sent, or another one takes its place: that work holds the scope it was started with.
+async fn stop_with_signed_scope(
+    root: PathBuf,
+    store: WorkspaceStore,
+    mut watch: policy::SignedWatch,
+) {
+    loop {
+        tokio::time::sleep(policy::SENDING_CHECK).await;
+        let stored = store.get_kv(SIGNED_SCOPE_KEY);
+        // A database that cannot be read for a moment says nothing about a workspace that was
+        // not held.
+        if stored.is_err() && !watch.is_held() {
+            continue;
+        }
+        let now = ScopePolicy::default().with_signed_scope(&root, stored);
+        let reason = match watch.look(&now) {
+            None => continue,
+            Some(policy::SignedStop::Refused(why)) => why.to_string(),
+            Some(policy::SignedStop::Replaced) => "another signed scope was imported".to_string(),
+        };
+        eprintln!("Stopping: {}.", printable(&reason));
+        policy::stop::stop_sending(policy::stop::STOP_WAIT).await;
+    }
 }
 
 fn execute_ingest_cmd(
@@ -3351,6 +3425,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         } => Some(Existing(workspace)),
         Commands::Hook { action } => action.writes().map(Existing),
         Commands::Script { action } => Some(Existing(action.workspace())),
+        Commands::Scope { action } => action.writes().map(Existing),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3438,17 +3513,45 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
     }
 }
 
-/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
-/// into `plugins/<id>` and copy its skill folder.
-/// The registry in `file`, or the one Penta came with.
-fn load_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
+/// The registry in `file`, or the one Penta came with, without the plugins whose files are not
+/// the ones it lists. Prints who signed it and what was left out.
+fn open_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
     let file = file.or_else(plugins::resolve_registry_path).ok_or(
         "the plugin registry that comes with Penta is not beside this program; keep the \
          `resources` folder of the download with it, or name a file with --registry",
     )?;
-    PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))
+    let (mut registry, signature) =
+        PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    match signature {
+        RegistrySignature::Signed { key_id } => {
+            println!("Registry: signed by '{}'.", printable(&key_id));
+        }
+        RegistrySignature::Unsigned | RegistrySignature::NoKey => {
+            println!("Registry: not signed.");
+        }
+    }
+    let root = file
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
+    registry.plugins.retain(|plugin| {
+        let manifest = root.join(&plugin.manifest_path);
+        let changed = manifest
+            .parent()
+            .is_some_and(|dir| dir.is_dir() && plugins::bundle_sha256(dir) != plugin.bundle_sha256);
+        if changed {
+            println!(
+                "Left out '{}': its files are not the ones the registry lists.",
+                printable(&plugin.id)
+            );
+        }
+        !changed
+    });
+    Ok(registry)
 }
 
+/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
+/// into `plugins/<id>` and copy its skill folder.
 async fn install_plugin_bundle(
     bundle: &Path,
     workspace: &Path,
@@ -3456,7 +3559,6 @@ async fn install_plugin_bundle(
     replace: bool,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let policy = scope_policy_from_manifest(&load_manifest(&layout).map_err(|e| e.to_string())?);
     let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
     if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
         return Err(format!(
@@ -3466,13 +3568,19 @@ async fn install_plugin_bundle(
     }
     if let Some(source) = &manifest.source
         && plugins::git_host_is_private(&source.git)
-        && !policy.url_in_scope(&source.git)
     {
-        return Err(format!(
-            "{} is on this computer or a private network. Add its host to the workspace scope \
-             to fetch from it.",
-            source.git
-        ));
+        let workspace = load_manifest(&layout).map_err(|e| e.to_string())?;
+        let policy = scope_policy(&layout, &workspace, &open_reader(&layout)?)?;
+        if !policy.url_in_scope(&source.git) {
+            return Err(format!(
+                "{} is on this computer or a private network. Add its host to the workspace \
+                 scope to fetch from it.",
+                source.git
+            ));
+        }
+        if let Some(reason) = policy.signed_refusal() {
+            return Err(reason);
+        }
     }
     let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
     let check = ProvenanceCheck {
@@ -3585,6 +3693,19 @@ fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<()
         manifest.version,
         key.public_key_hex()
     );
+    Ok(())
+}
+
+/// `penta-cli plugin sign-registry`, run by the release workflow.
+fn sign_registry_file(file: &Path) -> Result<(), String> {
+    const KEY_VAR: &str = "PENTA_REGISTRY_SIGNING_KEY";
+    let seed = Zeroizing::new(
+        std::env::var(KEY_VAR).map_err(|_| format!("{KEY_VAR} holds no signing key"))?,
+    );
+    let key = SigningKeyPair::from_seed_hex(&seed)
+        .map_err(|e| format!("{KEY_VAR} is not a 32-byte hex seed: {e}"))?;
+    let key_id = plugins::sign_registry(file, &key).map_err(|e| e.to_string())?;
+    println!("Signed {} as '{key_id}'", file.display());
     Ok(())
 }
 
@@ -3836,6 +3957,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
+            let layout = WorkspaceLayout::from_root(&dir);
+            let is_new = !layout.config_file.exists() && !layout.db_file.exists();
             let layout = domain::workspace::init_workspace_with_passive_lock(
                 &dir,
                 name,
@@ -3843,6 +3966,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 passive_only,
             )
             .map_err(|e| e.to_string())?;
+            if is_new {
+                host::forget_deleted_workspace(&layout);
+            }
             let store = open_store(&layout.db_file)?;
             if local_only {
                 store.set_local_only(true).map_err(|e| e.to_string())?;
@@ -3863,6 +3989,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Script { action } => script_cmd::run(action).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
+        Commands::Scope { action } => scope_cmd::run(action),
         Commands::ModelLog {
             workspace,
             limit,
@@ -3918,7 +4045,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let mut events = bus.subscribe();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let mut options = ProxyStartOptions::default()
                 .with_pipeline(controls)
@@ -4008,7 +4135,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!("Available zero-bloat plugins ({}):", reg.plugins.len());
                 for p in &reg.plugins {
                     println!(
@@ -4022,7 +4149,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 capability,
                 registry,
             } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 let hits = reg.suggest_by_capability(&capability);
                 if hits.is_empty() {
                     println!("No plugins matched capability '{capability}'.");
@@ -4037,7 +4164,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
             PluginCommands::Types { out } => {
-                let defs = plugins::luau_runtime::generate_luau_type_defs();
+                let defs = plugins::luau_types::generate_luau_type_defs();
                 if let Some(path) = out {
                     std::fs::write(&path, defs.as_bytes()).map_err(|e| e.to_string())?;
                     println!("Wrote Luau type definitions to {}", path.display());
@@ -4052,6 +4179,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 allow_unsigned_local,
                 replace,
             } => install_plugin_bundle(&bundle, &workspace, allow_unsigned_local, replace).await,
+            PluginCommands::SignRegistry { file } => sign_registry_file(&file),
             PluginCommands::Sign {
                 bundle,
                 key_id,
@@ -4191,7 +4319,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let store =
                 open_reader(&layout)?.with_body_reader(proxy::encoding::stored_body_reader(blobs));
-            let scope = scope_policy(&manifest, &store)?;
+            let scope = scope_policy(&layout, &manifest, &store)?;
             let redactor = csv.then(|| CliExportRedactor::new(Vec::new()));
             let mask = redactor
                 .as_ref()
@@ -4246,7 +4374,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let req = ReplayRequest {
                 method,
                 url,
@@ -4589,7 +4717,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let bus = EventBus::new();
                 let vault =
                     AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
                         .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
@@ -4673,7 +4801,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -4719,7 +4847,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
                 let store = open_reader(&layout)?;
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let upstream = Upstream::load(&store)?;
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy, &upstream)
                     .await
@@ -4731,7 +4859,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Suite { action } => match action {
             SuiteCommands::List { registry } => {
-                let reg = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!(
                     "Penta Domain Suites (registry v{}, {} suites, {} JIT plugins, {} Layer-0 data packs):",
                     reg.registry_version,
@@ -5188,7 +5316,9 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(format!("cannot read this workspace's scope: {err}")),
         };
-        let hosts = scope_policy(&manifest, &store)?.allow_hosts().join(", ");
+        let hosts = scope_policy(&layout, &manifest, &store)?
+            .allow_hosts()
+            .join(", ");
         if !hosts.is_empty() {
             println!(
                 "This workspace's scope lets Penta send to: {}",
@@ -5413,7 +5543,7 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
         if STARTED.is_stopped() {
-            return Err("Stopped by Stop all.".to_string());
+            return Err(policy::stop::Stopped.to_string());
         }
         execute_with_exit(cli).await
     });
@@ -5511,52 +5641,52 @@ fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
-    // when parsing the full CLI tree and polling the top-level async dispatch future.
+/// Run `work` where commands run: on a thread and a runtime whose stacks hold the command tree.
+/// Windows gives the main thread 1 MiB and a test thread has 2 MiB, which overflow in debug
+/// builds when the full CLI is parsed and the top-level dispatch future is polled.
+fn on_cli_stack<F>(work: impl FnOnce() -> F + Send + 'static) -> Result<F::Output, String>
+where
+    F: Future + 'static,
+    F::Output: Send + 'static,
+{
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
-    host::diag::init("cli");
-    let handle = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("penta-main".to_string())
         .stack_size(CLI_STACK_BYTES)
-        .spawn(|| {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_STACK_BYTES)
                 .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("error: failed to initialize async runtime: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            rt.block_on(Box::pin(async {
-                let cli = Cli::parse();
-                match Box::pin(execute_stoppable(cli)).await {
-                    Ok(code) => code,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
-                        ExitCode::FAILURE
-                    }
-                }
-            }))
-        });
-    match handle {
-        Ok(join) => match join.join() {
-            Ok(_) if out::lost() => {
-                eprintln!("error: not all of the output could be written");
-                ExitCode::FAILURE
-            }
+                .map_err(|err| format!("failed to initialize async runtime: {err}"))?;
+            Ok(runtime.block_on(Box::pin(work())))
+        })
+        .map_err(|err| format!("failed to spawn runtime thread: {err}"))?
+        .join()
+        .map_err(|_| "penta runtime thread panicked".to_string())?
+}
+
+fn main() -> ExitCode {
+    host::diag::init("cli");
+    let ran = on_cli_stack(|| async {
+        let cli = Cli::parse();
+        match Box::pin(execute_stoppable(cli)).await {
             Ok(code) => code,
-            Err(_) => {
-                eprintln!("error: penta runtime thread panicked");
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
                 ExitCode::FAILURE
             }
-        },
+        }
+    });
+    match ran {
+        Ok(_) if out::lost() => {
+            eprintln!("error: not all of the output could be written");
+            ExitCode::FAILURE
+        }
+        Ok(code) => code,
         Err(err) => {
-            eprintln!("error: failed to spawn runtime thread: {err}");
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -5567,9 +5697,22 @@ mod tests {
     use super::*;
     use domain::init_workspace;
 
-    #[tokio::test]
-    async fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
+    /// Every test that parses or runs a [`Cli`] goes through here, for the stack it needs.
+    fn as_a_command<F>(test: fn() -> F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: Future<Output = Result<(), Box<dyn std::error::Error>>> + 'static,
+    {
+        on_cli_stack(move || async move { test().await.map_err(|err| err.to_string()) })??;
+        Ok(())
+    }
+
+    #[test]
+    fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(gate_lanes)
+    }
+
+    async fn gate_lanes() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -5621,9 +5764,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
+    #[test]
+    fn cli_retest_and_multi_format_redacted_export_work_end_to_end()
     -> Result<(), Box<dyn std::error::Error>> {
+        as_a_command(retest_and_export)
+    }
+
+    async fn retest_and_export() -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())

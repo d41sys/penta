@@ -88,7 +88,7 @@ pub async fn run(action: ScriptAction) -> Result<(), String> {
         }
         None => None,
     };
-    let policy = crate::scope_policy(&manifest, &store)?;
+    let policy = crate::sending_scope(&layout, &manifest, &store)?;
     let (pipeline, _) = crate::traffic_cmd::controls(&store, &bus, &layout.root)?;
     let host = ScriptHost {
         store,

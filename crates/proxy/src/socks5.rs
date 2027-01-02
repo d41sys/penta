@@ -44,11 +44,17 @@ impl Default for Socks5Config {
 pub struct RunningSocks5Proxy {
     pub listen_addr: SocketAddr,
     pub connections_total: Arc<AtomicU64>,
+    scope: Arc<RwLock<Arc<ScopePolicy>>>,
     upstream: Arc<RwLock<Arc<Upstream>>>,
     listening: ListenerTask,
 }
 
 impl RunningSocks5Proxy {
+    /// Replace the scope for new connections; an open one that it no longer allows is closed.
+    pub fn update_scope(&self, scope: ScopePolicy) {
+        *self.scope.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(scope);
+    }
+
     /// Replace how targets are reached for new connections.
     ///
     /// # Errors
@@ -107,6 +113,8 @@ pub async fn start_socks5_proxy_with_config(
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let upstream = Arc::new(RwLock::new(Arc::new(upstream)));
     let current = Arc::clone(&upstream);
+    let scope = Arc::new(RwLock::new(scope));
+    let scope_now = Arc::clone(&scope);
 
     let (tx, mut rx) = oneshot::channel::<()>();
     let connections_total = Arc::new(AtomicU64::new(0));
@@ -125,7 +133,7 @@ pub async fn start_socks5_proxy_with_config(
                         drop(stream);
                         continue;
                     };
-                    let policy = Arc::clone(&scope);
+                    let scope = Arc::clone(&scope_now);
                     let shared_resolver = Arc::clone(&resolver);
                     let shared_upstream =
                         Arc::clone(&current.read().unwrap_or_else(PoisonError::into_inner));
@@ -135,7 +143,7 @@ pub async fn start_socks5_proxy_with_config(
                         let _permit = permit;
                         let _ = handle_socks5_client(
                             stream,
-                            policy,
+                            scope,
                             shared_resolver,
                             shared_upstream,
                             ev_bus,
@@ -152,6 +160,7 @@ pub async fn start_socks5_proxy_with_config(
     Ok(RunningSocks5Proxy {
         listen_addr: bound,
         connections_total,
+        scope,
         upstream,
         listening: ListenerTask::new(tx, task),
     })
@@ -267,7 +276,7 @@ async fn read_socks5_handshake(
 
 async fn handle_socks5_client(
     mut client: TcpStream,
-    policy: Arc<ScopePolicy>,
+    scope: Arc<RwLock<Arc<ScopePolicy>>>,
     resolver: Arc<PinnedResolver>,
     upstream: Arc<Upstream>,
     bus: EventBus,
@@ -279,6 +288,8 @@ async fn handle_socks5_client(
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(()),
     };
     let (host, port) = target;
+    let scope_now = || Arc::clone(&scope.read().unwrap_or_else(PoisonError::into_inner));
+    let policy = scope_now();
 
     // 3. Enforce ScopePolicy + shared PinnedResolver SSRF guard under connect timeout
     let routed = timeout(
@@ -332,12 +343,17 @@ async fn handle_socks5_client(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
         .await?;
 
-    let (to_up, to_client) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    bus.publish(
-        Actor::System,
-        EventKind::TrafficExchangeCaptured,
-        format!("SOCKS5 tunnel {host}:{port} ({to_up}B tx / {to_client}B rx)"),
-    );
+    let target = format!("{host}:{port}");
+    let no_longer_allowed =
+        policy::until_refused(|| dial::no_longer_allowed(&scope_now(), &target, false));
+    let ended = tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+            let (to_up, to_client) = copied?;
+            format!("SOCKS5 tunnel {target} ({to_up}B tx / {to_client}B rx)")
+        }
+        reason = no_longer_allowed => format!("SOCKS5 closed {target}: {reason}"),
+    };
+    bus.publish(Actor::System, EventKind::TrafficExchangeCaptured, ended);
     Ok(())
 }
 

@@ -1139,13 +1139,15 @@ enum FrameOutcome {
     Dropped,
 }
 
-/// Relay an upgraded connection frame by frame until both sides finish. `upstream_initial`
-/// holds server bytes that arrived together with the 101 response.
+/// Relay an upgraded connection frame by frame until both sides finish, or until `refused`
+/// resolves with why it may not stay open. `upstream_initial` holds server bytes that arrived
+/// together with the 101 response.
 pub async fn relay_ws_connection<C, U>(
     client: C,
     upstream: U,
     upstream_initial: Vec<u8>,
     ctx: WsRelayContext,
+    refused: impl Future<Output = String>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -1187,16 +1189,34 @@ pub async fn relay_ws_connection<C, U>(
             let _ = ctx.store.close_ws_connection(id, now_ms());
         }
     };
-    tokio::join!(
-        async {
-            pump(c_read, u_write, Vec::new(), to_server).await;
+    let relayed = async {
+        tokio::join!(
+            async {
+                pump(c_read, u_write, Vec::new(), to_server).await;
+                mark_closed();
+            },
+            async {
+                pump(u_read, c_write, upstream_initial, to_client).await;
+                mark_closed();
+            },
+        );
+    };
+    tokio::select! {
+        () = relayed => {}
+        reason = refused => {
+            if ctx.record {
+                record_ws_notice(
+                    &ctx.store,
+                    &ctx.blobs,
+                    &ctx.bus,
+                    owner,
+                    WsDirection::ClientToServer.as_str(),
+                    &format!("Penta closed this connection: {reason}"),
+                );
+            }
             mark_closed();
-        },
-        async {
-            pump(u_read, c_write, upstream_initial, to_client).await;
-            mark_closed();
-        },
-    );
+        }
+    }
 }
 
 async fn pump<R, W>(mut reader: R, mut writer: W, mut buf: Vec<u8>, state: PumpState)
