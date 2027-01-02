@@ -36,6 +36,8 @@ pub const MAX_LEAF_TTL_HOURS: u64 = 8_760;
 const CRL_DAYS: i64 = 7;
 /// A certificate with less time than this left expires soon.
 const SOON_MS: u64 = 30 * 24 * 3_600_000;
+/// The authority's certificate, in a folder of issued ones.
+const CA_FILE: &str = "penta-ca.crt";
 const MAX_CA_CERT_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
@@ -294,6 +296,22 @@ impl Authority {
     }
 }
 
+/// Refuses `folder` when it holds the certificate of another authority than `ours`, which the
+/// certificates in it need.
+fn refuse_other_authority(
+    root: &policy::WorkspaceRoot,
+    folder: &Path,
+    ours: Option<&str>,
+) -> Result<(), PkiError> {
+    match root.read_bytes(CA_FILE, MAX_CA_CERT_BYTES) {
+        Err(policy::FsConfinementError::Io(why)) if why.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        Ok(held) if ours.is_some_and(|ours| ours.as_bytes() == held) => Ok(()),
+        _ => Err(PkiError::OtherAuthority(folder.join(CA_FILE))),
+    }
+}
+
 /// A root that signs only end certificates: path length 0 (RFC 5280 §4.2.1.9).
 fn root_params(
     name: &str,
@@ -429,34 +447,41 @@ impl PrivatePkiCa {
         ttl_hours: u64,
     ) -> Result<(IssuedCertRecord, CertFiles), PkiError> {
         let root = policy::WorkspaceRoot::open(folder)?;
-        let authority = "penta-ca.crt";
-        match root.read_bytes(authority, MAX_CA_CERT_BYTES) {
-            Err(policy::FsConfinementError::Io(why))
-                if why.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(held)
-                if self
-                    .ca_cert_pem(None)
-                    .is_ok_and(|ours| ours.as_bytes() == held) => {}
-            _ => return Err(PkiError::OtherAuthority(folder.join(authority))),
-        }
+        let ours = self.ca_cert_pem(None).ok();
+        refuse_other_authority(&root, folder, ours.as_deref())?;
         let issued = self.issue(common_name, sans, template, ttl_hours)?;
+        self.write_to(&root, folder, issued)
+    }
+
+    /// Write what was `issued` to `folder`, or revoke it.
+    fn write_to(
+        &self,
+        root: &policy::WorkspaceRoot,
+        folder: &Path,
+        issued: IssuedCertBundle,
+    ) -> Result<(IssuedCertRecord, CertFiles), PkiError> {
         let serial = &issued.record.serial;
         let (certificate, private_key) = (format!("{serial}.crt"), format!("{serial}.key"));
-        let written = [
-            (private_key.as_str(), issued.private_key_pem.as_str()),
-            (&certificate, &issued.record.cert_pem),
-            (authority, &issued.ca_cert_pem),
-        ]
-        .into_iter()
-        .try_for_each(|(name, pem)| root.write_private_atomic(name, pem.as_bytes()));
-        if let Err(why) = written {
+        let write = || {
+            // A new authority may have been made since the folder was looked at.
+            refuse_other_authority(root, folder, Some(&issued.ca_cert_pem))?;
+            for (name, pem) in [
+                (private_key.as_str(), issued.private_key_pem.as_str()),
+                (&certificate, &issued.record.cert_pem),
+                (CA_FILE, &issued.ca_cert_pem),
+            ] {
+                root.write_private_atomic(name, pem.as_bytes())?;
+            }
+            Ok::<_, PkiError>(())
+        };
+        if let Err(why) = write() {
             self.revoke(serial, RevocationReason::CessationOfOperation)?;
-            return Err(why.into());
+            return Err(why);
         }
         let files = CertFiles {
             certificate: folder.join(certificate),
             private_key: folder.join(private_key),
-            authority: folder.join(authority),
+            authority: folder.join(CA_FILE),
         };
         Ok((issued.record, files))
     }
@@ -811,6 +836,30 @@ mod tests {
         assert!(matches!(
             to_folder(&there),
             Err(PkiError::OtherAuthority(_))
+        ));
+        // Nor when a new CA is made between the look at the folder and the issue.
+        let files = || -> std::io::Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(folder.path())? {
+                let path = entry?.path();
+                files.push((std::fs::read(&path)?, path));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+        ca(1, &here).replace_authority()?;
+        let late = ca(1, &here).issue("db.lab", &[], CertTemplate::ServerTls, 24)?;
+        let cert_pem = late.record.cert_pem.clone();
+        let root = policy::WorkspaceRoot::open(folder.path())?;
+        assert!(matches!(
+            ca(1, &here).write_to(&root, folder.path(), late),
+            Err(PkiError::OtherAuthority(_))
+        ));
+        assert_eq!(files()?, before);
+        assert!(matches!(
+            ca(1, &here).verify(&cert_pem),
+            Err(PkiError::CertRevoked(_))
         ));
         assert!(matches!(
             ca(1, &here).verify(&theirs.record.cert_pem),

@@ -43,7 +43,9 @@ const CLOCK_SLACK_MS: u64 = 60_000;
 
 #[derive(Debug, Error)]
 pub enum LeaseError {
-    #[error("a machine identity needs a name of 1 to {MAX_NAME_CHARS} characters")]
+    #[error(
+        "a machine identity needs a name of 1 to {MAX_NAME_CHARS} characters, none of them invisible"
+    )]
     InvalidName,
     #[error("there is a machine identity named '{0}' already: choose another name, or revoke it")]
     NameInUse(String),
@@ -321,11 +323,14 @@ impl LeaseBroker {
     /// The name cannot be used or is that of another one that is not revoked, or the identity is
     /// not stored.
     pub fn register(&self, name: &str) -> Result<(MachineIdentity, Zeroizing<String>), LeaseError> {
+        let unseen = |c: char| c.is_control() || policy::is_invisible_format_char(c);
         let name = name.trim();
-        if name.is_empty()
-            || name.chars().count() > MAX_NAME_CHARS
-            || name.chars().any(char::is_control)
-        {
+        if name.chars().any(unseen) {
+            return Err(LeaseError::InvalidName);
+        }
+        // Names that differ in their spaces only look the same.
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
             return Err(LeaseError::InvalidName);
         }
         let mut raw = Zeroizing::new([0_u8; 32]);
@@ -333,7 +338,7 @@ impl LeaseBroker {
         let secret = Zeroizing::new(hex::encode(raw.as_slice()));
         let identity = MachineIdentity {
             client_id: format!("{CLIENT_ID_START}{}", random_id()),
-            name: name.to_string(),
+            name: name.clone(),
             created_at_ms: now_ms(),
             revoked_at_ms: None,
         };
@@ -343,7 +348,7 @@ impl LeaseBroker {
                     && s.identity.name.to_lowercase() == name.to_lowercase()
             };
             if book.identities.values().any(same) {
-                return Err(LeaseError::NameInUse(name.to_string()));
+                return Err(LeaseError::NameInUse(name.clone()));
             }
             book.identities.insert(
                 identity.client_id.clone(),
@@ -661,9 +666,15 @@ mod tests {
         let (ci, secret) = leases.register("CI runner")?;
         let (other, _) = leases.register("other")?;
         // Two of one name could not be told apart where a secret is lent.
+        for same in [" ci Runner", "CI  runner", "CI\u{a0}runner"] {
+            assert!(
+                matches!(leases.register(same), Err(LeaseError::NameInUse(_))),
+                "{same:?}"
+            );
+        }
         assert!(matches!(
-            leases.register(" ci Runner"),
-            Err(LeaseError::NameInUse(_))
+            leases.register("CI\u{200b} runner"),
+            Err(LeaseError::InvalidName)
         ));
         assert!(leases.authenticate(&ci.client_id, &secret)?);
         assert!(!leases.authenticate(&other.client_id, &secret)?);

@@ -155,14 +155,11 @@ fn borrowers(st: &State) -> Vec<&MachineIdentity> {
         .collect()
 }
 
-/// How a program is called where one is chosen or named: of two with one name, its id first.
-fn program_label(st: &State, program: &MachineIdentity) -> String {
-    let same = |p: &&MachineIdentity| p.name.to_lowercase() == program.name.to_lowercase();
-    if st.books.programs.iter().filter(same).count() > 1 {
-        format!("{}, {}", program.client_id, program.name)
-    } else {
-        program.name.clone()
-    }
+/// How a program is called where one is chosen: names can look alike, so the start of its client
+/// id comes first, where a long name cannot cut it off.
+fn program_label(program: &MachineIdentity) -> String {
+    let id: String = program.client_id.chars().take(SHORT_ID_CHARS).collect();
+    format!("{id} · {}", program.name)
 }
 
 /// Whether a program holds `key` now.
@@ -653,13 +650,13 @@ fn leases(app: &App, cx: &Cx) -> El<App> {
             .programs
             .iter()
             .find(|p| p.client_id == lease.client_id)
-            .map_or_else(|| lease.client_id.clone(), |p| program_label(st, p));
+            .map_or(lease.client_id.as_str(), |p| p.name.as_str());
         let ends = stamp(lease.expires_at_ms);
         let (id, secret) = (lease.lease_id.clone(), lease.secret_key.clone());
         let cells = vec![
             grid::mono(&ink, lease.secret_key.as_str(), ink.strong)
-                .tooltip(format!("{program}\n{ends}")),
-            grid::words(&ink, program.as_str(), ink.body),
+                .tooltip(format!("{program}\n{}\n{ends}", lease.client_id)),
+            grid::words(&ink, program, ink.body),
             grid::words(&ink, ends, ink.body),
             state_cell(
                 cx,
@@ -774,6 +771,9 @@ fn text_field(
     )
 }
 
+/// `mi_` and 8 of a client id's 16 digits.
+const SHORT_ID_CHARS: usize = 11;
+
 /// As wide as a dialog's fields, so that a long name is read whole.
 const CHOICE_W: f32 = 320.0;
 
@@ -856,10 +856,7 @@ pub(super) fn program_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
 
 pub(super) fn lend_dialog(cx: &Cx, st: &State) -> Vec<El<App>> {
     let d = &st.draft;
-    let programs = borrowers(st)
-        .into_iter()
-        .map(|p| program_label(st, p))
-        .collect();
+    let programs = borrowers(st).into_iter().map(program_label).collect();
     let secrets = lendable(st).iter().map(|s| s.key.clone()).collect();
     ui::dialog("protect-vault-lend-dialog", cx.text("protect.vault.lend"))
         .field(choice(
