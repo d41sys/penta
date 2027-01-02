@@ -150,8 +150,9 @@ fn cleared_through(conn: &Connection) -> rusqlite::Result<i64> {
     Ok(if id > newest { 0 } else { id })
 }
 
-/// When the payload `id` was last called, as far as it is written down.
-fn last_called(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
+/// When the payload `id` was last called, as far as it is written down; `None` when its row is
+/// gone.
+fn last_called(conn: &Connection, id: &str) -> rusqlite::Result<Option<i64>> {
     conn.prepare_cached(
         "SELECT MAX(dropped_at_ms,
              COALESCE((SELECT MAX(timestamp_ms) FROM oast_callbacks
@@ -161,6 +162,7 @@ fn last_called(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
          FROM oast_payloads WHERE id = ?1",
     )?
     .query_row([id], |row| row.get(0))
+    .optional()
 }
 
 /// How long an id of this computer's own listeners is.
@@ -508,7 +510,7 @@ impl WorkspaceStore {
         let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(conn
             .query_row(
-                &format!("SELECT {PAYLOAD_COLUMNS} FROM oast_payloads WHERE id = ?1"),
+                &format!("SELECT {PAYLOAD_COLUMNS} FROM oast_payloads WHERE id = ?1 AND id <> ''"),
                 [id.to_ascii_lowercase()],
                 payload_of,
             )
@@ -658,6 +660,14 @@ impl WorkspaceStore {
         if kept >= most {
             let last = last_called(&tx, &payload_id)?;
             drop(tx);
+            if last.is_none() {
+                // A workspace that was salvaged may have lost the row that counts for none.
+                conn.execute(
+                    "INSERT OR IGNORE INTO oast_payloads (id, created_at_ms) VALUES (?1, 0)",
+                    [&payload_id],
+                )?;
+            }
+            let last = last.unwrap_or_default();
             let mut drops = self
                 .oast_drops
                 .lock()

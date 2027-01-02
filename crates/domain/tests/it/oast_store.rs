@@ -147,6 +147,24 @@ fn a_callback_with_an_id_nobody_was_given_is_unknown() -> TestResult {
     Ok(())
 }
 
+/// A salvaged workspace may lack the row they are counted in.
+#[test]
+fn callbacks_to_no_payload_are_counted_when_their_row_is_gone() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.sqlite3");
+    let store = WorkspaceStore::open(&path)?;
+    rusqlite::Connection::open(&path)?.execute("DELETE FROM oast_payloads", [])?;
+    for _ in 0..MAX_OAST_KEPT + 2 {
+        store.record_oast_callback(&callback("x", "/"))?;
+    }
+    store.write_oast_drops()?;
+    drop(store);
+    let again = WorkspaceStore::open(&path)?;
+    assert_eq!(again.oast_dropped_since_clear()?, 2);
+    assert_eq!(again.oast_payload("")?, None);
+    Ok(())
+}
+
 /// Anyone can send ids that were never handed out.
 #[test]
 fn callbacks_with_ids_nobody_was_given_share_one_limit() -> TestResult {
