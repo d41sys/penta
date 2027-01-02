@@ -960,19 +960,21 @@ fn retest(app: &mut App, finding_id: String) {
         return;
     }
     app.findings.retest_busy = true;
+    app.may_notify();
     let began = Instant::now();
+    let ticket = policy::stop::Ticket::now();
     app.spawn(host.findings_retest(finding_id), move |app, _, result| {
         app.findings.retest_busy = false;
-        let ended = Ended {
-            job: Job::Retest,
-            end: if result.is_ok() {
-                End::Finished
-            } else {
-                End::Failed
-            },
-            count: None,
-        };
-        app.job_ended(ended, began.elapsed());
+        if !ticket.is_stopped() {
+            let ended = Ended {
+                job: Job::Retest,
+                end: result
+                    .as_ref()
+                    .map_or(End::Failed, |(rt, _)| retest_end(&rt.verdict)),
+                count: None,
+            };
+            app.job_ended(ended, began.elapsed());
+        }
         match result {
             Ok((rt, effect)) => {
                 let (tone, words) = retest_toast(app, &rt, effect);
@@ -985,6 +987,15 @@ fn retest(app: &mut App, finding_id: String) {
             ),
         }
     });
+}
+
+/// How a retest with this verdict ended.
+fn retest_end(verdict: &str) -> End {
+    match RetestVerdict::parse(verdict) {
+        Ok(RetestVerdict::StillVulnerable | RetestVerdict::Fixed) => End::Finished,
+        Ok(RetestVerdict::AuthFailed | RetestVerdict::ExecutionFailed) => End::Failed,
+        Ok(RetestVerdict::Inconclusive) | Err(_) => End::Incomplete,
+    }
 }
 
 /// What a retest is told as: its verdict and what it saw, and, when a person's verdict stayed,

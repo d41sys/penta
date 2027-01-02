@@ -111,18 +111,24 @@ pub fn start_attack(app: &mut App) {
                 tone = Tone::Danger;
             }
             let cut = cut_requests(app, app.intruder.planned_for_run, result.asked);
-            let ended = Ended {
-                job: Job::Attack,
-                end: if result.stopped || result.sign_in.is_some() {
-                    End::Stopped
-                } else if cut.is_some() {
-                    End::Incomplete
-                } else {
-                    End::Finished
-                },
-                count: Some(Count::Requests(result.total_sent)),
+            let none_answered = failed > 0 && failed == app.intruder.rows.len();
+            // The person who stopped it knows; one that stopped itself is told.
+            let end = if result.sign_in.is_some() {
+                Some(End::Stopped)
+            } else if result.stopped {
+                None
+            } else if none_answered {
+                Some(End::Failed)
+            } else if cut.is_some() {
+                Some(End::Incomplete)
+            } else {
+                Some(End::Finished)
             };
-            app.job_ended(ended, began.elapsed());
+            if let Some(end) = end {
+                let count = Some(Count::Requests(result.total_sent));
+                let job = Job::Attack;
+                app.job_ended(Ended { job, end, count }, began.elapsed());
+            }
             if let Some(requests) = cut {
                 words.push(' ');
                 words.push_str(&app.format("intruder.limit_cut", &[("requests", &requests)]));

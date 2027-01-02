@@ -279,14 +279,39 @@ fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
             Refresh::Done => {
                 sync(app);
                 meter::refresh(app);
-                app.notify_agent(
-                    act,
-                    &app.text("agent.notify.done"),
-                    &app.text("agent.notify.done_body"),
-                    false,
-                );
+                if let Some((title, body)) = turn_end(app, id).and_then(turn_notice) {
+                    app.notify_agent(act, &app.text(title), &app.text(body), false);
+                }
             }
         });
+    }
+}
+
+/// How the newest turn of chat `id` ended.
+fn turn_end(app: &App, id: ChatId) -> Option<FinishReason> {
+    let chats = app.agent.autonomous.registry.lock();
+    chats
+        .get(&id)?
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            AgentEntry::Finished { reason, .. } => Some(*reason),
+            _ => None,
+        })
+}
+
+/// The title and the words a turn's ending is told with; `None` when the person ended it.
+const fn turn_notice(reason: FinishReason) -> Option<(&'static str, &'static str)> {
+    match reason {
+        FinishReason::Answered | FinishReason::GoalAchieved => {
+            Some(("agent.notify.done", "agent.notify.done_body"))
+        }
+        FinishReason::GoalImpossible | FinishReason::TurnLimit | FinishReason::CutOff => {
+            Some(("agent.notify.early", "agent.notify.why"))
+        }
+        FinishReason::Error => Some(("agent.notify.failed", "agent.notify.why")),
+        FinishReason::Cancelled => None,
     }
 }
 

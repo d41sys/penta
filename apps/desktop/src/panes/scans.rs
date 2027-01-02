@@ -168,9 +168,9 @@ pub fn start_from_wizard(app: &mut App) {
         }
     };
     let ui = app.ui.clone();
-    app.may_notify();
     match host.start_scan_task(spec, ui) {
         Ok(id) => {
+            app.may_notify();
             app.scans.wizard_open = false;
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
@@ -238,6 +238,7 @@ pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
         message_spec(msg, active).and_then(|spec| host.start_scan_task(spec, app.ui.clone()));
     match started {
         Ok(id) => {
+            app.may_notify();
             app.open_pane(act, Pane::Scans);
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
@@ -292,6 +293,7 @@ pub fn rerun_task(app: &mut App, task_id: u64) {
     };
     match host.rerun_scan_task(task_id, app.ui.clone()) {
         Ok(new_id) => {
+            app.may_notify();
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, new_id);
             app.toast(
@@ -601,13 +603,13 @@ mod tests {
         spec.seeds = vec!["https://shop.test/".into()];
         let (_, mut task, _) = ScanRegistry::new().insert_task(spec).unwrap();
         assert_eq!(super::model::ended(&task), None);
-        task.state = ScanState::Stopped;
+        task.state = ScanState::Failed;
         task.finished_at_ms = Some(task.created_at_ms + 31_000);
         task.requests_sent = 7;
         task.issue_counts = [("High".to_string(), 2), ("Low".to_string(), 1)].into();
         let crawl = Ended {
             job: Job::Crawl,
-            end: End::Stopped,
+            end: End::Failed,
             count: Some(Count::Requests(7)),
         };
         let took = std::time::Duration::from_secs(31);
@@ -620,6 +622,19 @@ mod tests {
             count: Some(Count::Issues(3)),
         };
         assert_eq!(super::model::ended(&task), Some((scan, took)));
+
+        // What these look for is no issue.
+        task.issue_counts.clear();
+        task.paths_found = 120;
+        let count = |task: &_| super::model::ended(task).and_then(|(ended, _)| ended.count);
+        task.kind = ScanKind::Discovery;
+        assert_eq!(count(&task), Some(Count::Paths(120)));
+        task.kind = ScanKind::ParamDiscovery;
+        assert_eq!(count(&task), Some(Count::Parameters(120)));
+
+        // The person stopped it, so they know.
+        task.state = ScanState::Stopped;
+        assert_eq!(super::model::ended(&task), None);
     }
 
     #[cfg(unix)]

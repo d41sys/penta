@@ -8,6 +8,7 @@ use std::time::Duration;
 use weft::Cx;
 
 use crate::App;
+use crate::host::now_ms;
 
 /// A job that took less is not worth calling the person back.
 const LONG: Duration = Duration::from_secs(30);
@@ -37,6 +38,8 @@ pub enum End {
 pub enum Count {
     Issues(usize),
     Requests(usize),
+    Paths(usize),
+    Parameters(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub struct State {
     in_front: Cell<bool>,
     /// What ended and is not told yet.
     ended: Vec<Ended>,
+    /// The person was asked whether Penta may notify them, since it started.
+    asked: Cell<bool>,
 }
 
 impl State {
@@ -67,10 +72,16 @@ impl State {
     pub fn in_front(&self) -> bool {
         self.in_front.get()
     }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> bool {
+        self.asked.get()
+    }
 }
 
 impl App {
-    /// A job that took `took` has ended: told by the system when the person is not looking.
+    /// A job that took `took` has ended: told by the system when the person is not looking. Not
+    /// for one the person stopped.
     pub fn job_ended(&mut self, ended: Ended, took: Duration) {
         if self.keep_ended(ended, took) {
             // The first to come tells them all; the others then find nothing.
@@ -78,7 +89,8 @@ impl App {
                 if let Some((title, body)) = app.take_ended()
                     && !app.headless()
                 {
-                    act.notify("penta-jobs", title, body);
+                    // One with the name of an earlier one would take its place.
+                    act.notify(format!("penta-jobs-{}", now_ms()), title, body);
                 }
             });
         }
@@ -91,7 +103,7 @@ impl App {
         let wanted = self.shell.appearance.notify_jobs
             || prefs.notify_turn_finished
             || prefs.notify_needs_attention;
-        if wanted && !self.headless() {
+        if wanted && !self.shell.job_ended.asked.replace(true) && !self.headless() {
             self.later(Duration::ZERO, |_, act| {
                 act.request_notification_permission();
             });
@@ -165,6 +177,8 @@ impl App {
         let (key, n) = match count {
             Count::Issues(n) => ("job_ended.issues", n),
             Count::Requests(n) => ("job_ended.requests", n),
+            Count::Paths(n) => ("job_ended.paths", n),
+            Count::Parameters(n) => ("job_ended.parameters", n),
         };
         self.plural(key, n as f64, &[("count", &n)])
     }
@@ -246,6 +260,33 @@ mod tests {
             let (_, body) = app.take_ended().unwrap();
             assert_eq!(body.lines().count(), NAMED + 1);
             assert!(body.ends_with("and 2 more"), "{body}");
+        });
+    }
+
+    #[test]
+    fn a_scan_of_a_message_and_one_run_again_ask_to_notify() {
+        use crate::panes::message::Message;
+        use crate::panes::scans;
+
+        let (_dir, mut rt) = runtime();
+        rt.update(|app, act| {
+            let mut msg = Message::from_raw(
+                "http://127.0.0.1:9/",
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".into(),
+                None,
+                "Test",
+            );
+            // No scan starts: a passive one needs a response.
+            scans::scan_message(app, act, &msg, false);
+            assert!(!app.shell.job_ended.asked());
+            msg.response = Some("HTTP/1.1 200 OK\r\n\r\nhi".into());
+            scans::scan_message(app, act, &msg, false);
+            assert!(app.shell.job_ended.asked());
+
+            app.shell.job_ended.asked.set(false);
+            let id = app.scans.tasks[0].id;
+            scans::rerun_task(app, id);
+            assert!(app.shell.job_ended.asked());
         });
     }
 

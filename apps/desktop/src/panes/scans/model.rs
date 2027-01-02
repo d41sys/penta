@@ -654,14 +654,17 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
 }
 
 /// What a scan that just ended is told as by the system, and how long it took; `None` while it
-/// runs.
+/// runs, and when the person stopped it.
 pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
     let end = match task.state {
         ScanState::Finished => End::Finished,
         ScanState::Incomplete => End::Incomplete,
-        ScanState::Stopped => End::Stopped,
         ScanState::Failed => End::Failed,
-        ScanState::Crawling | ScanState::Discovering | ScanState::Auditing | ScanState::Paused => {
+        ScanState::Stopped
+        | ScanState::Crawling
+        | ScanState::Discovering
+        | ScanState::Auditing
+        | ScanState::Paused => {
             return None;
         }
     };
@@ -669,6 +672,8 @@ pub fn ended(task: &ScanTaskSummary) -> Option<(Ended, Duration)> {
         ScanKind::Crawl | ScanKind::BrowserCrawl => {
             (Job::Crawl, Count::Requests(task.requests_sent))
         }
+        ScanKind::Discovery => (Job::Scan, Count::Paths(task.paths_found)),
+        ScanKind::ParamDiscovery => (Job::Scan, Count::Parameters(task.paths_found)),
         _ => (Job::Scan, Count::Issues(issue_total(task))),
     };
     let took = task.finished_at_ms? - task.created_at_ms;
