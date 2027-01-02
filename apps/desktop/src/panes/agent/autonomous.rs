@@ -12,11 +12,11 @@ use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
     LlmPoolEntry, LlmProviderKind, ModelGate, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
-    ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
+    ToolCall, ToolDecision, call_requests, list_playbook_skills, run_autonomous_loop_with_options,
     tool_reaches_target,
 };
 use policy::stop::Reach;
-use policy::{NoiseProfile, PolicyDecision};
+use policy::{ActionRisk, NoiseProfile, PolicyDecision, ScopePolicy, SignedStop, SignedWatch};
 use tokio::sync::oneshot;
 use weft::Proxy;
 use weft::kit::Tone;
@@ -720,13 +720,54 @@ struct RunRequest {
     cancel: Arc<AtomicBool>,
 }
 
+/// Whether the arguments of `tool` do not say what it sends: a plugin action's and a remote
+/// tool's.
+fn hides_its_sends(tool: &str) -> bool {
+    tool == "run_plugin_action" || tool.starts_with("mcp__")
+}
+
+/// Why a yes to `call` no longer holds: the scope as it is `now` denies what the one the turn
+/// `began` under lets through. A call that does not name its target is refused once the signed
+/// scope was replaced or stopped holding.
+fn refused_since(began: &ScopePolicy, now: &ScopePolicy, call: &ToolCall) -> Option<String> {
+    if !tool_reaches_target(&call.name) {
+        return None;
+    }
+    let requests = if hides_its_sends(&call.name) {
+        Vec::new()
+    } else {
+        call_requests(call)
+    };
+    if requests.is_empty() {
+        return match SignedWatch::new(began).look(now)? {
+            SignedStop::Refused(why) => Some(why.to_string()),
+            SignedStop::Replaced => Some("another signed scope took its place".to_string()),
+        };
+    }
+    requests.iter().find_map(|(_, method, url)| {
+        let risk = ActionRisk::from_http_method(method);
+        match now.evaluate_url(url, risk) {
+            PolicyDecision::Deny { reason }
+                if !matches!(began.evaluate_url(url, risk), PolicyDecision::Deny { .. }) =>
+            {
+                Some(reason)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Asks the person about the tool calls of a turn that `began` under that scope.
 fn build_approver(
     host: Arc<Host>,
     registry: Arc<TaskRegistry>,
     ui: Option<Proxy<App>>,
     chat_id: ChatId,
+    began: ScopePolicy,
 ) -> ToolApprover {
+    let began = Arc::new(began);
     Arc::new(move |call: ToolCall| {
+        let began = Arc::clone(&began);
         let host = Arc::clone(&host);
         let registry = Arc::clone(&registry);
         let ui = ui.clone();
@@ -744,9 +785,8 @@ fn build_approver(
                 &call.arguments,
             );
             let deletes = agent::tool_call_deletes(&call);
-            // A plugin action's and a remote tool's arguments do not say what they send, so a
-            // deletion cannot be seen in them.
-            let unseen = call.name == "run_plugin_action" || call.name.starts_with("mcp__");
+            // No deletion can be seen in such a call.
+            let unseen = hides_its_sends(&call.name);
             let guarded = crate::backend::trust::asks_before_deleting(&host.store);
             let rx = {
                 let mut guard = registry.lock();
@@ -784,6 +824,20 @@ fn build_approver(
             notify_ui(&ui, chat_id, Refresh::Chat);
             let decision = rx.await.unwrap_or(ToolDecision::Reject { message: None });
             if decision == ToolDecision::Allow {
+                let now = host.scope.lock().await.for_operator();
+                if let Some(reason) = refused_since(&began, &now, &call) {
+                    let message = Some(format!(
+                        "Not allowed, because the scope changed while this waited: {reason}"
+                    ));
+                    if let Some(proxy) = &ui {
+                        proxy.send(move |app: &mut App, _| {
+                            let words =
+                                app.format("agent.gate.now_refused", &[("reason", &reason)]);
+                            app.toast(Tone::Danger, words);
+                        });
+                    }
+                    return ToolDecision::Reject { message };
+                }
                 if let Some(task) = registry.lock().get_mut(&chat_id) {
                     task.set_tool(&call.id, ToolStatus::Running, None);
                 }
@@ -948,6 +1002,7 @@ async fn run_autonomous_task(req: RunRequest) {
             Arc::clone(&registry),
             ui.clone(),
             chat_id,
+            policy.clone(),
         )),
         stream_callback: Some(Arc::new(move |chunk: AgentStreamChunk| {
             if chunk.delta_text.is_empty() {
@@ -1266,7 +1321,8 @@ mod tests {
         let registry = Arc::new(TaskRegistry::default());
         let chat = registry.create("c", Setup::default()).unwrap();
         registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
-        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        let began = host.runtime().block_on(host.scope.lock()).for_operator();
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat, began);
         // Whether the call was put to the operator; "Always allow" is the answer then.
         let asked = async |args: Value| {
             let deletes = args["method"] == "DELETE";
@@ -1303,6 +1359,76 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_the_scope_no_longer_allows_runs_no_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::open(dir.path()).unwrap());
+        let registry = Arc::new(TaskRegistry::default());
+        let chat = registry.create("c", Setup::default()).unwrap();
+        registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
+        let key = policy::SigningKeyPair::generate();
+        let signed = |allow: &str| {
+            let spec = policy::EngagementScopeSpec {
+                engagement_id: "ENG-1".into(),
+                issuer: "Shop".into(),
+                not_before_ms: now_ms() - 60_000,
+                not_after_ms: now_ms() + 3_600_000,
+                allow_hosts: vec![allow.into()],
+                deny_hosts: Vec::new(),
+                allow_loopback_lab: false,
+                passive_only_lock: false,
+            };
+            let raw = policy::sign_engagement_scope(spec, &key).unwrap();
+            ScopePolicy::new(vec![allow.into()], Vec::new(), false)
+                .with_signed_scope(dir.path(), Ok::<_, String>(Some(raw.to_json().unwrap())))
+        };
+        // The answer to `tool` when the scope goes from `began` to `now` while it is asked about.
+        let answer = async |began: &ScopePolicy, now: &ScopePolicy, tool: &str, args: Value| {
+            let approver = build_approver(
+                Arc::clone(&host),
+                Arc::clone(&registry),
+                None,
+                chat,
+                began.for_operator(),
+            );
+            let decision = tokio::spawn(approver(ToolCall {
+                id: "call".into(),
+                name: tool.into(),
+                arguments: args,
+            }));
+            while !registry.lock()[&chat].pending.contains_key("call") {
+                assert!(!decision.is_finished(), "not asked");
+                tokio::task::yield_now().await;
+            }
+            *host.scope.lock().await = now.clone();
+            registry
+                .resolve_tool(chat, "call", ToolCallDecision::Approve, None)
+                .unwrap();
+            decision.await.unwrap()
+        };
+        let plain = |host: &str| ScopePolicy::new(vec![host.into()], Vec::new(), false);
+        let (old, new) = (plain("old.example"), plain("new.example"));
+        let (first, second) = (signed("old.example"), signed("new.example"));
+        let refused =
+            |decision: ToolDecision| matches!(decision, ToolDecision::Reject { message: Some(_) });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let get = || json!({ "method": "GET", "url": "http://old.example/" });
+            assert_eq!(
+                answer(&old, &old, "http_request", get()).await,
+                ToolDecision::Allow
+            );
+            assert!(refused(answer(&old, &new, "http_request", get()).await));
+            // A plugin action does not say where it sends.
+            let plugin = || json!({ "plugin_id": "p", "action_id": "a" });
+            let tool = "run_plugin_action";
+            assert_eq!(
+                answer(&first, &first, tool, plugin()).await,
+                ToolDecision::Allow
+            );
+            assert!(refused(answer(&first, &second, tool, plugin()).await));
+        });
+    }
+
+    #[test]
     fn a_deletion_is_asked_every_time_even_in_auto_until_the_person_turns_that_off() {
         let dir = tempfile::tempdir().unwrap();
         domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
@@ -1310,7 +1436,8 @@ mod tests {
         let registry = Arc::new(TaskRegistry::default());
         let chat = registry.create("c", Setup::default()).unwrap();
         registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::Auto;
-        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        let began = host.runtime().block_on(host.scope.lock()).for_operator();
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat, began);
         let delete = || ToolCall {
             id: "call".into(),
             name: "http_request".into(),
@@ -1384,7 +1511,8 @@ mod tests {
         let registry = Arc::new(TaskRegistry::default());
         let chat = registry.create("c", Setup::default()).unwrap();
         registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
-        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        let began = host.runtime().block_on(host.scope.lock()).for_operator();
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat, began);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let policy = host.scope.lock().await.clone();
             // Sends the call as `http_request` does, after "Always allow" when it is asked
@@ -1441,7 +1569,8 @@ mod tests {
         let host = Arc::new(Host::open(&folder).unwrap());
         let registry = Arc::new(TaskRegistry::default());
         let chat = registry.create("c", Setup::default()).unwrap();
-        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        let began = host.runtime().block_on(host.scope.lock()).for_operator();
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat, began);
         registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
         let offered = async || {
             let decision = tokio::spawn(approver(ToolCall {
