@@ -9,8 +9,9 @@ use domain::archive::{
     ARCHIVE_RECEIPT_DOMAIN, ArchiveIntegrityReceipt, canonical_archive_receipt_bytes,
     compute_archive_integrity_receipt,
 };
-use ed25519_dalek::VerifyingKey;
-use policy::{SigningKeyPair, sign_domain_payload, verify_domain_payload_strict};
+use policy::{
+    SigningKeyPair, public_key_from_hex, sign_domain_payload, verify_domain_payload_strict,
+};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -60,11 +61,8 @@ pub fn sign(
 /// Check that the holder of the key whose public half is `key` signed the receipt in `file`,
 /// and that it is a receipt of `archive` as it is now.
 pub fn check(archive: &Path, file: &Path, key: &str) -> Result<ArchiveIntegrityReceipt, String> {
-    let mut public = [0_u8; 32];
-    hex::decode_to_slice(key.trim(), &mut public)
-        .map_err(|_| "--key is a public key of 64 hex characters".to_string())?;
-    let key = VerifyingKey::from_bytes(&public)
-        .map_err(|_| "--key is not an Ed25519 public key".to_string())?;
+    let key = public_key_from_hex(key)
+        .map_err(|e| format!("--key is not a public key of 64 hex characters: {e}"))?;
 
     let text = crate::read_bounded_utf8_file(file, MAX_RECEIPT_BYTES)?;
     let unreadable = |e: serde_json::Error| format!("{} is no receipt: {e}", file.display());
