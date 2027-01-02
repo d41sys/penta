@@ -1308,6 +1308,20 @@ impl rusqlite::types::FromSql for TrafficState {
     }
 }
 
+/// How many exchanges of one address [`WorkspaceStore::newest_page_as_sent`] looks through for
+/// one of the same session before it takes the best it has.
+const MAX_FITS_LOOKED_AT: usize = 1000;
+
+/// How well an exchange goes with a session, from worst to best.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionFit {
+    /// It was sent for someone else, or Penta cannot tell.
+    Other,
+    /// It says nothing the session would not, but less: it may have been sent signed out.
+    Less,
+    Same,
+}
+
 /// Persisted traffic exchange metadata row (raw bodies live in `BlobStore`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficRecord {
@@ -2337,6 +2351,9 @@ impl WorkspaceStore {
     /// one Penta's proxy, crawler, Repeater or agent sent, not an imported one, and not one a
     /// rewrite rule or the operator changed on the way. One whose request headers `asked` turns
     /// down is passed over: a `Host` header can ask that address for another site's page.
+    ///
+    /// `fit` tells from a row's account ("" when not known) and request headers whose it is. The
+    /// newest of the best fit is the answer, out of the newest [`MAX_FITS_LOOKED_AT`] rows.
     pub fn newest_page_as_sent(
         &self,
         scheme: &str,
@@ -2344,7 +2361,8 @@ impl WorkspaceStore {
         port: u16,
         path: &str,
         asked: impl Fn(&HeaderList) -> bool,
-    ) -> Result<Option<TrafficRecord>, StoreError> {
+        fit: impl Fn(&str, &HeaderList) -> SessionFit,
+    ) -> Result<Option<(TrafficRecord, SessionFit)>, StoreError> {
         // A row names its port, but one without a port means the scheme's own.
         let with_port = format!("{host}:{port}");
         let bare = match (scheme, port) {
@@ -2357,20 +2375,51 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing, account
              FROM traffic_exchanges
              WHERE host IN (?1, ?2) AND status_code = 200 AND path = ?3 AND scheme = ?4
                AND method = 'GET' AND edited = 0
                AND tool IN ('proxy', 'crawler', 'repeater', 'agent')
              ORDER BY id DESC",
         )?;
-        for row in stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)? {
-            let row = row?;
-            if asked(&HeaderList::from_json(&row.request_headers_json)?) {
-                return Ok(Some(row));
+        let rows = stmt.query_map(params![with_port, bare, path, scheme], |row| {
+            Ok((map_traffic_row(row)?, row.get::<_, String>("account")?))
+        })?;
+        let mut best: Option<(TrafficRecord, SessionFit)> = None;
+        for (i, row) in rows.enumerate() {
+            if best.is_some() && i >= MAX_FITS_LOOKED_AT {
+                break;
+            }
+            let (row, account) = row?;
+            let headers = HeaderList::from_json(&row.request_headers_json)?;
+            if !asked(&headers) {
+                continue;
+            }
+            let fit = fit(&account, &headers);
+            if best.as_ref().is_none_or(|(_, known)| fit > *known) {
+                best = Some((row, fit));
+            }
+            if fit == SessionFit::Same {
+                break;
             }
         }
-        Ok(None)
+        Ok(best)
+    }
+
+    /// The account exchange `id` was recorded as; "" when it is not known.
+    pub fn traffic_account(&self, id: i64) -> Result<String, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let account = conn
+            .query_row(
+                "SELECT account FROM traffic_exchanges WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(account.unwrap_or_default())
     }
 
     /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.

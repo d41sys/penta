@@ -86,7 +86,8 @@ impl<'a> PageScriptSource<'a> {
         if self.policy.evaluate_url(url, ActionRisk::Passive) != PolicyDecision::Allow {
             return Ok(None);
         }
-        let found = newest_part(self.history.store, self.history.blobs, url)?;
+        let found = newest_part(self.history.store, self.history.blobs, url, None)?;
+        let found = found.map(|found| (found.traffic_id, found.part));
         // Redaction changed one with its mark, so it is not what the target sent.
         Ok(found.filter(|(_, part)| {
             let kind = part

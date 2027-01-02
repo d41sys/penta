@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -23,6 +24,11 @@ const MAX_HEIGHT_PX: f64 = 4096.0;
 const MAX_PHONE_LAYOUT: f64 = 2000.0;
 /// How many addresses are remembered to count what is missing: a page can make up any number.
 const MAX_MISSING: usize = 1000;
+/// How many addresses are looked up for one page; the rest count as missing.
+const MAX_LOOKED_UP: usize = 2000;
+
+/// What answers a page's GET of an address, or `None` when there is nothing.
+pub type PartSource = dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Send + Sync;
 
 /// How a page is looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,19 +67,23 @@ pub struct PagePicture {
 /// scripts, pictures and frames come from `part`, which is asked for the exact address of each
 /// GET; what it does not have is left out and counted. Frames of other origins are always left
 /// out: the browser may run them where their own requests are not seen. The page stays where it
-/// is, whatever its scripts or headers ask for.
+/// is, whatever its scripts or headers ask for. `part` may block: it runs on a thread for that.
 ///
 /// A page that has not been drawn `timeout` after the browser started is
 /// [`BrowserError::TooSlow`]. The browser is gone when this returns, and when it is dropped.
 pub async fn page_picture(
     executable: &Path,
     page: RecordedPage<'_>,
-    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    part: Arc<PartSource>,
     view: PictureView,
     timeout: Duration,
 ) -> Result<PagePicture, BrowserError> {
-    let mut renderer = OfflineRenderer::launch(executable).await?;
-    let drawn = tokio::time::timeout(timeout, draw(&renderer.browser.cdp, page, part, view)).await;
+    // A sandboxed frame would run in a process of its own, where its scripts are not turned off
+    // and its requests are not seen.
+    let mut renderer =
+        OfflineRenderer::launch_without(executable, ",IsolateSandboxedIframes").await?;
+    let drawing = draw(&renderer.browser.cdp, page, &part, view);
+    let drawn = tokio::time::timeout(timeout, drawing).await;
     match drawn {
         Ok(drawn) => {
             renderer.close().await;
@@ -89,7 +99,7 @@ pub async fn page_picture(
 async fn draw(
     cdp: &Cdp,
     page: RecordedPage<'_>,
-    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    part: &Arc<PartSource>,
     view: PictureView,
 ) -> Result<PagePicture, BrowserError> {
     let origin = Url::parse(page.url)
@@ -135,9 +145,7 @@ async fn draw(
     }
     let (missing, left) = load(cdp, session, main_frame, (page, &origin), part, view).await?;
 
-    let layout = cdp
-        .call(Some(session), "Page.getLayoutMetrics", json!({}))
-        .await?;
+    let layout = call_past_dialogs(cdp, session, "Page.getLayoutMetrics", json!({})).await?;
     let side = |name: &str| layout["cssContentSize"][name].as_f64().unwrap_or(0.0);
     let screen = f64::from(width);
     // A phone zooms out to show the whole of a page that is wider than it; a window does not.
@@ -149,19 +157,11 @@ async fn draw(
     let scale = screen / shown;
     let room = (MAX_HEIGHT_PX / (scale * f64::from(density))).floor();
     let tall = side("height").max(1.0);
-    let shot = cdp
-        .call(
-            Some(session),
-            "Page.captureScreenshot",
-            json!({
-                "format": "png",
-                "captureBeyondViewport": true,
-                "clip": {
-                    "x": 0, "y": 0, "width": shown, "height": tall.min(room), "scale": scale,
-                },
-            }),
-        )
-        .await?;
+    let clip = json!({
+        "x": 0, "y": 0, "width": shown, "height": tall.min(room), "scale": scale,
+    });
+    let how = json!({ "format": "png", "captureBeyondViewport": true, "clip": clip });
+    let shot = call_past_dialogs(cdp, session, "Page.captureScreenshot", how).await?;
     let png = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().unwrap_or_default())
         .map_err(|e| BrowserError::Protocol(format!("the picture could not be read: {e}")))?;
@@ -173,6 +173,59 @@ async fn draw(
     })
 }
 
+/// Close the dialog the page opened, which holds the page until then. One that is gone already is
+/// no error.
+fn close_dialog(cdp: &Cdp, session: &str) -> Result<(), BrowserError> {
+    cdp.start(
+        Some(session),
+        "Page.handleJavaScriptDialog",
+        json!({ "accept": true }),
+    )
+    .map(drop)
+}
+
+/// Make a call that the page has to answer, and close the dialogs it opens meanwhile.
+async fn call_past_dialogs(
+    cdp: &Cdp,
+    session: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, BrowserError> {
+    let call = cdp.call(Some(session), method, params);
+    tokio::pin!(call);
+    loop {
+        tokio::select! {
+            answer = &mut call => return answer,
+            Some(event) = cdp.next_event(Instant::now() + CDP_CALL_TIMEOUT) => {
+                if event.method == "Page.javascriptDialogOpening"
+                    && event.session_id.as_deref() == Some(session)
+                {
+                    close_dialog(cdp, session)?;
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a request the browser held. A page may cancel one while it is held, and then
+/// needs no answer.
+fn unless_cancelled(answered: Result<(), BrowserError>) -> Result<(), BrowserError> {
+    match answered {
+        Err(BrowserError::Protocol(e)) if e.contains("Invalid InterceptionId") => Ok(()),
+        answered => answered,
+    }
+}
+
+/// The headers a document or a part is given to the browser with. With scripts off they forbid
+/// them too: a frame made from text or data takes that over from its page.
+fn given_headers(headers: &[(String, String)], view: PictureView) -> Vec<Value> {
+    let mut given = fulfilled_headers(headers);
+    if !view.scripts {
+        given.push(json!({ "name": "Content-Security-Policy", "value": "script-src 'none'" }));
+    }
+    given
+}
+
 /// Load the page and wait until it has settled; the answer is how many parts it did not get, and
 /// whether it sent itself elsewhere before it had loaded.
 async fn load(
@@ -180,7 +233,7 @@ async fn load(
     session: &str,
     main_frame: &Value,
     (page, origin): (RecordedPage<'_>, &url::Origin),
-    part: &(dyn Fn(&str) -> Result<Option<RecordedPart>, String> + Sync),
+    part: &Arc<PartSource>,
     view: PictureView,
 ) -> Result<(usize, bool), BrowserError> {
     let settle = if view.scripts {
@@ -199,8 +252,9 @@ async fn load(
         })
         .cloned()
         .collect();
-    let headers = fulfilled_headers(&shown);
+    let headers = given_headers(&shown, view);
     let mut missing = HashSet::new();
+    let mut looked_up = 0;
     let navigate = cdp.call(Some(session), "Page.navigate", json!({ "url": page.url }));
     tokio::pin!(navigate);
     let mut navigated = false;
@@ -244,7 +298,7 @@ async fn load(
                 if document && p["frameId"] == *main_frame {
                     if served {
                         // The page sends itself elsewhere; this way it stays as it is.
-                        cdp.refuse(session, id, "Aborted").await?;
+                        unless_cancelled(cdp.refuse(session, id, "Aborted").await)?;
                         // No load event comes after this when there was none yet.
                         if loaded_at.is_none() {
                             left = true;
@@ -252,21 +306,26 @@ async fn load(
                         }
                     } else {
                         served = true;
-                        cdp.fulfil(session, id, 200, &headers, page.body).await?;
+                        unless_cancelled(cdp.fulfil(session, id, 200, &headers, page.body).await)?;
                     }
                     continue;
                 }
                 let url = request["url"].as_str().unwrap_or_default();
                 let asked = request["method"] == "GET"
                     && !(document && Url::parse(url).is_ok_and(|url| url.origin() != *origin));
-                let found = if asked {
-                    part(url).map_err(BrowserError::Protocol)?
+                let found = if asked && looked_up < MAX_LOOKED_UP {
+                    looked_up += 1;
+                    let (part, url) = (Arc::clone(part), url.to_string());
+                    tokio::task::spawn_blocking(move || part(&url))
+                        .await
+                        .map_err(|e| BrowserError::Protocol(e.to_string()))?
+                        .map_err(BrowserError::Protocol)?
                 } else {
                     None
                 };
                 if let Some(found) = found {
-                    let headers = fulfilled_headers(&found.headers);
-                    cdp.fulfil(session, id, 200, &headers, &found.body).await?;
+                    let headers = given_headers(&found.headers, view);
+                    unless_cancelled(cdp.fulfil(session, id, 200, &headers, &found.body).await)?;
                 } else {
                     // "Other" is not drawn: the site's icon, which the browser asks for itself.
                     if request["method"] == "GET"
@@ -275,16 +334,11 @@ async fn load(
                     {
                         missing.insert(url.to_string());
                     }
-                    cdp.refuse(session, id, "BlockedByClient").await?;
+                    unless_cancelled(cdp.refuse(session, id, "BlockedByClient").await)?;
                 }
             }
             "Page.javascriptDialogOpening" => {
-                cdp.call(
-                    Some(session),
-                    "Page.handleJavaScriptDialog",
-                    json!({ "accept": true }),
-                )
-                .await?;
+                close_dialog(cdp, session)?;
             }
             "Page.loadEventFired" => {
                 loaded_at.get_or_insert_with(Instant::now);

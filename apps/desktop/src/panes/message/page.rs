@@ -3,13 +3,14 @@
 //! sheets, pictures and scripts taken from History; a picture response is shown from its own
 //! bytes, with no browser.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use domain::{BlobStore, WorkspaceStore};
+use domain::{BlobStore, HeaderList, WorkspaceStore};
 use proxy::browser::{BrowserError, PictureView, RecordedPage, find_chromium, page_picture};
-use proxy::recorded::newest_part;
+use proxy::recorded::{PageSession, newest_part};
 use tokio::sync::oneshot;
 use weft::kit::{Dialog, Tone};
 use weft::{Act, Align, Cx, El, FileChoice, Picture, SaveOptions, col, row};
@@ -63,6 +64,10 @@ struct Drawn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LeftOut {
     missing: usize,
+    /// How many parts were not sent to the page's own session, as far as Penta can tell.
+    other_session: usize,
+    /// The response itself is not whole.
+    response_cut: bool,
     cut: bool,
     left: bool,
 }
@@ -83,6 +88,9 @@ enum NotDrawn {
 struct Answer {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    session: PageSession,
+    /// The body is only the start of what the server had to send.
+    cut: bool,
 }
 
 impl Answer {
@@ -128,12 +136,17 @@ fn answer_of(
 ) -> Result<Answer, NotStaged> {
     if let Some(id) = msg.record {
         let (record, body) = super::stored_response(store, blobs, id)?;
-        let headers = domain::HeaderList::from_json(&record.response_headers_json)
-            .unwrap_or_default()
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
-        return Ok(Answer { headers, body });
+        let account = store
+            .traffic_account(id)
+            .map_err(|e| NotStaged::Other(e.to_string()))?;
+        let asked = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+        let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+        return Ok(Answer {
+            session: PageSession::new(account, &asked, &headers),
+            cut: record.response_body_cut(),
+            headers: pairs(&headers),
+            body,
+        });
     }
     let (head, body) = proxy::show::split(msg.response.as_deref().unwrap_or_default());
     if body.is_empty() {
@@ -144,25 +157,35 @@ fn answer_of(
         return Err(NotStaged::TextOnly);
     }
     let kind = kind.split(';').next().unwrap_or_default().trim();
-    let headers = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| !name.trim().eq_ignore_ascii_case("content-type"))
-        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-        // It was made text, whatever it was sent as.
-        .chain([(
-            "content-type".to_string(),
-            format!(
-                "{}; charset=utf-8",
-                if kind.is_empty() { "text/html" } else { kind }
-            ),
-        )])
-        .collect();
+    let mut headers = headers_of(head);
+    let (asked, _) = proxy::show::split(&msg.request);
+    let session = PageSession::new(String::new(), &headers_of(asked), &headers);
+    // It was made text, whatever it was sent as.
+    headers.remove("content-type");
+    let kind = if kind.is_empty() { "text/html" } else { kind };
+    headers.push("content-type", format!("{kind}; charset=utf-8"));
     Ok(Answer {
-        headers,
+        headers: pairs(&headers),
         body: body.to_vec(),
+        session,
+        cut: false,
     })
+}
+
+/// The header lines under the first line of a message's head.
+fn headers_of(head: &str) -> HeaderList {
+    let mut headers = HeaderList::new();
+    for (name, value) in head.lines().skip(1).filter_map(|line| line.split_once(':')) {
+        headers.push(name.trim(), value.trim());
+    }
+    headers
+}
+
+fn pairs(headers: &HeaderList) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 /// The picture in `bytes`, decoded once to know that it can be shown and how large it is.
@@ -207,8 +230,19 @@ async fn draw(
         headers: &answer.headers,
         body: &answer.body,
     };
-    let part = |url: &str| Ok(newest_part(&store, &blobs, url)?.map(|(_, part)| part));
-    let picture = page_picture(&browser, page, &part, view, DRAW_LIMIT)
+    let others = Arc::new(Mutex::new(HashSet::new()));
+    let (session, seen) = (answer.session, Arc::clone(&others));
+    let part = Arc::new(move |url: &str| {
+        let Some(found) = newest_part(&store, &blobs, url, Some(&session))? else {
+            return Ok(None);
+        };
+        if !found.same_session {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.insert(url.to_string());
+        }
+        Ok(Some(found.part))
+    });
+    let picture = page_picture(&browser, page, part, view, DRAW_LIMIT)
         .await
         .map_err(|e| match e {
             BrowserError::TooSlow(seconds) => NotDrawn::TooSlow(seconds),
@@ -216,6 +250,8 @@ async fn draw(
         })?;
     let left_out = LeftOut {
         missing: picture.missing,
+        other_session: others.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        response_cut: answer.cut,
         cut: picture.cut,
         left: picture.left,
     };
@@ -377,6 +413,17 @@ fn note(cx: &Cx, drawn: &Drawn) -> String {
         );
     };
     let mut said = vec![cx.text("message.page.nothing_sent").to_string()];
+    if left_out.response_cut {
+        said.push(cx.text("message.page.response_cut").to_string());
+    }
+    if left_out.other_session > 0 {
+        let count = left_out.other_session;
+        said.push(cx.plural(
+            "message.page.other_session",
+            count as f64,
+            &[("count", &count)],
+        ));
+    }
     if left_out.missing > 0 {
         let count = left_out.missing;
         said.push(cx.plural("message.page.missing", count as f64, &[("count", &count)]));
@@ -527,7 +574,7 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             role::caption(t, note(cx, drawn))
                 .key("message-page-note")
                 .color(t.colors.text_muted)
-                .max_lines(3)
+                .max_lines(4)
         }))
         .child(ui::dialog_footer(cx, vec![save]))
         .pad_xy(0.0, space::XS);

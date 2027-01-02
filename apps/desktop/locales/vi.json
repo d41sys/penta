@@ -4129,6 +4129,8 @@
   "message.page.not_saved": "Chưa lưu được ảnh: {error}",
   "message.page.missing": {"other": "{count} tệp không có trong History nên bị bỏ qua."},
   "message.page.left": "Trang đã thử mở địa chỉ khác nên có thể thiếu một phần.",
+  "message.page.response_cut": "Chỉ có phần đầu của response được ghi lại.",
+  "message.page.other_session": {"other": "{count} tệp có thể là của tài khoản hoặc phiên khác."},
   "dashboard.tab.overview": "Tổng quan",
   "dashboard.tab.logger": "Logger",
   "dashboard.tab.logs": "Log",

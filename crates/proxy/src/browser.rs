@@ -31,7 +31,7 @@ use crate::recorded::RecordedPart;
 use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
 mod picture;
-pub use picture::{PagePicture, PictureView, page_picture};
+pub use picture::{PagePicture, PartSource, PictureView, page_picture};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -768,17 +768,23 @@ fn recorded_script(
 impl OfflineRenderer {
     /// Start `executable` headless with a fresh profile and no network.
     pub async fn launch(executable: &Path) -> Result<Self, BrowserError> {
+        Self::launch_without(executable, "").await
+    }
+
+    /// [`Self::launch`] with more browser features turned off: their names, each after a comma.
+    async fn launch_without(executable: &Path, features: &str) -> Result<Self, BrowserError> {
         let profile = std::env::temp_dir().join(format!("penta-render-{:032x}", nonce()));
         let args = [
-            "--proxy-server=http://127.0.0.1:9",
-            "--proxy-bypass-list=<-loopback>",
-            "--host-resolver-rules=MAP * ~NOTFOUND",
-            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--proxy-server=http://127.0.0.1:9".to_string(),
+            "--proxy-bypass-list=<-loopback>".to_string(),
+            "--host-resolver-rules=MAP * ~NOTFOUND".to_string(),
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
             // No DNS over HTTPS; and no upgrade of an `http` address, which would take the
             // page out of the origin the attack was sent to.
-            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone",
-        ]
-        .map(str::to_string);
+            format!(
+                "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone{features}"
+            ),
+        ];
         Ok(Self {
             browser: Browser::launch(executable, &profile, &args).await?,
             stopped: false,

@@ -4029,6 +4029,8 @@
   "message.page.not_saved": "The picture was not saved: {error}",
   "message.page.missing": {"one": "{count} file is not in History and was left out.", "other": "{count} files are not in History and were left out."},
   "message.page.left": "The page tried to open another address, so some of it may be missing.",
+  "message.page.response_cut": "Only the start of the response was recorded.",
+  "message.page.other_session": {"one": "{count} file may be from another account or session.", "other": "{count} files may be from another account or session."},
   "dashboard.tab.overview": "Overview",
   "dashboard.tab.logger": "Logger",
   "dashboard.tab.logs": "Logs",

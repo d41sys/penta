@@ -1,6 +1,7 @@
 //! A recorded page drawn as a picture. Needs a Chromium-family browser; each test returns early
 //! when none is installed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -50,22 +51,24 @@ async fn draw(
         .chain(headers)
         .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
         .collect();
-    let part = |url: &str| {
-        Ok(held
-            .iter()
-            .find(|(path, ..)| url == format!("{origin}{path}"))
-            .map(|(_, kind, body)| RecordedPart {
+    let held: HashMap<_, _> = held
+        .iter()
+        .map(|(path, kind, body)| {
+            let part = RecordedPart {
                 headers: vec![("content-type".to_string(), (*kind).to_string())],
                 body: body.as_bytes().to_vec(),
-            }))
-    };
+            };
+            (format!("{origin}{path}"), part)
+        })
+        .collect();
+    let part = Arc::new(move |url: &str| Ok(held.get(url).cloned()));
     let page = RecordedPage {
         url: &format!("{origin}/login"),
         status: 200,
         headers: &headers,
         body: body.as_bytes(),
     };
-    Some(page_picture(&chrome, page, &part, view, timeout).await)
+    Some(page_picture(&chrome, page, part, view, timeout).await)
 }
 
 /// A picture's width and height, and its pixel at `at` as red, green and blue.
@@ -139,6 +142,54 @@ async fn a_page_that_goes_elsewhere_is_drawn_where_it_was() -> TestResult {
     assert_eq!(look(&drawn.png, (600, 400))?.1, [10, 120, 30]);
     assert!(drawn.left);
     assert_eq!(seen.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sandboxed_frame_runs_scripts_only_when_they_are_on() -> TestResult {
+    let (origin, _) = live_site().await?;
+    let red = "document.documentElement.style.background=&quot;rgb(200,0,0)&quot;";
+    let frame = format!("<img src=/gone.png><script>{red}</script>");
+    let style = "position:absolute;left:0;border:0;width:600px;height:300px";
+    let page = format!(
+        "<body style='background:rgb(10,120,30)'>\
+         <iframe style='{style};top:0' sandbox=allow-scripts srcdoc=\"{frame}\"></iframe>\
+         <iframe style='{style};top:300px' sandbox=allow-scripts \
+         src=\"data:text/html,<script>{red}</script>\"></iframe>"
+    );
+    for (scripts, colour) in [(false, [10, 120, 30]), (true, [200, 0, 0])] {
+        let view = PictureView { scripts, ..STILL };
+        let Some(drawn) = draw(&origin, &[], &page, &[], view, Duration::from_secs(20)).await
+        else {
+            return Ok(());
+        };
+        let drawn = drawn?;
+        assert_eq!(look(&drawn.png, (500, 200))?.1, colour, "scripts {scripts}");
+        assert_eq!(look(&drawn.png, (500, 500))?.1, colour, "scripts {scripts}");
+        // What the frame asks for is seen.
+        assert_eq!(drawn.missing, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_cancels_requests_and_keeps_opening_dialogs_is_drawn() -> TestResult {
+    let (origin, _) = live_site().await?;
+    let view = PictureView {
+        scripts: true,
+        ..STILL
+    };
+    let page = "<body style='background:rgb(10,120,30)'><script>\
+        for (let i = 0; i < 100; i++) {\
+            const c = new AbortController();\
+            fetch('/held?' + i, { signal: c.signal }).catch(() => {});\
+            setTimeout(() => c.abort(), i % 10);\
+        }\
+        setInterval(() => alert(1), 50);</script>";
+    let Some(drawn) = draw(&origin, &[], page, &[], view, Duration::from_secs(20)).await else {
+        return Ok(());
+    };
+    assert_eq!(look(&drawn?.png, (600, 400))?.1, [10, 120, 30]);
     Ok(())
 }
 
