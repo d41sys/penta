@@ -35,6 +35,36 @@ fn a_script_full_of_open_quotes_or_open_arrays_is_read_in_time() -> Result<(), B
     Ok(())
 }
 
+#[test]
+fn two_slashes_in_a_string_template_or_regex_hide_no_sink() -> Result<(), Box<dyn Error>> {
+    for script in [
+        "var u=\"http://x\";el.innerHTML=q",
+        "var u=`https://x/${id}`;el.innerHTML=q",
+        "var r=/^https?:\\/\\//;el.innerHTML=q",
+    ] {
+        let report = deobfuscate_js_masked(script, &Control::default(), &str::to_string)?;
+        assert!(!report.dom_sinks.is_empty(), "{script}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shadowed_or_changed_array_is_not_looked_up() -> Result<(), Box<dyn Error>> {
+    for script in [
+        "var t=[\"a\"];function f(t){el.innerHTML=t[0]}",
+        "var t=[\"a\",\"b\"];t.push(t.shift());el.innerHTML=t[0]",
+        "var t=[\"a\"];t[0]=name;el.innerHTML=t[0]",
+    ] {
+        let report = deobfuscate_js_masked(script, &Control::default(), &str::to_string)?;
+        assert!(
+            report.deobfuscated_source.contains("innerHTML=t[0]"),
+            "{}",
+            report.deobfuscated_source
+        );
+    }
+    Ok(())
+}
+
 /// The cut at 256 bytes falls into the secret, which the source spells with an escape.
 #[test]
 fn a_secret_written_in_escapes_is_masked_in_a_text_for_a_model() -> Result<(), Box<dyn Error>> {

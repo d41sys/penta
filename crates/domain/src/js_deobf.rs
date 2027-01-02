@@ -511,6 +511,117 @@ fn scan_js_comment(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// What a walk over code steps over as one: comments, regex literals and the text of template
+/// literals. The code in a template's `${…}` is walked. `//` inside any of them starts nothing.
+#[derive(Default)]
+struct Opaque {
+    /// For each `${` that is open, the braces open inside it.
+    substitutions: Vec<usize>,
+    /// No regex is looked for before here: the last search found no end up to it.
+    no_regex_before: usize,
+}
+
+impl Opaque {
+    /// Where the walk goes on, when something to step over starts at `i`.
+    fn skip(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
+        match bytes.get(i)? {
+            b'/' => scan_js_comment(bytes, i).or_else(|| self.regex(bytes, i)),
+            b'`' => Some(self.template_text(bytes, i + 1)),
+            b'{' => {
+                if let Some(open) = self.substitutions.last_mut() {
+                    *open += 1;
+                }
+                None
+            }
+            b'}' => match self.substitutions.last_mut() {
+                Some(0) => {
+                    self.substitutions.pop();
+                    Some(self.template_text(bytes, i + 1))
+                }
+                Some(open) => {
+                    *open -= 1;
+                    None
+                }
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The text of a template from `at`, up to its end or the next `${`.
+    fn template_text(&mut self, bytes: &[u8], mut at: usize) -> usize {
+        while let Some(&b) = bytes.get(at) {
+            match b {
+                b'\\' => at += 2,
+                b'`' => return at + 1,
+                b'$' if bytes.get(at + 1) == Some(&b'{') => {
+                    self.substitutions.push(0);
+                    return at + 2;
+                }
+                _ => at += 1,
+            }
+        }
+        bytes.len()
+    }
+
+    /// The end of the regex literal at `start`, if a `/` there starts one and does not divide.
+    fn regex(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        if start < self.no_regex_before || !regex_may_start(bytes, start) {
+            return None;
+        }
+        let mut in_class = false;
+        let mut at = start + 1;
+        while let Some(&b) = bytes.get(at) {
+            match b {
+                b'\\' => at += 1,
+                b'\n' | b'\r' => break,
+                b'[' => in_class = true,
+                b']' => in_class = false,
+                b'/' if !in_class => return Some(at + 1),
+                _ => {}
+            }
+            at += 1;
+        }
+        self.no_regex_before = at;
+        None
+    }
+}
+
+/// Whether what stands before `at` leaves room for a value, so that a `/` there is no division.
+fn regex_may_start(bytes: &[u8], at: usize) -> bool {
+    let before = bytes.get(..at).unwrap_or_default().trim_ascii_end();
+    let Some(&last) = before.last() else {
+        return true;
+    };
+    if b"(,=:[!&|?{};+-*%>~^".contains(&last) {
+        return true;
+    }
+    let word = before
+        .iter()
+        .rev()
+        .take(16)
+        .take_while(|&&b| is_js_ident_continue(b))
+        .count();
+    matches!(
+        before.get(before.len() - word..),
+        Some(
+            b"return"
+                | b"typeof"
+                | b"instanceof"
+                | b"case"
+                | b"delete"
+                | b"void"
+                | b"throw"
+                | b"in"
+                | b"of"
+                | b"do"
+                | b"else"
+                | b"yield"
+                | b"await"
+        )
+    )
+}
+
 /// The quotes of one text. It remembers where a quote has no closing one, so that a text full of
 /// such quotes is still read in time linear in its length.
 #[derive(Default)]
@@ -1001,13 +1112,14 @@ fn extract_inline_html_scripts(html: &str) -> Vec<String> {
 /// preserving valid single-line JS string literal syntax so downstream passes remain idempotent.
 fn pass1_unescape_string_literals(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut escapes_decoded = 0usize;
     let mut quotes = Quotes::default();
 
     while i < bytes.len() {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             if !budget.try_push_str(&mut out, safe_slice(src, i, comment_end)) {
                 return (out, escapes_decoded);
             }
@@ -1253,6 +1365,7 @@ fn pass2_resolve_string_arrays(
     let wrappers = collect_array_wrappers(src, &tables);
 
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut lookups_resolved = 0usize;
@@ -1260,7 +1373,7 @@ fn pass2_resolve_string_arrays(
     let mut b64_decoded = 0usize;
 
     while i < bytes.len() {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             if !budget.try_push_str(&mut out, safe_slice(src, i, comment_end)) {
                 return (out, lookups_resolved, b64_decoded);
             }
@@ -1393,12 +1506,13 @@ fn collect_string_array_tables(
     budget: &mut Budget<'_>,
 ) -> BTreeMap<String, Vec<Option<String>>> {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut tables: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut quotes = Quotes::default();
     let mut i = 0usize;
 
     while i < bytes.len() && tables.len() < MAX_STRING_TABLES {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             i = comment_end;
             continue;
         }
@@ -1444,7 +1558,99 @@ fn collect_string_array_tables(
         i += 1;
     }
 
+    drop_unsettled_tables(src, &mut tables);
     tables
+}
+
+/// Drops the tables whose name is used for anything but reading: declared twice, a parameter,
+/// passed on, assigned or changed. What such a name holds where it is read is not known.
+fn drop_unsettled_tables(src: &str, tables: &mut BTreeMap<String, Vec<Option<String>>>) {
+    let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
+    let mut quotes = Quotes::default();
+    let mut declared = BTreeSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() && !tables.is_empty() {
+        if let Some(end) = opaque.skip(bytes, i) {
+            i = end;
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            i = quotes.advance(bytes, i);
+        } else if bytes[i].is_ascii_digit() {
+            // `0x1f` is a number, not a number and then the name `x1f`.
+            while bytes.get(i).is_some_and(|&b| is_js_ident_continue(b)) {
+                i += 1;
+            }
+        } else if let Some((name, end)) = read_ident(src, i) {
+            if tables.contains_key(name) && prev_non_ws_byte(bytes, i) != Some(b'.') {
+                let declaration = ["const", "let", "var"]
+                    .iter()
+                    .any(|kw| preceded_by_keyword(src, i, kw))
+                    && is_assignment_target(bytes, end);
+                let settled = if declaration {
+                    declared.insert(name)
+                } else {
+                    only_reads(src, end)
+                };
+                if !settled {
+                    tables.remove(name);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Whether what follows an array's name at `at` only reads the array.
+fn only_reads(src: &str, at: usize) -> bool {
+    let bytes = src.as_bytes();
+    let next = skip_ws(bytes, at);
+    match bytes.get(next) {
+        Some(b'[') => {
+            // A member named by a string may be any method.
+            if matches!(
+                bytes.get(skip_ws(bytes, next + 1)),
+                Some(b'"' | b'\'' | b'`')
+            ) {
+                return false;
+            }
+            let mut open = 0usize;
+            let end = bytes
+                .iter()
+                .enumerate()
+                .skip(next)
+                .take(128)
+                .find(|&(_, &b)| {
+                    match b {
+                        b'[' => open += 1,
+                        b']' => open -= 1,
+                        _ => {}
+                    }
+                    open == 0
+                });
+            end.is_some_and(|(close, _)| !writes(bytes, close + 1))
+        }
+        Some(b'.') => read_ident(src, skip_ws(bytes, next + 1)).is_some_and(|(member, end)| {
+            matches!(
+                member,
+                "length" | "indexOf" | "includes" | "join" | "slice" | "map" | "forEach" | "concat"
+            ) && !writes(bytes, end)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether an assignment or `++`/`--` follows at `at`.
+fn writes(bytes: &[u8], at: usize) -> bool {
+    let rest = bytes.get(skip_ws(bytes, at)..).unwrap_or_default();
+    (rest.starts_with(b"=") && !rest.starts_with(b"=="))
+        || [
+            "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**=", "<<=", ">>=",
+            ">>>=", "&&=", "||=", "??=",
+        ]
+        .iter()
+        .any(|op| rest.starts_with(op.as_bytes()))
 }
 
 fn parse_static_string_array(
@@ -1554,12 +1760,13 @@ fn collect_array_wrappers(
     tables: &BTreeMap<String, Vec<Option<String>>>,
 ) -> BTreeMap<String, ArrayWrapper> {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut wrappers: BTreeMap<String, ArrayWrapper> = BTreeMap::new();
     let quotes = &mut Quotes::default();
     let mut i = 0usize;
 
     while i < bytes.len() && wrappers.len() < MAX_WRAPPERS {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             i = comment_end;
             continue;
         }
@@ -1976,13 +2183,14 @@ fn parse_js_int(token: &str) -> Option<i64> {
 
 fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut folded = 0usize;
     let mut quotes = Quotes::default();
 
     while i < bytes.len() {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             if !budget.try_push_str(&mut out, safe_slice(src, i, comment_end)) {
                 return (out, folded);
             }
@@ -2110,13 +2318,14 @@ fn try_parse_from_char_code(
 
 fn pass3b_fold_string_concats(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut concats_folded = 0usize;
     let mut quotes = Quotes::default();
 
     while i < bytes.len() {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             if !budget.try_push_str(&mut out, safe_slice(src, i, comment_end)) {
                 return (out, concats_folded);
             }
@@ -2239,13 +2448,14 @@ fn pass4_unpack_atob(
     wasm_hits: &mut Vec<EmbeddedWasmHit>,
 ) -> (String, usize) {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut decoded_count = 0usize;
     let mut quotes = Quotes::default();
 
     while i < bytes.len() {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             if !budget.try_push_str(&mut out, safe_slice(src, i, comment_end)) {
                 return (out, decoded_count);
             }
@@ -2613,6 +2823,9 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
     let mut hits = Vec::new();
     let mut seen: BTreeSet<(JsSinkKind, usize)> = BTreeSet::new();
     let mut quotes = Quotes::default();
+    let mut opaque = Opaque::default();
+    // A string, regex or template text is searched as code is, but no comment starts in it.
+    let mut literal_end = 0usize;
     let mut line = 1usize;
     let mut i = 0usize;
 
@@ -2623,10 +2836,17 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
             continue;
         }
 
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
-            line += count_newlines(bytes, i, comment_end);
-            i = comment_end;
-            continue;
+        if i >= literal_end {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                literal_end = quotes.advance(bytes, i);
+            } else if let Some(end) = opaque.skip(bytes, i) {
+                if scan_js_comment(bytes, i).is_some() {
+                    line += count_newlines(bytes, i, end);
+                    i = end;
+                    continue;
+                }
+                literal_end = end;
+            }
         }
 
         // Bracket-string property sinks like `el["innerHTML"] = x` or `window["eval"](code)`
@@ -2982,13 +3202,14 @@ fn extract_snippet(src: &str, byte_offset: usize) -> String {
 /// Detect anti-debugging & self-defending JavaScript patterns.
 fn extract_anti_debug_guards(src: &str) -> Vec<String> {
     let bytes = src.as_bytes();
+    let mut opaque = Opaque::default();
     let mut seen = BTreeSet::new();
     let mut guards = Vec::new();
     let mut quotes = Quotes::default();
 
     let mut i = 0usize;
     while i < bytes.len() && guards.len() < MAX_EXTRACTED_ITEMS {
-        if let Some(comment_end) = scan_js_comment(bytes, i) {
+        if let Some(comment_end) = opaque.skip(bytes, i) {
             i = comment_end;
             continue;
         }
