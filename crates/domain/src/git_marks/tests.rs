@@ -410,5 +410,5 @@ fn a_repository_that_borrows_objects_from_elsewhere_is_refused() {
     let err = marks_of(&dir).unwrap_err().to_string();
     assert!(err.contains("another repository"), "{err}");
     let repo_handle = ConfinedRepo::open(&dir).unwrap();
-    assert!(diff(&repo_handle, "HEAD", "HEAD", &GitRun::default()).is_err());
+    assert!(diff(&repo_handle, "HEAD", Some("HEAD"), &GitRun::default()).is_err());
 }

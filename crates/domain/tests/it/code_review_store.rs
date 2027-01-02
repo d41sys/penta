@@ -249,7 +249,7 @@ fn git_ref_validation_blocks_option_injection_and_accepts_valid_refs()
     let injected_ref = format!("--output={}", poison_file.display());
     let repo = ConfinedRepo::open(&root)?;
     assert!(matches!(
-        repo.git_diff(&injected_ref, "HEAD"),
+        repo.git_diff(&injected_ref, Some("HEAD")),
         Err(CodeReviewError::InvalidGitRef { .. })
     ));
     assert!(!poison_file.exists());
@@ -527,7 +527,7 @@ fn live_fixture_git_repo_ingests_diff_ranks_hotspots_and_persists_across_reopen(
     let source = confined.read_file_to_string("src/invoices.rs")?;
     assert!(source.contains("SELECT * FROM invoices"));
 
-    let diff = confined.git_diff("HEAD~1", "HEAD")?;
+    let diff = confined.git_diff("HEAD~1", Some("HEAD"))?;
     assert_eq!(diff.files.len(), 2);
 
     let ranked = rank_diff_hotspots(&diff);
