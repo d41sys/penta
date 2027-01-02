@@ -1090,7 +1090,7 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
             });
             // The Raw view is the code editor: its field is `…:input`.
             let field = "intercept-request-edit:input";
-            editor::edit_menu(cx, source, field, (&apply, &current), None)
+            editor::edit_menu(cx, (source, false), field, (&apply, &current), None)
         } else {
             Vec::new()
         };

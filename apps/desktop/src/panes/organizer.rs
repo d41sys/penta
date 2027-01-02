@@ -2067,7 +2067,7 @@ fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor
     });
     let items = editor::edit_menu(
         cx,
-        text,
+        (text, false),
         &format!("{REQ_AREA}:area"),
         (&apply, &current),
         Some(|s: &mut App, _| s.organizer.paste_url = Some(String::new())),
